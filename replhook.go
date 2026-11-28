@@ -38,11 +38,11 @@ func attach(path string, committed func(frames, salt uint32, limit int64)) (deta
 	case l != nil:
 		return nil, errors.New("sqlite: " + path + " is open: replication starts before the database is opened")
 	}
-	l := &writeLock{refs: 1, attached: true, file: file}
+	l := newWriteLock(file)
+	l.refs, l.attached = 1, true
 	if committed != nil {
 		l.committed.Store(&committed)
 	}
-	writeLocks.all = append(writeLocks.all, l)
 	return func() {
 		writeLocks.Lock()
 		l.attached = false

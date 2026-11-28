@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/queuehook"
 )
 
 // One database file has one writer inside the driver. A connection takes the
@@ -73,6 +74,9 @@ type writeLock struct {
 	walAt          int64
 	walSalt        uint32
 	walCheckpoints atomic.Int64
+	// signal is what the queue waits on (queuehook.Of), nil while no queue
+	// asked for the file's. Set while writeLocks is held.
+	signal atomic.Pointer[queuehook.Signal]
 }
 
 // batchStats counts what group commit does on one file, for the benchmarks
@@ -111,6 +115,9 @@ type request struct {
 	// statement from it, so no value has to stand for "nothing inserted".
 	lastID int64
 	err    error
+	// wake says the statement carried queuehook.Wake: the connection that
+	// runs it fires the signal of the file as it gives the lock back.
+	wake bool
 	// effects says the statement called a Go function that may have side
 	// effects (one not marked Innocuous): its batch commits after it.
 	effects bool
@@ -138,6 +145,30 @@ const maxBatch = 256
 var writeLocks struct {
 	sync.Mutex
 	all []*writeLock
+	// signals holds the signal of each file a queue asked for, for as
+	// long as the process runs: the write lock of a file goes with its
+	// last connection, and the next one finds the signal here.
+	signals []fileSignal
+}
+
+// fileSignal is the signal of a file.
+type fileSignal struct {
+	file os.FileInfo
+	s    *queuehook.Signal
+}
+
+// newWriteLock is a write lock for file, with the signal a queue asked
+// for. writeLocks is held.
+func newWriteLock(file os.FileInfo) *writeLock {
+	l := &writeLock{file: file}
+	for _, fs := range writeLocks.signals {
+		if os.SameFile(fs.file, file) {
+			l.signal.Store(fs.s)
+			break
+		}
+	}
+	writeLocks.all = append(writeLocks.all, l)
+	return l
 }
 
 // fileOf is the file named path, for writeLocks.
@@ -175,8 +206,7 @@ func openWriteLock(path string) (l *writeLock, attached bool, err error) {
 	writeLocks.Lock()
 	defer writeLocks.Unlock()
 	if l = findWriteLock(file); l == nil {
-		l = &writeLock{file: file}
-		writeLocks.all = append(writeLocks.all, l)
+		l = newWriteLock(file)
 	}
 	l.refs++
 	return l, l.attached, nil
@@ -258,6 +288,14 @@ func (l *writeLock) release(c *conn) {
 				l.mu.Unlock()
 				return
 			}
+		}
+	}
+	// What c and the batch committed can be read now: a queue that waits
+	// for what one of those statements wrote looks again.
+	if c != nil && c.wake {
+		c.wake = false
+		if s := l.signal.Load(); s != nil {
+			s.Fire()
 		}
 	}
 	// The WAL as it is now, which c knows once it has read it. A
@@ -390,7 +428,8 @@ func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.
 		return nil, errBusy
 	}
 	l.seq++
-	req := &request{ctx: ctx, key: c.key, sql: s.sql, args: args, done: make(chan struct{}), lastID: c.c.LastInsertRowID(), seq: l.seq}
+	req := &request{ctx: ctx, key: c.key, sql: s.sql, args: args, done: make(chan struct{}), lastID: c.c.LastInsertRowID(), seq: l.seq, wake: c.wake}
+	c.wake = false // it goes with the request, to the connection that runs it
 	l.queue = append(l.queue, req)
 	l.mu.Unlock()
 	t := time.NewTimer(c.busyTimeout)
@@ -444,6 +483,9 @@ func (c *conn) runHeld(ctx context.Context, s *stmt, args []driver.NamedValue) (
 // answered is the result of a request of c once it is done.
 func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, error) {
 	if req.handed {
+		if req.wake {
+			c.wake = true // c has the lock and runs the statement, or gives the lock back
+		}
 		if err := ctx.Err(); err != nil {
 			c.writing = true
 			c.endWrite()
@@ -663,6 +705,9 @@ func (c *conn) runOne(r *request) (outcome, error) {
 	if !r.state.CompareAndSwap(reqWaiting, reqTaken) {
 		r.err = context.Canceled // its caller left as its context ended
 		return skipped, nil
+	}
+	if r.wake {
+		c.wake = true
 	}
 	if r.err = s.bind(r.args); r.err != nil {
 		return skipped, nil

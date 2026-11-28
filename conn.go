@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/queuehook"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -23,8 +24,12 @@ type conn struct {
 	begin  string
 	closed bool
 
-	wl          *writeLock // the file's write lock, nil for memory
-	writing     bool       // the connection holds wl
+	wl      *writeLock // the file's write lock, nil for memory
+	writing bool       // the connection holds wl
+	// wake says a statement of the write the connection is in, or is about
+	// to run, carried queuehook.Wake: the signal of the file fires as the
+	// write ends (writeLock.release).
+	wake        bool
 	busyTimeout time.Duration
 	walLimit    int64            // the WAL is started over once it is longer, in bytes: 0 for never (wallimit.go)
 	replicated  bool             // the file was replicated when the connection opened: its replicator checkpoints
@@ -392,6 +397,10 @@ func (c *conn) stopped() bool {
 }
 
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
+	if _, ok := v.Value.(queuehook.Wake); ok {
+		c.wake = true
+		return driver.ErrRemoveArgument
+	}
 	var err error
 	v.Value, err = convert(v.Value)
 	return err
