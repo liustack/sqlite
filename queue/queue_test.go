@@ -257,6 +257,28 @@ func TestDelay(t *testing.T) {
 	if d := time.Since(start); string(m.Body) != "later" || d < 150*time.Millisecond {
 		t.Fatalf("got %q after %v, want later after 150ms", m.Body, d)
 	}
+	// Times are kept in milliseconds: one that is waited for is rounded up,
+	// so a message never comes early, whenever in the millisecond it was
+	// pushed or given back.
+	for range 50 {
+		start := time.Now()
+		push(t, q, db, "soon", Delay(3*time.Millisecond))
+		m := pop(t, q)
+		if d := time.Since(start); d < 3*time.Millisecond {
+			t.Fatalf("a message delayed 3ms came after %v", d)
+		}
+		start = time.Now()
+		if err := m.Retry(t.Context(), 3*time.Millisecond, nil); err != nil {
+			t.Fatal(err)
+		}
+		m = pop(t, q)
+		if d := time.Since(start); d < 3*time.Millisecond {
+			t.Fatalf("a message given back for 3ms came after %v", d)
+		}
+		if err := m.Ack(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // A key lets one message of the queue in for as long as its row is there:

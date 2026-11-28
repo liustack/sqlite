@@ -294,6 +294,16 @@ func Delay(d time.Duration) PushOption { return func(c *pushConfig) { c.delay = 
 // key.
 func Key(key string) PushOption { return func(c *pushConfig) { c.key = key } }
 
+// due gives the time, in milliseconds, a message waits for when it is
+// delayed from now. The table keeps milliseconds, so the time is rounded up:
+// rounded down, the message could be taken up to a millisecond early.
+func due(now time.Time, delay time.Duration) int64 {
+	if delay <= 0 {
+		return now.UnixMilli()
+	}
+	return now.Add(delay + time.Millisecond - 1).UnixMilli()
+}
+
 // Push adds a message to the queue. tx is the database the queue was made
 // with, or a transaction of it: then the message is there once the
 // transaction commits, and never if it is rolled back.
@@ -313,7 +323,7 @@ func (q *Queue) Push(ctx context.Context, tx Execer, body []byte, opts ...PushOp
 		key = c.key
 	}
 	now := time.Now()
-	_, err := tx.ExecContext(ctx, q.push, q.name, body, now.Add(max(c.delay, 0)).UnixMilli(), key, now.UnixMilli(), queuehook.Wake{})
+	_, err := tx.ExecContext(ctx, q.push, q.name, body, due(now, c.delay), key, now.UnixMilli(), queuehook.Wake{})
 	return err
 }
 
@@ -575,7 +585,7 @@ func (m *Message) Ack(ctx context.Context) error {
 // the message is kept as dead.
 func (m *Message) Retry(ctx context.Context, delay time.Duration, cause error) error {
 	now := time.Now()
-	return m.confirm(ctx, m.q.retry, m.q.maxAttempts, now.Add(max(delay, 0)).UnixMilli(), errText(cause), now.UnixMilli(), m.ID, m.token, queuehook.Wake{})
+	return m.confirm(ctx, m.q.retry, m.q.maxAttempts, due(now, delay), errText(cause), now.UnixMilli(), m.ID, m.token, queuehook.Wake{})
 }
 
 // Fail keeps the message as dead, with cause in the column error: it is not
