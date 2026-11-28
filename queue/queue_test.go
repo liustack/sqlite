@@ -701,3 +701,101 @@ func ExampleQueue() {
 	}
 	// Output: welcome, ada (attempt 1)
 }
+
+// A Pop that finds every message that is ready in the hands of other Pops
+// still wakes when the next one comes due: it does not sleep until the next
+// poll.
+func TestDueWhileTaking(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	push(t, q, db, "being taken")
+	push(t, q, db, "later", Delay(30*time.Millisecond))
+	var id int64
+	if err := db.QueryRow(`SELECT min(id) FROM ` + DefaultTable).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	// As when another Pop of this Queue is taking the first message.
+	q.mu.Lock()
+	q.claiming[id] = struct{}{}
+	q.mu.Unlock()
+	if m := pop(t, q); string(m.Body) != "later" {
+		t.Fatalf("got %q", m.Body)
+	}
+}
+
+// sleeping starts a Pop that finds the only message of the queue in the
+// hands of another Pop of this Queue, and returns once it has looked and
+// gone to sleep. The message and what the Pop gets are returned.
+func sleeping(t *testing.T, q *Queue, db *sql.DB) (id int64, got chan *Message) {
+	t.Helper()
+	push(t, q, db, "x")
+	if err := db.QueryRow(`SELECT id FROM ` + DefaultTable).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.claiming[id] = struct{}{}
+	q.mu.Unlock()
+	got = make(chan *Message, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	t.Cleanup(cancel)
+	go func() {
+		m, _ := q.Pop(ctx)
+		got <- m
+	}()
+	for {
+		q.mu.Lock()
+		looked := q.empty
+		q.mu.Unlock()
+		if looked {
+			return id, got
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A Pop that does not get the message it went for (a Retry or another
+// process changed it first) looks again, though another Pop looked meanwhile
+// and left the message to it.
+func TestTakeFails(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	id, got := sleeping(t, q, db)
+	// The Pop that is taking the message found it as it no longer is.
+	q.mu.Lock()
+	q.ready = []candidate{{id: id, token: 7}}
+	q.mu.Unlock()
+	// It tells, and one of the two gets the message: which is not said.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	m, _ := q.Pop(ctx)
+	cancel()
+	other := <-got
+	switch {
+	case m == nil && other == nil:
+		t.Fatal("neither Pop got the message")
+	case m != nil && other != nil:
+		t.Fatalf("both Pops got a message: %d and %d", m.ID, other.ID)
+	case m == nil:
+		m = other
+	}
+	if m.ID != id || m.Attempt != 1 {
+		t.Fatalf("got message %d on attempt %d, want %d on its first", m.ID, m.Attempt, id)
+	}
+}
+
+// A Pop that left a message to the Pop taking it is told when that one has
+// it, and wakes when the time limit of the message is over, with no write
+// and no poll to wake it.
+func TestTakenWhileLooking(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", Timeout(50*time.Millisecond))
+	id, got := sleeping(t, q, db)
+	// The other Pop has the message now, and its handler never answers.
+	if _, err := db.Exec(`UPDATE `+DefaultTable+` SET state = 1, attempt = 1, token = 1, run_at = ? WHERE id = ?`, time.Now().Add(30*time.Millisecond).UnixMilli(), id); err != nil {
+		t.Fatal(err)
+	}
+	q.taken(id, true)
+	if m := <-got; m == nil || m.ID != id || m.Attempt != 2 {
+		t.Fatalf("got %+v, want message %d on its second attempt", m, id)
+	}
+}

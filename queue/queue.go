@@ -88,8 +88,15 @@ type Queue struct {
 	// ready holds what the last look found ready to take and no Pop took
 	// yet. Each is checked again as it is taken.
 	ready []candidate
+	// passed is set by a look that left a message to the Pop taking it,
+	// until one of the Pops that take a message is through.
+	passed bool
 	// The last look that found nothing to take: the count of the signal
-	// read before it, when it was, and until when nothing comes due.
+	// read before it, when it was, and until when nothing comes due. It
+	// holds while the count is the same: what can make a message ready
+	// sooner in this process moves the count (a marked write, giveBack,
+	// and taken after a look that left a message to a Pop). What another
+	// process does is found by the poll.
 	empty      bool
 	emptyGen   uint64
 	emptyAt    time.Time
@@ -159,7 +166,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	q.push = `INSERT INTO ` + t + `(queue, body, state, run_at, dedup_key, created_at) VALUES (?1, ?2, 0, ?3, ?4, ?5)
 		ON CONFLICT(queue, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING`
 	q.probe = `SELECT id, state, attempt, token FROM ` + t + ` WHERE queue = ?1 AND state IN (0, 1) AND run_at <= ?2 ORDER BY run_at, id LIMIT ?3`
-	q.next = `SELECT (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND state = 0), (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND state = 1)`
+	q.next = `SELECT (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND state = 0 AND run_at > ?2), (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND state = 1 AND run_at > ?2)`
 	q.claim = `UPDATE ` + t + ` SET state = 1, attempt = attempt + 1, token = token + 1, run_at = ?1 WHERE id = ?2 AND token = ?3 AND state = ?4 AND run_at <= ?5`
 	q.expire = `UPDATE ` + t + ` SET state = 3, error = ?1, ended_at = ?2 WHERE id = ?3 AND token = ?4 AND state = 1 AND run_at <= ?2`
 	q.body = `SELECT body, dedup_key IS NOT NULL FROM ` + t + ` WHERE id = ?1`
@@ -428,17 +435,31 @@ func (q *Queue) take(ctx context.Context, gen uint64) (m *Message, until time.Ti
 		q.claiming[c.id] = struct{}{}
 		q.mu.Unlock()
 		m, err := q.claimOne(ctx, &c)
-		q.mu.Lock()
-		delete(q.claiming, c.id)
-		if m == nil {
-			// Another process takes messages too, or the message was out
-			// of attempts: what the look found is no longer what is there.
-			q.ready = nil
-		}
-		q.mu.Unlock()
+		q.taken(c.id, m != nil)
 		if err != nil || m != nil {
 			return m, time.Time{}, false, err
 		}
+	}
+}
+
+// taken ends the taking of message id by a Pop, which got it or did not.
+func (q *Queue) taken(id int64, got bool) {
+	q.mu.Lock()
+	delete(q.claiming, id)
+	if !got {
+		// Another process takes messages too, a Retry came first, or the
+		// message was out of attempts: what the look found is no longer
+		// what is there.
+		q.ready = nil
+	}
+	tell := q.passed
+	q.passed = false
+	q.mu.Unlock()
+	if tell {
+		// A look left this message to this Pop, so what it found held
+		// only until now: the message is back, or has a time limit the
+		// look did not see. Those that sleep on that look are woken.
+		q.sig.Fire()
 	}
 }
 
@@ -455,15 +476,15 @@ func (q *Queue) look(ctx context.Context, now time.Time) (until time.Time, err e
 		return time.Time{}, err
 	}
 	defer rows.Close()
-	due := false
 	for rows.Next() {
 		var x candidate
 		if err := rows.Scan(&x.id, &x.state, &x.attempt, &x.token); err != nil {
 			q.ready = nil
 			return time.Time{}, err
 		}
-		due = true
-		if _, busy := q.claiming[x.id]; !busy {
+		if _, busy := q.claiming[x.id]; busy {
+			q.passed = true
+		} else {
 			q.ready = append(q.ready, x)
 		}
 	}
@@ -474,13 +495,11 @@ func (q *Queue) look(ctx context.Context, now time.Time) (until time.Time, err e
 	if len(q.ready) > 0 {
 		return time.Time{}, nil
 	}
-	if due {
-		// All that is ready is being taken by other Pops. One of them may
-		// not get its message after all: it tells (giveBack).
-		return now.Add(q.poll), nil
-	}
+	// Nothing to take: when does the next message come due? What is ready
+	// now and was left to the Pop taking it is not counted: that Pop tells
+	// when it is through (taken).
 	var ready, taken sql.NullInt64
-	if err := q.db.QueryRowContext(ctx, q.next, q.name).Scan(&ready, &taken); err != nil {
+	if err := q.db.QueryRowContext(ctx, q.next, q.name, now.UnixMilli()).Scan(&ready, &taken); err != nil {
 		return time.Time{}, err
 	}
 	until = now.Add(q.poll)
