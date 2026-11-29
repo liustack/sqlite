@@ -289,6 +289,9 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		return nil, ctxErr(ctx, err)
 	}
 	c.tx = t
+	// BEGIN IMMEDIATE on a connection that cannot write starts no write
+	// transaction.
+	c.endWrite()
 	return t, nil
 }
 
