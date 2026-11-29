@@ -146,6 +146,55 @@ func work(ctx context.Context, q *queue.Queue, n int, handle func(context.Contex
 
 `work` returns nil once ctx is done and the handlers have ended. When the database gives an error it stops the other goroutines and returns that error: log it and start `work` again, or stop the program. A handler that can panic needs a `recover` around it, or the panic ends the program and the message waits for its `Timeout`.
 
+## Many messages at once
+
+`Pop` and `Ack` are two writes for each message. A program with few consumers and a large backlog, or a handler that works on many messages in one call (one request that sends 100 events, one `INSERT` of 100 rows), can take and confirm a batch with one write each:
+
+```go
+for {
+	msgs, err := q.PopN(ctx, 50) // waits for the first, takes up to 50
+	if err != nil {
+		return // ctx is done
+	}
+	if err := sendAll(msgs); err != nil {
+		for _, m := range msgs {
+			m.Retry(ctx, time.Minute, err)
+		}
+		continue
+	}
+	expired, err := q.AckAll(ctx, msgs)
+	// expired: another Pop took these since, and handles them again
+}
+```
+
+A handler that takes milliseconds for a message does not need this: the handler is then the limit, and `Pop` in a few goroutines keeps up with it.
+
+| Call | What it does |
+| --- | --- |
+| `q.PopN(ctx, n)` | Waits like `Pop` when no message is ready, then takes up to `n` of those that are (at most 1000), the oldest, in the order they were pushed in. It does not wait for `n`. Each is a message as `Pop` gives it: `Ack`, `Retry`, `Fail`, `Release` and `Extend` work on each alone. |
+| `q.AckAll(ctx, msgs)` | Confirms the messages with one write (two when some have a key and some have none). Returns those no longer held: another `Pop` took them, or they were confirmed or given back before. |
+| `q.ReleaseAll(ctx, msgs)` | Gives the messages back, for a process that stops. The attempt does not count. Returns those no longer held. |
+| `q.ExtendAll(ctx, msgs, d)` | Moves the time limit of the messages to `d` from now. Returns those no longer held. |
+
+A message taken stays in the table until it is confirmed, so a batch is not lost when the process dies. What a batch changes is how many messages one consumer holds unconfirmed, where no other consumer sees them:
+
+- **A process that dies takes its batch with it for a while.** Nobody can know it died, so each message of the batch waits for the time limit, and has spent an attempt. Use a short `Timeout`, and `ExtendAll` for the work that takes longer.
+- **One time limit for the batch**, from the moment of the `PopN`. The last message of a batch has less of it left when its turn comes. Look at `m.Deadline` before a message that takes long, and extend the ones still to do.
+- **More messages come twice.** When the process dies before the `AckAll` at the end, every message it had already handled is handed out again.
+- **One slow message holds up its batch.** The others wait in memory behind it while other consumers are idle.
+- **The batch is in memory.** `n` limits the count of messages and not their bytes: with large bodies take fewer.
+
+So:
+
+- Write the handler so that a second run does no harm. `Pop` asks the same, and a batch makes it happen more often.
+- Choose `n` by how many messages the handlers start on at once, 10 to 100, and not as large as it goes.
+- When running a message again is costly, `Ack` each as it is done. Only the taking is then one write.
+- When the batch is one piece of work, `AckAll` once it is done, and `Retry` each message when it failed.
+- When the process stops, `ReleaseAll` what it has not handled.
+- Do not run what cannot be done twice (a charge, a message that cannot be taken back) from a batch.
+
+**A message that has spent an attempt comes alone.** A batch holds only messages that were never taken, or were given back with `Release` each time. One whose time limit passed, or that was given back with `Retry`, is handed out by itself from then on, by `PopN` too. So when one message of a batch kills the process each time it is handled, or makes the whole batch fail, the others of that batch come back with it once, each alone, and are not made dead with it. The price is speed: after a process died with 100 messages, or a batch of 100 was given back with `Retry`, those 100 are taken one by one, as slowly as with `Pop`. And with `MaxAttempts(1)` that one time is the only one: a process that dies makes every message of its batch dead, so do not take batches with it.
+
 ## Several processes
 
 All processes on one machine that open the database can push and pop the same queue: a web server and a worker, or the old and the new version of a program during a deploy. No message is handed to two of them at once.
@@ -192,12 +241,15 @@ Messages a second on linux/amd64 (the machine of the [benchmarks](benchmarks.md)
 | `Push` | 1,845 | 13,065 | 41,585 | 13,011 | 63,487 | 113,680 |
 | `Push`, 1000 in a transaction | 87,058 | | | 96,519 | | |
 | `Pop` and `Ack` | 909 | 7,041 | 20,019 | 8,164 | 26,527 | 42,137 |
+| `PopN` and `AckAll`, 10 at a time | 7,672 | 31,418 | 48,841 | 26,882 | 55,328 | 63,748 |
+| `PopN` and `AckAll`, 100 at a time | 40,997 | 98,504 | 110,181 | 82,070 | 124,411 | 123,103 |
 | Pushing and popping at once, each side with that many goroutines | 610 | 5,630 | 16,088 | 4,958 | 20,918 | 31,334 |
 
 What the numbers say:
 
 - **More goroutines, more messages.** One goroutine pays for a sync of the disk with each write. Many goroutines share it: the driver commits their writes together ([group commit](group-commit.md)). So pop in several goroutines, and push from wherever the requests are.
 - **A message taken and confirmed is two writes and a read**, a message pushed is one write. That is why popping is slower than pushing.
+- **A batch is two writes and a read however many messages it holds.** So one goroutine with batches of 100 takes 45 times as many messages as with `Pop`, and 64 goroutines over five times as many. What a batch costs is in [Many messages at once](#many-messages-at-once).
 - **Keep connections open.** `database/sql` keeps 2 idle connections unless told otherwise, and with more goroutines than that it closes and opens connections all the time. `db.SetMaxIdleConns(n)` with `n` at least the number of goroutines that use the database made popping with 64 goroutines 2.6 times as fast on an Apple M4.
 - **Your handler is the limit long before the queue is.** These loops do nothing with a message. A handler that sends an email takes milliseconds.
 

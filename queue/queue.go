@@ -82,6 +82,10 @@ type Queue struct {
 	// The statements, with the name of the table in them.
 	push, probe, next, claim1, expire, body                           string
 	ackDelete, ackKeep, retry, fail, release, extend, purgeAny, purge string
+	// Those of a batch (batch.go).
+	claimN, fetchN, releaseN                            string
+	ackDeleteAll, ackKeepAll, releaseAll, extendAll     string
+	ackDeleteSome, ackKeepSome, releaseSome, extendSome string
 
 	// looking is held by the Pop that reads the table for all of them (look),
 	// and purged, the time of the last clean-up, is its own.
@@ -188,6 +192,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	q.extend = `UPDATE ` + t + ` SET run_at = ?1 WHERE id = ?2 AND token = ?3 AND state = 1`
 	q.purgeAny = `SELECT 1 FROM ` + t + ` WHERE queue = ?1 AND state = 2 AND run_at <= ?2 LIMIT 1`
 	q.purge = `DELETE FROM ` + t + ` WHERE id IN (SELECT id FROM ` + t + ` WHERE queue = ?1 AND state = 2 AND run_at <= ?2 LIMIT ` + fmt.Sprint(purgeBatch) + `)`
+	q.batchSQL(t)
 	return q, nil
 }
 
@@ -448,18 +453,21 @@ func (q *Queue) take(ctx context.Context, gen uint64) (m *Message, until time.Ti
 		if c == nil {
 			return nil, until, listen, err
 		}
-		token, deadline, err := q.claim(ctx, c)
-		q.taken(c.id, token != 0)
-		if err != nil {
-			return nil, time.Time{}, false, err
-		}
-		if token == 0 {
-			continue
-		}
-		if m, err := q.fetch(ctx, c, token, deadline); err != nil || m != nil {
+		if m, err := q.takeOne(ctx, c); err != nil || m != nil {
 			return m, time.Time{}, false, err
 		}
 	}
+}
+
+// takeOne takes the message c for the caller. It gives nil if c is no
+// longer to be had.
+func (q *Queue) takeOne(ctx context.Context, c *candidate) (*Message, error) {
+	token, deadline, err := q.claim(ctx, c)
+	q.taken(c.id, token != 0)
+	if err != nil || token == 0 {
+		return nil, err
+	}
+	return q.fetch(ctx, c, token, deadline)
 }
 
 // candidate gives a message to go for, out of what the last look found. If
