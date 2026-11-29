@@ -43,6 +43,7 @@ type conn struct {
 	walSQLite   bool             // SQLite runs the automatic checkpoints of the connection, not the driver
 	cache       map[string]*stmt // statements of the queue (writer.go)
 	control     map[string]*stmt // BEGIN, SAVEPOINT, COMMIT and the like of a batch (writer.go)
+	live        *stmt            // the first of its statements that are not finalized (stmt.next)
 	queries     map[string]*stmt // statements of QueryContext (cache.go)
 	queryTick   uint64           // counts the calls of queryStmt
 
@@ -126,6 +127,9 @@ func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, str
 // Preparing reads the schema the first time, and after it changed, and
 // that waits for a lock: a ctx that is done ends the wait (busyWait).
 func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string, error) {
+	if c.closed {
+		return nil, "", driver.ErrBadConn
+	}
 	c.waitCtx = ctx
 	s, tail, err := c.c.Prepare(query)
 	c.waitCtx = nil
@@ -140,7 +144,26 @@ func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string
 }
 
 func newStmt(c *conn, s *csqlite.Stmt, sql string, once bool) *stmt {
-	return &stmt{c: c, s: s, sql: sql, nparams: s.ParamCount(), readOnly: s.ReadOnly(), changesConn: s.ChangesConn(), explain: s.IsExplain(), once: once}
+	st := &stmt{c: c, s: s, sql: sql, nparams: s.ParamCount(), readOnly: s.ReadOnly(), changesConn: s.ChangesConn(), explain: s.IsExplain(), once: once}
+	st.next = c.live
+	if c.live != nil {
+		c.live.prev = st
+	}
+	c.live = st
+	return st
+}
+
+// unlink takes s, which is finalized, out of the statements of c.
+func (c *conn) unlink(s *stmt) {
+	if s.prev != nil {
+		s.prev.next = s.next
+	} else {
+		c.live = s.next
+	}
+	if s.next != nil {
+		s.next.prev = s.prev
+	}
+	s.prev, s.next = nil, nil
 }
 
 // private says the connection runs differently from the others of its key,
@@ -155,26 +178,41 @@ func (c *conn) Close() error {
 		return nil
 	}
 	c.closed = true
+	// Its statements end first, those with rows open too, which a program
+	// that uses the driver without database/sql can leave: SQLite does not
+	// close a connection that has a statement. A write with rows open
+	// commits as its rows end, and the write lock goes back then (endWrite).
+	c.dropQueries()
+	for s := c.live; s != nil; s = c.live {
+		if s.rows != nil {
+			s.rows.Close()
+		}
+		s.Close()
+	}
+	// The write lock goes on once SQLite holds nothing of the file.
+	held := false
 	if c.writing {
 		c.writing = false
-		if !c.c.AutoCommit() {
+		if !c.c.AutoCommit() && (controlFault == nil || controlFault(c, "ROLLBACK") == nil) {
 			// A transaction that would not roll back made c bad. Try once
-			// more before the lock goes on: closing c rolls it back anyway.
+			// more before the lock goes on.
 			c.c.Exec("ROLLBACK")
 		}
-		c.wl.release(c)
+		if c.c.AutoCommit() {
+			c.wl.release(c)
+		} else {
+			// It will not roll back: closing c ends it, and the lock goes
+			// on after.
+			held = true
+		}
 	}
-	c.dropQueries()
-	for _, s := range c.cache {
-		s.Close()
-	}
-	for _, s := range c.control {
-		s.Close()
+	err := c.c.Close()
+	if held {
+		c.wl.release(nil)
 	}
 	if c.wl != nil {
 		closeWriteLock(c.wl)
 	}
-	err := c.c.Close()
 	c.forgetLocks()
 	// Once the files are closed: until then they are open.
 	for _, a := range c.attached {
@@ -241,6 +279,10 @@ type tx struct {
 func (t *tx) end(sql string) error {
 	c := t.c
 	c.tx = nil
+	if c.closed {
+		// Close rolled the transaction back.
+		return driver.ErrBadConn
+	}
 	if c.c.AutoCommit() {
 		// SQLite ended the transaction before: an error rolled it back, or
 		// a statement of the transaction ended it.
@@ -364,29 +406,41 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 }
 
 func (c *conn) Ping(ctx context.Context) error {
+	if !c.usable() {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+
+// ResetSession drops a connection IsValid would drop, as database/sql takes
+// it from its pool.
+func (c *conn) ResetSession(ctx context.Context) error {
 	if !c.IsValid() {
 		return driver.ErrBadConn
 	}
 	return nil
 }
 
-// ResetSession drops a connection that is closed, broken, or still in a
-// transaction (a BEGIN run with Exec and never ended), which would hold the
-// file's write lock and give the next user a transaction it did not open.
-func (c *conn) ResetSession(ctx context.Context) error {
-	if !c.IsValid() || !c.c.AutoCommit() {
-		return driver.ErrBadConn
-	}
-	return nil
+// IsValid says database/sql may keep the connection in its pool: it asks as
+// the connection goes back there. A connection that is closed or broken is
+// dropped, and so is one still in a transaction (a BEGIN run with Exec and
+// never ended): idle in the pool it would hold the file's write lock, which
+// every other writer then waits for, and give its next user a transaction
+// it did not open. Closing it rolls the transaction back.
+func (c *conn) IsValid() bool {
+	return c.usable() && c.c.AutoCommit()
 }
 
-func (c *conn) IsValid() bool {
+// usable says the connection can run a statement. One in a transaction its
+// program began is usable: a sql.Conn stays with its program between two
+// statements, and a Ping there must not drop it.
+func (c *conn) usable() bool {
 	return !c.closed && !c.bad && !c.c.Broken() && !c.c.Spent() && !c.stopped()
 }
 
-// retired says c starts nothing more: it is broken, or SQLite ran out of
-// memory, failed an I/O or found the disk full on it (csqlite.Conn.Spent)
-// and it is out of its transaction. database/sql drops such a connection
+// retired says c starts nothing more: it is closed or broken, or SQLite ran
+// out of memory, failed an I/O or found the disk full on it
+// (csqlite.Conn.Spent) and it is out of its transaction. database/sql drops such a connection
 // (IsValid), and what reaches it anyway is refused before it runs, so
 // database/sql runs it on another connection.
 //
@@ -395,7 +449,7 @@ func (c *conn) IsValid() bool {
 // after SQLITE_FULL and go on. A transaction of database/sql the error ended
 // keeps answering that it ended (txEnded) until database/sql is done with it.
 func (c *conn) retired() bool {
-	return c.c.Broken() || c.c.Spent() && c.tx == nil && c.c.AutoCommit()
+	return c.closed || c.c.Broken() || c.c.Spent() && c.tx == nil && c.c.AutoCommit()
 }
 
 // stopped says a failed sync stopped the WAL or the rollback journal of a
