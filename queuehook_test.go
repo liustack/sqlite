@@ -48,7 +48,7 @@ func fired(ch <-chan struct{}, d time.Duration) bool {
 // commit ran on another connection. Whoever saw it fire sees the rows. A
 // write with no Wake does not fire it.
 func TestQueueSignalWrites(t *testing.T) {
-	db := mOpen(t, mPath(t))
+	db := mOpen(t, mPath(t)+asSQLite)
 	mExec(t, db, `CREATE TABLE t (x)`)
 	s := signalOf(t, db)
 	wake := queuehook.Wake{}
@@ -133,7 +133,7 @@ func TestQueueSignalWrites(t *testing.T) {
 // The signal of a file is the same one after the pool closed every
 // connection and opened new ones.
 func TestQueueSignalOutlivesConnections(t *testing.T) {
-	db := mOpen(t, mPath(t))
+	db := mOpen(t, mPath(t)+asSQLite)
 	mExec(t, db, `CREATE TABLE t (x)`)
 	s := signalOf(t, db)
 	db.SetMaxIdleConns(0) // every connection closes as it is given back
@@ -173,7 +173,7 @@ func TestQueueSignalNoFile(t *testing.T) {
 // leaves no mark on its connection: the next write of the connection, which
 // has nothing to do with a queue, does not fire the signal.
 func TestQueueSignalMarkDropped(t *testing.T) {
-	db := mOpen(t, mPath(t))
+	db := mOpen(t, mPath(t)+asSQLite)
 	db.SetMaxOpenConns(1)
 	mExec(t, db, `CREATE TABLE t (x)`)
 	s := signalOf(t, db)
@@ -190,7 +190,7 @@ func TestQueueSignalMarkDropped(t *testing.T) {
 // The mark of a statement that group commit runs on another connection goes
 // with it, also when the statement that leads the batch has none.
 func TestQueueSignalFollower(t *testing.T) {
-	db := mOpen(t, mPath(t))
+	db := mOpen(t, mPath(t)+asSQLite)
 	mExec(t, db, `CREATE TABLE t (x)`)
 	s := signalOf(t, db)
 	holder, err := db.Begin()

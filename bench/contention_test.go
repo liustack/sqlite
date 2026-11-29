@@ -60,7 +60,12 @@ func TestContention(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "x.db")
 		dsn := DSN(path, c.sync)
 		if c.txlock != "" {
-			dsn += "&_txlock=" + c.txlock
+			// In place of the one a DSN may have: a driver may read the first.
+			if strings.Contains(dsn, "_txlock=deferred") {
+				dsn = strings.Replace(dsn, "_txlock=deferred", "_txlock="+c.txlock, 1)
+			} else {
+				dsn += "&_txlock=" + c.txlock
+			}
 		}
 		db, err := sql.Open(DriverName, dsn)
 		if err != nil {

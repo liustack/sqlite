@@ -189,12 +189,12 @@ func TestMergeWithFunction(t *testing.T) {
 		}
 		return fmt.Sprintf("row-%d", n), nil
 	}, Deterministic, Innocuous)
-	db := fOpen(t, "file:"+p, tag)
+	db := fOpen(t, "file:"+p+asSQLite, tag)
 	db.SetMaxOpenConns(8)
 	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT)`)
 	// The lock is held by another connector, whose connections merge
 	// nothing of db's.
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	sc, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -404,10 +404,10 @@ func TestMergeWithCollationPanic(t *testing.T) {
 		}
 		return strings.Compare(a, b)
 	})
-	db := fOpen(t, "file:"+p, pc)
+	db := fOpen(t, "file:"+p+asSQLite, pc)
 	db.SetMaxOpenConns(8)
 	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(x TEXT); CREATE INDEX tx ON t(x COLLATE pc); INSERT INTO t VALUES ('m')`)
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	sc, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -484,7 +484,7 @@ func TestCollationPanicInTx(t *testing.T) {
 		}
 		return strings.Compare(a, b)
 	})
-	db := fOpen(t, "file:"+mPath(t), pc)
+	db := fOpen(t, "file:"+mPath(t)+asSQLite, pc)
 	mExec(t, db, `CREATE TABLE t(x TEXT); CREATE INDEX tx ON t(x COLLATE pc); CREATE TABLE u(x TEXT); INSERT INTO u VALUES ('zz'), ('a')`)
 	isPanic := func(what string, err error) {
 		t.Helper()
@@ -586,11 +586,11 @@ func TestWithWindow(t *testing.T) {
 // An INSERT that runs a window function marked Innocuous merges with others.
 func TestMergeWithWindow(t *testing.T) {
 	p := mPath(t)
-	db := fOpen(t, "file:"+p, withMovingSum())
+	db := fOpen(t, "file:"+p+asSQLite, withMovingSum())
 	db.SetMaxOpenConns(8)
 	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE src(x INTEGER); CREATE TABLE t(g, s);
 		INSERT INTO src VALUES (1), (2), (3), (4)`)
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	sc, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)

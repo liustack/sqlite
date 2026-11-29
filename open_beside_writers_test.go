@@ -23,9 +23,9 @@ func TestOpenBesideWriters(t *testing.T) {
 	for _, tc := range []struct{ name, params string }{
 		// The PRAGMA reads the schema as the connection opens.
 		{"pragma", "?_pragma=journal_mode(PERSIST)&_pragma=fullfsync(1)"},
-		// Nothing of the DSN reads the file: the first statement does, a
-		// write.
-		{"write", "?_pragma=fullfsync(1)"},
+		// The DSN names no journal mode: the connection asks for WAL as it
+		// opens, which reads the file.
+		{"default", "?_pragma=fullfsync(1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dsn := "file:" + mPath(t) + tc.params

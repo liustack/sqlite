@@ -23,6 +23,9 @@ type conn struct {
 	c      *csqlite.Conn
 	begin  string
 	closed bool
+	// sharedMemory says the database is in memory and the connections of
+	// the connector share it (Connector.sharedMemory).
+	sharedMemory bool
 
 	wl      *writeLock // the file's write lock, nil for memory
 	writing bool       // the connection holds wl

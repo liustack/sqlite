@@ -149,7 +149,7 @@ func withWords(connects *atomic.Int64) Option {
 func TestModuleCreateVirtualTable(t *testing.T) {
 	p := mPath(t)
 	var connects atomic.Int64
-	db := fOpen(t, "file:"+p, withWords(&connects))
+	db := fOpen(t, "file:"+p+asSQLite, withWords(&connects))
 	db.SetMaxOpenConns(2)
 	mExec(t, db, `CREATE VIRTUAL TABLE w USING words(alpha, beta, gamma)`)
 	c1, err := db.Conn(t.Context())
@@ -177,7 +177,7 @@ func TestModuleCreateVirtualTable(t *testing.T) {
 		t.Errorf("%d connects for two connections", n)
 	}
 	// A connector without the module cannot use the table.
-	plain := mOpen(t, "file:"+p)
+	plain := mOpen(t, "file:"+p+asSQLite)
 	if _, err := plain.Exec(`SELECT * FROM w`); err == nil || !strings.Contains(err.Error(), "no such module") {
 		t.Errorf("w without the module: %v", err)
 	}
@@ -253,10 +253,10 @@ func (closed) Open() (VCursor, error) { return nil, errors.New("cannot open") }
 // run, each on its own connection.
 func TestMergeWithModule(t *testing.T) {
 	p := mPath(t)
-	db := fOpen(t, "file:"+p, withUpto(nil))
+	db := fOpen(t, "file:"+p+asSQLite, withUpto(nil))
 	db.SetMaxOpenConns(8)
 	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(n INTEGER)`)
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	sc, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -352,10 +352,10 @@ func (m memo) Delete(rowid driver.Value) error { return errors.New("memo: no del
 func TestMergeWithWritableModule(t *testing.T) {
 	p := mPath(t)
 	s := &store{rows: map[int64]string{}}
-	db := fOpen(t, "file:"+p, WithModule("memo", func([]string) (VTable, error) { return memo{s}, nil }, ModuleWritable))
+	db := fOpen(t, "file:"+p+asSQLite, WithModule("memo", func([]string) (VTable, error) { return memo{s}, nil }, ModuleWritable))
 	db.SetMaxOpenConns(16)
 	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(v TEXT); CREATE VIRTUAL TABLE m USING memo`)
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	sc, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -589,11 +589,11 @@ func TestWritableModuleTransactions(t *testing.T) {
 func TestMergeAfterTableBecomesWritable(t *testing.T) {
 	p := mPath(t)
 	s := &store{rows: map[int64]string{}}
-	db := fOpen(t, "file:"+p, WithModule("memo", func([]string) (VTable, error) { return memo{s}, nil }, ModuleWritable))
+	db := fOpen(t, "file:"+p+asSQLite, WithModule("memo", func([]string) (VTable, error) { return memo{s}, nil }, ModuleWritable))
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(8)
 	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE m(v TEXT)`)
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	wl := statsOf(t, db)
 	ps, err := db.Prepare(`INSERT INTO m(v) VALUES (?)`)
 	if err != nil {

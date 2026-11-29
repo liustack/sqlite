@@ -19,7 +19,7 @@ import (
 func TestIdleConnInTransactionGivesTheLockBack(t *testing.T) {
 	for _, begin := range []string{"BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"} {
 		t.Run(begin, func(t *testing.T) {
-			db := openDB(t, "file:"+filepath.Join(t.TempDir(), "t.db")+"?_pragma=busy_timeout(300)")
+			db := openDB(t, "file:"+filepath.Join(t.TempDir(), "t.db")+"?_pragma=busy_timeout(300)&_pragma=journal_mode(delete)&_txlock=deferred")
 			db.SetMaxOpenConns(2)
 			if _, err := db.Exec(`CREATE TABLE t (x)`); err != nil {
 				t.Fatal(err)
@@ -48,7 +48,7 @@ func TestIdleConnInTransactionGivesTheLockBack(t *testing.T) {
 // A connection of sql.Conn stays in the transaction its program began with
 // Exec: a Ping in the middle does not drop it.
 func TestPingInsideARawTransaction(t *testing.T) {
-	db := openDB(t, "file:"+filepath.Join(t.TempDir(), "t.db"))
+	db := openDB(t, "file:"+filepath.Join(t.TempDir(), "t.db")+"?_pragma=journal_mode(delete)&_txlock=deferred")
 	ctx := context.Background()
 	c, err := db.Conn(ctx)
 	if err != nil {

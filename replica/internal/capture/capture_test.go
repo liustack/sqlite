@@ -1412,7 +1412,7 @@ func TestCheckpointAtCommitOldReader(t *testing.T) {
 	c := open(t, name, opt)
 	db := openApp(t, name)
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (0)")
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1461,7 +1461,7 @@ func TestCheckpointAtCommitEvery(t *testing.T) {
 		defer c.mu.Unlock()
 		return c.txid
 	}
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

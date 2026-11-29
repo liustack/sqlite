@@ -26,6 +26,13 @@ import (
 // another caller queue behind it, and check that what the caller gets is
 // what it would get running alone.
 
+// asSQLite, at the end of a data source name, opens the file as SQLite
+// itself would, without the settings the driver chooses: with a rollback
+// journal, and BEGIN deferred. A rollback journal is the harder case for
+// locks, as a reader and a writer keep each other out, and the tests that
+// use it were written for it.
+const asSQLite = "?_pragma=journal_mode(delete)&_txlock=deferred"
+
 func mOpen(t *testing.T, dsn string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", dsn)
@@ -857,9 +864,9 @@ func TestReadOnlyTxHoldsNoLock(t *testing.T) {
 
 func TestCancelBeforeStep(t *testing.T) {
 	p := mPath(t)
-	db := mOpen(t, "file:"+p)
+	db := mOpen(t, "file:"+p+asSQLite)
 	mExec(t, db, `CREATE TABLE t(x)`)
-	cn, err := NewConnector("file:" + p)
+	cn, err := NewConnector("file:" + p + asSQLite)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1057,11 +1064,11 @@ func TestNilBytesAreNull(t *testing.T) {
 // one commit, and not in a commit of its own.
 func TestHandedRequestLeadsBatch(t *testing.T) {
 	p := mPath(t)
-	db := mOpen(t, "file:"+p)
+	db := mOpen(t, "file:"+p+asSQLite)
 	db.SetMaxOpenConns(4)
 	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(x)`)
 	// Another connector: its connection merges nothing of db's.
-	other := mOpen(t, "file:"+p+"?_pragma=cache_size(-1000)")
+	other := mOpen(t, "file:"+p+asSQLite+"&_pragma=cache_size(-1000)")
 	sc, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -1223,11 +1230,11 @@ func statsOf(t *testing.T, db *sql.DB) *writeLock {
 // on the connection of its caller or on the one that runs a batch.
 func TestMergeAfterSchemaChange(t *testing.T) {
 	p := mPath(t)
-	db := mOpen(t, "file:"+p)
+	db := mOpen(t, "file:"+p+asSQLite)
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(8)
 	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(x); CREATE TABLE log(x)`)
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	wl := statsOf(t, db)
 	ps, err := db.Prepare(`INSERT INTO t VALUES (?)`)
 	if err != nil {
@@ -1266,7 +1273,7 @@ func TestMergeAfterSchemaChange(t *testing.T) {
 // makes room without closing a statement a batch is running.
 func TestMergeManyStatements(t *testing.T) {
 	const writers, each = 16, 300
-	db := mOpen(t, mPath(t))
+	db := mOpen(t, mPath(t)+asSQLite)
 	db.SetMaxOpenConns(writers)
 	mExec(t, db, "CREATE TABLE t(x)")
 	// Every connection reads the schema before the writers start, and stays
@@ -1716,9 +1723,9 @@ func (effectsAgg) Inverse([]driver.Value) error { return nil }
 // the queue.
 func TestExplainNotMerged(t *testing.T) {
 	p := mPath(t)
-	db := mOpen(t, "file:"+p)
+	db := mOpen(t, "file:"+p+asSQLite)
 	mExec(t, db, `CREATE TABLE t(x)`)
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	tx, err := other.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -1763,9 +1770,9 @@ func (c *lateCtx) Err() error {
 
 func TestCancelBetweenBindAndStep(t *testing.T) {
 	p := mPath(t)
-	db := mOpen(t, "file:"+p)
+	db := mOpen(t, "file:"+p+asSQLite)
 	mExec(t, db, `CREATE TABLE t(x)`)
-	cn, err := NewConnector("file:" + p)
+	cn, err := NewConnector("file:" + p + asSQLite)
 	if err != nil {
 		t.Fatal(err)
 	}

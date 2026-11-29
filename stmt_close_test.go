@@ -64,7 +64,7 @@ func TestStmtClosedBeforeItsRows(t *testing.T) {
 
 // The same for a statement that reads.
 func TestReadStmtClosedBeforeItsRows(t *testing.T) {
-	db := mOpen(t, mPath(t))
+	db := mOpen(t, mPath(t)+asSQLite)
 	mExec(t, db, `CREATE TABLE t (x)`)
 	mExec(t, db, `INSERT INTO t VALUES (1), (2), (3)`)
 	ctx := t.Context()

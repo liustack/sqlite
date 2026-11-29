@@ -1,0 +1,180 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package sqlite_test
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/liustack/sqlite"
+)
+
+// poolSize is the most connections a pool of Open has.
+const poolSize = 64
+
+func open(t *testing.T, dsn string, opts ...sqlite.Option) *sql.DB {
+	t.Helper()
+	db, err := sqlite.Open(dsn, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// Open gives a *sql.DB with the pool set, on a database that is ready.
+func TestOpen(t *testing.T) {
+	db := open(t, filePath(t, "o.db"))
+	st := db.Stats()
+	if st.MaxOpenConnections != poolSize {
+		t.Errorf("at most %d connections, want %d", st.MaxOpenConnections, poolSize)
+	}
+	if got := journalMode(t, db); got != "wal" {
+		t.Errorf("journal_mode is %s, want wal", got)
+	}
+	if _, err := db.Exec("CREATE TABLE stock(n); INSERT INTO stock VALUES (0)"); err != nil {
+		t.Fatal(err)
+	}
+	// More goroutines than database/sql keeps idle connections for: none
+	// is closed for being one too many.
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 20 {
+				if err := buy(db); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if st := db.Stats(); st.MaxIdleClosed != 0 {
+		t.Errorf("%d connections closed for being idle beyond the pool", st.MaxIdleClosed)
+	}
+	// What the program sets afterwards holds.
+	db.SetMaxOpenConns(3)
+	if st := db.Stats(); st.MaxOpenConnections != 3 {
+		t.Errorf("after SetMaxOpenConns(3): %d", st.MaxOpenConnections)
+	}
+}
+
+// A name that cannot be opened fails in Open, not at the first query.
+func TestOpenFailsAtOnce(t *testing.T) {
+	for _, dsn := range []string{
+		filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-dir", "x.db")),
+		"file:x.db?_nope=1",
+		"file:x.db?_txlock=sometimes",
+	} {
+		db, err := sqlite.Open(dsn)
+		if err == nil {
+			db.Close()
+			t.Errorf("Open(%q) gave no error", dsn)
+		}
+	}
+}
+
+// A database that lives in one connection gets a pool of one, so that every
+// call sees the same database.
+func TestOpenPrivateDatabase(t *testing.T) {
+	for _, dsn := range []string{":memory:", "", "file::memory:", "file:m?mode=memory"} {
+		db := open(t, dsn)
+		if _, err := db.Exec("CREATE TABLE stock(n); INSERT INTO stock VALUES (5)"); err != nil {
+			t.Fatalf("%q: %v", dsn, err)
+		}
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Go(func() {
+				var n int
+				if err := db.QueryRowContext(context.Background(), "SELECT n FROM stock").Scan(&n); err != nil || n != 5 {
+					t.Errorf("%q: read %d, %v: want the table every call made", dsn, n, err)
+				}
+			})
+		}
+		wg.Wait()
+		if st := db.Stats(); st.MaxOpenConnections != 1 {
+			t.Errorf("%q: at most %d connections, want 1", dsn, st.MaxOpenConnections)
+		}
+	}
+}
+
+// A memory database that connections share keeps the whole pool.
+func TestOpenSharedMemoryDatabase(t *testing.T) {
+	db := open(t, "file:/open-memdb?vfs=memdb")
+	if st := db.Stats(); st.MaxOpenConnections != poolSize {
+		t.Errorf("at most %d connections, want %d", st.MaxOpenConnections, poolSize)
+	}
+}
+
+// Open takes the options NewConnector takes.
+func TestOpenOptions(t *testing.T) {
+	db := open(t, ":memory:", sqlite.WithFunction("twice", 1, func(args []driver.Value) (driver.Value, error) {
+		return 2 * args[0].(int64), nil
+	}))
+	var n int
+	if err := db.QueryRow("SELECT twice(21)").Scan(&n); err != nil || n != 42 {
+		t.Fatalf("twice(21) is %d, %v", n, err)
+	}
+}
+
+// A memdb database whose name has no slash in front lives in one
+// connection, as ":memory:" does.
+func TestOpenPrivateMemdb(t *testing.T) {
+	db := open(t, "file:private-memdb?vfs=memdb")
+	if st := db.Stats(); st.MaxOpenConnections != 1 {
+		t.Errorf("at most %d connections, want 1", st.MaxOpenConnections)
+	}
+}
+
+// The connections of a shared memory database see each other's tables.
+func TestOpenSharedMemoryDatabaseIsShared(t *testing.T) {
+	db := open(t, "file:/open-memdb-2?vfs=memdb")
+	if _, err := db.Exec("CREATE TABLE stock(n); INSERT INTO stock VALUES (5)"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var conns []*sql.Conn
+	for range 4 {
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		conns = append(conns, c)
+	}
+	for _, c := range conns {
+		var n int
+		if err := c.QueryRowContext(ctx, "SELECT n FROM stock").Scan(&n); err != nil || n != 5 {
+			t.Fatalf("read %d, %v", n, err)
+		}
+	}
+}
+
+// SetPool gives a database that something else opened the pool of Open.
+func TestSetPool(t *testing.T) {
+	db := openDB(t, filePath(t, "s.db"))
+	if err := sqlite.SetPool(db); err != nil {
+		t.Fatal(err)
+	}
+	if st := db.Stats(); st.MaxOpenConnections != poolSize {
+		t.Errorf("at most %d connections, want %d", st.MaxOpenConnections, poolSize)
+	}
+	mem := openDB(t, ":memory:")
+	if err := sqlite.SetPool(mem); err != nil {
+		t.Fatal(err)
+	}
+	if st := mem.Stats(); st.MaxOpenConnections != 1 {
+		t.Errorf(":memory: at most %d connections, want 1", st.MaxOpenConnections)
+	}
+	// A database that cannot be opened: the error of the connection.
+	bad := openDB(t, filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-dir", "x.db")))
+	if err := sqlite.SetPool(bad); err == nil {
+		t.Error("SetPool of a database that cannot be opened gave no error")
+	}
+}

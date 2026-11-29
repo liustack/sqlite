@@ -33,5 +33,8 @@ func DSNBusy(path, synchronous string, busyMS int) string {
 	q.Add("_pragma", "synchronous("+synchronous+")")
 	q.Add("_pragma", "busy_timeout("+strconv.Itoa(busyMS)+")")
 	q.Add("_pragma", "foreign_keys(0)")
+	// The driver starts a transaction with BEGIN IMMEDIATE unless told
+	// otherwise, and the others with BEGIN.
+	q.Set("_txlock", "deferred")
 	return "file:" + path + "?" + q.Encode()
 }
