@@ -67,7 +67,7 @@ tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 
 It takes no write lock and waits for no writer. Under `_txlock=immediate` a plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads, and every writer waits for it.
 
-**Keep write transactions short.** A transaction holds the write lock from `BEGIN` to `COMMIT`, and every other writer waits for it. Call other services, and do slow work, before `BEGIN` or after `COMMIT`.
+**Keep write transactions short.** A transaction holds the write lock from `BEGIN` to `COMMIT`, and every other writer waits for it. Call other services, and do slow work, before `BEGIN` or after `COMMIT`. A statement that writes and gives rows (`INSERT ... RETURNING`) holds the lock the same way, from the call until its rows are read to the end or closed: read them at once and close them.
 
 **Give the wait a deadline when you need one.** The wait for the write lock ends when the context of the call is done, with the context's error.
 

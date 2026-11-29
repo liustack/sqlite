@@ -32,7 +32,8 @@ type stmt struct {
 	changesConn bool
 	// explain says the statement is an EXPLAIN: see prepareAgain.
 	explain bool
-	// once is a statement of conn.QueryContext: its rows finalize it.
+	// once is a statement of conn.QueryContext, or one closed with its rows
+	// open: its rows finalize it.
 	once bool
 	// kept is the query a statement of conn.QueryContext is cached for, used
 	// when it last ran, and keptAt its Reprepares when it was kept (cache.go).
@@ -78,8 +79,15 @@ var (
 	_ driver.StmtQueryContext = (*stmt)(nil)
 )
 
+// Close finalizes the statement. database/sql closes a statement prepared
+// on a sql.Conn when the program does, also with its rows still open: those
+// rows go on, and finalize it when they are closed.
 func (s *stmt) Close() error {
 	if s.s == nil {
+		return nil
+	}
+	if s.busy {
+		s.once = true
 		return nil
 	}
 	err := s.s.Finalize()
