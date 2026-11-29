@@ -17,7 +17,7 @@ Background work has to go somewhere: into a broker, into Redis, or into a table 
 
 - **With every message on the disk before the call returns, this queue pushes two to three times as many messages a second, one at a time, as a RabbitMQ quorum queue or BullMQ.** It takes about as many as RabbitMQ, and with 64 goroutines a little over twice as many as BullMQ.
 - **BullMQ as it is usually run is the least safe of the four.** With the Redis setting its guide recommends, a crash of Redis can lose jobs it already accepted. This queue and honker lose nothing when a program crashes, at any setting, and neither does a RabbitMQ quorum queue. See [the next section](#how-safe-each-setting-is).
-- **RabbitMQ empties a backlog five times as fast** when each consumer holds 100 messages at a time, the way its documentation says to run consumers. This queue hands out one message with each `Pop`.
+- **Taking 100 messages at a time empties a backlog over five times as fast, in RabbitMQ and here.** RabbitMQ's documentation says to run consumers that way. Here it is `PopN` with `AckAll`, and each confirmation is still on the disk when the call returns. See [below](#rabbitmq-the-way-it-is-usually-run).
 - **RabbitMQ and BullMQ serve programs on many machines.** This queue is a table in one file on one machine.
 - **A queue in the database commits a message together with your own write.** This queue and honker do that. A broker and Redis cannot.
 - **honker does not get faster with more goroutines**: each of its writes pays for a commit of its own. With 64 goroutines, at honker's own setting, this queue pushed 10 times as many messages a second and took 40 times as many.
@@ -97,7 +97,15 @@ Two things make RabbitMQ faster than the table above shows, and each has a price
 | Take and confirm | 714 / 5,993 / 19,173 | 28,409 / 88,829 / 97,164 |
 | Both at once | 414 / 5,311 / 12,881 | 403 / 5,438 / 12,644 |
 
-As in the first table, a consumer sends its confirmations and does not wait for an answer to each. A backlog empties five times as fast as this queue's 20,019 a second, and one consumer alone does 30 times what one `Pop` loop does. A steady flow gains nothing: there pushing is the limit. The price is that up to 100 messages sit in the memory of a consumer. They are not lost when it dies, the broker hands them out again, but they wait behind a slow handler while other consumers are idle, and more of them are handled twice.
+As in the first table, a consumer sends its confirmations and does not wait for an answer to each. With 64 consumers a backlog empties five times as fast as with a prefetch of 1, and one consumer alone does 40 times as much. A steady flow gains nothing: there pushing is the limit. The price is that up to 100 messages sit in the memory of a consumer. They are not lost when it dies, the broker hands them out again, but they wait behind a slow handler while other consumers are idle, and more of them are handled twice.
+
+This queue does the same with `PopN` and `AckAll`, at the same price ([Many messages at once](queue.md#many-messages-at-once)). On level 1, where `AckAll` returns once its confirmations are on the disk:
+
+| This queue, 1 / 16 / 64 goroutines | `Pop` and `Ack` | `PopN` and `AckAll`, 100 at a time |
+| --- | ---: | ---: |
+| Take and confirm | 903 / 7,037 / 19,778 | 40,997 / 98,504 / 110,181 |
+
+Both columns are from a second run of this queue's benchmarks (`linux-amd64-liustack-batch.txt`), which is why `Pop` and `Ack` differs a little from the first table. Pushing and taking at once was not measured with batches.
 
 **Classic queues.** RabbitMQ's documentation says [classic queues](https://www.rabbitmq.com/docs/classic-queues) are for uses where data safety is not a priority. One producer got 3,409 confirms a second on a disk where a sync takes at least 0.37 ms, which is 2,700 syncs a second at most. So these confirms did not each wait for a sync of the disk, and the numbers are not on level 1:
 
@@ -151,7 +159,7 @@ The take-and-confirm loop starts with thousands of messages waiting, which is wh
 | Programs on other machines | no | yes | yes | no |
 | Other processes on the same machine | yes, a waiting `Pop` sees their message within a second | yes | yes | yes, within milliseconds |
 | The queue survives the loss of the machine | up to the last upload of the [replica](replication.md) | yes, with three or more nodes | up to what the replica had received: Redis sends to replicas after it answers | not on its own |
-| A consumer takes many messages at once | no | yes | in the paid edition | yes |
+| A consumer takes many messages at once | yes, up to 1000 with `PopN` | yes | in the paid edition | yes |
 | Routing, schedules, priorities | no | routing, one message to many queues, priorities | schedules, priorities, rate limits, jobs that wait for other jobs | priorities, schedules |
 | Languages | Go | most | Node, Python, Go and more | Python, Node, Go and more |
 | What you run beside your program | nothing | a broker | a Redis that holds every job in memory | nothing, but its Go binding needs cgo |
@@ -162,7 +170,7 @@ honker is more than a queue: it also has notifications across processes and stre
 
 **This queue**, when the program is in Go, runs on one machine and already keeps its data in SQLite. The work is what a request should not wait for: emails, webhooks, calls to other services. You get messages that commit with your data and are on the disk when the call returns, and nothing new to run or to back up.
 
-**RabbitMQ**, when producers and consumers are on different machines or in different languages, when one message must reach several kinds of consumers, when the queue has to survive the loss of a machine without a gap, or when consumers must take close to 100,000 messages a second.
+**RabbitMQ**, when producers and consumers are on different machines or in different languages, when one message must reach several kinds of consumers, or when the queue has to survive the loss of a machine without a gap.
 
 **BullMQ**, when the program is in Node, already runs a Redis, and wants schedules, rate limits and jobs that depend on jobs out of the box. Decide first what a lost job costs: run Redis with `always` and take the numbers of the first table, or run it with `everysec` and accept that a crash can lose the jobs of the last seconds.
 
