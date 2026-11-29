@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **A queue of messages kept in the database: the new `queue` package.** `Push` a message with the database or inside your own transaction, `Pop` it in another goroutine and `Ack` it. A message that was committed stays until it is confirmed, through a crash too, and one whose handler fails or hangs is handed out again. See [docs/queue.md](docs/queue.md).
+
 ## v0.1.8 (2026-11-21)
 
 - **windows/arm64 is supported ([#2](https://github.com/liustack/sqlite/issues/2)).** Before, the package built on windows/arm64 but registered no driver, so a program failed at run time with `sql: unknown driver "sqlite"`. Every push is now tested on a Windows on Arm machine. Thanks to @ourongxing.

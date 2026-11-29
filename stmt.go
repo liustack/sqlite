@@ -106,6 +106,7 @@ func named(args []driver.Value) []driver.NamedValue {
 }
 
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	defer s.c.unmark()
 	return s.exec(ctx, args)
 }
 
@@ -210,6 +211,7 @@ func (s *stmt) step(ctx context.Context) (res *result, stepped bool, err error) 
 }
 
 func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	defer s.c.unmark()
 	return s.query(ctx, args)
 }
 

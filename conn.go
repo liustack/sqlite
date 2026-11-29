@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/queuehook"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -23,8 +24,12 @@ type conn struct {
 	begin  string
 	closed bool
 
-	wl          *writeLock // the file's write lock, nil for memory
-	writing     bool       // the connection holds wl
+	wl      *writeLock // the file's write lock, nil for memory
+	writing bool       // the connection holds wl
+	// wake says a statement of the write the connection is in, or is about
+	// to run, carried queuehook.Wake: the signal of the file fires as the
+	// write ends (writeLock.release).
+	wake        bool
 	busyTimeout time.Duration
 	walLimit    int64            // the WAL is started over once it is longer, in bytes: 0 for never (wallimit.go)
 	replicated  bool             // the file was replicated when the connection opened: its replicator checkpoints
@@ -283,6 +288,7 @@ var errExecCut = errors.New("sqlite: the connection can no longer be used: the s
 // statements in order: each takes as many as it has parameters. A statement
 // that fails ends it: the statements before it stay done.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	defer c.unmark()
 	if c.retired() {
 		return nil, driver.ErrBadConn
 	}
@@ -322,6 +328,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	defer c.unmark()
 	st, err := c.queryStmt(query)
 	if err != nil {
 		return nil, err
@@ -391,7 +398,21 @@ func (c *conn) stopped() bool {
 	return false
 }
 
+// unmark drops the mark of queuehook.Wake as a statement ends without the
+// write lock in the hands of the connection: the write it was for is over
+// and has fired, or the statement failed before it had the lock, and then
+// the mark must not wait for a later write that has nothing to do with it.
+func (c *conn) unmark() {
+	if !c.writing {
+		c.wake = false
+	}
+}
+
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
+	if _, ok := v.Value.(queuehook.Wake); ok {
+		c.wake = true
+		return driver.ErrRemoveArgument
+	}
 	var err error
 	v.Value, err = convert(v.Value)
 	return err
