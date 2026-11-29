@@ -27,12 +27,16 @@
 //     and the writer do not wait for each other. Not when the DSN has a
 //     _pragma=journal_mode of its own (_pragma=journal_mode(delete) for a
 //     rollback journal, _pragma=journal_mode to leave the file as it is),
-//     and not on a connection SQLite opened read-only.
+//     and not on a connection that only reads (mode=ro, a file that cannot
+//     be written, _pragma=query_only). A file that cannot be put in WAL
+//     mode as a connection opens is opened in the mode it has.
 //   - A transaction starts with BEGIN IMMEDIATE: it waits its turn for the
 //     write lock, so one that reads and then writes does not fail halfway
 //     with "database is locked". Start a transaction that only reads with
 //     sql.TxOptions{ReadOnly: true}, or it holds the write lock while it
-//     reads. _txlock=deferred starts transactions as SQLite does.
+//     reads, and the writers that wait for it longer than the busy timeout
+//     fail. _txlock=deferred starts transactions as SQLite does, and so
+//     does a connection that cannot write (mode=ro, PRAGMA query_only).
 //   - A connection waits 5 seconds for a lock (busy_timeout).
 //
 // synchronous is SQLite's FULL, and foreign keys are off, as in SQLite.
@@ -159,6 +163,10 @@ func NewConnector(dsn string, opts ...Option) (*Connector, error) {
 		return nil, err
 	}
 	c.opts = o
+	if strings.IndexByte(dsn, 0) >= 0 {
+		// SQLite would read the name up to it, and the driver all of it.
+		return nil, errors.New("sqlite: data source name: a NUL byte")
+	}
 	name, query, _ := strings.Cut(dsn, "?")
 	q, err := url.ParseQuery(query)
 	if err != nil {
@@ -278,17 +286,6 @@ func (c *Connector) setUp(conn *conn) error {
 	if err := cc.BusyTimeout(5000); err != nil {
 		return err
 	}
-	if cc.ReadOnly() {
-		if c.chosen {
-			conn.begin = "BEGIN"
-		}
-	} else if c.wal {
-		// A database without a file answers with its own mode, and no
-		// error.
-		if err := cc.Exec("PRAGMA journal_mode=WAL"); err != nil {
-			return fmt.Errorf("sqlite: PRAGMA journal_mode=WAL: %w", err)
-		}
-	}
 	for _, p := range c.pragmas {
 		if err := cc.Exec(p); err != nil {
 			return fmt.Errorf("sqlite: %s: %w", p, err)
@@ -301,6 +298,9 @@ func (c *Connector) setUp(conn *conn) error {
 		return err
 	}
 	conn.changed()
+	if err := c.choose(conn); err != nil {
+		return err
+	}
 	// A connection SQLite opened read-only, as when the file is, runs
 	// differently from the others of its key. So does one the DSN gave
 	// defer_foreign_keys, which SQLite turns off at the end of each
@@ -315,6 +315,92 @@ func (c *Connector) setUp(conn *conn) error {
 		conn.alone = dfk != 0
 	}
 	return nil
+}
+
+// choose gives conn what the driver chooses where the DSN says nothing:
+// BEGIN IMMEDIATE for its transactions and WAL mode for its file. It runs
+// after the PRAGMAs of the DSN, which come first in everything: a page size
+// for a new file, a busy timeout, query_only.
+//
+// What the driver chooses does not fail an open that would work without
+// it. A file that cannot be put in WAL mode now (a directory that cannot be
+// written, a disk that is full, another program that holds the file) is
+// opened in the mode it has, and the next connection asks again. Two things
+// end the open: the end of the context, and a file that is not a database,
+// which no statement would get past.
+func (c *Connector) choose(conn *conn) error {
+	cc := conn.c
+	if cc.ReadOnly() {
+		// It cannot write: BEGIN IMMEDIATE would take the write lock of
+		// the process for nothing.
+		if c.chosen {
+			conn.begin = "BEGIN"
+		}
+		return nil
+	}
+	conn.chosen = c.chosen
+	conn.queryOnly, conn.queryOnlyKnown = false, true
+	var deferFK bool
+	if len(c.pragmas) > 0 {
+		on, err := pragmaInt(cc, "query_only")
+		if err != nil {
+			return err
+		}
+		conn.queryOnly = on != 0
+		if on, err = pragmaInt(cc, "defer_foreign_keys"); err != nil {
+			return err
+		}
+		deferFK = on != 0
+	}
+	if !c.wal || conn.wl == nil || conn.queryOnly {
+		return nil
+	}
+	err := conn.setWAL()
+	if deferFK {
+		// SQLite turns it off at the end of every transaction, that of
+		// the PRAGMA too: it is for the first one of the program.
+		if err := cc.Exec("PRAGMA defer_foreign_keys=1"); err != nil {
+			return err
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	if ctx := conn.waitCtx; ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var e *csqlite.Error
+	if errors.As(err, &e) && e.Code() == 26 { // SQLITE_NOTADB
+		return err
+	}
+	return nil
+}
+
+// setWAL puts the file of c in WAL mode when it is in another.
+func (c *conn) setWAL() error {
+	// A file in WAL mode already is only read, which waits for no one.
+	s, _, err := c.c.Prepare("PRAGMA main.journal_mode")
+	if err != nil {
+		return err
+	}
+	row, err := s.Step()
+	var mode string
+	if err == nil && row {
+		mode, err = s.ColumnText(0)
+	}
+	s.Finalize()
+	if err != nil || strings.EqualFold(mode, "wal") {
+		return err
+	}
+	// The change writes the file. Of two connections that ask for it at
+	// once SQLite fails the second without waiting, so the connections of
+	// the process ask one after the other.
+	if err := c.wl.acquire(c.waitCtx, c.busyTimeout); err != nil {
+		return err
+	}
+	err = c.c.Exec("PRAGMA main.journal_mode=WAL")
+	c.wl.release(nil)
+	return err
 }
 
 // pragmaName is the name of the PRAGMA a _pragma value starts with, without

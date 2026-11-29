@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -67,10 +68,17 @@ func TestOpen(t *testing.T) {
 
 // A name that cannot be opened fails in Open, not at the first query.
 func TestOpenFailsAtOnce(t *testing.T) {
+	notADatabase := filePath(t, "zeros.db")
+	if err := os.WriteFile(notADatabase, make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, dsn := range []string{
 		filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-dir", "x.db")),
 		"file:x.db?_nope=1",
 		"file:x.db?_txlock=sometimes",
+		// SQLite would read the name up to the NUL byte.
+		"file:x.db\x00?vfs=memdb",
+		notADatabase,
 	} {
 		db, err := sqlite.Open(dsn)
 		if err == nil {
