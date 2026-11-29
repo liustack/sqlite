@@ -80,8 +80,8 @@ type Queue struct {
 	poll, keep, gap time.Duration
 
 	// The statements, with the name of the table in them.
-	push, probe, next, claim1, expire, body                   string
-	ackDelete, ackKeep, retry, fail, release, purgeAny, purge string
+	push, probe, next, claim1, expire, body                           string
+	ackDelete, ackKeep, retry, fail, release, extend, purgeAny, purge string
 
 	// looking is held by the Pop that reads the table for all of them (look),
 	// and purged, the time of the last clean-up, is its own.
@@ -185,6 +185,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		ended_at = CASE WHEN attempt >= ?1 THEN ?4 END WHERE id = ?5 AND token = ?6 AND state = 1`
 	q.fail = `UPDATE ` + t + ` SET state = 3, error = ?1, ended_at = ?2 WHERE id = ?3 AND token = ?4 AND state = 1`
 	q.release = `UPDATE ` + t + ` SET state = 0, attempt = attempt - 1, run_at = ?1 WHERE id = ?2 AND token = ?3 AND state = 1`
+	q.extend = `UPDATE ` + t + ` SET run_at = ?1 WHERE id = ?2 AND token = ?3 AND state = 1`
 	q.purgeAny = `SELECT 1 FROM ` + t + ` WHERE queue = ?1 AND state = 2 AND run_at <= ?2 LIMIT 1`
 	q.purge = `DELETE FROM ` + t + ` WHERE id IN (SELECT id FROM ` + t + ` WHERE queue = ?1 AND state = 2 AND run_at <= ?2 LIMIT ` + fmt.Sprint(purgeBatch) + `)`
 	return q, nil
@@ -382,7 +383,7 @@ func (q *Queue) exec(ctx context.Context, query string, args ...any) (sql.Result
 
 // Message is a message a Pop took. The Pop that returned it holds it until
 // one of Ack, Retry, Fail and Release, or until another Pop takes it after
-// Deadline.
+// Deadline. A Message is for one goroutine at a time.
 type Message struct {
 	// ID is the same each time the message is handed out, and no other
 	// message of the table ever has it.
@@ -390,7 +391,8 @@ type Message struct {
 	Body []byte
 	// Attempt is 1 the first time the message is handed out.
 	Attempt int
-	// Deadline is when another Pop may take the message again.
+	// Deadline is when another Pop may take the message again. Extend
+	// moves it.
 	Deadline time.Time
 
 	q     *Queue
@@ -727,6 +729,34 @@ func (m *Message) Fail(ctx context.Context, cause error) error {
 // stops before it handled the message.
 func (m *Message) Release(ctx context.Context) error {
 	return m.confirm(ctx, m.q.release, time.Now().UnixMilli(), m.ID, m.token, queuehook.Wake{})
+}
+
+// Extend moves the time limit of the message to d from now, for a handler
+// that needs longer than Timeout: no other Pop takes the message before
+// then. Deadline is the new limit when it returns nil. The attempt goes on,
+// and is not counted again.
+//
+// It returns ErrExpired when the message is no longer held. Like Ack, an
+// Extend that comes past the limit still counts if no other Pop has taken
+// the message since.
+//
+// Nothing extends a message by itself: a handler that hangs keeps its
+// message only as long as it goes on asking.
+func (m *Message) Extend(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return fmt.Errorf("queue: extend by %v: want more than 0", d)
+	}
+	deadline := time.UnixMilli(due(time.Now(), d))
+	args := []any{deadline.UnixMilli(), m.ID, m.token}
+	if deadline.Before(m.Deadline) {
+		// The message can be taken sooner than a Pop that sleeps knows.
+		args = append(args, queuehook.Wake{})
+	}
+	if err := m.confirm(ctx, m.q.extend, args...); err != nil {
+		return err
+	}
+	m.Deadline = deadline
+	return nil
 }
 
 // confirm runs a statement that changes the message only while this Pop

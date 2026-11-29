@@ -6,7 +6,7 @@ read_when:
   - 被问到队列有多快，或者怎么让它更快
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 676852868f81
+translatedFrom: a5304a7ebc36
 ---
 
 # 放在数据库里的队列
@@ -94,8 +94,8 @@ return tx.Commit()
 由此有三件事要知道。
 
 - **一条消息可能来两次。** 投递是至少一次：处理函数把活儿干完了，进程却死在 `Ack` 之前，这条消息会再发一次。每次的 `m.ID` 都一样，`m.Attempt` 告诉你这是第几次。处理函数要写成跑第二遍也没有坏处。
-- **`Timeout` 要设得比处理函数最长的耗时还长。** 过了它，别的 `Pop` 就可以把消息取走，而第一个处理函数可能还在跑。`m.Deadline` 就是那个时刻：把它当作处理函数的截止时间传进去（`context.WithDeadline(ctx, m.Deadline)`）。
-- **迟到的答复只在不得不拒绝的时候才被拒绝。** 如果消息已经被别的 `Pop` 取走，或者因为最后一次尝试超时被别的 `Pop` 标成了死信，`Ack`、`Retry`、`Fail` 和 `Release` 返回 `queue.ErrExpired`。这两件事都没发生的话，迟到的答复照样算数。
+- **`Timeout` 要设得比处理函数的耗时长，不然就续约。** 过了它，别的 `Pop` 就可以把消息取走，而第一个处理函数可能还在跑。`m.Deadline` 就是那个时刻：把它当作处理函数的截止时间传进去（`context.WithDeadline(ctx, m.Deadline)`）。需要更久的处理函数在那之前调 `m.Extend(ctx, d)`：时限改成从现在起的 `d`，`m.Deadline` 跟着变（用旧的 `m.Deadline` 做出来的 context 仍然在旧的时刻结束）。这次尝试接着算，不会再算一次。没有任何东西会替你自动续约：卡住的处理函数不会再来续，时限一过，别的 `Pop` 就可以把它的消息取走。有了 `Extend`，`Timeout` 可以设短，每次也只续一小段：进程死了以后，它手里的消息等最后一次定下的时限过了就会重新发出去，不用等到处理函数最长可能花的时间。
+- **迟到的答复只在不得不拒绝的时候才被拒绝。** 如果消息已经被别的 `Pop` 取走，或者因为最后一次尝试超时被别的 `Pop` 标成了死信，`Ack`、`Retry`、`Fail`、`Release` 和 `Extend` 返回 `queue.ErrExpired`。这两件事都没发生的话，迟到的答复照样算数。
 
 ## 一个 worker
 
