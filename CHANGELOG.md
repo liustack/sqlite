@@ -4,7 +4,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 
 ## Unreleased
 
-- **A queue of messages kept in the database: the new `queue` package.** `Push` a message with the database or inside your own transaction, `Pop` it in another goroutine and `Ack` it. A message that was committed stays until it is confirmed, through a crash too, and one whose handler fails or hangs is handed out again. See [docs/queue.md](docs/queue.md).
+- **A queue of messages kept in the database: the new `queue` package.** `Push` a message with the database or inside your own transaction, `Pop` it in another goroutine and `Ack` it. A message that was committed stays until it is confirmed, through a crash too, and one whose handler fails or hangs is handed out again. See [docs/queue.md](docs/queue.md). How it compares with RabbitMQ, BullMQ and honker on one machine, in speed and in safety: [docs/queue-compared.md](docs/queue-compared.md).
 - **A write beside the open rows of `INSERT ... RETURNING` no longer ends in `database is locked`.** A connection that ran another write while it still had such rows open gave the write lock back before SQLite had committed. The next writer then waited the whole `busy_timeout`, whatever its context said, and failed. The lock is now kept until the rows are closed.
 - **A statement prepared on a `sql.Conn` can be closed before its rows.** The next `Scan` panicked, and the `Close` of the rows then never returned. The rows now go on to their end.
 
