@@ -109,6 +109,13 @@ func peerKinds() []string {
 
 func startPeer(t *testing.T, kind, path string) *peer {
 	t.Helper()
+	// It leaves the journal mode of the file as the test made it.
+	return startPeerDSN(t, kind, path, "file:"+path+"?_pragma=journal_mode")
+}
+
+// startPeerDSN starts a peer that opens path, the driver with dsn.
+func startPeerDSN(t *testing.T, kind, path, dsn string) *peer {
+	t.Helper()
 	var cmd *exec.Cmd
 	if kind == "sqlite3" {
 		// It waits for a lock as long as this driver does by default (5 s):
@@ -122,8 +129,7 @@ func startPeer(t *testing.T, kind, path string) *peer {
 			t.Fatal(err)
 		}
 		cmd = exec.Command(exe)
-		// It leaves the journal mode of the file as the test made it.
-		cmd.Env = append(os.Environ(), peerEnv+"=file:"+path+"?_pragma=journal_mode")
+		cmd.Env = append(os.Environ(), peerEnv+"="+dsn)
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {

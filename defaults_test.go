@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,10 +74,15 @@ func TestDefaultJournalMode(t *testing.T) {
 
 // Connections that open a file at the same time, a new one or one with a
 // rollback journal, all open: each asks for WAL, and SQLite gives a second
-// one that asks meanwhile SQLITE_BUSY without waiting.
-func TestDefaultJournalModeOpenedAtOnce(t *testing.T) {
+// one that asks meanwhile SQLITE_BUSY without waiting. So it is when the
+// driver asks, and when the DSN does, in any spelling.
+func TestJournalModeWALOpenedAtOnce(t *testing.T) {
 	ctx := context.Background()
-	for _, kind := range []string{"new", "rollback"} {
+	for _, kind := range []string{"new", "rollback", "new?_pragma=journal_mode(WAL)", "rollback?_pragma=journal_mode(WAL)", "new?_pragma=main.JOURNAL_MODE%20=%20'wal'"} {
+		kind, query, _ := strings.Cut(kind, "?")
+		if query != "" {
+			query = "?" + query
+		}
 		for round := range 10 {
 			path := filePath(t, "n.db")
 			if kind == "rollback" {
@@ -86,7 +92,7 @@ func TestDefaultJournalModeOpenedAtOnce(t *testing.T) {
 				}
 				old.Close()
 			}
-			db := openDB(t, "file:"+path)
+			db := openDB(t, "file:"+path+query)
 			start := make(chan struct{})
 			errs := make(chan error, 32)
 			var wg sync.WaitGroup
@@ -106,11 +112,11 @@ func TestDefaultJournalModeOpenedAtOnce(t *testing.T) {
 			close(errs)
 			for err := range errs {
 				if err != nil {
-					t.Fatalf("%s file, round %d: %v", kind, round, err)
+					t.Fatalf("%s file%s, round %d: %v", kind, query, round, err)
 				}
 			}
 			if got := journalMode(t, db); got != "wal" {
-				t.Fatalf("%s file, round %d: journal_mode is %s, want wal", kind, round, got)
+				t.Fatalf("%s file%s, round %d: journal_mode is %s, want wal", kind, query, round, got)
 			}
 			db.Close()
 		}
