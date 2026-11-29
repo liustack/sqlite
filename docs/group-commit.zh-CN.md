@@ -3,9 +3,9 @@ summary: '合并提交（group commit）的全部规则：哪些语句能合并�
 read_when:
   - 改 writer.go、stmt.go 里提交写入的路径，或 engine/os.c 的 goClassify
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
-  - 改复制的 committed 回调，或写锁的交接
+  - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: 06d43409cae6
+translatedFrom: 4dd8dd140151
 ---
 
 # 合并提交的规则
@@ -47,6 +47,7 @@ translatedFrom: 06d43409cae6
    - 锁空闲时，语句拿锁直接执行，不等着凑批。只有一个写入者时没有额外开销。
    - 锁被占着时，语句进队列，记下它的序号。
    - 持锁的连接还锁之前，从队列里取出和自己同一 key 的语句（一批最多 256 条），在自己身上跑：`BEGIN IMMEDIATE`，每条语句各套一个 `SAVEPOINT` 和 `RELEASE`，最后 `COMMIT`。还锁的那次调用（一次写入，或一个事务的 `Commit`）要等这一批跑完才返回，尽管它自己的工作早已提交。原因：这是批的代价，改成把这一批交给排队的请求去领，实测更慢（每批多一次唤醒和换连接）。
+   - 然后，如果刚结束的写入里有一条是给队列打了标记的（`queue` 包给让消息变成可领的写入打标记：`Push`、`Retry` 和 `Release`），就叫醒本进程里在这个文件上等着的 `Pop`（见 [architecture.zh-CN.md](architecture.zh-CN.md#队列)）。这只是提醒，不是结果：`Pop` 会去读表，只信表里的内容。没打标记的写入不叫醒任何人。
    - 然后调用复制的 committed 回调（不管这一批成没成功，持锁者自己之前提交的事务可能还没通知），没开复制的文件则在 WAL 超过 `_wal_limit` 时让它从头开始（见 [architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)），并做到期的自动检查点（见 [architecture.zh-CN.md](architecture.zh-CN.md#自动检查点)），再把锁交给等锁的写者和队首语句里序号最小的那个。
    - 锁交给一条排队的语句时，它在自己的连接上领一批：自己排第一，再捎上同一 key 的语句。它还锁时还可能再取一批，然后才交出去。
    
