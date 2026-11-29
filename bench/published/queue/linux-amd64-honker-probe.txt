@@ -1,0 +1,7 @@
+start 2026-11-29 honker v0.6.0 (350c3e596d), TestProbeParts with synchronous=NORMAL, on one core of a machine of the same kind
+=== RUN   TestProbeParts
+depth     1: the sweep for messages out of attempts 63.366µs, the claim itself 131.843µs
+depth  1000: the sweep for messages out of attempts 226.259µs, the claim itself 120.405µs
+depth 10000: the sweep for messages out of attempts 1.535843ms, the claim itself 130.827µs
+--- PASS: TestProbeParts (1.38s)
+PASS
