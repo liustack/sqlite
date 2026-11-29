@@ -94,7 +94,6 @@ func TestWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	finished := make(chan error, 1)
-	blocking := make(chan struct{})
 	go func() {
 		finished <- work(ctx, q, 3, func(ctx context.Context, m *Message) error {
 			body := string(m.Body)
@@ -110,10 +109,6 @@ func TestWork(t *testing.T) {
 				return ctx.Err()
 			case body == "always fails":
 				return errors.New("no")
-			case body == "blocks":
-				close(blocking)
-				<-ctx.Done()
-				return ctx.Err()
 			}
 			done.Add(1)
 			return nil
@@ -146,9 +141,27 @@ func TestWork(t *testing.T) {
 		t.Fatalf("%d rows left, want the dead one only", n)
 	}
 
+	cancel()
+	if err := <-finished; err != nil {
+		t.Fatalf("work: %v", err)
+	}
+
 	// Stopping: the handler is cut short, the message is given back and the
-	// attempt does not count.
-	push(t, q, db, "blocks")
+	// attempt does not count. The time limit of this queue is long: with
+	// the 100 ms of the other, the limit can end the handler before the
+	// test stops the work, and then the attempt counts.
+	slow := newQueue(t, db, "slow", Timeout(time.Minute))
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	blocking := make(chan struct{})
+	go func() {
+		finished <- work(ctx, slow, 3, func(ctx context.Context, m *Message) error {
+			close(blocking)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}()
+	push(t, slow, db, "blocks")
 	select {
 	case <-blocking: // the handler has the message
 	case <-time.After(10 * time.Second):
