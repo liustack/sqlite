@@ -28,7 +28,7 @@ const maxQueries = 64
 // it.
 func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 	c.queryTick++
-	if s := c.queries[query]; s != nil && !s.busy {
+	if s := c.queries[query]; s != nil && s.rows == nil {
 		s.used = c.queryTick
 		return s, nil
 	}
@@ -57,7 +57,7 @@ func (c *conn) queryRoom() bool {
 	}
 	var old *stmt
 	for _, s := range c.queries {
-		if !s.busy && (old == nil || s.used < old.used) {
+		if s.rows == nil && (old == nil || s.used < old.used) {
 			old = s
 		}
 	}
@@ -98,7 +98,7 @@ func (c *conn) keepQuery(s *stmt, err error) error {
 // open is finalized by its rows.
 func (c *conn) dropQueries() {
 	for _, s := range c.queries {
-		if s.busy {
+		if s.rows != nil {
 			delete(c.queries, s.kept)
 			s.kept, s.once = "", true
 			continue

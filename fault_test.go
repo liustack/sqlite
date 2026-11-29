@@ -226,6 +226,45 @@ func TestBatchRollbackFails(t *testing.T) {
 	}
 }
 
+// When the ROLLBACK of Close fails too, closing the connection ends its
+// transaction, and the lock goes on after: SQLite's own lock is gone when
+// the next writer has it.
+func TestCloseRollbackFails(t *testing.T) {
+	c, other := twoConns(t)
+	mustExec(t, c, `CREATE TABLE t(x)`)
+	a, b := batchReq(`INSERT INTO t VALUES (1)`), batchReq(`INSERT INTO t VALUES (2)`)
+	a.key, b.key = c.key, c.key
+	wl := c.wl
+	wl.mu.Lock()
+	wl.held = true
+	wl.queue = append(wl.queue, a, b)
+	wl.mu.Unlock()
+	setControlFault(t, failRollback)
+	wl.release(c)
+	if !c.bad || c.c.AutoCommit() || !c.writing {
+		t.Fatalf("bad %v, autocommit %v, writing %v", c.bad, c.c.AutoCommit(), c.writing)
+	}
+	// The fault stays for the ROLLBACK of Close.
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-b.done:
+	default:
+		t.Fatal("the lock did not go to the queued request")
+	}
+	if !b.handed {
+		t.Fatal("b was answered, not handed the lock")
+	}
+	// As the request that was handed the lock would: SQLite lets it write.
+	if err := other.c.Exec(`BEGIN IMMEDIATE; INSERT INTO t VALUES (3); COMMIT`); err != nil {
+		t.Fatal(err)
+	}
+	if n := countOf(t, other, `SELECT count(*) FROM t`); n != 1 {
+		t.Fatalf("%d rows: the batch committed", n)
+	}
+}
+
 func countOf(t *testing.T, c *conn, q string) int64 {
 	t.Helper()
 	got := queryOne(t, c, q)

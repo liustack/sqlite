@@ -43,6 +43,7 @@ type conn struct {
 	walSQLite   bool             // SQLite runs the automatic checkpoints of the connection, not the driver
 	cache       map[string]*stmt // statements of the queue (writer.go)
 	control     map[string]*stmt // BEGIN, SAVEPOINT, COMMIT and the like of a batch (writer.go)
+	live        *stmt            // the first of its statements that are not finalized (stmt.next)
 	queries     map[string]*stmt // statements of QueryContext (cache.go)
 	queryTick   uint64           // counts the calls of queryStmt
 
@@ -140,7 +141,26 @@ func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string
 }
 
 func newStmt(c *conn, s *csqlite.Stmt, sql string, once bool) *stmt {
-	return &stmt{c: c, s: s, sql: sql, nparams: s.ParamCount(), readOnly: s.ReadOnly(), changesConn: s.ChangesConn(), explain: s.IsExplain(), once: once}
+	st := &stmt{c: c, s: s, sql: sql, nparams: s.ParamCount(), readOnly: s.ReadOnly(), changesConn: s.ChangesConn(), explain: s.IsExplain(), once: once}
+	st.next = c.live
+	if c.live != nil {
+		c.live.prev = st
+	}
+	c.live = st
+	return st
+}
+
+// unlink takes s, which is finalized, out of the statements of c.
+func (c *conn) unlink(s *stmt) {
+	if s.prev != nil {
+		s.prev.next = s.next
+	} else {
+		c.live = s.next
+	}
+	if s.next != nil {
+		s.next.prev = s.prev
+	}
+	s.prev, s.next = nil, nil
 }
 
 // private says the connection runs differently from the others of its key,
@@ -155,26 +175,41 @@ func (c *conn) Close() error {
 		return nil
 	}
 	c.closed = true
+	// Its statements end first, those with rows open too, which a program
+	// that uses the driver without database/sql can leave: SQLite does not
+	// close a connection that has a statement. A write with rows open
+	// commits as its rows end, and the write lock goes back then (endWrite).
+	c.dropQueries()
+	for s := c.live; s != nil; s = c.live {
+		if s.rows != nil {
+			s.rows.Close()
+		}
+		s.Close()
+	}
+	// The write lock goes on once SQLite holds nothing of the file.
+	held := false
 	if c.writing {
 		c.writing = false
-		if !c.c.AutoCommit() {
+		if !c.c.AutoCommit() && (controlFault == nil || controlFault(c, "ROLLBACK") == nil) {
 			// A transaction that would not roll back made c bad. Try once
-			// more before the lock goes on: closing c rolls it back anyway.
+			// more before the lock goes on.
 			c.c.Exec("ROLLBACK")
 		}
-		c.wl.release(c)
+		if c.c.AutoCommit() {
+			c.wl.release(c)
+		} else {
+			// It will not roll back: closing c ends it, and the lock goes
+			// on after.
+			held = true
+		}
 	}
-	c.dropQueries()
-	for _, s := range c.cache {
-		s.Close()
-	}
-	for _, s := range c.control {
-		s.Close()
+	err := c.c.Close()
+	if held {
+		c.wl.release(nil)
 	}
 	if c.wl != nil {
 		closeWriteLock(c.wl)
 	}
-	err := c.c.Close()
 	c.forgetLocks()
 	// Once the files are closed: until then they are open.
 	for _, a := range c.attached {

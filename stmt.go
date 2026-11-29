@@ -40,8 +40,11 @@ type stmt struct {
 	kept   string
 	used   uint64
 	keptAt int
-	// busy says rows of the statement are open.
-	busy bool
+	// rows are the open rows of the statement, nil when it has none.
+	rows *rows
+	// prev and next link the statements of the connection that are not
+	// finalized (conn.live), so that Close can end them.
+	prev, next *stmt
 	// cols, decl and isTime describe the columns of its rows. They are read
 	// again when SQLite has prepared the statement again after a change of
 	// the schema (prepared counts those).
@@ -86,12 +89,13 @@ func (s *stmt) Close() error {
 	if s.s == nil {
 		return nil
 	}
-	if s.busy {
+	if s.rows != nil {
 		s.once = true
 		return nil
 	}
 	err := s.s.Finalize()
 	s.s = nil
+	s.c.unlink(s)
 	return err
 }
 
@@ -120,6 +124,9 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 
 func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (*result, error) {
 	c := s.c
+	if s.s == nil {
+		return nil, errStmtClosed
+	}
 	if c.retired() {
 		return nil, driver.ErrBadConn
 	}
@@ -160,7 +167,7 @@ func (s *stmt) prepareAgain() error {
 	if !s.explain {
 		return nil
 	}
-	if s.busy {
+	if s.rows != nil {
 		return errors.New("sqlite: the rows of the statement are still open")
 	}
 	p, _, err := s.c.prepareOne(context.Background(), s.sql)
@@ -230,13 +237,16 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 // after a change of the schema), and a context done before then stops it.
 func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (*rows, error) {
 	c := s.c
+	if s.s == nil {
+		return nil, errStmtClosed
+	}
 	if c.retired() {
 		return nil, driver.ErrBadConn
 	}
 	if err := c.txEnded(); err != nil {
 		return nil, err
 	}
-	if s.busy {
+	if s.rows != nil {
 		return nil, errors.New("sqlite: the rows of the statement are still open")
 	}
 	if err := s.prepareAgain(); err != nil {
@@ -275,9 +285,9 @@ func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (*rows, erro
 		c.endWrite()
 		return nil, ctxErr(ctx, err)
 	}
-	s.busy = true
 	s.columns()
 	r := &rows{s: s, ctx: ctx, stop: stop, first: true, done: !row}
+	s.rows = r
 	if !row {
 		r.end()
 	}
@@ -446,6 +456,13 @@ func (r *rows) end() {
 	r.stop = func() {}
 }
 
+// What a statement and rows answer once they are closed, by their own Close
+// or by that of their connection.
+var (
+	errStmtClosed = errors.New("sqlite: the statement is closed")
+	errRowsClosed = errors.New("sqlite: the rows are closed")
+)
+
 var (
 	_ driver.Rows                           = (*rows)(nil)
 	_ driver.RowsColumnTypeDatabaseTypeName = (*rows)(nil)
@@ -463,7 +480,7 @@ func (r *rows) Close() error {
 	}
 	r.close = true
 	r.stop()
-	r.s.busy = false
+	r.s.rows = nil
 	err := r.s.s.Reset()
 	r.s.c.endWrite()
 	if r.s.once {
@@ -483,6 +500,9 @@ func (r *rows) Close() error {
 
 // NextRow steps to the next row.
 func (r *rows) NextRow() error {
+	if r.close {
+		return errRowsClosed
+	}
 	if r.first {
 		r.first = false
 		if r.done {
