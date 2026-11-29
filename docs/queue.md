@@ -93,8 +93,8 @@ An attempt counts from the moment the message is taken: if the process dies befo
 Three things follow.
 
 - **A message can come twice.** Delivery is at least once: when a handler finished its work and the process died before `Ack`, the message is handed out again. `m.ID` is the same each time, and `m.Attempt` says which time it is. Write the handler so that a second run does no harm.
-- **Set `Timeout` longer than the handler ever takes.** Past it another `Pop` may take the message while the first handler still runs. `m.Deadline` is that moment: give it to the handler as its deadline (`context.WithDeadline(ctx, m.Deadline)`).
-- **An answer that comes too late is refused only when it must be.** `Ack`, `Retry`, `Fail` and `Release` return `queue.ErrExpired` when another `Pop` has taken the message since, or has made it dead because its last attempt ran out of time. If neither happened, a late answer still counts.
+- **Set `Timeout` longer than the handler takes, or extend it.** Past it another `Pop` may take the message while the first handler still runs. `m.Deadline` is that moment: give it to the handler as its deadline (`context.WithDeadline(ctx, m.Deadline)`). A handler that needs longer calls `m.Extend(ctx, d)` before then: the limit moves to `d` from now, and `m.Deadline` with it (a context made from the old one still ends at the old one). The attempt goes on and is not counted again. Nothing extends a message by itself: a handler that hangs stops asking, and another `Pop` may take its message once the limit has passed. With `Extend`, `Timeout` can be short and each extension small: the messages of a process that died are handed out again once the limit they last had has passed, not after the longest a handler may take.
+- **An answer that comes too late is refused only when it must be.** `Ack`, `Retry`, `Fail`, `Release` and `Extend` return `queue.ErrExpired` when another `Pop` has taken the message since, or has made it dead because its last attempt ran out of time. If neither happened, a late answer still counts.
 
 ## A worker
 
