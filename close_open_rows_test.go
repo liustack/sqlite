@@ -109,3 +109,55 @@ func TestCloseWithOpenRows(t *testing.T) {
 		})
 	}
 }
+
+// A connection that is closed answers what a program still asks of it, and
+// of a transaction it began, with an error.
+func TestUseAfterClose(t *testing.T) {
+	dsn := "file:" + filepath.Join(t.TempDir(), "t.db")
+	cn, err := sqlite.NewConnector(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	c, err := cn.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.(driver.ExecerContext).ExecContext(ctx, `CREATE TABLE t (x)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := c.(driver.ConnBeginTx).BeginTx(ctx, driver.TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.(driver.ExecerContext).ExecContext(ctx, `INSERT INTO t VALUES (1)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err == nil {
+		t.Error("Commit gave no error")
+	}
+	if err := tx.Rollback(); err == nil {
+		t.Error("Rollback gave no error")
+	}
+	if _, err := c.(driver.ConnPrepareContext).PrepareContext(ctx, `SELECT 1`); err == nil {
+		t.Error("Prepare gave no error")
+	}
+	if _, err := c.(driver.ExecerContext).ExecContext(ctx, `INSERT INTO t VALUES (2)`, nil); err == nil {
+		t.Error("Exec gave no error")
+	}
+	if _, err := c.(driver.QueryerContext).QueryContext(ctx, `SELECT 1`, nil); err == nil {
+		t.Error("Query gave no error")
+	}
+	if _, err := c.(driver.ConnBeginTx).BeginTx(ctx, driver.TxOptions{}); err == nil {
+		t.Error("BeginTx gave no error")
+	}
+	// The transaction was rolled back as the connection closed.
+	db := openDB(t, dsn)
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM t`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d rows, %v", n, err)
+	}
+}

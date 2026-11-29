@@ -27,6 +27,9 @@ var _ driver.RowsColumnScanner = (*rows)(nil)
 // goes through sql.ConvertAssign with the value Next gives, so both ways
 // give the same results.
 func (r *rows) ScanColumn(ctx driver.ScanContext, i int, dest any) error {
+	if r.close {
+		return errRowsClosed
+	}
 	s := r.s.s
 	if !r.isTime(i) {
 		switch s.ColumnType(i) {

@@ -544,6 +544,9 @@ func (r *rows) Next(dest []driver.Value) error {
 // value is column i of the row as a driver.Value. It fails when SQLite has
 // no memory to give a text or a blob.
 func (r *rows) value(i int) (driver.Value, error) {
+	if r.close {
+		return nil, errRowsClosed
+	}
 	s := r.s.s
 	switch s.ColumnType(i) {
 	case csqlite.TypeInteger:

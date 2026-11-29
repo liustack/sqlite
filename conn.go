@@ -127,6 +127,9 @@ func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, str
 // Preparing reads the schema the first time, and after it changed, and
 // that waits for a lock: a ctx that is done ends the wait (busyWait).
 func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string, error) {
+	if c.closed {
+		return nil, "", driver.ErrBadConn
+	}
 	c.waitCtx = ctx
 	s, tail, err := c.c.Prepare(query)
 	c.waitCtx = nil
@@ -276,6 +279,10 @@ type tx struct {
 func (t *tx) end(sql string) error {
 	c := t.c
 	c.tx = nil
+	if c.closed {
+		// Close rolled the transaction back.
+		return driver.ErrBadConn
+	}
 	if c.c.AutoCommit() {
 		// SQLite ended the transaction before: an error rolled it back, or
 		// a statement of the transaction ended it.
@@ -431,9 +438,9 @@ func (c *conn) usable() bool {
 	return !c.closed && !c.bad && !c.c.Broken() && !c.c.Spent() && !c.stopped()
 }
 
-// retired says c starts nothing more: it is broken, or SQLite ran out of
-// memory, failed an I/O or found the disk full on it (csqlite.Conn.Spent)
-// and it is out of its transaction. database/sql drops such a connection
+// retired says c starts nothing more: it is closed or broken, or SQLite ran
+// out of memory, failed an I/O or found the disk full on it
+// (csqlite.Conn.Spent) and it is out of its transaction. database/sql drops such a connection
 // (IsValid), and what reaches it anyway is refused before it runs, so
 // database/sql runs it on another connection.
 //
@@ -442,7 +449,7 @@ func (c *conn) usable() bool {
 // after SQLITE_FULL and go on. A transaction of database/sql the error ended
 // keeps answering that it ended (txEnded) until database/sql is done with it.
 func (c *conn) retired() bool {
-	return c.c.Broken() || c.c.Spent() && c.tx == nil && c.c.AutoCommit()
+	return c.closed || c.c.Broken() || c.c.Spent() && c.tx == nil && c.c.AutoCommit()
 }
 
 // stopped says a failed sync stopped the WAL or the rollback journal of a
