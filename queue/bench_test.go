@@ -156,6 +156,46 @@ func BenchmarkPopAck(b *testing.B) {
 	}
 }
 
+// BenchmarkPopNAck empties a queue filled before, a batch at a time: PopN
+// and one AckAll for the batch.
+func BenchmarkPopNAck(b *testing.B) {
+	for _, n := range []int{10, 100} {
+		for _, g := range benchGoroutines {
+			b.Run(fmt.Sprint("batch=", n, "/goroutines=", g), func(b *testing.B) {
+				db, q := benchQueue(b, g)
+				fill(b, db, q, b.N)
+				ctx, cancel := context.WithCancel(context.Background())
+				b.Cleanup(cancel)
+				var left atomic.Int64
+				left.Store(int64(b.N))
+				b.ResetTimer()
+				var wg sync.WaitGroup
+				for range g {
+					wg.Go(func() {
+						for {
+							msgs, err := q.PopN(ctx, n)
+							if err != nil {
+								if ctx.Err() == nil {
+									b.Error(err)
+								}
+								return
+							}
+							if expired, err := q.AckAll(context.Background(), msgs); err != nil || len(expired) > 0 {
+								b.Errorf("AckAll: %d expired, %v", len(expired), err)
+							}
+							if left.Add(-int64(len(msgs))) <= 0 {
+								cancel()
+							}
+						}
+					})
+				}
+				wg.Wait()
+				perSecond(b)
+			})
+		}
+	}
+}
+
 // BenchmarkThrough: as many goroutines push as take and confirm, at the same
 // time, until every message went through.
 func BenchmarkThrough(b *testing.B) {
