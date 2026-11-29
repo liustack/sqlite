@@ -108,6 +108,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
 )
@@ -137,6 +138,9 @@ func (d *Driver) OpenConnector(dsn string) (driver.Connector, error) {
 type Connector struct {
 	name    string // what SQLite opens
 	pragmas []string
+	// setsWAL says which of pragmas does nothing but put the main database
+	// in WAL mode: setUp runs those as it runs its own (conn.setWAL).
+	setsWAL []bool
 	begin   string
 	// chosen says the driver chose begin, as the DSN has no _txlock: a
 	// connection SQLite opened read-only then starts its transactions
@@ -184,6 +188,7 @@ func NewConnector(dsn string, opts ...Option) (*Connector, error) {
 			c.wal = false
 		}
 		c.pragmas = append(c.pragmas, "PRAGMA "+p)
+		c.setsWAL = append(c.setsWAL, pragmaSetsWAL(p))
 	}
 	switch l := q.Get("_txlock"); l {
 	case "":
@@ -286,8 +291,14 @@ func (c *Connector) setUp(conn *conn) error {
 	if err := cc.BusyTimeout(5000); err != nil {
 		return err
 	}
-	for _, p := range c.pragmas {
-		if err := cc.Exec(p); err != nil {
+	for i, p := range c.pragmas {
+		var err error
+		if c.setsWAL[i] {
+			err = conn.setWAL(p)
+		} else {
+			err = cc.Exec(p)
+		}
+		if err != nil {
 			return fmt.Errorf("sqlite: %s: %w", p, err)
 		}
 		// PRAGMA busy_timeout puts SQLite's own busy handler back.
@@ -355,7 +366,7 @@ func (c *Connector) choose(conn *conn) error {
 	if !c.wal || conn.wl == nil || conn.queryOnly {
 		return nil
 	}
-	err := conn.setWAL()
+	err := conn.setWAL(chosenWAL)
 	if deferFK {
 		// SQLite turns it off at the end of every transaction, that of
 		// the PRAGMA too: it is for the first one of the program.
@@ -376,9 +387,26 @@ func (c *Connector) choose(conn *conn) error {
 	return nil
 }
 
-// setWAL puts the file of c in WAL mode when it is in another.
-func (c *conn) setWAL() error {
-	// A file in WAL mode already is only read, which waits for no one.
+// chosenWAL is the PRAGMA the driver runs where the DSN names no journal
+// mode.
+const chosenWAL = "PRAGMA main.journal_mode=WAL"
+
+// setWAL runs stmt, a PRAGMA that puts the main database of c in WAL mode:
+// chosenWAL, or the one of the DSN.
+//
+// The change of the mode writes the file, and SQLite reads the file before
+// it takes the lock to write it. Of two connections that ask at once, the
+// second finds the file changed under it, and SQLite gives it SQLITE_BUSY
+// without calling the busy handler: every program that opens a new
+// database with more than one connection would see "database is locked"
+// now and then. So the connections of the process ask one after the other,
+// under the write lock of the file, and one that another process was ahead
+// of asks again, for as long as it would wait for a lock.
+func (c *conn) setWAL(stmt string) error {
+	if c.wl == nil {
+		return c.c.Exec(stmt) // no file: nothing changes
+	}
+	// A file in WAL mode already is only read, which waits for no writer.
 	s, _, err := c.c.Prepare("PRAGMA main.journal_mode")
 	if err != nil {
 		return err
@@ -389,24 +417,73 @@ func (c *conn) setWAL() error {
 		mode, err = s.ColumnText(0)
 	}
 	s.Finalize()
-	if err != nil || strings.EqualFold(mode, "wal") {
+	if err != nil {
 		return err
 	}
-	// The change writes the file. Of two connections that ask for it at
-	// once SQLite fails the second without waiting, so the connections of
-	// the process ask one after the other.
-	if err := c.wl.acquire(c.waitCtx, c.busyTimeout); err != nil {
+	if strings.EqualFold(mode, "wal") {
+		if stmt == chosenWAL {
+			return nil
+		}
+		return c.c.Exec(stmt) // it may name attached databases too
+	}
+	ms, _ := c.c.BusyTimeoutNow()
+	timeout := time.Duration(ms) * time.Millisecond
+	if err := c.wl.acquire(c.waitCtx, timeout); err != nil {
 		return err
 	}
-	err = c.c.Exec("PRAGMA main.journal_mode=WAL")
-	c.wl.release(nil)
-	return err
+	defer c.wl.release(nil)
+	deadline := time.Now().Add(timeout)
+	for wait := time.Millisecond; ; wait = min(2*wait, 50*time.Millisecond) {
+		err := c.c.Exec(stmt)
+		var e *csqlite.Error
+		if !errors.As(err, &e) || e.ExtendedCode() != 5 || !time.Now().Before(deadline) {
+			return err
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-c.waitCtx.Done():
+			t.Stop()
+			return err // SQLITE_BUSY: Connect gives the error of the context
+		case <-t.C:
+		}
+	}
+}
+
+// pragmaSetsWAL says p, a _pragma value, does nothing but put the main
+// database in WAL mode (and with no schema, the attached ones):
+// "journal_mode(WAL)", "main.journal_mode = 'wal'".
+func pragmaSetsWAL(p string) bool {
+	schema, name, rest := pragmaParts(p)
+	if !strings.EqualFold(name, "journal_mode") || schema != "" && !strings.EqualFold(schema, "main") {
+		return false
+	}
+	rest = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), ";"))
+	switch {
+	case strings.HasPrefix(rest, "="):
+		rest = rest[1:]
+	case strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")"):
+		rest = rest[1 : len(rest)-1]
+	default:
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	if n := len(rest); n >= 2 && (rest[0] == '\'' || rest[0] == '"') && rest[n-1] == rest[0] {
+		rest = rest[1 : n-1]
+	}
+	return strings.EqualFold(rest, "wal")
 }
 
 // pragmaName is the name of the PRAGMA a _pragma value starts with, without
 // its schema: optimize for "main.optimize(0x10002)". A name in quotes is
 // read without them. "" when the value starts with something else.
 func pragmaName(p string) string {
+	_, name, _ := pragmaParts(p)
+	return name
+}
+
+// pragmaParts splits a _pragma value into the schema it names ("" for
+// none), the name of the PRAGMA, and what follows the name.
+func pragmaParts(p string) (schema, name, rest string) {
 	quotes := map[byte]byte{'"': '"', '\'': '\'', '`': '`', '[': ']'}
 	ident := func(s string) (string, string) {
 		s = strings.TrimLeft(s, " \t\r\n")
@@ -426,11 +503,12 @@ func pragmaName(p string) string {
 		}
 		return s[:i], s[i:]
 	}
-	name, rest := ident(p)
-	if rest = strings.TrimLeft(rest, " \t\r\n"); strings.HasPrefix(rest, ".") {
-		name, _ = ident(rest[1:])
+	name, rest = ident(p)
+	if r := strings.TrimLeft(rest, " \t\r\n"); strings.HasPrefix(r, ".") {
+		schema = name
+		name, rest = ident(r[1:])
 	}
-	return name
+	return schema, name, rest
 }
 
 // pragmaInt reads the value of a PRAGMA that is a number.
