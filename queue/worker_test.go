@@ -25,6 +25,8 @@ import (
 // without spending the attempt. h gets a context that ends at the time limit
 // of the message, and must return when it does.
 func work(ctx context.Context, q *Queue, n int, h func(context.Context, *Message) error) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	var wg sync.WaitGroup
 	errs := make(chan error, n)
 	for range n {
@@ -33,7 +35,8 @@ func work(ctx context.Context, q *Queue, n int, h func(context.Context, *Message
 				m, err := q.Pop(ctx)
 				if err != nil {
 					if ctx.Err() == nil {
-						errs <- err
+						errs <- err // the database, not the shutdown
+						stop()
 					}
 					return
 				}
@@ -51,7 +54,8 @@ func work(ctx context.Context, q *Queue, n int, h func(context.Context, *Message
 					err = m.Retry(bg, backoff(m.Attempt), herr)
 				}
 				if err != nil && !errors.Is(err, ErrExpired) {
-					errs <- err
+					errs <- err // the answer was not written: the message comes again
+					stop()
 					return
 				}
 			}
@@ -85,15 +89,18 @@ func TestWork(t *testing.T) {
 	}
 	var mu sync.Mutex
 	attempts := map[string][]int{}
+	left := map[string][]time.Duration{}
 	var done atomic.Int32
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	finished := make(chan error, 1)
+	blocking := make(chan struct{})
 	go func() {
 		finished <- work(ctx, q, 3, func(ctx context.Context, m *Message) error {
 			body := string(m.Body)
 			mu.Lock()
 			attempts[body] = append(attempts[body], m.Attempt)
+			left[body] = append(left[body], time.Until(m.Deadline))
 			mu.Unlock()
 			switch {
 			case body == "panics once" && m.Attempt == 1:
@@ -104,6 +111,7 @@ func TestWork(t *testing.T) {
 			case body == "always fails":
 				return errors.New("no")
 			case body == "blocks":
+				close(blocking)
 				<-ctx.Done()
 				return ctx.Err()
 			}
@@ -114,6 +122,7 @@ func TestWork(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for count(t, db, `SELECT count(*) FROM `+DefaultTable+` WHERE state IN (?, ?)`, stateReady, stateTaken) > 0 {
 		if time.Now().After(deadline) {
+			mu.Lock()
 			t.Fatalf("messages still wait: handled so far %v", attempts)
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -121,7 +130,7 @@ func TestWork(t *testing.T) {
 	mu.Lock()
 	for body, want := range map[string]int{"ok": 1, "panics once": 2, "too slow once": 2, "always fails": 4} {
 		if got := attempts[body]; len(got) != want || got[len(got)-1] != want {
-			t.Errorf("%q was handled with attempts %v, want %d of them", body, got, want)
+			t.Errorf("%q was handled with attempts %v, want %d of them (time left as each began: %v)", body, got, want, left[body])
 		}
 	}
 	mu.Unlock()
@@ -140,8 +149,10 @@ func TestWork(t *testing.T) {
 	// Stopping: the handler is cut short, the message is given back and the
 	// attempt does not count.
 	push(t, q, db, "blocks")
-	for count(t, db, `SELECT count(*) FROM `+DefaultTable+` WHERE state = ?`, stateTaken) == 0 {
-		time.Sleep(time.Millisecond)
+	select {
+	case <-blocking: // the handler has the message
+	case <-time.After(10 * time.Second):
+		t.Fatal("the message was not handed to the handler")
 	}
 	cancel()
 	if err := <-finished; err != nil {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -122,8 +123,8 @@ func TestPushPopAck(t *testing.T) {
 		if string(m.Body) != want || m.Attempt != 1 || m.ID != int64(i+1) {
 			t.Fatalf("message %d: %+v, want body %q, attempt 1", i, m, want)
 		}
-		if d := time.Until(m.Deadline); d < 4*time.Minute || d > 5*time.Minute {
-			t.Fatalf("deadline in %v, want the default 5 minutes", d)
+		if d := time.Until(m.Deadline); d < 4*time.Minute || d > 5*time.Minute+time.Millisecond {
+			t.Fatalf("deadline in %v, want the default 5 minutes, rounded up to the millisecond", d)
 		}
 		if err := m.Ack(t.Context()); err != nil {
 			t.Fatal(err)
@@ -247,9 +248,9 @@ func TestPushTx(t *testing.T) {
 func TestDelay(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
+	push(t, q, db, "now")
 	start := time.Now()
 	push(t, q, db, "later", Delay(150*time.Millisecond))
-	push(t, q, db, "now")
 	if m := pop(t, q); string(m.Body) != "now" {
 		t.Fatalf("got %q first", m.Body)
 	}
@@ -490,8 +491,25 @@ func TestWake(t *testing.T) {
 		}()
 		// From a Pop that has not looked yet to one fast asleep.
 		time.Sleep(time.Duration(i%30) * 100 * time.Microsecond)
+		t0 := time.Now()
 		push(t, q, db, "x")
-		if err := <-got; err != nil {
+		pushed := time.Since(t0)
+		var err error
+		select {
+		case err = <-got:
+		case <-time.After(1500 * time.Millisecond):
+			// Late: say whether the Pop sleeps with a message there, or
+			// the machine stands still.
+			buf := make([]byte, 1<<20)
+			buf = buf[:runtime.Stack(buf, true)]
+			var ready, taken int
+			db.QueryRow("SELECT count(*) FILTER (WHERE state = 0), count(*) FILTER (WHERE state = 1) FROM "+DefaultTable).Scan(&ready, &taken)
+			q.mu.Lock()
+			t.Logf("round %d: no message after 1.5 s. Push took %v, %d rows ready, %d taken, empty=%v at count %d, %d in q.ready, %d being taken, passed=%v\n%s", i, pushed, ready, taken, q.empty, q.emptyGen, len(q.ready), len(q.claiming), q.passed, buf)
+			q.mu.Unlock()
+			err = <-got
+		}
+		if err != nil {
 			t.Fatalf("round %d: %v", i, err)
 		}
 	}
@@ -580,7 +598,11 @@ func TestConcurrent(t *testing.T) {
 		wg.Go(func() {
 			for i := range each {
 				if err := q.Push(ctx, db, []byte(strconv.Itoa(p*each+i))); err != nil {
-					t.Errorf("Push: %v", err)
+					if ctx.Err() == nil {
+						t.Errorf("Push: %v", err)
+					}
+					cancel() // the Pops would wait for this message for ever
+					return
 				}
 			}
 		})
@@ -702,6 +724,37 @@ func ExampleQueue() {
 	// Output: welcome, ada (attempt 1)
 }
 
+// The table is the caller's to read and to mend: a dead message set back to
+// ready with SQL, as docs/queue.md says, is handed out again from its first
+// attempt.
+func TestDeadAgain(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	push(t, q, db, "x")
+	m := pop(t, q)
+	if err := m.Fail(t.Context(), errors.New("no")); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	var cause string
+	if err := db.QueryRow(`SELECT id, error FROM `+DefaultTable+` WHERE state = 3`).Scan(&id, &cause); err != nil || id != m.ID || cause != "no" {
+		t.Fatalf("the dead message: id %d, error %q, %v", id, cause, err)
+	}
+	if _, err := db.Exec(`UPDATE `+DefaultTable+` SET state = 0, attempt = 0, run_at = 0, error = NULL, ended_at = NULL WHERE id = ? AND state = 3`, id); err != nil {
+		t.Fatal(err)
+	}
+	again := pop(t, q)
+	if again.ID != m.ID || again.Attempt != 1 || string(again.Body) != "x" {
+		t.Fatalf("got message %d, attempt %d, %q", again.ID, again.Attempt, again.Body)
+	}
+	if err := m.Ack(t.Context()); !errors.Is(err, ErrExpired) {
+		t.Fatalf("the first holder's Ack: %v, want ErrExpired", err)
+	}
+	if err := again.Ack(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A Pop that finds every message that is ready in the hands of other Pops
 // still wakes when the next one comes due: it does not sleep until the next
 // poll.
@@ -709,7 +762,7 @@ func TestDueWhileTaking(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	push(t, q, db, "being taken")
-	push(t, q, db, "later", Delay(30*time.Millisecond))
+	push(t, q, db, "later", Delay(100*time.Millisecond))
 	var id int64
 	if err := db.QueryRow(`SELECT min(id) FROM ` + DefaultTable).Scan(&id); err != nil {
 		t.Fatal(err)
@@ -748,6 +801,9 @@ func sleeping(t *testing.T, q *Queue, db *sql.DB) (id int64, got chan *Message) 
 		q.mu.Unlock()
 		if looked {
 			return id, got
+		}
+		if ctx.Err() != nil {
+			t.Fatal("the Pop did not look in a second")
 		}
 		time.Sleep(time.Millisecond)
 	}

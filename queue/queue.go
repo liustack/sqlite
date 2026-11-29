@@ -34,6 +34,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"time"
@@ -78,9 +80,15 @@ type Queue struct {
 	poll, keep, gap time.Duration
 
 	// The statements, with the name of the table in them.
-	push, probe, next, claim, expire, body                    string
+	push, probe, next, claim1, expire, body                   string
 	ackDelete, ackKeep, retry, fail, release, purgeAny, purge string
 
+	// looking is held by the Pop that reads the table for all of them (look),
+	// and purged, the time of the last clean-up, is its own.
+	looking chan struct{}
+	purged  time.Time
+
+	// mu guards what follows. No statement runs with it held.
 	mu sync.Mutex
 	// claiming holds the messages a Pop of this Queue is taking now, so
 	// that the next Pop looks past them.
@@ -101,7 +109,6 @@ type Queue struct {
 	emptyGen   uint64
 	emptyAt    time.Time
 	emptyUntil time.Time
-	purged     time.Time // the last clean-up
 }
 
 type config struct {
@@ -154,7 +161,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	q := &Queue{
 		db: db, name: name, table: c.table, timeout: c.timeout, maxAttempts: c.maxAttempts,
 		poll: time.Second, keep: 7 * 24 * time.Hour, gap: time.Millisecond,
-		claiming: map[int64]struct{}{},
+		claiming: map[int64]struct{}{}, looking: make(chan struct{}, 1),
 	}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
@@ -162,14 +169,16 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	if err := q.setUp(ctx); err != nil {
 		return nil, err
 	}
-	t := q.table
+	// The table is named with its database: a temporary table of the same
+	// name on a connection would be found first.
+	t := "main." + q.table
 	q.push = `INSERT INTO ` + t + `(queue, body, state, run_at, dedup_key, created_at) VALUES (?1, ?2, 0, ?3, ?4, ?5)
 		ON CONFLICT(queue, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING`
 	q.probe = `SELECT id, state, attempt, token FROM ` + t + ` WHERE queue = ?1 AND state IN (0, 1) AND run_at <= ?2 ORDER BY run_at, id LIMIT ?3`
 	q.next = `SELECT (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND state = 0 AND run_at > ?2), (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND state = 1 AND run_at > ?2)`
-	q.claim = `UPDATE ` + t + ` SET state = 1, attempt = attempt + 1, token = token + 1, run_at = ?1 WHERE id = ?2 AND token = ?3 AND state = ?4 AND run_at <= ?5`
+	q.claim1 = `UPDATE ` + t + ` SET state = 1, attempt = attempt + 1, token = ?2, run_at = ?1 WHERE id = ?3 AND token = ?4 AND state = ?5 AND run_at <= ?6`
 	q.expire = `UPDATE ` + t + ` SET state = 3, error = ?1, ended_at = ?2 WHERE id = ?3 AND token = ?4 AND state = 1 AND run_at <= ?2`
-	q.body = `SELECT body, dedup_key IS NOT NULL FROM ` + t + ` WHERE id = ?1`
+	q.body = `SELECT body, dedup_key IS NOT NULL FROM ` + t + ` WHERE id = ?1 AND token = ?2 AND state = 1`
 	q.ackDelete = `DELETE FROM ` + t + ` WHERE id = ?1 AND token = ?2 AND state = 1`
 	q.ackKeep = `UPDATE ` + t + ` SET state = 2, body = x'', run_at = ?1, ended_at = ?2 WHERE id = ?3 AND token = ?4 AND state = 1`
 	q.retry = `UPDATE ` + t + ` SET state = CASE WHEN attempt >= ?1 THEN 3 ELSE 0 END, run_at = ?2, error = ?3,
@@ -223,7 +232,7 @@ func (q *Queue) signal(ctx context.Context) error {
 func (q *Queue) setUp(ctx context.Context) error {
 	t := q.table
 	var indexes int
-	err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name = ?1 AND name IN (?2, ?3)`,
+	err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema WHERE type = 'index' AND tbl_name = ?1 AND name IN (?2, ?3)`,
 		t, t+"_due", t+"_key").Scan(&indexes)
 	if err != nil {
 		return err
@@ -235,7 +244,7 @@ func (q *Queue) setUp(ctx context.Context) error {
 		}
 		defer tx.Rollback()
 		for _, s := range []string{
-			`CREATE TABLE IF NOT EXISTS ` + t + ` (
+			`CREATE TABLE IF NOT EXISTS main.` + t + ` (
 				id         INTEGER PRIMARY KEY AUTOINCREMENT,
 				queue      TEXT    NOT NULL,
 				body       BLOB    NOT NULL,
@@ -248,8 +257,8 @@ func (q *Queue) setUp(ctx context.Context) error {
 				created_at INTEGER NOT NULL,
 				ended_at   INTEGER
 			) STRICT`,
-			`CREATE INDEX IF NOT EXISTS ` + t + `_due ON ` + t + `(queue, state, run_at)`,
-			`CREATE UNIQUE INDEX IF NOT EXISTS ` + t + `_key ON ` + t + `(queue, dedup_key) WHERE dedup_key IS NOT NULL`,
+			`CREATE INDEX IF NOT EXISTS main.` + t + `_due ON ` + t + `(queue, state, run_at)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS main.` + t + `_key ON ` + t + `(queue, dedup_key) WHERE dedup_key IS NOT NULL`,
 		} {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				return fmt.Errorf("queue: table %s: %w", t, err)
@@ -259,7 +268,7 @@ func (q *Queue) setUp(ctx context.Context) error {
 			return err
 		}
 	}
-	rows, err := q.db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?1)`, t)
+	rows, err := q.db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?1, 'main')`, t)
 	if err != nil {
 		return err
 	}
@@ -308,7 +317,7 @@ func due(now time.Time, delay time.Duration) int64 {
 	if delay <= 0 {
 		return now.UnixMilli()
 	}
-	return now.Add(delay + time.Millisecond - 1).UnixMilli()
+	return now.Add(delay).Add(time.Millisecond - 1).UnixMilli()
 }
 
 // Push adds a message to the queue. tx is the database the queue was made
@@ -330,8 +339,45 @@ func (q *Queue) Push(ctx context.Context, tx Execer, body []byte, opts ...PushOp
 		key = c.key
 	}
 	now := time.Now()
-	_, err := tx.ExecContext(ctx, q.push, q.name, body, due(now, c.delay), key, now.UnixMilli(), queuehook.Wake{})
+	args := []any{q.name, body, due(now, c.delay), key, now.UnixMilli(), queuehook.Wake{}}
+	if tx == Execer(q.db) {
+		_, err := q.exec(ctx, q.push, args...)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, q.push, args...)
 	return err
+}
+
+// abortRollback is SQLITE_ABORT_ROLLBACK, as the driver's error gives it
+// with ExtendedCode.
+const abortRollback = 4 | 2<<8
+
+// exec runs a statement of the queue's own on the database, not in a
+// transaction of the caller. Group commit may run it in a batch with the
+// writes of other callers, and when one of those ends the batch (its caller
+// left as it ran, say), every write of the batch is rolled back and the
+// others are answered SQLITE_ABORT_ROLLBACK: whether to run them again is
+// theirs to say. A statement of the queue does the same whenever it runs, so
+// it runs again, this time in a transaction of its own: a transaction is in
+// no batch, so no other caller can end it, and a program whose writes are
+// cut short again and again cannot keep the queue from its turn. Nothing
+// else gives that code to a statement that is not in a transaction.
+func (q *Queue) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	res, err := q.db.ExecContext(ctx, query, args...)
+	var e interface{ ExtendedCode() int }
+	if err == nil || !errors.As(err, &e) || e.ExtendedCode() != abortRollback {
+		return res, err
+	}
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err = tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return res, tx.Commit()
 }
 
 // Message is a message a Pop took. The Pop that returned it holds it until
@@ -396,48 +442,76 @@ func (q *Queue) Pop(ctx context.Context) (*Message, error) {
 // again, and listen whether a write to the file is a reason to look sooner.
 func (q *Queue) take(ctx context.Context, gen uint64) (m *Message, until time.Time, listen bool, err error) {
 	for {
+		c, until, listen, err := q.candidate(ctx, gen)
+		if c == nil {
+			return nil, until, listen, err
+		}
+		token, deadline, err := q.claim(ctx, c)
+		q.taken(c.id, token != 0)
+		if err != nil {
+			return nil, time.Time{}, false, err
+		}
+		if token == 0 {
+			continue
+		}
+		if m, err := q.fetch(ctx, c, token, deadline); err != nil || m != nil {
+			return m, time.Time{}, false, err
+		}
+	}
+}
+
+// candidate gives a message to go for, out of what the last look found. If
+// that is used up it looks again: one Pop of the Queue at a time, the others
+// wait for it or for their context. If nothing is ready, until and listen
+// are as take gives them.
+func (q *Queue) candidate(ctx context.Context, gen uint64) (c *candidate, until time.Time, listen bool, err error) {
+	looking := false
+	defer func() {
+		if looking {
+			<-q.looking
+		}
+	}()
+	for {
 		q.mu.Lock()
-		if len(q.ready) == 0 {
-			now := time.Now()
-			if q.empty {
-				if q.emptyGen == gen && now.Before(q.emptyUntil) {
-					// Another Pop looked since the last write.
-					until = q.emptyUntil
-					q.mu.Unlock()
-					return nil, until, true, nil
-				}
-				if d := q.gap - now.Sub(q.emptyAt); d > 0 && q.emptyGen != gen {
-					// A write, and the queue was empty a moment ago: on a
-					// database busy with other writes, an empty queue is
-					// not read for each of them.
-					q.mu.Unlock()
-					return nil, now.Add(d), false, nil
-				}
-			}
-			if err := q.cleanUp(ctx, now); err != nil {
-				q.mu.Unlock()
-				return nil, time.Time{}, false, err
-			}
-			until, err := q.look(ctx, now)
-			if err != nil {
-				q.mu.Unlock()
-				return nil, time.Time{}, false, err
-			}
-			if len(q.ready) == 0 {
-				q.empty, q.emptyGen, q.emptyAt, q.emptyUntil = true, gen, now, until
+		if len(q.ready) > 0 {
+			c := q.ready[0]
+			q.ready = q.ready[1:]
+			q.claiming[c.id] = struct{}{}
+			q.mu.Unlock()
+			return &c, time.Time{}, false, nil
+		}
+		now := time.Now()
+		if q.empty {
+			if q.emptyGen == gen && now.Before(q.emptyUntil) {
+				// Another Pop looked since the last write.
+				until = q.emptyUntil
 				q.mu.Unlock()
 				return nil, until, true, nil
 			}
-			q.empty = false
+			if d := q.gap - now.Sub(q.emptyAt); d > 0 && q.emptyGen != gen {
+				// A write, and the queue was empty a moment ago: on a
+				// database busy with other writes, an empty queue is
+				// not read for each of them.
+				q.mu.Unlock()
+				return nil, now.Add(d), false, nil
+			}
 		}
-		c := q.ready[0]
-		q.ready = q.ready[1:]
-		q.claiming[c.id] = struct{}{}
 		q.mu.Unlock()
-		m, err := q.claimOne(ctx, &c)
-		q.taken(c.id, m != nil)
-		if err != nil || m != nil {
-			return m, time.Time{}, false, err
+		if !looking {
+			select {
+			case q.looking <- struct{}{}:
+				looking = true
+				continue // another Pop may have looked meanwhile
+			case <-ctx.Done():
+				return nil, time.Time{}, false, ctx.Err()
+			}
+		}
+		until, err := q.look(ctx, gen, now)
+		if err != nil {
+			return nil, time.Time{}, false, err
+		}
+		if !until.IsZero() {
+			return nil, until, true, nil
 		}
 	}
 }
@@ -469,32 +543,51 @@ const lookBatch = 64
 
 // look reads the messages ready to take that no Pop of this Queue is taking,
 // oldest first, into q.ready. If there is none, until is when the next one
-// comes due, or when to look for what another process pushed. q.mu is held.
-func (q *Queue) look(ctx context.Context, now time.Time) (until time.Time, err error) {
-	rows, err := q.db.QueryContext(ctx, q.probe, q.name, now.UnixMilli(), lookBatch+len(q.claiming))
+// comes due, or when to look for what another process pushed, and the look
+// is remembered with gen, the count of the signal read before it. The caller
+// holds q.looking and not q.mu: no statement runs with q.mu held, so that a
+// Pop never waits for the database of another Pop without its context.
+func (q *Queue) look(ctx context.Context, gen uint64, now time.Time) (until time.Time, err error) {
+	if err := q.cleanUp(ctx, now); err != nil {
+		return time.Time{}, err
+	}
+	q.mu.Lock()
+	limit := lookBatch + len(q.claiming)
+	q.mu.Unlock()
+	rows, err := q.db.QueryContext(ctx, q.probe, q.name, now.UnixMilli(), limit)
 	if err != nil {
 		return time.Time{}, err
 	}
 	defer rows.Close()
+	var found []candidate
 	for rows.Next() {
 		var x candidate
 		if err := rows.Scan(&x.id, &x.state, &x.attempt, &x.token); err != nil {
-			q.ready = nil
 			return time.Time{}, err
 		}
+		found = append(found, x)
+	}
+	if err := rows.Err(); err != nil {
+		return time.Time{}, err
+	}
+	// Only a look fills q.ready, and a Pop goes for what is in it: no
+	// taking began since the statement ran. One that ended since took its
+	// message out of q.claiming, and that message, if it is in found, is
+	// tried again and found changed.
+	q.mu.Lock()
+	for _, x := range found {
 		if _, busy := q.claiming[x.id]; busy {
 			q.passed = true
 		} else {
 			q.ready = append(q.ready, x)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		q.ready = nil
-		return time.Time{}, err
-	}
 	if len(q.ready) > 0 {
+		q.empty = false
+		q.mu.Unlock()
 		return time.Time{}, nil
 	}
+	q.mu.Unlock()
 	// Nothing to take: when does the next message come due? What is ready
 	// now and was left to the Pop taking it is not counted: that Pop tells
 	// when it is through (taken).
@@ -508,32 +601,48 @@ func (q *Queue) look(ctx context.Context, now time.Time) (until time.Time, err e
 			until = t
 		}
 	}
+	q.mu.Lock()
+	q.empty, q.emptyGen, q.emptyAt, q.emptyUntil = true, gen, now, until
+	q.mu.Unlock()
 	return until, nil
 }
 
-// claimOne takes c for the caller. It gives nil if c is no longer to be had:
-// another process took it, or its last attempt ran out of time and it is
-// dead now.
-func (q *Queue) claimOne(ctx context.Context, c *candidate) (*Message, error) {
+// claim takes c for the caller, and gives the token of its hold and when
+// the hold ends. The token is 0 if c is no longer to be had: another Pop or
+// process took it, a Retry changed it, or its last attempt ran out of time
+// and it is dead now.
+//
+// The token is a number no other hold has, so that a statement that names
+// it changes this hold or nothing: a counter would be the same for two
+// Queues that go for one message at once.
+func (q *Queue) claim(ctx context.Context, c *candidate) (token int64, deadline time.Time, err error) {
 	now := time.Now()
 	if c.state == stateTaken && c.attempt >= q.maxAttempts {
-		_, err := q.db.ExecContext(ctx, q.expire, "queue: not confirmed in time", now.UnixMilli(), c.id, c.token)
-		return nil, err
+		_, err := q.exec(ctx, q.expire, "queue: not confirmed in time", now.UnixMilli(), c.id, c.token)
+		return 0, time.Time{}, err
 	}
-	deadline := time.UnixMilli(now.Add(q.timeout).UnixMilli())
-	res, err := q.db.ExecContext(ctx, q.claim, deadline.UnixMilli(), c.id, c.token, c.state, now.UnixMilli())
+	token = rand.Int64N(math.MaxInt64) + 1
+	deadline = time.UnixMilli(due(now, q.timeout))
+	res, err := q.exec(ctx, q.claim1, deadline.UnixMilli(), token, c.id, c.token, c.state, now.UnixMilli())
 	if err != nil {
 		// With ctx done as the statement ran, it may be committed.
-		q.giveBack(c.id, c.token+1)
-		return nil, err
+		q.giveBack(c.id, token)
+		return 0, time.Time{}, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return nil, err
+		return 0, time.Time{}, err
 	}
-	m := &Message{ID: c.id, Attempt: c.attempt + 1, Deadline: deadline, q: q, token: c.token + 1}
-	switch err := q.db.QueryRowContext(ctx, q.body, c.id).Scan(&m.Body, &m.keyed); {
+	return token, deadline, nil
+}
+
+// fetch reads the message c that the caller took with token. It gives nil
+// if the caller no longer holds it: its time limit passed before this, and
+// another took it.
+func (q *Queue) fetch(ctx context.Context, c *candidate, token int64, deadline time.Time) (*Message, error) {
+	m := &Message{ID: c.id, Attempt: c.attempt + 1, Deadline: deadline, q: q, token: token}
+	switch err := q.db.QueryRowContext(ctx, q.body, c.id, token).Scan(&m.Body, &m.keyed); {
 	case errors.Is(err, sql.ErrNoRows):
-		return nil, nil // out of time, taken and confirmed by another already
+		return nil, nil
 	case err != nil:
 		q.giveBack(m.ID, m.token)
 		return nil, err
@@ -548,7 +657,7 @@ func (q *Queue) claimOne(ctx context.Context, c *candidate) (*Message, error) {
 func (q *Queue) giveBack(id, token int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	q.db.ExecContext(ctx, q.release, time.Now().UnixMilli(), id, token, queuehook.Wake{})
+	q.exec(ctx, q.release, time.Now().UnixMilli(), id, token, queuehook.Wake{})
 	// A Pop that saw this message being taken and went to sleep looks again.
 	q.mu.Lock()
 	q.empty = false
@@ -564,7 +673,7 @@ const (
 )
 
 // cleanUp deletes confirmed messages of the queue that were kept for their
-// key long enough. q.mu is held.
+// key long enough. The caller holds q.looking.
 func (q *Queue) cleanUp(ctx context.Context, now time.Time) error {
 	if now.Sub(q.purged) < purgeEvery {
 		return nil
@@ -577,7 +686,7 @@ func (q *Queue) cleanUp(ctx context.Context, now time.Time) error {
 	case err != nil:
 		return err
 	}
-	res, err := q.db.ExecContext(ctx, q.purge, q.name, now.UnixMilli())
+	res, err := q.exec(ctx, q.purge, q.name, now.UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -623,7 +732,7 @@ func (m *Message) Release(ctx context.Context) error {
 // confirm runs a statement that changes the message only while this Pop
 // holds it.
 func (m *Message) confirm(ctx context.Context, query string, args ...any) error {
-	res, err := m.q.db.ExecContext(ctx, query, args...)
+	res, err := m.q.exec(ctx, query, args...)
 	if err != nil {
 		return err
 	}
