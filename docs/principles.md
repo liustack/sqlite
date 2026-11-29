@@ -37,6 +37,7 @@ A change that is faster but costs anything in the first line is not taken. A cha
 ## What it cannot promise
 
 - A deferred transaction that reads first and writes later can still get `database is locked` when another write committed in between. This is SQLite's rule for keeping the read consistent, and no driver can lift it. So the driver starts a transaction with `BEGIN IMMEDIATE`, and deferred only when `_txlock=deferred` asks for it.
+- A commit that writes more than one attached database (`ATTACH`) is all or nothing in each file, and not across the files, when the main database is in WAL mode: after a power loss one file can have it and another not. This is SQLite's rule for WAL. A program that needs it across files opens each of those databases with `_pragma=journal_mode(delete)`.
 - Another process writing the same file is not in the driver's queue. The two meet at SQLite's lock, as with any driver.
 - A disk that cannot keep up stays a disk that cannot keep up. Writes then wait longer, and a write that waits past `busy_timeout` fails: that is overload, not bad luck.
 

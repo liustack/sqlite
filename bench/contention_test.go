@@ -31,7 +31,7 @@ import (
 //
 // Inserts are autocommit INSERTs. A transfer is a transaction that reads two
 // balances and moves an amount between them, started as the DSN says:
-// deferred, the default of every driver, or _txlock=immediate. A deferred
+// deferred, the default of SQLite, or _txlock=immediate. A deferred
 // transfer that writes first takes the write lock with its first statement,
 // as one started immediate does. hold is work the program does inside the
 // transaction, holding the lock. The sum of the balances never changes.

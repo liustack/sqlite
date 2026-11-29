@@ -67,7 +67,7 @@ With `_txlock=deferred`, which is how SQLite starts a transaction on its own, th
 tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 ```
 
-It takes no write lock and waits for no writer. A plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads, and until it ends every writer waits for it, as does every other transaction started that way. Nothing fails, but such reads run one after the other.
+It takes no write lock and waits for no writer. A plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads, and until it ends every writer waits for it, as does every other transaction started that way. Such reads run one after the other, and one that runs for longer than `busy_timeout`, as a report or an export does, makes the writers that wait for it fail with `database is locked`.
 
 **Keep write transactions short.** A transaction holds the write lock from `BEGIN` to `COMMIT`, and every other writer waits for it. Call other services, and do slow work, before `BEGIN` or after `COMMIT`. A statement that writes and gives rows (`INSERT ... RETURNING`) holds the lock the same way, from the call until its rows are read to the end or closed: read them at once and close them.
 
@@ -80,6 +80,9 @@ With the above, `database is locked` (`sqlite.BUSY`) means one of these:
 - **Writes came faster than the disk can commit them**, for longer than `busy_timeout`. That is real overload: answer the request with an error that says to try again later, or let fewer writes in. A longer `busy_timeout` (`_pragma=busy_timeout(10000)`) only waits longer for the same disk.
 - **Another process writes the same file**, as a cron job or the `sqlite3` shell. The queue is inside one process: between processes SQLite's own lock and busy handler apply, with the `busy_timeout` of each. Give the other process a `busy_timeout` too (`.timeout 5000` in the shell).
 - **The database was opened with `_txlock=deferred`, and a transaction read before it wrote.** Run the whole transaction again from `BEGIN`, not only the statement that failed, or better, leave `_txlock=deferred` out.
+- **A transaction that was not marked read-only runs for longer than `busy_timeout`**, as a report or an export started with a plain `db.Begin()`. It holds the write lock all that time. Start it with `sql.TxOptions{ReadOnly: true}`.
+- **A goroutine with a transaction open writes with `db` and not with `tx`.** That write is on another connection, and waits for the lock its own transaction holds. Run every statement on `tx` until the transaction ends.
+- **A connection has another database attached** (`ATTACH`). Its transactions, except those marked read-only, take the write lock of every attached file as they begin, so the writers of those files wait for it as well.
 - **`busy_timeout` is 0.** A write then fails at once whenever another holds the lock.
 
 Check for it:

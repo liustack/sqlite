@@ -1,4 +1,4 @@
-<!-- translatedFrom: 319c7cfa6ad5 -->
+<!-- translatedFrom: acc0e9123066 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -140,7 +140,7 @@ db, err := sqlite.Open("app.db")
   ```
 
   SQLite 自己是把事务当成读者开始的。到第一句写时，只要别的连接正拿着写锁，或者在它读之后提交过，就会马上报 `database is locked`。把超时调长也没用。想要回这种行为，在数据库的名字里写 `_txlock=deferred`。
-- **只读的事务**要标明只读：`db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})`。它不拿写锁，也不用等任何写者。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读：它结束之前，所有写者都等它，别的这样开始的事务也等它。
+- **只读的事务**要标明只读：`db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})`。它不拿写锁，也不用等任何写者。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读：它结束之前，所有写者都等它，别的这样开始的事务也等它。一个跑得久的（比如报表）会让它们等满 5 秒后拿到 `database is locked`。
 
 什么情况下还会碰上，碰上了怎么办：见 [database is locked](docs/database-is-locked.zh-CN.md)。
 
@@ -212,10 +212,10 @@ db, err := sqlite.Open("app.db")
 
 `db` 就是 `database/sql` 的 `*sql.DB`，服务器上要用的设置已经选好了：
 
-- **WAL 模式**，读和写互不等待。
+- **WAL 模式**，读和写互不等待。这个模式记在文件里，最新的提交在旁边的 `app.db-wal` 里：只拷 `app.db` 可能漏掉它们，备份请用 `VACUUM INTO` 或[内置的备份](#实时备份到-s3)。转不了的文件（比如所在目录不可写）按它原来的模式打开。打开这个文件的程序必须都在同一台机器上，所以 WAL 不适合网络盘上的文件：`_pragma=journal_mode(delete)` 保留 SQLite 的回滚日志。
 - **`BEGIN IMMEDIATE`**，事务先排队拿到写锁（见[并发写不再报 `database is locked`](#并发写不再报-database-is-locked)）。只读的事务用 `sql.TxOptions{ReadOnly: true}` 开。
 - **等锁 5 秒**，超过才报 `database is locked`。
-- **`synchronous=FULL`**，SQLite 自己的设置：调用返回时提交已经在盘上。
+- **`synchronous=FULL`**，SQLite 自己的设置：提交同步到磁盘以后调用才返回。在 macOS 上，同步不会让硬盘把缓存写出去，要它写出去用 `_pragma=fullfsync(1)`。
 - **最多 64 个连接的连接池**，空闲时留着，空闲满 5 分钟才关。`database/sql` 自己只留 2 个，也不设上限，所以 goroutine 一多它就不停地关连接再开，一阵突发的请求会各开一个连接，每个带着最多 2 MB 的页缓存。
 
 `sql.Open("sqlite", "app.db")` 打开的是同一个数据库，连接池是 `database/sql` 的。`*sql.DB` 是某个库替你打开的话，`sqlite.SetPool(db)` 给它配上 `Open` 的连接池。

@@ -5,7 +5,7 @@ read_when:
   - 想决定要不要改事务开始的方式（_txlock）
   - 要写一个先读后写的事务
   - 被问到 SQLite 能不能承受很多写者同时写
-translatedFrom: 116fc385762c
+translatedFrom: 0051644d3bf0
 ---
 
 # database is locked
@@ -67,7 +67,7 @@ func buy(ctx context.Context, db *sql.DB, item, qty int) error {
 tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 ```
 
-它不拿写锁，也不用等任何写者。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读。它结束之前，所有写者都要等它，别的这样开始的事务也要等它。不会有谁失败，但这样的读是一个接一个跑的。
+它不拿写锁，也不用等任何写者。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读。它结束之前，所有写者都要等它，别的这样开始的事务也要等它。这样的读是一个接一个跑的。其中一个跑得比 `busy_timeout` 还久（比如报表或导出），等它的写者就会拿到 `database is locked`。
 
 **写事务尽量短。** 事务从 `BEGIN` 到 `COMMIT` 一直拿着写锁，别的写者都要等它。调用别的服务、做慢的事，放在 `BEGIN` 之前或 `COMMIT` 之后。会写入又会返回行的语句（`INSERT ... RETURNING`）也一样拿着写锁，从调用开始，到它的行读完或关掉为止：拿到就读完，然后关掉。
 
@@ -80,6 +80,9 @@ tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 - **写入快过磁盘能提交的速度**，而且持续得比 `busy_timeout` 还久。这是真的过载了：给请求回一个「稍后再试」的错误，或者少放一些写进来。把 `busy_timeout` 调长（`_pragma=busy_timeout(10000)`），也只是对着同一块磁盘等得更久。
 - **别的进程也在写同一个文件**，比如定时任务或 `sqlite3` 命令行。排队只在一个进程里面，进程之间走的是 SQLite 自己的锁和忙等，各用各的 `busy_timeout`。给那个进程也设上 `busy_timeout`（命令行里是 `.timeout 5000`）。
 - **数据库是用 `_txlock=deferred` 打开的，又有事务先读后写。** 要从 `BEGIN` 起把整个事务重跑，不能只重跑失败的那一句。更好的办法是去掉 `_txlock=deferred`。
+- **没标只读的事务跑得比 `busy_timeout` 还久**，比如用普通的 `db.Begin()` 开始的报表或导出。它从头到尾拿着写锁。用 `sql.TxOptions{ReadOnly: true}` 开始它。
+- **一个 goroutine 开着事务，却用 `db` 而不是 `tx` 去写。** 这次写走的是另一个连接，等的是自己那个事务拿着的锁。事务结束之前，每条语句都用 `tx` 执行。
+- **连接上附加了别的数据库**（`ATTACH`）。它的事务（标了只读的除外）一开始就拿每个附加文件的写锁，所以那些文件的写者也要等它。
 - **`busy_timeout` 是 0。** 这时只要别人拿着锁，写就会马上失败。
 
 判断是不是这个错误：
