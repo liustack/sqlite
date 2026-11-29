@@ -592,18 +592,39 @@ func (c *conn) beginWrite(ctx context.Context, readOnly bool) error {
 	return nil
 }
 
-// endWrite gives the lock back once the connection is out of its
-// transaction. Autocommit alone does not say so: with the rows of a write
-// still open (INSERT ... RETURNING), SQLite commits what the connection
-// wrote since only when those rows are done. The lock is kept until then,
-// and the rows give it back when they are closed. A writer let in before
-// would find SQLite's own lock held, and wait there for the whole
-// busy_timeout.
+// endWrite gives the lock back once the connection holds nothing of the
+// file that another writer would wait for: SQLite has no write transaction
+// open on it, and none of its files a lock that keeps others out. The lock
+// is held for as long as SQLite's own, and no longer. It is called after
+// every statement, one at a time also when a call brings several.
+//
+// Autocommit does not say so, either way. With the rows of a write still
+// open (INSERT ... RETURNING), SQLite commits what the connection wrote
+// since only when those rows are done: the lock is kept until then, and the
+// rows give it back when they are closed. A writer let in before would find
+// SQLite's own lock held, and wait there for the whole busy_timeout. And a
+// connection in a transaction whose write SQLite refused before it started
+// to write (a connection that only reads, SQLITE_BUSY_SNAPSHOT) holds
+// nothing of the file: with the lock kept until the transaction ended,
+// every other writer waited for a transaction that could not write.
+//
+// With a rollback journal, a try for the whole file that fails against a
+// reader (BEGIN EXCLUSIVE) leaves the connection SQLite's PENDING lock and
+// no write transaction: keepOut counts it, and the lock is kept.
 func (c *conn) endWrite() {
-	if c.writing && c.c.AutoCommit() && !c.c.InWrite() {
-		c.writing = false
-		c.wl.release(c)
+	if !c.writing || c.c.InWrite() || c.keepOut > 0 {
+		return
 	}
+	c.writing = false
+	if c.c.AutoCommit() {
+		c.wl.release(c)
+		return
+	}
+	// Still in its transaction: it committed nothing since it took the
+	// lock, as a commit would have ended the transaction. So there is no
+	// commit to report (replhook.Attach), no batch to run on it and no
+	// WAL of its own to look at: its snapshot would stop a checkpoint.
+	c.wl.release(nil)
 }
 
 // runBatch runs requests of the queue as one transaction on c, which holds
