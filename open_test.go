@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite"
 )
@@ -161,6 +162,24 @@ func TestOpenSharedMemoryDatabaseIsShared(t *testing.T) {
 		if err := c.QueryRowContext(ctx, "SELECT n FROM stock").Scan(&n); err != nil || n != 5 {
 			t.Fatalf("read %d, %v", n, err)
 		}
+		c.Close()
+	}
+	// Transactions that read and then write wait their turn there too.
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 20 {
+				if err := buy(db); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var n int
+	if err := db.QueryRow("SELECT n FROM stock").Scan(&n); err != nil || n != 5+16*20 {
+		t.Fatalf("stock is %d, %v: want %d", n, err, 5+16*20)
 	}
 }
 
@@ -184,5 +203,92 @@ func TestSetPool(t *testing.T) {
 	bad := openDB(t, filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-dir", "x.db")))
 	if err := sqlite.SetPool(bad); err == nil {
 		t.Error("SetPool of a database that cannot be opened gave no error")
+	}
+}
+
+// Which memory databases the connections of a pool share is as SQLite has
+// it: a memdb name of more than a slash, and no mode=memory.
+func TestOpenWhichMemoryDatabasesAreShared(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		dsn    string
+		shared bool
+	}{
+		{"file:/?vfs=memdb", false},
+		{"file:/shared-1?mode=memory&vfs=memdb", false},
+		{"file:shared-2?vfs=memdb", false},
+		{"file:%2Fshared-3?vfs=memdb", true},
+		{"file:///shared-4?vfs=memdb", true},
+		{"file:/shared-5?vfs=memdb", true},
+	} {
+		db := open(t, c.dsn)
+		want := 1
+		if c.shared {
+			want = poolSize
+		}
+		if st := db.Stats(); st.MaxOpenConnections != want {
+			t.Errorf("%s: at most %d connections, want %d", c.dsn, st.MaxOpenConnections, want)
+		}
+		// What SQLite does with the name, on a pool of its own.
+		raw := openDB(t, c.dsn)
+		a, err := raw.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.ExecContext(ctx, "CREATE TABLE probe(x)"); err != nil {
+			t.Fatal(err)
+		}
+		b, err := raw.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		sees := b.QueryRowContext(ctx, "SELECT count(*) FROM probe").Scan(&n) == nil
+		a.Close()
+		b.Close()
+		if sees != c.shared {
+			t.Errorf("%s: a second connection sees the table: %v, the test says %v", c.dsn, sees, c.shared)
+		}
+	}
+}
+
+// SetPool keeps a database in memory whatever the pool was told before.
+func TestSetPoolKeepsAMemoryDatabase(t *testing.T) {
+	db := openDB(t, ":memory:")
+	db.SetConnMaxLifetime(20 * time.Millisecond)
+	db.SetMaxIdleConns(0)
+	if err := sqlite.SetPool(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE stock(n)"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, err := db.Exec("INSERT INTO stock VALUES (1)"); err != nil {
+		t.Fatalf("after the old lifetime of a connection: %v", err)
+	}
+
+	// A connection that already holds the database, handed to SetPool as
+	// it waits, is not closed by it.
+	db = openDB(t, ":memory:")
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, "CREATE TABLE stock(n)"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- sqlite.SetPool(db) }()
+	time.Sleep(100 * time.Millisecond) // SetPool waits for the connection
+	c.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO stock VALUES (1)"); err != nil {
+		t.Fatalf("after SetPool: %v", err)
 	}
 }

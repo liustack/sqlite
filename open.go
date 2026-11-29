@@ -10,8 +10,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"net/url"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -33,9 +32,7 @@ var poolIdleTime = 5 * time.Minute
 //
 //	db, err := sqlite.Open("app.db")
 //
-// Open does not use the registered name of the driver, so it also works in
-// a program that imports another driver named "sqlite". opts are the
-// options NewConnector takes.
+// opts are the options NewConnector takes.
 func Open(dsn string, opts ...Option) (*sql.DB, error) {
 	c, err := NewConnector(dsn, opts...)
 	if err != nil {
@@ -60,28 +57,34 @@ func Open(dsn string, opts ...Option) (*sql.DB, error) {
 //     comes back.
 //   - A database that lives in one connection (":memory:", a temporary
 //     database) gets a pool of one connection that is never closed, so
-//     that every call sees the same database.
+//     that every call sees the same database. A call made while another
+//     holds the connection (rows not yet closed, a transaction) waits for
+//     it: use the rows or the transaction for it.
+//   - No connection is closed for its age (SetConnMaxLifetime).
 //
-// It connects once to see which database db is. What the program sets on db
-// afterwards holds.
+// It connects once to see which database db is, and waits for a connection
+// when the program holds all of them. What the program sets on db
+// afterwards holds. A db whose connections are wrapped by another package
+// (one that traces calls, say) gives an error: SetPool cannot see the
+// database behind them.
 func SetPool(db *sql.DB) error {
-	ctx := context.Background()
-	c, err := db.Conn(ctx)
+	c, err := db.Conn(context.Background())
 	if err != nil {
 		return err
 	}
+	// The connection is held until the pool is set: given back before, it
+	// would be closed by what the pool was told earlier, and a database in
+	// memory would be gone with it.
+	defer c.Close()
 	var file, shared bool
 	err = c.Raw(func(dc any) error {
 		cn, ok := dc.(*conn)
 		if !ok {
-			return errors.New("sqlite: SetPool: not a database of this driver")
+			return fmt.Errorf("sqlite: SetPool: not a connection of this driver, set the pool yourself: SetMaxOpenConns(%d), SetMaxIdleConns(%[1]d), SetConnMaxIdleTime(%v), and one connection that is never closed for a database in memory", poolSize, poolIdleTime)
 		}
 		file, shared = cn.wl != nil, cn.sharedMemory
 		return nil
 	})
-	if cerr := c.Close(); err == nil {
-		err = cerr
-	}
 	if err != nil {
 		return err
 	}
@@ -96,15 +99,75 @@ func SetPool(db *sql.DB) error {
 	db.SetMaxOpenConns(size)
 	db.SetMaxIdleConns(size)
 	db.SetConnMaxIdleTime(idle)
+	db.SetConnMaxLifetime(0)
 	return nil
 }
 
 // sharedMemory says the connector opens a memory database that its
-// connections share: one of SQLite's memdb VFS whose name starts with a
-// slash (https://sqlite.org/c3ref/open.html, "vfs=memdb"). Every other
-// database without a file lives in one connection.
+// connections share: one of SQLite's memdb VFS whose name is a slash and
+// more (memdbOpen in sqlite3.c), and which mode=memory does not keep in the
+// connection. Every other database without a file lives in one connection.
+// It reads the name as SQLite does (sqlite3ParseUri): the last vfs and the
+// last mode count, and %HH is read in the name, the keys and the values.
 func (c *Connector) sharedMemory() bool {
-	name, query, _ := strings.Cut(c.name, "?")
-	q, err := url.ParseQuery(query)
-	return err == nil && q.Get("vfs") == "memdb" && strings.HasPrefix(name, "file:/")
+	uri, ok := strings.CutPrefix(c.name, "file:")
+	if !ok {
+		return false
+	}
+	uri, _, _ = strings.Cut(uri, "#")
+	name, query, _ := strings.Cut(uri, "?")
+	if strings.HasPrefix(name, "//") {
+		// An authority, which SQLite takes empty or as localhost.
+		_, rest, found := strings.Cut(name[2:], "/")
+		name = ""
+		if found {
+			name = "/" + rest
+		}
+	}
+	name = uriUnescape(name)
+	var vfs, mode string
+	for _, p := range strings.Split(query, "&") {
+		k, v, _ := strings.Cut(p, "=")
+		switch uriUnescape(k) {
+		case "vfs":
+			vfs = uriUnescape(v)
+		case "mode":
+			mode = uriUnescape(v)
+		}
+	}
+	return vfs == "memdb" && mode != "memory" && len(name) > 1 && (name[0] == '/' || name[0] == '\\')
+}
+
+// uriUnescape reads the %HH of a part of a file: URI as SQLite does: a %
+// that two hex digits do not follow stays, and %00 ends the part.
+func uriUnescape(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	hex := func(c byte) (byte, bool) {
+		switch {
+		case c >= '0' && c <= '9':
+			return c - '0', true
+		case c|0x20 >= 'a' && c|0x20 <= 'f':
+			return c | 0x20 - 'a' + 10, true
+		}
+		return 0, false
+	}
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := hex(s[i+1])
+			lo, ok2 := hex(s[i+2])
+			if ok1 && ok2 {
+				if hi == 0 && lo == 0 {
+					break
+				}
+				b = append(b, hi<<4|lo)
+				i += 2
+				continue
+			}
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
 }

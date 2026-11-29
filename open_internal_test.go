@@ -54,6 +54,7 @@ func TestPoolIdleTime(t *testing.T) {
 	}
 	mExec(t, db, `INSERT INTO t VALUES (1)`)
 
+	var mems []*sql.DB
 	for _, dsn := range []string{":memory:", "file:/idle-memdb?vfs=memdb"} {
 		mem, err := Open(dsn)
 		if err != nil {
@@ -61,9 +62,14 @@ func TestPoolIdleTime(t *testing.T) {
 		}
 		defer mem.Close()
 		mExec(t, mem, `CREATE TABLE t (x)`)
-		time.Sleep(200 * time.Millisecond)
+		mems = append(mems, mem)
+	}
+	// database/sql looks for idle connections to close once a second at
+	// the most, each pool at its own time.
+	time.Sleep(1500 * time.Millisecond)
+	for _, mem := range mems {
 		if n := mem.Stats().MaxIdleTimeClosed; n != 0 {
-			t.Errorf("%s: %d idle connections closed", dsn, n)
+			t.Errorf("%d idle connections of a database in memory closed", n)
 		}
 		mExec(t, mem, `INSERT INTO t VALUES (1)`)
 	}
