@@ -38,6 +38,10 @@ int host_access(const char *name, int flags, int *res);
 int host_full_pathname(const char *name, int n, char *out);
 void host_randomness(char *out, int n);
 void host_sleep(int us);
+/* The connection found a file locked, for the count-th time in a row (from
+   0), and its busy timeout is ms: the host waits, and gives 1 to try the
+   lock again or 0 to give up. */
+int host_busy(int ms, int count);
 long long host_now_ms(void); /* Unix time in milliseconds */
 /* The local time of Unix time t, by time.Local: sec, min, hour, day of the
    month, month (0 to 11), years since 1900, day of the week, day of the year

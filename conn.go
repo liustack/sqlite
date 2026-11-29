@@ -26,6 +26,11 @@ type conn struct {
 
 	wl      *writeLock // the file's write lock, nil for memory
 	writing bool       // the connection holds wl
+	// shared and keepOut are the connection's part of the counts of wl, and
+	// waitCtx is the context of what the connection runs now outside a
+	// step: a prepare, a BEGIN, the PRAGMAs of the DSN (busy.go).
+	shared, keepOut int32
+	waitCtx         context.Context
 	// wake says a statement of the write the connection is in, or is about
 	// to run, carried queuehook.Wake: the signal of the file fires as the
 	// write ends (writeLock.release).
@@ -77,7 +82,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s, sql, err := c.prepareOne(query)
+	s, sql, err := c.prepareOne(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -86,11 +91,11 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 
 // prepareOne prepares a query of one statement, which may be followed by
 // spaces and comments. It returns the statement's own text.
-func (c *conn) prepareOne(query string) (*csqlite.Stmt, string, error) {
+func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, string, error) {
 	if c.retired() {
 		return nil, "", driver.ErrBadConn
 	}
-	s, tail, err := c.prepare(query)
+	s, tail, err := c.prepare(ctx, query)
 	if err != nil {
 		return nil, "", err
 	}
@@ -98,7 +103,7 @@ func (c *conn) prepareOne(query string) (*csqlite.Stmt, string, error) {
 		return nil, "", errors.New("sqlite: no statement in the query")
 	}
 	if strings.TrimSpace(tail) != "" {
-		next, _, err := c.prepare(tail)
+		next, _, err := c.prepare(ctx, tail)
 		if next != nil {
 			next.Finalize()
 			err = errors.New("sqlite: a prepared statement or a query takes one statement: use Exec for several")
@@ -117,8 +122,16 @@ func (c *conn) prepareOne(query string) (*csqlite.Stmt, string, error) {
 // connection, the driver reads its settings again (changed), and the
 // statements kept for queries go: they were prepared with the settings of
 // before.
-func (c *conn) prepare(query string) (*csqlite.Stmt, string, error) {
+//
+// Preparing reads the schema the first time, and after it changed, and
+// that waits for a lock: a ctx that is done ends the wait (busyWait).
+func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string, error) {
+	c.waitCtx = ctx
 	s, tail, err := c.c.Prepare(query)
+	c.waitCtx = nil
+	if err != nil {
+		err = ctxErr(ctx, err)
+	}
 	if c.c.JustChanged() {
 		c.changed()
 		c.dropQueries()
@@ -162,6 +175,7 @@ func (c *conn) Close() error {
 		closeWriteLock(c.wl)
 	}
 	err := c.c.Close()
+	c.forgetLocks()
 	// Once the files are closed: until then they are open.
 	for _, a := range c.attached {
 		closeWriteLock(a.l)
@@ -201,10 +215,14 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 			return nil, err
 		}
 	}
-	if err := c.c.Exec(begin); err != nil {
+	// BEGIN IMMEDIATE waits for the write lock of another process.
+	c.waitCtx = ctx
+	err := c.c.Exec(begin)
+	c.waitCtx = nil
+	if err != nil {
 		t.restore()
 		c.endWrite()
-		return nil, err
+		return nil, ctxErr(ctx, err)
 	}
 	c.tx = t
 	return t, nil
@@ -294,7 +312,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	}
 	var res result
 	for first := true; ; first = false {
-		s, tail, err := c.prepare(query)
+		s, tail, err := c.prepare(ctx, query)
 		if err != nil {
 			return nil, err
 		}
@@ -329,7 +347,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	defer c.unmark()
-	st, err := c.queryStmt(query)
+	st, err := c.queryStmt(ctx, query)
 	if err != nil {
 		return nil, err
 	}

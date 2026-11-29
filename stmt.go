@@ -163,7 +163,7 @@ func (s *stmt) prepareAgain() error {
 	if s.busy {
 		return errors.New("sqlite: the rows of the statement are still open")
 	}
-	p, _, err := s.c.prepareOne(s.sql)
+	p, _, err := s.c.prepareOne(context.Background(), s.sql)
 	if err != nil {
 		return err
 	}
@@ -179,6 +179,8 @@ func (s *stmt) prepareAgain() error {
 // the connection and runs no statement, which SQLite may refuse after one
 // that failed.
 func (c *conn) changed() {
+	// PRAGMA busy_timeout puts SQLite's own busy handler back.
+	c.c.InstallBusy()
 	if ms, ok := c.c.BusyTimeoutNow(); ok {
 		c.busyTimeout = time.Duration(ms) * time.Millisecond
 	}
@@ -408,10 +410,13 @@ func (c *conn) watch(ctx context.Context) (func(), error) {
 	}, nil
 }
 
-// ctxErr is the error of the context when it ended the statement.
+// ctxErr is the error of the context when it ended the statement, or its
+// wait for a lock: SQLite then says the file is locked.
 func ctxErr(ctx context.Context, err error) error {
 	var e *csqlite.Error
-	if errors.As(err, &e) && e.Code() == 9 && ctx.Err() != nil { // SQLITE_INTERRUPT
+	// SQLITE_INTERRUPT, and SQLITE_BUSY itself: SQLITE_BUSY_SNAPSHOT and
+	// the like are not the end of a wait.
+	if errors.As(err, &e) && (e.Code() == 9 || e.ExtendedCode() == 5) && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return err

@@ -527,7 +527,30 @@ func (c *Conn) BusyTimeout(ms int) error {
 	if err := c.brokenErr(); err != nil {
 		return err
 	}
-	return c.err(int(int32(sqlite3_busy_timeout(c.sp, c.db, uintptr(ms)))))
+	if err := c.err(int(int32(sqlite3_busy_timeout(c.sp, c.db, uintptr(ms))))); err != nil {
+		return err
+	}
+	go_busy_install(c.sp, c.db)
+	return nil
+}
+
+// InstallBusy puts the host's busy handler back in the place of SQLite's
+// own, which a PRAGMA busy_timeout installs with its timeout as SQLite
+// prepares it: in Prepare, in Exec, and in the Step of a statement that is
+// run a second time. The caller does it after each statement that changes
+// the connection (JustChanged, ChangesConn), failed or not.
+func (c *Conn) InstallBusy() {
+	if c.brokenErr() == nil {
+		go_busy_install(c.sp, c.db)
+	}
+}
+
+// SetBusy sets how the connection waits when it finds a file locked, nil to
+// sleep as SQLite's own handler does. note, when not nil, is told when a
+// file of the connection starts or stops holding a lock. Both run on the
+// goroutine that called SQLite, inside the call.
+func (c *Conn) SetBusy(f BusyFunc, note LockNote) {
+	c.st.busy, c.st.lockNote = f, note
 }
 
 // BusyTimeoutNow is the busy timeout of the connection in milliseconds, 0
@@ -914,6 +937,11 @@ func (c *Conn) Interrupt() error {
 	}
 	sqlite3_interrupt(s.sp(), c.db)
 	putSideStack(s)
+	// SQLite does not wake a connection that waits for a lock.
+	select {
+	case c.st.interrupted <- struct{}{}:
+	default:
+	}
 	return nil
 }
 

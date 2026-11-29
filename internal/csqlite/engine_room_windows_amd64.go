@@ -21,6 +21,13 @@ func host_access_room(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr {
 }
 
 //go:norace
+func host_busy_room(a0 uintptr, a1 uintptr, a2 uintptr) uintptr {
+	r := host_busy(a0, a1, a2)
+	goasm_room()
+	return r
+}
+
+//go:norace
 func host_check_reserved_lock_room(a0 uintptr, a1 uintptr, a2 uintptr) uintptr {
 	r := host_check_reserved_lock(a0, a1, a2)
 	goasm_room()

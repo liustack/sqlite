@@ -200,8 +200,14 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, err
 	}
 	conn := &conn{c: cc, begin: c.begin, key: c.key, walLimit: c.walLimit}
-	if err := c.setUp(conn); err != nil {
+	// A PRAGMA of the DSN may wait for a lock.
+	conn.waitCtx = ctx
+	err = c.setUp(conn)
+	conn.waitCtx = nil
+	if err != nil {
+		err = ctxErr(ctx, err)
 		cc.Close()
+		conn.forgetLocks()
 		if conn.wl != nil {
 			closeWriteLock(conn.wl)
 		}
@@ -222,6 +228,9 @@ func (c *Connector) setUp(conn *conn) error {
 		if conn.wl, attached, err = openWriteLock(path); err != nil {
 			return err
 		}
+		cc.SetBusy(conn.busyWait, conn.noteLock)
+	} else {
+		cc.SetBusy(conn.busyWait, nil)
 	}
 	if attached {
 		// The replicator runs every checkpoint, after it has read the
@@ -243,6 +252,8 @@ func (c *Connector) setUp(conn *conn) error {
 		if err := cc.Exec(p); err != nil {
 			return fmt.Errorf("sqlite: %s: %w", p, err)
 		}
+		// PRAGMA busy_timeout puts SQLite's own busy handler back.
+		cc.InstallBusy()
 	}
 	// A PRAGMA of the DSN may be followed by other statements, ATTACH too.
 	if err := conn.syncAttached(); err != nil {
