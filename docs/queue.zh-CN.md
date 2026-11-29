@@ -6,7 +6,7 @@ read_when:
   - 被问到队列有多快，或者怎么让它更快
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 8181dfe4fed1
+translatedFrom: 726318333680
 ---
 
 # 放在数据库里的队列
@@ -21,13 +21,11 @@ translatedFrom: 8181dfe4fed1
 
 ```go
 import (
-	"database/sql"
-
-	_ "github.com/liustack/sqlite"
+	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/queue"
 )
 
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(wal)")
+db, err := sqlite.Open("app.db")
 q, err := queue.New(ctx, db, "emails")
 
 // 在某个请求里：

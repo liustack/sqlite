@@ -122,7 +122,8 @@ func startPeer(t *testing.T, kind, path string) *peer {
 			t.Fatal(err)
 		}
 		cmd = exec.Command(exe)
-		cmd.Env = append(os.Environ(), peerEnv+"=file:"+path)
+		// It leaves the journal mode of the file as the test made it.
+		cmd.Env = append(os.Environ(), peerEnv+"=file:"+path+"?_pragma=journal_mode")
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {

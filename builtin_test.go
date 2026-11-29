@@ -269,11 +269,11 @@ func TestPercentile(t *testing.T) {
 // SAVEPOINT of each statement.
 func TestMergeVirtualTables(t *testing.T) {
 	p := mPath(t)
-	db := mOpen(t, "file:"+p)
+	db := mOpen(t, "file:"+p+asSQLite)
 	db.SetMaxOpenConns(32)
 	mExec(t, db, schemaH+`; CREATE VIRTUAL TABLE ft USING fts5(body); CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1);
 		INSERT INTO ft(rowid, body) VALUES (1, 'first'); INSERT INTO rt VALUES (1, 0, 1)`)
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	sc, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +358,7 @@ func TestMergeVirtualTables(t *testing.T) {
 // lock. Nor does VACUUM INTO, which the authorizer sees nothing of.
 func TestVirtualTableReadNotMerged(t *testing.T) {
 	p := mPath(t)
-	db := mOpen(t, "file:"+p)
+	db := mOpen(t, "file:"+p+asSQLite)
 	mExec(t, db, `CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1); CREATE VIRTUAL TABLE ft USING fts5(b)`)
 	for _, c := range []struct {
 		q         string
@@ -370,7 +370,7 @@ func TestVirtualTableReadNotMerged(t *testing.T) {
 		{`INSERT INTO ft VALUES ('x')`, true},
 		{`VACUUM INTO 'v.db' || coalesce((SELECT 'x' FROM rt WHERE 0), '')`, false},
 	} {
-		fresh := mOpen(t, "file:"+p)
+		fresh := mOpen(t, "file:"+p+asSQLite)
 		c0, err := fresh.Conn(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -396,7 +396,7 @@ func TestVirtualTableReadNotMerged(t *testing.T) {
 func TestMergeFTS5FlushFails(t *testing.T) {
 	setup := func(t *testing.T) string {
 		p := mPath(t)
-		db := mOpen(t, "file:"+p)
+		db := mOpen(t, "file:"+p+asSQLite)
 		// Every segment but the first is broken, and a crisis merge, which
 		// reads them, runs at the next write of the index.
 		mExec(t, db, schemaH+`; CREATE TABLE plain(x); CREATE VIRTUAL TABLE ft USING fts5(b);
@@ -408,14 +408,14 @@ func TestMergeFTS5FlushFails(t *testing.T) {
 	}
 	const ftsInsert, plainInsert = `INSERT INTO ft VALUES ('new')`, `INSERT INTO plain VALUES (1)`
 
-	db := mOpen(t, "file:"+setup(t))
+	db := mOpen(t, "file:"+setup(t)+asSQLite)
 	if _, err := db.Exec(ftsInsert); err == nil {
 		t.Fatal("alone, the FTS5 insert into a broken index succeeds: the test sets up nothing")
 	}
 	mExec(t, db, plainInsert)
 
 	p := setup(t)
-	db = mOpen(t, "file:"+p)
+	db = mOpen(t, "file:"+p+asSQLite)
 	db.SetMaxOpenConns(8)
 	sc, err := db.Conn(t.Context())
 	if err != nil {
@@ -425,7 +425,7 @@ func TestMergeFTS5FlushFails(t *testing.T) {
 	sc.Raw(func(dc any) error { wl = dc.(*conn).wl; return nil })
 	sc.Close()
 	commits0, merged0 := wl.stats.commits.Load(), wl.stats.merged.Load()
-	other := mOpen(t, "file:"+p)
+	other := mOpen(t, "file:"+p+asSQLite)
 	tx, err := other.Begin()
 	if err != nil {
 		t.Fatal(err)

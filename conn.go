@@ -23,6 +23,9 @@ type conn struct {
 	c      *csqlite.Conn
 	begin  string
 	closed bool
+	// sharedMemory says the database is in memory and the connections of
+	// the connector share it (Connector.sharedMemory).
+	sharedMemory bool
 
 	wl      *writeLock // the file's write lock, nil for memory
 	writing bool       // the connection holds wl
@@ -50,6 +53,14 @@ type conn struct {
 	// key is the connector's key: group commit merges only between
 	// connections of one key (writer.go).
 	key string
+	// chosen says the driver chose begin, BEGIN IMMEDIATE: the DSN has no
+	// _txlock. A connection with PRAGMA query_only on, which cannot write,
+	// then starts its transactions with BEGIN: BEGIN IMMEDIATE would wait
+	// for the write lock, and SQLite refuses it. queryOnly is the PRAGMA as
+	// of the last statement that changed the connection, and is read again
+	// when queryOnlyKnown is false.
+	chosen                    bool
+	queryOnly, queryOnlyKnown bool
 	// alone says the connection never merges from the start: SQLite opened it
 	// read-only, or its DSN turns defer_foreign_keys on. See private.
 	alone bool
@@ -247,10 +258,25 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 			}
 		}
 		c.readOnlyTx = true
-	} else if begin != "BEGIN" {
-		// BEGIN IMMEDIATE and EXCLUSIVE take SQLite's write lock at once.
-		if err := c.beginWrite(ctx, false); err != nil {
-			return nil, err
+	} else {
+		if c.chosen {
+			if !c.queryOnlyKnown {
+				on, err := pragmaInt(c.c, "query_only")
+				if err != nil {
+					return nil, err
+				}
+				c.queryOnly, c.queryOnlyKnown = on != 0, true
+			}
+			if c.queryOnly {
+				begin = "BEGIN"
+			}
+		}
+		if begin != "BEGIN" {
+			// BEGIN IMMEDIATE and EXCLUSIVE take SQLite's write lock at
+			// once.
+			if err := c.beginWrite(ctx, false); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// BEGIN IMMEDIATE waits for the write lock of another process.

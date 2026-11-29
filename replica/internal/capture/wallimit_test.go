@@ -56,7 +56,7 @@ func TestWALLimit(t *testing.T) {
 	}
 	pin := func() *sql.Tx {
 		t.Helper()
-		tx, err := db.Begin()
+		tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,7 +163,7 @@ func TestWALLimitAtCommit(t *testing.T) {
 		defer c.mu.Unlock()
 		return c.txid
 	}
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestWALLimitOff(t *testing.T) {
 	}
 	t.Cleanup(func() { db.Close() })
 	run(t, db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB)", "INSERT INTO t VALUES (0, randomblob(100000))")
-	reader, err := db.Begin()
+	reader, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestWALLimitStagingStopped(t *testing.T) {
 	if !full {
 		t.Fatal("staging goes on past its limit")
 	}
-	reader, err := db.Begin()
+	reader, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestWALLimitStagingStoppedTempWriter(t *testing.T) {
 	if !full {
 		t.Fatal("staging goes on past its limit")
 	}
-	reader, err := db.Begin()
+	reader, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,10 +28,10 @@ if err != nil {
 }
 defer r.Close()
 
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
 
-To replicate several databases, call `New` once for each file, each with a URL of its own, and open each file with `sql.Open` after its `New`. Each replicator has its own goroutines, staging folder and connection to the store.
+To replicate several databases, call `New` once for each file, each with a URL of its own, and open each file after its `New`. Each replicator has its own goroutines, staging folder and connection to the store.
 
 `URL` is `s3://bucket/path`. The query takes `endpoint` (default `https://s3.<region>.amazonaws.com`) and `region` (default `AWS_REGION`, else `us-east-1`). R2 takes `region=auto`. A plain `http://` endpoint is refused unless `AllowHTTP` is set, for a local MinIO.
 

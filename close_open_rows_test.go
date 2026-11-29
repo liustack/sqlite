@@ -34,7 +34,7 @@ func TestCloseWithOpenRows(t *testing.T) {
 		{"a statement that never ran", insert, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dsn := "file:" + filepath.Join(t.TempDir(), "t.db") + "?_pragma=busy_timeout(300)"
+			dsn := "file:" + filepath.Join(t.TempDir(), "t.db") + "?_pragma=busy_timeout(300)&_pragma=journal_mode(delete)&_txlock=deferred"
 			db := openDB(t, dsn)
 			if _, err := db.Exec(`CREATE TABLE t (x); INSERT INTO t VALUES (7), (8)`); err != nil {
 				t.Fatal(err)
@@ -113,7 +113,7 @@ func TestCloseWithOpenRows(t *testing.T) {
 // A connection that is closed answers what a program still asks of it, and
 // of a transaction it began, with an error.
 func TestUseAfterClose(t *testing.T) {
-	dsn := "file:" + filepath.Join(t.TempDir(), "t.db")
+	dsn := "file:" + filepath.Join(t.TempDir(), "t.db") + "?_pragma=journal_mode(delete)&_txlock=deferred"
 	cn, err := sqlite.NewConnector(dsn)
 	if err != nil {
 		t.Fatal(err)

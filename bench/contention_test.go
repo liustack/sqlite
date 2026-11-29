@@ -31,7 +31,7 @@ import (
 //
 // Inserts are autocommit INSERTs. A transfer is a transaction that reads two
 // balances and moves an amount between them, started as the DSN says:
-// deferred, the default of every driver, or _txlock=immediate. A deferred
+// deferred, the default of SQLite, or _txlock=immediate. A deferred
 // transfer that writes first takes the write lock with its first statement,
 // as one started immediate does. hold is work the program does inside the
 // transaction, holding the lock. The sum of the balances never changes.
@@ -60,7 +60,12 @@ func TestContention(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "x.db")
 		dsn := DSN(path, c.sync)
 		if c.txlock != "" {
-			dsn += "&_txlock=" + c.txlock
+			// In place of the one a DSN may have: a driver may read the first.
+			if strings.Contains(dsn, "_txlock=deferred") {
+				dsn = strings.Replace(dsn, "_txlock=deferred", "_txlock="+c.txlock, 1)
+			} else {
+				dsn += "&_txlock=" + c.txlock
+			}
 		}
 		db, err := sql.Open(DriverName, dsn)
 		if err != nil {

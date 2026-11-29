@@ -46,7 +46,7 @@ func TestBusyWaitEndsWithContext(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := mPath(t)
-			db := mOpen(t, "file:"+path)
+			db := mOpen(t, "file:"+path+asSQLite)
 			mExec(t, db, `CREATE TABLE t (x)`)
 			c, err := db.Conn(context.Background())
 			if err != nil {
@@ -95,7 +95,7 @@ func busyEnds(t *testing.T, err error, d time.Duration) {
 // connection, whose PRAGMAs may read the file.
 func TestBusyWaitEndsWithContextBeginAndConnect(t *testing.T) {
 	path := mPath(t)
-	db := mOpen(t, "file:"+path+"?_txlock=immediate")
+	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(delete)&_txlock=immediate")
 	mExec(t, db, `CREATE TABLE t (x)`)
 	c, err := db.Conn(context.Background())
 	if err != nil {
@@ -164,7 +164,7 @@ func TestBusyWaitEndsWithContextAfterPragma(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := mPath(t)
-			db := mOpen(t, "file:"+path)
+			db := mOpen(t, "file:"+path+asSQLite)
 			mExec(t, db, `CREATE TABLE t (x)`)
 			c, err := db.Conn(context.Background())
 			if err != nil {

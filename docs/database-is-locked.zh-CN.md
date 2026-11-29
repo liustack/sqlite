@@ -2,17 +2,17 @@
 summary: 'SQLite 为什么会报 database is locked，驱动为此做了什么，事务怎么写才不会碰上它，什么情况下还会碰上，碰上了怎么办'
 read_when:
   - 碰到 database is locked 或 SQLITE_BUSY
-  - 想决定要不要用 _txlock=immediate
+  - 想决定要不要改事务开始的方式（_txlock）
   - 要写一个先读后写的事务
   - 被问到 SQLite 能不能承受很多写者同时写
-translatedFrom: 2ae4ec190e9c
+translatedFrom: 0051644d3bf0
 ---
 
 # database is locked
 
 [English](database-is-locked.md) · 简体中文
 
-用这个驱动，你程序里的写者会排队等，不会报 `database is locked`。要做到这一点，打开数据库时用 WAL 模式并加上 `_txlock=immediate`，只读的事务标明只读，写事务尽量短。下面讲为什么，以及还剩哪些情况。
+用这个驱动，你程序里的写者会排队等，不会报 `database is locked`。驱动打开数据库时已经为此设好了：WAL 模式，事务在 `BEGIN` 时就拿写锁。留给你做的是：只读的事务标明只读，写事务尽量短。下面讲为什么，以及还剩哪些情况。
 
 ## SQLite 为什么会报这个错
 
@@ -26,15 +26,17 @@ SQLite 同一时刻只让一个连接写数据库。别的连接想写时，如�
 
 ## 你的代码怎么写
 
-打开数据库时用 WAL 模式，并加上 `_txlock=immediate`：
+打开数据库：
 
 ```go
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
+
+驱动把文件设成 WAL 模式，事务用 `BEGIN IMMEDIATE` 开始，用 `sql.Open("sqlite", "app.db")` 打开也一样。名字里写了 `_pragma=journal_mode(delete)` 或 `_txlock=deferred` 的，按写的来。
 
 **单独一句写**（用 `db.Exec` 执行 `INSERT`、`UPDATE` 或 `DELETE`），不用再做什么。
 
-**先读后写的事务**，就是 `_txlock=immediate` 要管的。它的 `BEGIN` 先排队拿到写锁，读和写之间别人提交不了，所以不会写到一半失败：
+**先读后写的事务**在 `BEGIN` 时先排队拿到写锁，读和写之间别人提交不了，所以不会写到一半失败：
 
 ```go
 func buy(ctx context.Context, db *sql.DB, item, qty int) error {
@@ -57,7 +59,7 @@ func buy(ctx context.Context, db *sql.DB, item, qty int) error {
 }
 ```
 
-不加 `_txlock=immediate` 的话，SQLite 会把这个事务当成读者开始。到 `UPDATE` 时，只要别的连接正拿着写锁，或者在 `SELECT` 之后提交过，它就会马上失败。64 个 goroutine 同时调用时，大多数调用都会失败，哪个驱动都一样（见 [benchmarks.zh-CN.md](benchmarks.zh-CN.md#很多写者同时写)）。第一句就是写的事务不需要它，因为它在读任何东西之前就拿到了锁。
+写了 `_txlock=deferred` 的话（SQLite 自己就是这样开始事务的），这个事务会被当成读者开始。到 `UPDATE` 时，只要别的连接正拿着写锁，或者在 `SELECT` 之后提交过，它就会马上失败。64 个 goroutine 同时调用时，大多数调用都会失败，哪个驱动都一样（见 [benchmarks.zh-CN.md](benchmarks.zh-CN.md#很多写者同时写)）。所以驱动不这样开始事务。第一句就是写的事务两种方式都安全，因为它在读任何东西之前就拿到了锁。
 
 **只读的事务**要标明只读：
 
@@ -65,7 +67,7 @@ func buy(ctx context.Context, db *sql.DB, item, qty int) error {
 tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 ```
 
-它不拿写锁，也不用等任何写者。加了 `_txlock=immediate` 以后，普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读，所有写者也都要等它。
+它不拿写锁，也不用等任何写者。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读。它结束之前，所有写者都要等它，别的这样开始的事务也要等它。这样的读是一个接一个跑的。其中一个跑得比 `busy_timeout` 还久（比如报表或导出），等它的写者就会拿到 `database is locked`。
 
 **写事务尽量短。** 事务从 `BEGIN` 到 `COMMIT` 一直拿着写锁，别的写者都要等它。调用别的服务、做慢的事，放在 `BEGIN` 之前或 `COMMIT` 之后。会写入又会返回行的语句（`INSERT ... RETURNING`）也一样拿着写锁，从调用开始，到它的行读完或关掉为止：拿到就读完，然后关掉。
 
@@ -77,7 +79,10 @@ tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 
 - **写入快过磁盘能提交的速度**，而且持续得比 `busy_timeout` 还久。这是真的过载了：给请求回一个「稍后再试」的错误，或者少放一些写进来。把 `busy_timeout` 调长（`_pragma=busy_timeout(10000)`），也只是对着同一块磁盘等得更久。
 - **别的进程也在写同一个文件**，比如定时任务或 `sqlite3` 命令行。排队只在一个进程里面，进程之间走的是 SQLite 自己的锁和忙等，各用各的 `busy_timeout`。给那个进程也设上 `busy_timeout`（命令行里是 `.timeout 5000`）。
-- **有先读后写的事务没加 `_txlock=immediate` 就开始了。** 要从 `BEGIN` 起把整个事务重跑，不能只重跑失败的那一句。更好的办法是用 `_txlock=immediate` 开它。
+- **数据库是用 `_txlock=deferred` 打开的，又有事务先读后写。** 要从 `BEGIN` 起把整个事务重跑，不能只重跑失败的那一句。更好的办法是去掉 `_txlock=deferred`。
+- **没标只读的事务跑得比 `busy_timeout` 还久**，比如用普通的 `db.Begin()` 开始的报表或导出。它从头到尾拿着写锁。用 `sql.TxOptions{ReadOnly: true}` 开始它。
+- **一个 goroutine 开着事务，却用 `db` 而不是 `tx` 去写。** 这次写走的是另一个连接，等的是自己那个事务拿着的锁。事务结束之前，每条语句都用 `tx` 执行。
+- **连接上附加了别的数据库**（`ATTACH`）。它的事务（标了只读的除外）一开始就拿每个附加文件的写锁，所以那些文件的写者也要等它。
 - **`busy_timeout` 是 0。** 这时只要别人拿着锁，写就会马上失败。
 
 判断是不是这个错误：
@@ -91,7 +96,7 @@ if errors.As(err, &e) && e.Code() == sqlite.BUSY {
 
 ## 不用 WAL 的时候
 
-SQLite 默认的日志模式（回滚日志）下，有别的连接在读时，写者提交不了，有写者在提交时，读者也读不了。在同一个进程里，写者一写完驱动就叫醒读者，最后一个读者一读完就叫醒写者，所以两边等的都是对方干活的时间，不是等一觉睡完。如果写者还是每次都抢在前面（每个核都忙的时候会这样），已经等掉一半 `busy_timeout` 的读会排到下一个写者前面。写事务或别的进程占着文件超过 `busy_timeout` 时，读仍然会报 `database is locked`。`_pragma=journal_mode(WAL)` 让一个连接写的时候，读照样能进行。这个设置会存在数据库文件里。
+用 `_pragma=journal_mode(delete)` 时，也就是 SQLite 自己的日志模式（回滚日志）下，有别的连接在读时，写者提交不了，有写者在提交时，读者也读不了。在同一个进程里，写者一写完驱动就叫醒读者，最后一个读者一读完就叫醒写者，所以两边等的都是对方干活的时间，不是等一觉睡完。如果写者还是每次都抢在前面（每个核都忙的时候会这样），已经等掉一半 `busy_timeout` 的读会排到下一个写者前面。写事务或别的进程占着文件超过 `busy_timeout` 时，读仍然会报 `database is locked`。WAL 模式（名字里没另外写的话驱动设的就是它）让一个连接写的时候，读照样能进行。日志模式会存在数据库文件里。
 
 ## 差别有多大
 

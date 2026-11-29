@@ -18,14 +18,17 @@ import (
 // free for some microseconds in between. A connection that reads the file
 // for the first time needs it then: it waits its turn among the writers,
 // and does not sleep in the hope of waking in such a gap. fullfsync makes a
-// commit as slow on darwin as it is on other disks.
+// commit as slow on darwin as it is on other disks. Every
+// connection that can write reads the file as it opens, for the journal
+// mode: with none in the DSN the file is in WAL mode, where that waits for
+// no writer.
 func TestOpenBesideWriters(t *testing.T) {
 	for _, tc := range []struct{ name, params string }{
 		// The PRAGMA reads the schema as the connection opens.
 		{"pragma", "?_pragma=journal_mode(PERSIST)&_pragma=fullfsync(1)"},
-		// Nothing of the DSN reads the file: the first statement does, a
-		// write.
-		{"write", "?_pragma=fullfsync(1)"},
+		// The DSN names no journal mode: the connection asks for WAL as it
+		// opens, which reads the file.
+		{"default", "?_pragma=fullfsync(1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dsn := "file:" + mPath(t) + tc.params

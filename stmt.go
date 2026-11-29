@@ -184,7 +184,7 @@ func (s *stmt) prepareAgain() error {
 // busy_timeout, as the file's write lock waits as long as SQLite would, and
 // who runs the automatic checkpoints (checkpoint.go). It reads fields of
 // the connection and runs no statement, which SQLite may refuse after one
-// that failed.
+// that failed: query_only, which takes one, is read by the next BeginTx.
 func (c *conn) changed() {
 	// PRAGMA busy_timeout puts SQLite's own busy handler back.
 	c.c.InstallBusy()
@@ -192,6 +192,7 @@ func (c *conn) changed() {
 		c.busyTimeout = time.Duration(ms) * time.Millisecond
 	}
 	c.takeCheckpoints()
+	c.queryOnlyKnown = false
 }
 
 // run binds args and steps the statement once, with the write lock held if
