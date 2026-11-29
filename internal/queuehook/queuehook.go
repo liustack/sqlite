@@ -23,10 +23,8 @@ type Wake struct{}
 // what it committed can be read. It also fires when that write failed or
 // was rolled back, and the queue fires it itself, so it tells more often
 // than there is something new. It tells less in these cases, which whoever
-// waits covers by looking again now and then: a write by another process, a
-// write that reached the file as a database attached to another, and a
-// write on a connection that still had rows of another write to read
-// (RETURNING), which is there only once those rows are closed.
+// waits covers by looking again now and then: a write by another process,
+// and a write that reached the file as a database attached to another.
 //
 // A file has one Signal for as long as the process runs, whatever
 // connections to it open and close.

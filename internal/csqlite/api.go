@@ -516,6 +516,12 @@ func (c *Conn) AutoCommit() bool { return int32(sqlite3_get_autocommit(c.sp, c.d
 // too: in autocommit, a query not done holds one, with the snapshot it read.
 func (c *Conn) InTx() bool { return int32(sqlite3_txn_state(c.sp, c.db, 0)) != 0 }
 
+// InWrite says SQLite has a write transaction open on the connection
+// (SQLITE_TXN_WRITE). In autocommit that is while a statement that writes
+// is not done: one with rows not read to the end, and with it every
+// statement that wrote since, which commit together when it is.
+func (c *Conn) InWrite() bool { return int32(sqlite3_txn_state(c.sp, c.db, 0)) == 2 }
+
 // BusyTimeout sets how long a statement waits for a lock.
 func (c *Conn) BusyTimeout(ms int) error {
 	if err := c.brokenErr(); err != nil {

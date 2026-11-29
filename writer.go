@@ -552,9 +552,14 @@ func (c *conn) beginWrite(ctx context.Context, readOnly bool) error {
 }
 
 // endWrite gives the lock back once the connection is out of its
-// transaction.
+// transaction. Autocommit alone does not say so: with the rows of a write
+// still open (INSERT ... RETURNING), SQLite commits what the connection
+// wrote since only when those rows are done. The lock is kept until then,
+// and the rows give it back when they are closed. A writer let in before
+// would find SQLite's own lock held, and wait there for the whole
+// busy_timeout.
 func (c *conn) endWrite() {
-	if c.writing && c.c.AutoCommit() {
+	if c.writing && c.c.AutoCommit() && !c.c.InWrite() {
 		c.writing = false
 		c.wl.release(c)
 	}
