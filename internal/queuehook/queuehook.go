@@ -8,10 +8,7 @@
 // as it is initialized.
 package queuehook
 
-import (
-	"sync"
-	"sync/atomic"
-)
+import "sync/atomic"
 
 // Wake, given as the last argument of a statement, is not bound: it tells
 // the driver that what the statement writes is something a queue waits
@@ -25,47 +22,52 @@ type Wake struct{}
 // the connection that ran the write gives the file's write lock back, after
 // what it committed can be read. It also fires when that write failed or
 // was rolled back, and the queue fires it itself, so it tells more often
-// than there is something new, never less. A write by another process does
-// not fire it, nor one that reached the file as a database attached to
-// another.
+// than there is something new. It tells less in these cases, which whoever
+// waits covers by looking again now and then: a write by another process, a
+// write that reached the file as a database attached to another, and a
+// write on a connection that still had rows of another write to read
+// (RETURNING), which is there only once those rows are closed.
 //
 // A file has one Signal for as long as the process runs, whatever
 // connections to it open and close.
 type Signal struct {
 	n       atomic.Uint64
 	waiting atomic.Bool
-	mu      sync.Mutex
-	ch      chan struct{}
+	ch      atomic.Pointer[chan struct{}]
 }
 
 // Wait gives the count of the signal and a channel that is closed when it
 // next fires. Whoever reads the file after Wait and finds nothing can sleep
-// on the channel: a write that ended after Wait closes it.
+// on the channel: a write that ended after Wait closes it. The channel may
+// be closed already, when a Fire ran beside the Wait: then the count is the
+// one after that Fire.
 func (s *Signal) Wait() (n uint64, fired <-chan struct{}) {
-	s.mu.Lock()
-	if s.ch == nil {
-		s.ch = make(chan struct{})
+	ch := s.ch.Load()
+	for ch == nil {
+		c := make(chan struct{})
+		s.ch.CompareAndSwap(nil, &c)
+		ch = s.ch.Load()
 	}
-	ch := s.ch
+	// The channel is read before waiting is set, and the count after: a
+	// Fire that does not see waiting set moved the count before this reads
+	// it, and one that sees it closes this channel or a later one, which
+	// it puts in place only after it cleared waiting.
 	s.waiting.Store(true)
-	n = s.n.Load()
-	s.mu.Unlock()
-	return n, ch
+	return s.n.Load(), *ch
 }
 
-// Fire wakes those that wait. It does not block.
+// Fire wakes those that wait. It takes no lock and does not block: the
+// driver calls it with the write lock of the file in its hands.
 func (s *Signal) Fire() {
 	s.n.Add(1)
 	if !s.waiting.Load() {
 		return
 	}
-	s.mu.Lock()
-	if s.ch != nil {
-		close(s.ch)
-		s.ch = nil
-	}
 	s.waiting.Store(false)
-	s.mu.Unlock()
+	next := make(chan struct{})
+	if old := s.ch.Swap(&next); old != nil {
+		close(*old)
+	}
 }
 
 // Of gives the Signal of the main database file of a connection of the
