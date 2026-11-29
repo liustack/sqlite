@@ -185,14 +185,14 @@ Do not write the columns `state`, `token` or `run_at` of a message that is not d
 
 ## How fast
 
-Messages a second on linux/amd64 (the machine of the [benchmarks](benchmarks.md): 4 cores of an AMD EPYC 7B13, and a disk where a commit with its fsync takes about 1.2 ms), with bodies of 100 bytes, WAL mode, each goroutine in a loop with no pause. With `synchronous=FULL`, the default, a message is on the disk when `Push` returns. The middle of three runs:
+Messages a second on linux/amd64 (the machine of the [benchmarks](benchmarks.md): 4 cores of an AMD EPYC 7B13, and a disk where the sync of a commit takes about 0.4 ms once the WAL file has stopped growing), with bodies of 100 bytes, WAL mode, each goroutine in a loop with no pause. With `synchronous=FULL`, the default, a message is on the disk when `Push` returns. The middle of three runs:
 
 | | `FULL`, 1 goroutine | `FULL`, 16 | `FULL`, 64 | `NORMAL`, 1 | `NORMAL`, 16 | `NORMAL`, 64 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Push` | 1,767 | 13,135 | 39,451 | 12,998 | 60,351 | 106,078 |
-| `Push`, 1000 in a transaction | 84,722 | | | 94,798 | | |
-| `Pop` and `Ack` | 790 | 6,671 | 18,593 | 8,163 | 24,816 | 37,970 |
-| Pushing and popping at once, each side with that many goroutines | 575 | 5,970 | 15,067 | 4,962 | 19,398 | 27,941 |
+| `Push` | 1,845 | 13,065 | 41,585 | 13,011 | 63,487 | 113,680 |
+| `Push`, 1000 in a transaction | 87,058 | | | 96,519 | | |
+| `Pop` and `Ack` | 909 | 7,041 | 20,019 | 8,164 | 26,527 | 42,137 |
+| Pushing and popping at once, each side with that many goroutines | 610 | 5,630 | 16,088 | 4,958 | 20,918 | 31,334 |
 
 What the numbers say:
 
@@ -202,6 +202,8 @@ What the numbers say:
 - **Your handler is the limit long before the queue is.** These loops do nothing with a message. A handler that sends an email takes milliseconds.
 
 `go test -bench . ./queue` runs them on your machine (`QUEUE_BENCH_SYNC=normal` for the other setting).
+
+The same loops against RabbitMQ, BullMQ and honker, on the same machine, and how safe each of them is: [queue-compared.md](queue-compared.md).
 
 ## Limits
 

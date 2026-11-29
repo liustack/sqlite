@@ -6,7 +6,7 @@ read_when:
   - 被问到队列有多快，或者怎么让它更快
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: ec8ac505982a
+translatedFrom: 676852868f81
 ---
 
 # 放在数据库里的队列
@@ -186,14 +186,14 @@ UPDATE liustack_queue SET state = 0, attempt = 0, run_at = 0, error = NULL, ende
 
 ## 有多快
 
-linux/amd64 上每秒的消息数（就是[基准测试](benchmarks.zh-CN.md)用的那台机器：AMD EPYC 7B13 的 4 个核，磁盘上一次带 fsync 的提交大约 1.2 ms），正文 100 字节，WAL 模式，每个 goroutine 不停地循环。`synchronous=FULL` 是默认值，这时 `Push` 返回时消息已经在盘上。三次里取中间那次：
+linux/amd64 上每秒的消息数（就是[基准测试](benchmarks.zh-CN.md)用的那台机器：AMD EPYC 7B13 的 4 个核，WAL 文件不再变长以后，磁盘上一次提交的刷盘大约 0.4 ms），正文 100 字节，WAL 模式，每个 goroutine 不停地循环。`synchronous=FULL` 是默认值，这时 `Push` 返回时消息已经在盘上。三次里取中间那次：
 
 | | `FULL`，1 个 goroutine | `FULL`，16 个 | `FULL`，64 个 | `NORMAL`，1 个 | `NORMAL`，16 个 | `NORMAL`，64 个 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Push` | 1,767 | 13,135 | 39,451 | 12,998 | 60,351 | 106,078 |
-| `Push`，一个事务里 1000 条 | 84,722 | | | 94,798 | | |
-| `Pop` 加 `Ack` | 790 | 6,671 | 18,593 | 8,163 | 24,816 | 37,970 |
-| 一边推一边取，两边各有这么多 goroutine | 575 | 5,970 | 15,067 | 4,962 | 19,398 | 27,941 |
+| `Push` | 1,845 | 13,065 | 41,585 | 13,011 | 63,487 | 113,680 |
+| `Push`，一个事务里 1000 条 | 87,058 | | | 96,519 | | |
+| `Pop` 加 `Ack` | 909 | 7,041 | 20,019 | 8,164 | 26,527 | 42,137 |
+| 一边推一边取，两边各有这么多 goroutine | 610 | 5,630 | 16,088 | 4,958 | 20,918 | 31,334 |
 
 这些数字说明了什么：
 
@@ -203,6 +203,8 @@ linux/amd64 上每秒的消息数（就是[基准测试](benchmarks.zh-CN.md)用
 - **远在队列成为瓶颈之前，瓶颈是你的处理函数。** 这些循环拿到消息什么都不做。一个发邮件的处理函数要花几毫秒。
 
 `go test -bench . ./queue` 可以在你的机器上跑这些测试（另一种设置用 `QUEUE_BENCH_SYNC=normal`）。
+
+同样的循环在同一台机器上对 RabbitMQ、BullMQ 和 honker 跑出来的数字，以及它们各自有多安全，见 [queue-compared.zh-CN.md](queue-compared.zh-CN.md)。
 
 ## 限制
 
