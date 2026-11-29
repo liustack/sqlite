@@ -189,10 +189,10 @@ Messages a second on linux/amd64 (the machine of the [benchmarks](benchmarks.md)
 
 | | `FULL`, 1 goroutine | `FULL`, 16 | `FULL`, 64 | `NORMAL`, 1 | `NORMAL`, 16 | `NORMAL`, 64 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Push` | 1,870 | 13,113 | 41,371 | 13,000 | 63,435 | 111,478 |
-| `Push`, 1000 in a transaction | 87,316 | | | 95,803 | | |
-| `Pop` and `Ack` | 894 | 6,852 | 19,207 | 8,164 | 27,073 | 41,755 |
-| Pushing and popping at once, each side with that many goroutines | 595 | 6,164 | 16,245 | 4,961 | 21,326 | 31,402 |
+| `Push` | 1,767 | 13,135 | 39,451 | 12,998 | 60,351 | 106,078 |
+| `Push`, 1000 in a transaction | 84,722 | | | 94,798 | | |
+| `Pop` and `Ack` | 790 | 6,671 | 18,593 | 8,163 | 24,816 | 37,970 |
+| Pushing and popping at once, each side with that many goroutines | 575 | 5,970 | 15,067 | 4,962 | 19,398 | 27,941 |
 
 What the numbers say:
 
