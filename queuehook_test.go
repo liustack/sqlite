@@ -168,3 +168,54 @@ func TestQueueSignalNoFile(t *testing.T) {
 		t.Fatal("something that is no connection of the driver gave a signal")
 	}
 }
+
+// A statement that carried Wake and failed before it had the write lock
+// leaves no mark on its connection: the next write of the connection, which
+// has nothing to do with a queue, does not fire the signal.
+func TestQueueSignalMarkDropped(t *testing.T) {
+	db := mOpen(t, mPath(t))
+	db.SetMaxOpenConns(1)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	s := signalOf(t, db)
+	if _, err := db.Exec(`INSERT INTO nosuch VALUES (?)`, 1, queuehook.Wake{}); err == nil {
+		t.Fatal("an insert into a table that is not there ran")
+	}
+	_, ch := s.Wait()
+	mExec(t, db, `INSERT INTO t VALUES (?)`, 0)
+	if fired(ch, 50*time.Millisecond) {
+		t.Fatal("a write with no Wake fired the signal, after a statement with Wake failed on the connection")
+	}
+}
+
+// The mark of a statement that group commit runs on another connection goes
+// with it, also when the statement that leads the batch has none.
+func TestQueueSignalFollower(t *testing.T) {
+	db := mOpen(t, mPath(t))
+	mExec(t, db, `CREATE TABLE t (x)`)
+	s := signalOf(t, db)
+	holder, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, holder, `INSERT INTO t VALUES (?)`, 0)
+	_, ch := s.Wait()
+	var wg sync.WaitGroup
+	wg.Go(func() { mExec(t, db, `INSERT INTO t VALUES (?)`, 1) }) // first in the queue: it leads
+	for waiting() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	wg.Go(func() { mExec(t, db, `INSERT INTO t VALUES (?)`, 2, queuehook.Wake{}) })
+	for waiting() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	if fired(ch, 20*time.Millisecond) {
+		t.Fatal("signal before the statement ran")
+	}
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if !fired(ch, time.Second) {
+		t.Fatal("no signal for a marked statement that followed an unmarked one")
+	}
+	wg.Wait()
+}

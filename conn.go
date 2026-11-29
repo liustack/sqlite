@@ -288,6 +288,7 @@ var errExecCut = errors.New("sqlite: the connection can no longer be used: the s
 // statements in order: each takes as many as it has parameters. A statement
 // that fails ends it: the statements before it stay done.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	defer c.unmark()
 	if c.retired() {
 		return nil, driver.ErrBadConn
 	}
@@ -327,6 +328,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	defer c.unmark()
 	st, err := c.queryStmt(query)
 	if err != nil {
 		return nil, err
@@ -394,6 +396,16 @@ func (c *conn) stopped() bool {
 		}
 	}
 	return false
+}
+
+// unmark drops the mark of queuehook.Wake as a statement ends without the
+// write lock in the hands of the connection: the write it was for is over
+// and has fired, or the statement failed before it had the lock, and then
+// the mark must not wait for a later write that has nothing to do with it.
+func (c *conn) unmark() {
+	if !c.writing {
+		c.wake = false
+	}
 }
 
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
