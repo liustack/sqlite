@@ -364,23 +364,35 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 }
 
 func (c *conn) Ping(ctx context.Context) error {
+	if !c.usable() {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+
+// ResetSession drops a connection IsValid would drop, as database/sql takes
+// it from its pool.
+func (c *conn) ResetSession(ctx context.Context) error {
 	if !c.IsValid() {
 		return driver.ErrBadConn
 	}
 	return nil
 }
 
-// ResetSession drops a connection that is closed, broken, or still in a
-// transaction (a BEGIN run with Exec and never ended), which would hold the
-// file's write lock and give the next user a transaction it did not open.
-func (c *conn) ResetSession(ctx context.Context) error {
-	if !c.IsValid() || !c.c.AutoCommit() {
-		return driver.ErrBadConn
-	}
-	return nil
+// IsValid says database/sql may keep the connection in its pool: it asks as
+// the connection goes back there. A connection that is closed or broken is
+// dropped, and so is one still in a transaction (a BEGIN run with Exec and
+// never ended): idle in the pool it would hold the file's write lock, which
+// every other writer then waits for, and give its next user a transaction
+// it did not open. Closing it rolls the transaction back.
+func (c *conn) IsValid() bool {
+	return c.usable() && c.c.AutoCommit()
 }
 
-func (c *conn) IsValid() bool {
+// usable says the connection can run a statement. One in a transaction its
+// program began is usable: a sql.Conn stays with its program between two
+// statements, and a Ping there must not drop it.
+func (c *conn) usable() bool {
 	return !c.closed && !c.bad && !c.c.Broken() && !c.c.Spent() && !c.stopped()
 }
 
