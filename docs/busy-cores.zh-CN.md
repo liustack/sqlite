@@ -6,7 +6,7 @@ read_when:
   - 写或读一个 goroutine 不停顿地循环调数据库的压测
   - 改事务路径上的锁、等待或唤醒（internal/vfs/shm.go、writer.go、conn.go）
   - 想在驱动里调 runtime.Gosched
-translatedFrom: 1c8f6a8a1a28
+translatedFrom: 8798acfbb6e5
 ---
 
 # 所有核都忙的时候
@@ -52,6 +52,8 @@ translatedFrom: 1c8f6a8a1a28
 驱动不主动让出核（`runtime.Gosched`）。让出核的 goroutine 排到一个每 61 轮才被看一次的队列末尾，排在所有没让的 goroutine 后面。单核上，一个每 64 条语句让一次核的读者，旁边只要有一个做计算的 goroutine，每秒只读 2 300 次。不让的话是 420 000 到 460 000 次。多少条语句让一次都不安全：一条语句要跑多久，驱动不知道。
 
 驱动也不在读者和写者之间分核。下一个跑谁由调度器决定，驱动里偏向一边的规则从另一边拿走的比给出的多，上面那个读者就是例子。linux 单核上，写者旁边有 8 个从不停顿的读者时每秒写 3 000 到 5 000 次，旁边是 2 个读者时 14 000 次。
+
+有一条规则确实让连接排到写者前面，它防的是报错，不是为了快。不用 WAL 时，被写者挡在外面、已经等掉一半 busy timeout 的连接，排在下一个写者前面（见[架构](architecture.zh-CN.md#每个文件一个写入者)）。不这样的话，文件在每两次提交之间明明都空着，它却会拿到 `database is locked`。
 
 ## 5. 程序能做什么
 

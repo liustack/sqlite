@@ -5,7 +5,7 @@ read_when:
   - 想决定要不要用 _txlock=immediate
   - 要写一个先读后写的事务
   - 被问到 SQLite 能不能承受很多写者同时写
-translatedFrom: 4c335f542777
+translatedFrom: 2ae4ec190e9c
 ---
 
 # database is locked
@@ -69,7 +69,7 @@ tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 
 **写事务尽量短。** 事务从 `BEGIN` 到 `COMMIT` 一直拿着写锁，别的写者都要等它。调用别的服务、做慢的事，放在 `BEGIN` 之前或 `COMMIT` 之后。会写入又会返回行的语句（`INSERT ... RETURNING`）也一样拿着写锁，从调用开始，到它的行读完或关掉为止：拿到就读完，然后关掉。
 
-**需要的话给等待设个截止时间。** 调用的 context 结束时，等写锁的那次等待也会结束，返回 context 的错误。
+**需要的话给等待设个截止时间。** 调用的 context 结束时，等写锁的那次等待也会结束，返回 context 的错误。等别的进程占着的锁也一样。
 
 ## 什么情况下还会碰上
 
@@ -91,7 +91,7 @@ if errors.As(err, &e) && e.Code() == sqlite.BUSY {
 
 ## 不用 WAL 的时候
 
-SQLite 默认的日志模式（回滚日志）下，有别的连接在读时，写者提交不了，有写者在提交时，读者也读不了，所以读也会报 `database is locked`。`_pragma=journal_mode(WAL)` 让一个连接写的时候，读照样能进行。这个设置会存在数据库文件里。
+SQLite 默认的日志模式（回滚日志）下，有别的连接在读时，写者提交不了，有写者在提交时，读者也读不了。在同一个进程里，写者一写完驱动就叫醒读者，最后一个读者一读完就叫醒写者，所以两边等的都是对方干活的时间，不是等一觉睡完。如果写者还是每次都抢在前面（每个核都忙的时候会这样），已经等掉一半 `busy_timeout` 的读会排到下一个写者前面。写事务或别的进程占着文件超过 `busy_timeout` 时，读仍然会报 `database is locked`。`_pragma=journal_mode(WAL)` 让一个连接写的时候，读照样能进行。这个设置会存在数据库文件里。
 
 ## 差别有多大
 

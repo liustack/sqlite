@@ -105,7 +105,7 @@ func (c *conn) syncAttached() error {
 			case l != nil && l.attached:
 				err = fmt.Errorf("sqlite: %s is replicated: only a connection that opens it can write to it, ATTACH cannot", names[i])
 			case l == nil:
-				l = &writeLock{file: file}
+				l = &writeLock{file: file, freed: make(chan struct{}, 1)}
 				writeLocks.all = append(writeLocks.all, l)
 				fallthrough
 			default:

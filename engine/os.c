@@ -709,6 +709,31 @@ int go_attached(sqlite3 *db) { return db->nDb > 2; }
    statement then, as while an interrupt is pending. */
 int go_busy_timeout(sqlite3 *db) { return db->busyTimeout; }
 
+/* goBusy is the busy handler of a connection, in the place of SQLite's own,
+   which sleeps for times that grow and does not look at an interrupt. The
+   host waits, as it knows who holds the file in this process, and an
+   interrupt ends the wait: the caller gets SQLITE_BUSY then. */
+static int goBusy(void *p, int count) {
+  sqlite3 *db = (sqlite3 *)p;
+  if (AtomicLoad(&db->u1.isInterrupted)) return 0;
+  if (!host_busy(db->busyTimeout, count)) return 0;
+  return !AtomicLoad(&db->u1.isInterrupted);
+}
+
+/* go_busy_install puts goBusy in the place of the handler that
+   sqlite3_busy_timeout installed, and leaves the timeout, which PRAGMA
+   busy_timeout reads. With no timeout there is no handler, as before. The
+   host calls it after each sqlite3_busy_timeout, its own or a PRAGMA's. */
+void go_busy_install(sqlite3 *db) {
+  sqlite3_mutex_enter(db->mutex);
+  if (db->busyTimeout > 0) {
+    db->busyHandler.xBusyHandler = goBusy;
+    db->busyHandler.pBusyArg = (void *)db;
+    db->busyHandler.nBusy = 0;
+  }
+  sqlite3_mutex_leave(db->mutex);
+}
+
 /* go_page_count is the size of the main database of db in pages, as its
    read transaction sees it. */
 int go_page_count(sqlite3 *db, unsigned *n) {

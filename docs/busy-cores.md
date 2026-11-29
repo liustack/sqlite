@@ -53,6 +53,8 @@ It does not give its core up (`runtime.Gosched`). A goroutine that gives up its 
 
 It does not share the cores between readers and writers. Which goroutine runs next is the choice of the scheduler, and a rule in the driver that favours one side takes from the other more than it gives, as the reader above shows. On one core of linux, a writer beside 8 readers that never pause writes 3 000 to 5 000 times a second, and beside 2 readers 14 000.
 
+One rule does put a connection ahead of the writers, and it guards against an error, not for speed. Without WAL, a connection that a writer keeps out and that has waited half its busy timeout goes before the next writer ([Architecture](architecture.md#one-writer-per-file)). It would otherwise get `database is locked` beside a file that was free between every two commits.
+
 ## 5. What a program can do
 
 - **Give the runtime more than one core.** The wait of seconds needs one core: with `GOMAXPROCS=2` the longest call above falls from 3.5 s to 40 to 61 ms.

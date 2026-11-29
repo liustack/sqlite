@@ -12,6 +12,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -79,10 +80,25 @@ type stack struct {
 	collatePanic string
 	// db is the connection on the stack, for go_collate_failed.
 	db uintptr
+	// busy is how the connection of the stack waits when it finds a file
+	// locked (Conn.SetBusy), nil to sleep as SQLite's own handler does.
+	// busyWaited is how long the wait running now has taken so far. Only
+	// the goroutine that runs the C touches them.
+	busy       BusyFunc
+	busyWaited time.Duration
+	// lockNote is told when a file of the connection starts or stops
+	// holding a lock (Conn.SetBusy). It runs on the goroutine that runs
+	// the C.
+	lockNote LockNote
+	// interrupted gets a token from Conn.Interrupt, which ends the sleep
+	// of a wait for a lock. A token may be left from an interrupt with no
+	// wait: it ends one sleep early, and the lock is tried once more.
+	interrupted chan struct{}
 }
 
 // stacks finds the stack of a shadow pointer, for a callback that must mark
-// it. It is read only on the failure path.
+// it or needs what it holds. It is read on the failure path and when a
+// connection waits for a lock.
 var stacks sync.Map // base -> *stack
 
 // poison marks the stack of sp as broken after a panic in a host callback.
@@ -111,7 +127,7 @@ func newStack() (*stack, error) {
 	if err != nil {
 		return nil, fmt.Errorf("csqlite: map a shadow stack: %w", err)
 	}
-	s := &stack{base: base}
+	s := &stack{base: base, interrupted: make(chan struct{}, 1)}
 	stacks.Store(base, s)
 	*s.pollCounter() = pollInterval
 	s.arena = takeArena()

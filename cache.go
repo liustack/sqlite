@@ -7,6 +7,8 @@
 
 package sqlite
 
+import "context"
+
 // maxQueries is the most statements a connection keeps for QueryContext.
 const maxQueries = 64
 
@@ -24,13 +26,13 @@ const maxQueries = 64
 // either, as SQLite prepares one again each time it runs. And conn.prepare
 // empties the cache when the connection prepares a statement that changes
 // it.
-func (c *conn) queryStmt(query string) (*stmt, error) {
+func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 	c.queryTick++
 	if s := c.queries[query]; s != nil && !s.busy {
 		s.used = c.queryTick
 		return s, nil
 	}
-	p, sql, err := c.prepareOne(query)
+	p, sql, err := c.prepareOne(ctx, query)
 	if err != nil {
 		return nil, err
 	}

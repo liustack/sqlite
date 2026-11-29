@@ -45,6 +45,23 @@ type writeLock struct {
 	held    bool
 	waiters []waiter   // writers that wait for the lock, in order
 	queue   []*request // statements to merge, in order
+	// gap is closed when a writer next gives the lock back, for the
+	// connections it keeps out of the file (gapWait): nil while none
+	// waits. gapLate counts those of them that have waited half their busy
+	// timeout, from when they come to wait until they have run again. For
+	// them the lock stays held when it is given back: turn says so, until
+	// the first of them to run hands it on.
+	gap     chan struct{}
+	gapLate int
+	turn    bool
+	// What the files of the lock's connections hold of SQLite's locks
+	// (busy.go): shared counts those with SHARED or more, and keepOut
+	// those with PENDING or more, which keep every other connection out.
+	// The holder of the lock sets wantFree while it waits for shared to go
+	// down, and gets a token on freed each time it does.
+	shared, keepOut atomic.Int32
+	wantFree        atomic.Bool
+	freed           chan struct{}
 	// seq counts the writers and statements that came to wait, so that the
 	// lock goes to whichever of them came first.
 	seq  uint64
@@ -160,7 +177,7 @@ type fileSignal struct {
 // newWriteLock is a write lock for file, with the signal a queue asked
 // for. writeLocks is held.
 func newWriteLock(file os.FileInfo) *writeLock {
-	l := &writeLock{file: file}
+	l := &writeLock{file: file, freed: make(chan struct{}, 1)}
 	for _, fs := range writeLocks.signals {
 		if os.SameFile(fs.file, file) {
 			l.signal.Store(fs.s)
@@ -320,6 +337,31 @@ func (l *writeLock) release(c *conn) {
 			l.mu.Lock()
 		}
 	}
+	// The connections the writer kept out of the file try again now,
+	// beside the next writer: which of them runs first is the
+	// scheduler's choice (docs/busy-cores.md).
+	if l.gap != nil {
+		close(l.gap)
+		l.gap = nil
+	}
+	if l.gapLate > 0 {
+		// But one that has waited half its busy timeout lost that race
+		// each time, as it does when the writers have the only core, and
+		// would end with "database is locked" beside a file that was free
+		// at every commit. So it goes first: the lock stays held until it
+		// runs, and it hands the lock on (gapWait).
+		l.turn = true
+		l.mu.Unlock()
+		return
+	}
+	l.handOn()
+	l.mu.Unlock()
+}
+
+// handOn gives the lock, which is held, to whichever came first of the
+// first writer that waits for it and the first request of the queue, or to
+// no one. l.mu is held.
+func (l *writeLock) handOn() {
 	for {
 		switch {
 		case len(l.waiters) > 0 && (len(l.queue) == 0 || l.waiters[0].seq < l.queue[0].seq):
@@ -340,7 +382,6 @@ func (l *writeLock) release(c *conn) {
 		}
 		break
 	}
-	l.mu.Unlock()
 }
 
 // requeue puts back requests a batch could not run, in their place in line:
