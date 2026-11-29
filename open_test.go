@@ -19,7 +19,7 @@ import (
 )
 
 // poolSize is the most connections a pool of Open has.
-const poolSize = 64
+const poolSize = 128
 
 func open(t *testing.T, dsn string, opts ...sqlite.Option) *sql.DB {
 	t.Helper()
@@ -183,17 +183,17 @@ func TestOpenSharedMemoryDatabaseIsShared(t *testing.T) {
 	}
 }
 
-// SetPool gives a database that something else opened the pool of Open.
-func TestSetPool(t *testing.T) {
+// OptimizePool gives a database that something else opened the pool of Open.
+func TestOptimizePool(t *testing.T) {
 	db := openDB(t, filePath(t, "s.db"))
-	if err := sqlite.SetPool(db); err != nil {
+	if err := sqlite.OptimizePool(db); err != nil {
 		t.Fatal(err)
 	}
 	if st := db.Stats(); st.MaxOpenConnections != poolSize {
 		t.Errorf("at most %d connections, want %d", st.MaxOpenConnections, poolSize)
 	}
 	mem := openDB(t, ":memory:")
-	if err := sqlite.SetPool(mem); err != nil {
+	if err := sqlite.OptimizePool(mem); err != nil {
 		t.Fatal(err)
 	}
 	if st := mem.Stats(); st.MaxOpenConnections != 1 {
@@ -201,8 +201,8 @@ func TestSetPool(t *testing.T) {
 	}
 	// A database that cannot be opened: the error of the connection.
 	bad := openDB(t, filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-dir", "x.db")))
-	if err := sqlite.SetPool(bad); err == nil {
-		t.Error("SetPool of a database that cannot be opened gave no error")
+	if err := sqlite.OptimizePool(bad); err == nil {
+		t.Error("OptimizePool of a database that cannot be opened gave no error")
 	}
 }
 
@@ -252,12 +252,12 @@ func TestOpenWhichMemoryDatabasesAreShared(t *testing.T) {
 	}
 }
 
-// SetPool keeps a database in memory whatever the pool was told before.
-func TestSetPoolKeepsAMemoryDatabase(t *testing.T) {
+// OptimizePool keeps a database in memory whatever the pool was told before.
+func TestOptimizePoolKeepsAMemoryDatabase(t *testing.T) {
 	db := openDB(t, ":memory:")
 	db.SetConnMaxLifetime(20 * time.Millisecond)
 	db.SetMaxIdleConns(0)
-	if err := sqlite.SetPool(db); err != nil {
+	if err := sqlite.OptimizePool(db); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec("CREATE TABLE stock(n)"); err != nil {
@@ -268,7 +268,7 @@ func TestSetPoolKeepsAMemoryDatabase(t *testing.T) {
 		t.Fatalf("after the old lifetime of a connection: %v", err)
 	}
 
-	// A connection that already holds the database, handed to SetPool as
+	// A connection that already holds the database, handed to OptimizePool as
 	// it waits, is not closed by it.
 	db = openDB(t, ":memory:")
 	db.SetMaxOpenConns(1)
@@ -282,13 +282,13 @@ func TestSetPoolKeepsAMemoryDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- sqlite.SetPool(db) }()
-	time.Sleep(100 * time.Millisecond) // SetPool waits for the connection
+	go func() { done <- sqlite.OptimizePool(db) }()
+	time.Sleep(100 * time.Millisecond) // OptimizePool waits for the connection
 	c.Close()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec("INSERT INTO stock VALUES (1)"); err != nil {
-		t.Fatalf("after SetPool: %v", err)
+		t.Fatalf("after OptimizePool: %v", err)
 	}
 }

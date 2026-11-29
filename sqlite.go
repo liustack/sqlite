@@ -12,7 +12,7 @@
 //	db, err := sqlite.Open("app.db")
 //
 // The driver also registers itself as "sqlite", and sql.Open("sqlite",
-// "app.db") opens the same database with the pool of database/sql (SetPool
+// "app.db") opens the same database with the pool of database/sql (OptimizePool
 // gives it the pool of Open). modernc.org/sqlite and
 // github.com/glebarez/go-sqlite register the same name, so a program that
 // imports one of them as well panics at start.

@@ -24,11 +24,11 @@ func (otherConn) Prepare(string) (driver.Stmt, error)               { return nil
 func (otherConn) Close() error                                      { return nil }
 func (otherConn) Begin() (driver.Tx, error)                         { return nil, driver.ErrSkip }
 
-func TestSetPoolOfAnotherDriver(t *testing.T) {
+func TestOptimizePoolOfAnotherDriver(t *testing.T) {
 	db := sql.OpenDB(otherConnector{})
 	defer db.Close()
-	if err := SetPool(db); err == nil {
-		t.Fatal("SetPool of another driver's database gave no error")
+	if err := OptimizePool(db); err == nil {
+		t.Fatal("OptimizePool of another driver's database gave no error")
 	}
 }
 

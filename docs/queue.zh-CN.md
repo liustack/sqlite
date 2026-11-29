@@ -6,7 +6,7 @@ read_when:
   - 被问到队列有多快，或者怎么让它更快
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 726318333680
+translatedFrom: 59528498d8c5
 ---
 
 # 放在数据库里的队列
@@ -249,7 +249,7 @@ linux/amd64 上每秒的消息数（就是[基准测试](benchmarks.zh-CN.md)用
 - **goroutine 越多，消息越多。** 一个 goroutine 每次写入都要自己付一次刷盘。很多 goroutine 可以分摊：驱动把它们的写入合在一起提交（[合并提交](group-commit.zh-CN.md)）。所以用几个 goroutine 去取，推就在请求所在的地方推。
 - **取走并确认一条消息是两次写加一次读**，推一条是一次写。所以取比推慢。
 - **一批不管有多少条，都是两次写加一次读。** 所以一个 goroutine 一次取 100 条，取到的消息是用 `Pop` 的 45 倍，64 个 goroutine 时是五倍多。一批的代价见[一次取多条](#一次取多条)。
-- **让连接开着。** 不另外设置的话，`database/sql` 只留 2 个空闲连接，goroutine 比这多的时候，它会不停地关连接再开连接。`db.SetMaxIdleConns(n)`，`n` 不小于用数据库的 goroutine 数，在 Apple M4 上让 64 个 goroutine 取消息快到了 2.6 倍。
+- **用 `sqlite.Open` 打开数据库，** 它会让连接开着。`database/sql` 自己只留 2 个空闲连接，goroutine 比这多的时候，它会不停地关连接再开连接：把连接留着，在 Apple M4 上让 64 个 goroutine 取消息快到了 2.6 倍。别人替你打开的 `*sql.DB`，用 `sqlite.OptimizePool(db)` 做同样的事。
 - **远在队列成为瓶颈之前，瓶颈是你的处理函数。** 这些循环拿到消息什么都不做。一个发邮件的处理函数要花几毫秒。
 
 `go test -bench . ./queue` 可以在你的机器上跑这些测试（另一种设置用 `QUEUE_BENCH_SYNC=normal`）。
