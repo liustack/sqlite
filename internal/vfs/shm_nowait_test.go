@@ -659,9 +659,19 @@ func TestShmSlotsParallelWithTimer(t *testing.T) {
 	if idle := node.idle(); idle != 0 {
 		t.Errorf("idle slots at the end = %#x, want none", idle)
 	}
-	for slot := range node.slots {
-		if p := node.slots[slot].pass.Load() & passCount; p != 0 {
+	// The timer may be at the end of a pass: its unlock is seen from outside
+	// before it has given the mutexes back and counted itself out.
+	deadline := time.Now().Add(5 * time.Second)
+	for slot := 0; slot < len(node.slots); {
+		p := node.slots[slot].pass.Load() & passCount
+		switch {
+		case p == 0:
+			slot++
+		case time.Now().After(deadline):
 			t.Errorf("slot %d: %d counted in pass at the end, want 0", slot, p)
+			slot++
+		default:
+			time.Sleep(time.Millisecond)
 		}
 	}
 	for _, f := range files {
