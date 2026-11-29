@@ -69,7 +69,7 @@ It takes no write lock and waits for no writer. Under `_txlock=immediate` a plai
 
 **Keep write transactions short.** A transaction holds the write lock from `BEGIN` to `COMMIT`, and every other writer waits for it. Call other services, and do slow work, before `BEGIN` or after `COMMIT`. A statement that writes and gives rows (`INSERT ... RETURNING`) holds the lock the same way, from the call until its rows are read to the end or closed: read them at once and close them.
 
-**Give the wait a deadline when you need one.** The wait for the write lock ends when the context of the call is done, with the context's error.
+**Give the wait a deadline when you need one.** The wait for the write lock ends when the context of the call is done, with the context's error. So does the wait for a lock that another process holds.
 
 ## When it can still come
 
@@ -91,7 +91,7 @@ if errors.As(err, &e) && e.Code() == sqlite.BUSY {
 
 ## Without WAL
 
-In SQLite's default journal mode (a rollback journal), a writer cannot commit while another connection reads, and a reader cannot read while a writer commits, so reads can get `database is locked` too. `_pragma=journal_mode(WAL)` lets reads go on while one connection writes. The setting stays in the database file.
+In SQLite's default journal mode (a rollback journal), a writer cannot commit while another connection reads, and a reader cannot read while a writer commits. Inside one process the driver wakes a reader as a writer finishes, and the writer as the last reader finishes, so each waits for the other's work and not for a sleep to end. When the writers still get in first each time, as they can with every core busy, a read that has waited half of `busy_timeout` goes before the next writer. A read can still get `database is locked` when a write transaction, or another process, holds the file for longer than `busy_timeout`. `_pragma=journal_mode(WAL)` lets reads go on while one connection writes. The setting stays in the database file.
 
 ## How much it changes
 
