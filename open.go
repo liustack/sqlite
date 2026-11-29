@@ -15,19 +15,21 @@ import (
 	"time"
 )
 
-// poolSize is the most connections a pool set up by SetPool has, and the
+// poolSize is the most connections a pool set up by OptimizePool has, and the
 // most it keeps idle. Each connection that reads keeps a page cache of up
-// to 2 MiB, so a pool holds about 180 MB at most. Writes that come at the
+// to 2 MiB, so a pool holds about 350 MB at most. Writes that come at the
 // same time commit together only when each has a connection, so the limit
-// is also the most writes of one commit.
-const poolSize = 64
+// is also the most writes of one commit, and reads run on as many cores as
+// there are connections. A program that needs more sets it on its
+// *sql.DB.
+const poolSize = 128
 
 // poolIdleTime is how long a connection of a file stays idle before the
 // pool closes it, and gives its page cache back. A variable for the tests.
 var poolIdleTime = 5 * time.Minute
 
 // Open opens the database dsn names, as sql.Open("sqlite", dsn) does, sets
-// up its pool as SetPool does, and connects once: a name that cannot be
+// up its pool as OptimizePool does, and connects once: a name that cannot be
 // opened fails here and not at the first query.
 //
 //	db, err := sqlite.Open("app.db")
@@ -39,17 +41,17 @@ func Open(dsn string, opts ...Option) (*sql.DB, error) {
 		return nil, err
 	}
 	db := sql.OpenDB(c)
-	if err := SetPool(db); err != nil {
+	if err := OptimizePool(db); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
 }
 
-// SetPool sets up the pool of db, a database of this driver that something
+// OptimizePool sets up the pool of db, a database of this driver that something
 // else opened, as Open does:
 //
-//   - At most 64 connections, all of them kept when idle. database/sql
+//   - At most 128 connections, all of them kept when idle. database/sql
 //     keeps 2 and has no limit: with more goroutines than that it closes
 //     and opens connections all the time, and a burst of requests opens a
 //     connection each, with a page cache each.
@@ -65,9 +67,9 @@ func Open(dsn string, opts ...Option) (*sql.DB, error) {
 // It connects once to see which database db is, and waits for a connection
 // when the program holds all of them. What the program sets on db
 // afterwards holds. A db whose connections are wrapped by another package
-// (one that traces calls, say) gives an error: SetPool cannot see the
+// (one that traces calls, say) gives an error: OptimizePool cannot see the
 // database behind them.
-func SetPool(db *sql.DB) error {
+func OptimizePool(db *sql.DB) error {
 	c, err := db.Conn(context.Background())
 	if err != nil {
 		return err
@@ -80,7 +82,7 @@ func SetPool(db *sql.DB) error {
 	err = c.Raw(func(dc any) error {
 		cn, ok := dc.(*conn)
 		if !ok {
-			return fmt.Errorf("sqlite: SetPool: not a connection of this driver, set the pool yourself: SetMaxOpenConns(%d), SetMaxIdleConns(%[1]d), SetConnMaxIdleTime(%v), and one connection that is never closed for a database in memory", poolSize, poolIdleTime)
+			return fmt.Errorf("sqlite: OptimizePool: not a connection of this driver, set the pool yourself: SetMaxOpenConns(%d), SetMaxIdleConns(%[1]d), SetConnMaxIdleTime(%v), and one connection that is never closed for a database in memory", poolSize, poolIdleTime)
 		}
 		file, shared = cn.wl != nil, cn.sharedMemory
 		return nil

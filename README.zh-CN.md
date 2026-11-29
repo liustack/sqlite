@@ -1,4 +1,4 @@
-<!-- translatedFrom: acc0e9123066 -->
+<!-- translatedFrom: ca7a0b8a8512 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -140,7 +140,7 @@ db, err := sqlite.Open("app.db")
   ```
 
   SQLite 自己是把事务当成读者开始的。到第一句写时，只要别的连接正拿着写锁，或者在它读之后提交过，就会马上报 `database is locked`。把超时调长也没用。想要回这种行为，在数据库的名字里写 `_txlock=deferred`。
-- **只读的事务**要标明只读：`db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})`。它不拿写锁，也不用等任何写者。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读：它结束之前，所有写者都等它，别的这样开始的事务也等它。一个跑得久的（比如报表）会让它们等满 5 秒后拿到 `database is locked`。
+- **提示：只读的事务标一下只读。** `db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})` 不拿写锁，也不用等任何写者。不在事务里的读（`db.Query`）什么都不用做。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读：它结束之前，所有写者都等它，别的这样开始的事务也等它。一个跑得久的（比如报表）会让它们等满 5 秒后拿到 `database is locked`。
 
 什么情况下还会碰上，碰上了怎么办：见 [database is locked](docs/database-is-locked.zh-CN.md)。
 
@@ -216,11 +216,11 @@ db, err := sqlite.Open("app.db")
 - **`BEGIN IMMEDIATE`**，事务先排队拿到写锁（见[并发写不再报 `database is locked`](#并发写不再报-database-is-locked)）。只读的事务用 `sql.TxOptions{ReadOnly: true}` 开。
 - **等锁 5 秒**，超过才报 `database is locked`。
 - **`synchronous=FULL`**，SQLite 自己的设置：提交同步到磁盘以后调用才返回。在 macOS 上，同步不会让硬盘把缓存写出去，要它写出去用 `_pragma=fullfsync(1)`。
-- **最多 64 个连接的连接池**，空闲时留着，空闲满 5 分钟才关。`database/sql` 自己只留 2 个，也不设上限，所以 goroutine 一多它就不停地关连接再开，一阵突发的请求会各开一个连接，每个带着最多 2 MB 的页缓存。
+- **最多 128 个连接的连接池**，空闲时留着，空闲满 5 分钟才关。`database/sql` 自己只留 2 个，也不设上限，所以 goroutine 一多它就不停地关连接再开，一阵突发的请求会各开一个连接，每个带着最多 2 MB 的页缓存。
 
-`sql.Open("sqlite", "app.db")` 打开的是同一个数据库，连接池是 `database/sql` 的。`*sql.DB` 是某个库替你打开的话，`sqlite.SetPool(db)` 给它配上 `Open` 的连接池。
+`sql.Open("sqlite", "app.db")` 打开的是同一个数据库，连接池是 `database/sql` 的。`*sql.DB` 是某个库替你打开的话，`sqlite.OptimizePool(db)` 给它配上 `Open` 的连接池。
 
-名字可以是文件名、`:memory:` 或 [SQLite URI](https://sqlite.org/uri.html)。想选别的，就在名字里写：`_pragma=name(value)` 在每个新连接上执行一条 PRAGMA（`file:app.db?_pragma=synchronous(NORMAL)`，或者用 `_pragma=journal_mode(delete)` 要回滚日志），`_txlock=deferred` 让事务像 SQLite 那样开始。之后在 `db` 上设的也算数：同时到达的写要各有一个连接才会一起提交，所以同时写的 goroutine 超过 64 个的程序，把连接池调大（`db.SetMaxOpenConns(256)` 和 `db.SetMaxIdleConns(256)`）能写得更多，代价是每个读过数据的连接多占 2 MB。其余见 [pkg.go.dev](https://pkg.go.dev/github.com/liustack/sqlite)。
+名字可以是文件名、`:memory:` 或 [SQLite URI](https://sqlite.org/uri.html)。想选别的，就在名字里写：`_pragma=name(value)` 在每个新连接上执行一条 PRAGMA（`file:app.db?_pragma=synchronous(NORMAL)`，或者用 `_pragma=journal_mode(delete)` 要回滚日志），`_txlock=deferred` 让事务像 SQLite 那样开始。之后在 `db` 上设的也算数：同时到达的写要各有一个连接才会一起提交，所以同时写的 goroutine 超过 128 个的程序，把连接池调大（`db.SetMaxOpenConns(256)` 和 `db.SetMaxIdleConns(256)`）能写得更多，代价是每个读过数据的连接多占 2 MB。其余见 [pkg.go.dev](https://pkg.go.dev/github.com/liustack/sqlite)。
 
 SQLite 靠统计信息决定一条查询怎么执行。统计信息只有 `ANALYZE` 会收集，数据变了它也不会自己更新。交给 `PRAGMA optimize` 维护就行：程序启动时跑一次 `db.Exec("PRAGMA optimize=0x10002")`，之后定期跑 `db.Exec("PRAGMA optimize")`（比如每天一次，以及 `CREATE INDEX` 之后）。它只分析需要的表，每个索引只抽样读一部分，期间占着写锁，所以一个从没有过统计信息的大库，第一次跑可能让写入等上几秒。完整的 `ANALYZE` 统计最准，但要在写锁下读完整个库，适合在没有写入的时候跑。`_pragma=optimize` 会被拒绝，因为它会在每个连接打开时运行。
 

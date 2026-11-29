@@ -248,7 +248,7 @@ What the numbers say:
 - **More goroutines, more messages.** One goroutine pays for a sync of the disk with each write. Many goroutines share it: the driver commits their writes together ([group commit](group-commit.md)). So pop in several goroutines, and push from wherever the requests are.
 - **A message taken and confirmed is two writes and a read**, a message pushed is one write. That is why popping is slower than pushing.
 - **A batch is two writes and a read however many messages it holds.** So one goroutine with batches of 100 takes 45 times as many messages as with `Pop`, and 64 goroutines over five times as many. What a batch costs is in [Many messages at once](#many-messages-at-once).
-- **Keep connections open.** `database/sql` keeps 2 idle connections unless told otherwise, and with more goroutines than that it closes and opens connections all the time. `db.SetMaxIdleConns(n)` with `n` at least the number of goroutines that use the database made popping with 64 goroutines 2.6 times as fast on an Apple M4.
+- **Open the database with `sqlite.Open`,** which keeps its connections open. `database/sql` on its own keeps 2 idle connections, and with more goroutines than that it closes and opens connections all the time: keeping them made popping with 64 goroutines 2.6 times as fast on an Apple M4. For a `*sql.DB` that something else opened, `sqlite.OptimizePool(db)` does the same.
 - **Your handler is the limit long before the queue is.** These loops do nothing with a message. A handler that sends an email takes milliseconds.
 
 `go test -bench . ./queue` runs them on your machine (`QUEUE_BENCH_SYNC=normal` for the other setting).
