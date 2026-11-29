@@ -6,7 +6,7 @@ read_when:
   - 被问到驱动能不能让 WAL 保持小
   - 要选 journal_size_limit 或 _wal_limit
 audience: users
-translatedFrom: 0686ca86ed78
+translatedFrom: 1f3723698472
 ---
 
 # WAL 越涨越大
@@ -31,7 +31,7 @@ WAL 模式下，SQLite 先把每次改动写进数据库旁边的 `-wal` 文件�
 1. **读完就关。** 把 rows 读到底，或者调 `rows.Close()`（查询之后紧跟一句 `defer`），每个事务都用 `Commit` 或 `Rollback` 结束。
 2. **读要短。** 报表、导出分页读，每页单独一个查询（`WHERE id > ? ORDER BY id LIMIT 1000`），不要用一个跑好几分钟的查询或事务。这样每一页看到的是它运行那一刻的数据库。如果整份导出必须是同一时刻的快照，那就只能是一个读，它跑多久 WAL 就涨多久。
 3. **能用单条语句读就用单条语句。** 读事务里的每条语句都占着同一个读者槽。在 Apple M4 上，60 个 goroutine 用单条语句读，旁边 4 个写者，让 WAL 从头写的 8 次尝试一次都没被挡住。
-4. **用 `_txlock=immediate` 打开。** 这样一个要写的事务会先等到写锁再读，64 个这样的事务排队时不占读者槽。在 linux/amd64 上，用 `_txlock=immediate` 时 WAL 停在 4 MiB，用 deferred 事务时到了 144 MiB。
+4. **不要用 `_txlock=deferred` 打开。** 按驱动开始事务的方式，一个要写的事务会先等到写锁再读，64 个这样的事务排队时不占读者槽。在 linux/amd64 上，这样 WAL 停在 4 MiB，用 deferred 事务时到了 144 MiB。
 5. **用 `journal_size_limit` 把磁盘空间还回来。** DSN 里加 `_pragma=journal_size_limit(67108864)`，WAL 从头开始写之后的第一次提交会把文件截到 64 MiB，这次提交需要更多时就截到它需要的大小。在那个开着查询不关的测试里，上限设成 4 MiB，查询关掉、写入继续之后，文件是 4 MiB，不设上限时是 598 MiB。
 6. **`_wal_limit` 设小一些，会更早开始尝试。** 尝试期间写者要陪着等：最多 100 ms 等读者，然后是拷回数据库和刷盘。所以 `busy_timeout` 要比这大得多（驱动默认 5 秒）。`_wal_limit=0` 关掉这些尝试。
 7. **盯着 `-wal` 文件的大小。** 看它在程序写的时候是不是一直变大，而不是看它有没有变小：不设 `journal_size_limit` 时它从来不会变小。一直涨过 `_wal_limit` 的话，通常是有一个读没有结束。

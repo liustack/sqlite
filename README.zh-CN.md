@@ -1,4 +1,4 @@
-<!-- translatedFrom: 527c05126979 -->
+<!-- translatedFrom: 319c7cfa6ad5 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -107,14 +107,16 @@
 
 SQLite 同一时刻只让一个连接写。别的驱动里，其余连接在 SQLite 的忙等里抢锁，一直抢不到的那个等满 `busy_timeout` 就报 `database is locked`，而同样的负载下别的连接只等几毫秒。这里同一个进程的写者按到达顺序排队，一次写只有在排在它前面的写加起来超过 busy timeout（默认 5 秒）时才会报 `database is locked`，也就是写入速度真的超过了磁盘能提交的速度。
 
-打开数据库时用 WAL 模式，并加上 `_txlock=immediate`：
+打开数据库，要设的就这一行：
 
 ```go
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
 
+驱动把文件设成 WAL 模式（读和写互不等待），事务用 `BEGIN IMMEDIATE` 开始。
+
 - **单独一句写**（用 `db.Exec` 执行 `INSERT`、`UPDATE` 或 `DELETE`）不用再做什么。同时到达的写会一起提交。
-- **先读后写的事务**，就是 `_txlock=immediate` 要管的。它的 `BEGIN` 先排队拿到写锁，所以不会写到一半失败：
+- **先读后写的事务**在 `BEGIN` 时先排队拿到写锁，所以不会写到一半失败：
 
   ```go
   func buy(ctx context.Context, db *sql.DB, item, qty int) error {
@@ -137,8 +139,8 @@ db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=imm
   }
   ```
 
-  不加它的话，SQLite 会把事务当成读者开始。到第一句写时，只要别的连接正拿着写锁，或者在它读之后提交过，就会马上报 `database is locked`。把超时调长也没用。
-- **只读的事务**要标明只读：`db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})`。它不拿写锁，也不用等任何写者。加了 `_txlock=immediate` 以后，普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读。
+  SQLite 自己是把事务当成读者开始的。到第一句写时，只要别的连接正拿着写锁，或者在它读之后提交过，就会马上报 `database is locked`。把超时调长也没用。想要回这种行为，在数据库的名字里写 `_txlock=deferred`。
+- **只读的事务**要标明只读：`db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})`。它不拿写锁，也不用等任何写者。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读：它结束之前，所有写者都等它，别的这样开始的事务也等它。
 
 什么情况下还会碰上，碰上了怎么办：见 [database is locked](docs/database-is-locked.zh-CN.md)。
 
@@ -175,7 +177,7 @@ if err != nil {
 }
 defer r.Close()
 
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
 
 换一台机器，一个调用就把数据库恢复回来，可以是最新的样子，也可以是之前某个时间的样子，默认至少能回到一天前：
@@ -203,40 +205,38 @@ go get github.com/liustack/sqlite
 ## 使用
 
 ```go
-import (
-	"database/sql"
+import "github.com/liustack/sqlite"
 
-	_ "github.com/liustack/sqlite"
-)
-
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
 
-名字可以是文件名、`:memory:` 或 [SQLite URI](https://sqlite.org/uri.html)。`_pragma=name(value)` 在每个新连接上执行一条 PRAGMA，`_txlock=immediate` 让 `BEGIN` 先排队拿到写锁（见[并发写不再报 `database is locked`](#并发写不再报-database-is-locked)）。没有用 `busy_timeout` 另设的话，连接等锁最多 5 秒。其余见 [pkg.go.dev](https://pkg.go.dev/github.com/liustack/sqlite)。
+`db` 就是 `database/sql` 的 `*sql.DB`，服务器上要用的设置已经选好了：
 
-每个连接在关闭前都留着 SQLite 的页缓存，默认最多 2 MB，而 `database/sql` 会给每个同时在跑的查询开一个连接。给连接池定个大小，并让它留着同样多的空闲连接，免得连接关了又开：
+- **WAL 模式**，读和写互不等待。
+- **`BEGIN IMMEDIATE`**，事务先排队拿到写锁（见[并发写不再报 `database is locked`](#并发写不再报-database-is-locked)）。只读的事务用 `sql.TxOptions{ReadOnly: true}` 开。
+- **等锁 5 秒**，超过才报 `database is locked`。
+- **`synchronous=FULL`**，SQLite 自己的设置：调用返回时提交已经在盘上。
+- **最多 64 个连接的连接池**，空闲时留着，空闲满 5 分钟才关。`database/sql` 自己只留 2 个，也不设上限，所以 goroutine 一多它就不停地关连接再开，一阵突发的请求会各开一个连接，每个带着最多 2 MB 的页缓存。
 
-```go
-db.SetMaxOpenConns(16)
-db.SetMaxIdleConns(16)
-```
+`sql.Open("sqlite", "app.db")` 打开的是同一个数据库，连接池是 `database/sql` 的。`*sql.DB` 是某个库替你打开的话，`sqlite.SetPool(db)` 给它配上 `Open` 的连接池。
+
+名字可以是文件名、`:memory:` 或 [SQLite URI](https://sqlite.org/uri.html)。想选别的，就在名字里写：`_pragma=name(value)` 在每个新连接上执行一条 PRAGMA（`file:app.db?_pragma=synchronous(NORMAL)`，或者用 `_pragma=journal_mode(delete)` 要回滚日志），`_txlock=deferred` 让事务像 SQLite 那样开始。之后在 `db` 上设的也算数：同时到达的写要各有一个连接才会一起提交，所以同时写的 goroutine 超过 64 个的程序，把连接池调大（`db.SetMaxOpenConns(256)` 和 `db.SetMaxIdleConns(256)`）能写得更多，代价是每个读过数据的连接多占 2 MB。其余见 [pkg.go.dev](https://pkg.go.dev/github.com/liustack/sqlite)。
 
 SQLite 靠统计信息决定一条查询怎么执行。统计信息只有 `ANALYZE` 会收集，数据变了它也不会自己更新。交给 `PRAGMA optimize` 维护就行：程序启动时跑一次 `db.Exec("PRAGMA optimize=0x10002")`，之后定期跑 `db.Exec("PRAGMA optimize")`（比如每天一次，以及 `CREATE INDEX` 之后）。它只分析需要的表，每个索引只抽样读一部分，期间占着写锁，所以一个从没有过统计信息的大库，第一次跑可能让写入等上几秒。完整的 `ANALYZE` 统计最准，但要在写锁下读完整个库，适合在没有写入的时候跑。`_pragma=optimize` 会被拒绝，因为它会在每个连接打开时运行。
 
 SQLite 给的错误是 `*sqlite.Error`。用 `errors.As` 取出来，`Code()` 和 `ExtendedCode()` 给出它的[错误码](https://sqlite.org/rescode.html)，比如 `sqlite.BUSY`、`sqlite.CONSTRAINT_UNIQUE`。
 
-Go 写的 SQL 函数、聚合函数、窗口函数、排序规则和虚拟表放在 connector 上，这样连接池里的每个连接都有：
+Go 写的 SQL 函数、聚合函数、窗口函数、排序规则和虚拟表在打开数据库时给出，这样连接池里的每个连接都有：
 
 ```go
-c, err := sqlite.NewConnector("file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate",
+db, err := sqlite.Open("app.db",
 	sqlite.WithFunction("reverse", 1, reverse, sqlite.Deterministic),
 	sqlite.WithAggregate("mode", 1, newMode),
 	sqlite.WithCollation("fold", fold),
 	sqlite.WithModule("files", connectFiles))
-db := sql.OpenDB(c)
 ```
 
-`sqlite.Register` 把它们交给之后 `sql.Open` 创建的每个 connector。函数或虚拟表出错、panic 只让它所在的语句失败，连接不受影响。
+`sqlite.Register` 把它们交给之后打开的每个数据库，用 `sql.Open` 打开的也算。函数或虚拟表出错、panic 只让它所在的语句失败，连接不受影响。
 
 常用函数在 `ext/` 下的包里现成可用：[`regexp`](https://pkg.go.dev/github.com/liustack/sqlite/ext/regexp)（`REGEXP` 运算符、`regexp_like`、`regexp_substr`、`regexp_replace`）、[`uuid`](https://pkg.go.dev/github.com/liustack/sqlite/ext/uuid)、[`hash`](https://pkg.go.dev/github.com/liustack/sqlite/ext/hash)（md5、sha1、sha256、sha512、crc32）、[`stats`](https://pkg.go.dev/github.com/liustack/sqlite/ext/stats)（方差和标准差）、[`unicode`](https://pkg.go.dev/github.com/liustack/sqlite/ext/unicode)（任何文字的大小写转换，和不分大小写的排序规则）、[`csv`](https://pkg.go.dev/github.com/liustack/sqlite/ext/csv)（把 CSV 文件当表查）、[`series`](https://pkg.go.dev/github.com/liustack/sqlite/ext/series)（`generate_series`）和 [`vec`](https://pkg.go.dev/github.com/liustack/sqlite/ext/vec)（向量距离，找出和一个 embedding 最近的行）。每个包是一个 option，`sqlite.Join` 能把几个合成一个交出去：
 
@@ -246,13 +246,13 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 
 全文检索（[FTS5](https://sqlite.org/fts5.html)）、空间索引（[R*Tree](https://sqlite.org/rtree.html)）、[数学函数](https://sqlite.org/lang_mathfunc.html)，以及 `median` 和 `percentile`（[percentile](https://sqlite.org/percentile.html)）都已编进来，不用导入什么。数学函数在每个平台上算出的位都一样。
 
-驱动注册的名字是 `sqlite`，和 modernc.org/sqlite、glebarez/go-sqlite 一样，所以同时导入其中一个的程序启动时会 panic。这时用 `sql.OpenDB(sqlite.NewConnector(dsn))` 打开数据库。
+驱动注册的名字是 `sqlite`，和 modernc.org/sqlite、glebarez/go-sqlite 一样，所以同时导入其中一个的程序启动时会 panic。
 
 ## 对你有什么不同
 
 - **全程没有 C。** 在 Mac 上 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build` 就行，出来的二进制能直接跑在 `scratch` 镜像里。
 - **多个写入方不再互相等。** 几个 goroutine 同时写时，驱动把它们自动提交的 `INSERT`、`UPDATE`、`DELETE` 放进一个事务，只提交一次。每次调用照样拿到自己的错误、`LastInsertId` 和 `RowsAffected`，并且提交完才返回，持久性一点不打折。某条语句的失败让 SQLite 回滚了整个事务时（IO 错误、`ON CONFLICT ROLLBACK`、执行中 context 结束），排在它前面合并的语句一起失败，拿到 `ABORT_ROLLBACK`，没有哪条会跑第二遍。你自己开的事务从不合并。[规则](docs/group-commit.zh-CN.md)
-- **写入方排队，不再动不动报 `database is locked`。** 驱动里同一个文件同一时刻只有你程序的一个连接在写，其余的排队等（最多等 `busy_timeout`），不在 SQLite 的忙等里睡。先读后写的事务，如果中间有别人写过，还是会失败，这种事务用 `_txlock=immediate` 开。别的进程照样遵守 SQLite 自己的锁。
+- **写入方排队，不再动不动报 `database is locked`。** 驱动里同一个文件同一时刻只有你程序的一个连接在写，其余的排队等（最多等 `busy_timeout`），不在 SQLite 的忙等里睡。先读后写的事务，如果中间有别人写过，还是会失败，所以驱动用 `BEGIN IMMEDIATE` 开始事务，除非写了 `_txlock=deferred`。别的进程照样遵守 SQLite 自己的锁。
 - **读更省。** 调 SQLite 就是一次普通的 Go 函数调用，在 Go 1.27 上把数字读进你的变量不分配内存（字符串只分配它自己那一次）。
 - **自带实时备份。** 每次提交约一秒后就到了 S3、R2 或 MinIO，在你的程序里完成。见[实时备份到 S3](#实时备份到-s3)。
 

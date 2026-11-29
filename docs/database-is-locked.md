@@ -2,7 +2,7 @@
 summary: 'Why SQLite answers database is locked, what the driver does about it, how to write your transactions so that they do not get it, when it can still come and what to do then'
 read_when:
   - Seeing database is locked or SQLITE_BUSY
-  - Deciding whether to use _txlock=immediate
+  - Deciding whether to change how transactions start (_txlock)
   - Writing a transaction that reads and then writes
   - Asked whether SQLite can take many writers at once
 audience: users
@@ -12,7 +12,7 @@ audience: users
 
 English · [简体中文](database-is-locked.zh-CN.md)
 
-With this driver, the writers of your program wait their turn instead of failing with `database is locked`. For that, open the database in WAL mode with `_txlock=immediate`, start transactions that only read as read-only, and keep write transactions short. This page says why, and what is left.
+With this driver, the writers of your program wait their turn instead of failing with `database is locked`. The driver opens the database for that on its own: in WAL mode, with transactions that take the write lock at `BEGIN`. What is left to you is to start transactions that only read as read-only, and to keep write transactions short. This page says why, and what is left.
 
 ## Why SQLite says it
 
@@ -26,15 +26,17 @@ Inside one process the writers queue in Go, in the order they came, and the writ
 
 ## What your code does
 
-Open the database in WAL mode, with `_txlock=immediate`:
+Open the database:
 
 ```go
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
+
+The driver puts the file in WAL mode and starts a transaction with `BEGIN IMMEDIATE`, with `sql.Open("sqlite", "app.db")` too. A name that says `_pragma=journal_mode(delete)` or `_txlock=deferred` gets what it says.
 
 **A write on its own** (`db.Exec` of an `INSERT`, `UPDATE` or `DELETE`) needs nothing more.
 
-**A transaction that reads and then writes** is what `_txlock=immediate` is for. Its `BEGIN` waits its turn for the write lock, so nothing can commit between its read and its write, and it never fails halfway:
+**A transaction that reads and then writes** waits its turn for the write lock at `BEGIN`, so nothing can commit between its read and its write, and it never fails halfway:
 
 ```go
 func buy(ctx context.Context, db *sql.DB, item, qty int) error {
@@ -57,7 +59,7 @@ func buy(ctx context.Context, db *sql.DB, item, qty int) error {
 }
 ```
 
-Without `_txlock=immediate`, SQLite starts this transaction as a reader, and its `UPDATE` fails at once when another connection holds the write lock or has committed since the `SELECT`. With 64 goroutines that call it at once, most calls fail, with every driver (see [benchmarks.md](benchmarks.md#many-writers-at-once)). A transaction whose first statement writes does not need it, as it takes the lock before it reads anything.
+With `_txlock=deferred`, which is how SQLite starts a transaction on its own, this transaction starts as a reader, and its `UPDATE` fails at once when another connection holds the write lock or has committed since the `SELECT`. With 64 goroutines that call it at once, most calls fail, with every driver (see [benchmarks.md](benchmarks.md#many-writers-at-once)). That is why the driver does not start transactions that way. A transaction whose first statement writes is safe either way, as it takes the lock before it reads anything.
 
 **A transaction that only reads** says so:
 
@@ -65,7 +67,7 @@ Without `_txlock=immediate`, SQLite starts this transaction as a reader, and its
 tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 ```
 
-It takes no write lock and waits for no writer. Under `_txlock=immediate` a plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads, and every writer waits for it.
+It takes no write lock and waits for no writer. A plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads, and until it ends every writer waits for it, as does every other transaction started that way. Nothing fails, but such reads run one after the other.
 
 **Keep write transactions short.** A transaction holds the write lock from `BEGIN` to `COMMIT`, and every other writer waits for it. Call other services, and do slow work, before `BEGIN` or after `COMMIT`. A statement that writes and gives rows (`INSERT ... RETURNING`) holds the lock the same way, from the call until its rows are read to the end or closed: read them at once and close them.
 
@@ -77,7 +79,7 @@ With the above, `database is locked` (`sqlite.BUSY`) means one of these:
 
 - **Writes came faster than the disk can commit them**, for longer than `busy_timeout`. That is real overload: answer the request with an error that says to try again later, or let fewer writes in. A longer `busy_timeout` (`_pragma=busy_timeout(10000)`) only waits longer for the same disk.
 - **Another process writes the same file**, as a cron job or the `sqlite3` shell. The queue is inside one process: between processes SQLite's own lock and busy handler apply, with the `busy_timeout` of each. Give the other process a `busy_timeout` too (`.timeout 5000` in the shell).
-- **A transaction that read before it wrote was started without `_txlock=immediate`.** Run the whole transaction again from `BEGIN`, not only the statement that failed, or better, start it with `_txlock=immediate`.
+- **The database was opened with `_txlock=deferred`, and a transaction read before it wrote.** Run the whole transaction again from `BEGIN`, not only the statement that failed, or better, leave `_txlock=deferred` out.
 - **`busy_timeout` is 0.** A write then fails at once whenever another holds the lock.
 
 Check for it:
@@ -91,7 +93,7 @@ if errors.As(err, &e) && e.Code() == sqlite.BUSY {
 
 ## Without WAL
 
-In SQLite's default journal mode (a rollback journal), a writer cannot commit while another connection reads, and a reader cannot read while a writer commits. Inside one process the driver wakes a reader as a writer finishes, and the writer as the last reader finishes, so each waits for the other's work and not for a sleep to end. When the writers still get in first each time, as they can with every core busy, a read that has waited half of `busy_timeout` goes before the next writer. A read can still get `database is locked` when a write transaction, or another process, holds the file for longer than `busy_timeout`. `_pragma=journal_mode(WAL)` lets reads go on while one connection writes. The setting stays in the database file.
+With `_pragma=journal_mode(delete)`, SQLite's own journal mode (a rollback journal), a writer cannot commit while another connection reads, and a reader cannot read while a writer commits. Inside one process the driver wakes a reader as a writer finishes, and the writer as the last reader finishes, so each waits for the other's work and not for a sleep to end. When the writers still get in first each time, as they can with every core busy, a read that has waited half of `busy_timeout` goes before the next writer. A read can still get `database is locked` when a write transaction, or another process, holds the file for longer than `busy_timeout`. WAL mode, which the driver sets unless the name of the database says otherwise, lets reads go on while one connection writes. The journal mode stays in the database file.
 
 ## How much it changes
 

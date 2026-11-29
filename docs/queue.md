@@ -20,13 +20,11 @@ It is for work a request should not wait for: sending an email, calling a webhoo
 
 ```go
 import (
-	"database/sql"
-
-	_ "github.com/liustack/sqlite"
+	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/queue"
 )
 
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(wal)")
+db, err := sqlite.Open("app.db")
 q, err := queue.New(ctx, db, "emails")
 
 // Somewhere in a request:

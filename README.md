@@ -106,14 +106,16 @@ Where another driver still wins: work that stays inside SQLite (the join), where
 
 SQLite lets one connection write at a time. With other drivers the rest race for the lock in SQLite's busy handler, and one that keeps losing gives up with `database is locked` after `busy_timeout`, at a load where the others wait a few milliseconds. Here the writers of one process wait their turn in order, so a write gets `database is locked` only when the writes queued ahead of it take longer than the busy timeout (5 s by default), that is, only when writes come faster than the disk can commit them.
 
-Open the database in WAL mode with `_txlock=immediate`:
+Open the database, and that is all there is to set:
 
 ```go
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
 
+The driver puts the file in WAL mode, where readers and the writer do not wait for each other, and starts a transaction with `BEGIN IMMEDIATE`.
+
 - **A write on its own** (`db.Exec` of an `INSERT`, `UPDATE` or `DELETE`) needs nothing more. Writes that come at the same time are committed together.
-- **A transaction that reads and then writes** is what `_txlock=immediate` is for. Its `BEGIN` waits its turn for the write lock, so it never fails halfway:
+- **A transaction that reads and then writes** waits its turn for the write lock at `BEGIN`, so it never fails halfway:
 
   ```go
   func buy(ctx context.Context, db *sql.DB, item, qty int) error {
@@ -136,8 +138,8 @@ db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=imm
   }
   ```
 
-  Without it, SQLite starts the transaction as a reader, and its first write fails at once with `database is locked` when another connection holds the write lock or has committed since it read. A longer timeout does not help.
-- **A transaction that only reads** says so: `db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})`. It takes no write lock and waits for no writer. Under `_txlock=immediate` a plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads.
+  SQLite on its own starts a transaction as a reader, and its first write fails at once with `database is locked` when another connection holds the write lock or has committed since it read. A longer timeout does not help. `_txlock=deferred` in the name of the database gives that back.
+- **A transaction that only reads** says so: `db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})`. It takes no write lock and waits for no writer. A plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads: until it ends, every writer waits for it, and so does every other transaction started that way.
 
 When it can still come, and what to do then: [database is locked](docs/database-is-locked.md).
 
@@ -174,7 +176,7 @@ if err != nil {
 }
 defer r.Close()
 
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
 
 On a new machine one call brings the database back, as it is now or as it was at an earlier time, at least a day back by default:
@@ -202,40 +204,38 @@ Go 1.26.6 to 1.27 (see [Moving to a new Go](docs/upstream.md#moving-to-a-new-go)
 ## Use
 
 ```go
-import (
-	"database/sql"
+import "github.com/liustack/sqlite"
 
-	_ "github.com/liustack/sqlite"
-)
-
-db, err := sql.Open("sqlite", "file:app.db?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate")
+db, err := sqlite.Open("app.db")
 ```
 
-The name is a file, `:memory:` or a [SQLite URI](https://sqlite.org/uri.html). `_pragma=name(value)` runs a PRAGMA on every new connection, and `_txlock=immediate` makes `BEGIN` wait its turn for the write lock (see [Concurrent writes without `database is locked`](#concurrent-writes-without-database-is-locked)). A connection waits 5 seconds for a lock unless `busy_timeout` says otherwise. The rest is on [pkg.go.dev](https://pkg.go.dev/github.com/liustack/sqlite).
+`db` is a `*sql.DB` of `database/sql`, and what a server needs is already chosen:
 
-Each connection keeps SQLite's page cache, up to 2 MB by default, until it closes, and `database/sql` opens a connection for every query that runs at the same time. Give the pool a size, and let it keep that many idle so that connections are not closed and opened again:
+- **WAL mode**, so readers and the writer do not wait for each other.
+- **`BEGIN IMMEDIATE`**, so a transaction waits its turn for the write lock (see [Concurrent writes without `database is locked`](#concurrent-writes-without-database-is-locked)). Start a transaction that only reads with `sql.TxOptions{ReadOnly: true}`.
+- **5 seconds** of waiting for a lock before `database is locked`.
+- **`synchronous=FULL`**, SQLite's own setting: a commit is on the disk when the call returns.
+- **A pool of up to 64 connections**, kept when idle and closed after 5 idle minutes. `database/sql` on its own keeps 2 and has no limit, so with more goroutines it closes and opens connections all the time, and a burst of requests opens a connection each, with a page cache of up to 2 MB each.
 
-```go
-db.SetMaxOpenConns(16)
-db.SetMaxIdleConns(16)
-```
+`sql.Open("sqlite", "app.db")` opens the same database with the pool of `database/sql`. When a library opens the `*sql.DB` for you, `sqlite.SetPool(db)` gives it the pool of `Open`.
+
+The name is a file, `:memory:` or a [SQLite URI](https://sqlite.org/uri.html). To choose otherwise, say so in the name: `_pragma=name(value)` runs a PRAGMA on every new connection (`file:app.db?_pragma=synchronous(NORMAL)`, or `_pragma=journal_mode(delete)` for a rollback journal), and `_txlock=deferred` starts transactions as SQLite does. What you set on `db` afterwards holds too: writes that come at the same time are committed together only when each has a connection, so a program with more than 64 goroutines writing at once writes more with a larger pool (`db.SetMaxOpenConns(256)` and `db.SetMaxIdleConns(256)`), at 2 MB more for each connection that reads. The rest is on [pkg.go.dev](https://pkg.go.dev/github.com/liustack/sqlite).
 
 SQLite picks how to run a query from statistics that only `ANALYZE` gathers, and it does not update them as the data changes. Let `PRAGMA optimize` keep them: run `db.Exec("PRAGMA optimize=0x10002")` once at start, and `db.Exec("PRAGMA optimize")` now and then (once a day, and after `CREATE INDEX`). It analyzes only the tables that need it, from a sample of each index, and holds the write lock while it does, so its first run on a large database that never had statistics can keep writes waiting for seconds. A full `ANALYZE` gives the best statistics and reads the whole database under the write lock: run it when nothing writes. `_pragma=optimize` is refused, as it would run each time a connection opens.
 
 An error from SQLite is a `*sqlite.Error`. `errors.As` gets it, and `Code()` and `ExtendedCode()` give its [result code](https://sqlite.org/rescode.html), as `sqlite.BUSY` or `sqlite.CONSTRAINT_UNIQUE`.
 
-SQL functions, aggregates, window functions, collations and virtual tables written in Go go on the connector, so that every connection of the pool has them:
+SQL functions, aggregates, window functions, collations and virtual tables written in Go are given as the database is opened, so that every connection of the pool has them:
 
 ```go
-c, err := sqlite.NewConnector("file:app.db?_pragma=journal_mode(WAL)&_txlock=immediate",
+db, err := sqlite.Open("app.db",
 	sqlite.WithFunction("reverse", 1, reverse, sqlite.Deterministic),
 	sqlite.WithAggregate("mode", 1, newMode),
 	sqlite.WithCollation("fold", fold),
 	sqlite.WithModule("files", connectFiles))
-db := sql.OpenDB(c)
 ```
 
-`sqlite.Register` gives them to every connector `sql.Open` makes after it. An error or a panic in a function or a virtual table fails its statement, not the connection.
+`sqlite.Register` gives them to every database opened after it, with `sql.Open` too. An error or a panic in a function or a virtual table fails its statement, not the connection.
 
 Common functions come ready in packages under `ext/`: [`regexp`](https://pkg.go.dev/github.com/liustack/sqlite/ext/regexp) (the `REGEXP` operator, `regexp_like`, `regexp_substr`, `regexp_replace`), [`uuid`](https://pkg.go.dev/github.com/liustack/sqlite/ext/uuid), [`hash`](https://pkg.go.dev/github.com/liustack/sqlite/ext/hash) (md5, sha1, sha256, sha512, crc32), [`stats`](https://pkg.go.dev/github.com/liustack/sqlite/ext/stats) (variance and standard deviation), [`unicode`](https://pkg.go.dev/github.com/liustack/sqlite/ext/unicode) (upper and lower case and a case-blind collation for every script), [`csv`](https://pkg.go.dev/github.com/liustack/sqlite/ext/csv) (a CSV file as a table), [`series`](https://pkg.go.dev/github.com/liustack/sqlite/ext/series) (`generate_series`) and [`vec`](https://pkg.go.dev/github.com/liustack/sqlite/ext/vec) (vector distances, to find the rows nearest to an embedding). Each is one option, and `sqlite.Join` hands several over as one:
 
@@ -245,13 +245,13 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 
 Full-text search ([FTS5](https://sqlite.org/fts5.html)), the spatial index ([R*Tree](https://sqlite.org/rtree.html)), the [math functions](https://sqlite.org/lang_mathfunc.html) and `median` and `percentile` ([percentile](https://sqlite.org/percentile.html)) are built in, with nothing to import. The math functions give the same bits on every target.
 
-The driver registers as `sqlite`, as modernc.org/sqlite and glebarez/go-sqlite do, so a program that imports one of them as well panics at start. Open the database with `sql.OpenDB(sqlite.NewConnector(dsn))` then.
+The driver registers as `sqlite`, as modernc.org/sqlite and glebarez/go-sqlite do, so a program that imports one of them as well panics at start.
 
 ## What changes for you
 
 - **No C anywhere.** `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build` from a Mac works, and the binary runs in a `scratch` image.
 - **Many writers stop waiting on each other.** When goroutines write at the same time, the driver runs their autocommit `INSERT`, `UPDATE` and `DELETE` statements as one transaction and commits once. Each call still gets its own error, `LastInsertId` and `RowsAffected`, and returns only after the commit, so nothing is less durable. When one statement fails so badly that SQLite rolls back the whole transaction (an IO error, `ON CONFLICT ROLLBACK`, a context that ends while it runs), the statements merged before it fail with `ABORT_ROLLBACK`, and none runs twice. Transactions you open yourself are never merged. [The rules](docs/group-commit.md)
-- **Writers queue instead of failing with `database is locked`.** Inside the driver one connection of your program writes a file at a time, and the others queue for it, up to `busy_timeout`, instead of sleeping in SQLite's busy handler. A transaction that reads first and writes later can still fail when another wrote in between, so start such transactions with `_txlock=immediate`. Other processes still meet SQLite's own locks.
+- **Writers queue instead of failing with `database is locked`.** Inside the driver one connection of your program writes a file at a time, and the others queue for it, up to `busy_timeout`, instead of sleeping in SQLite's busy handler. A transaction that reads first and writes later can still fail when another wrote in between, which is why the driver starts a transaction with `BEGIN IMMEDIATE` unless `_txlock=deferred` says otherwise. Other processes still meet SQLite's own locks.
 - **Reads cost less.** A call into SQLite is a plain Go call, and on Go 1.27 scanning a number into your variable allocates nothing (a string costs one allocation, its own).
 - **Real-time backup is built in.** Every commit reaches S3, R2 or MinIO about a second later, from inside your program. See [Real-time backup to S3](#real-time-backup-to-s3).
 
