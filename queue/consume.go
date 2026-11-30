@@ -212,11 +212,11 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // When ctx ends, Consume takes no new message and gives the handlers up to
 // 8 seconds to return. Then it cancels their contexts, gives back the
 // messages of those that return an error, at once, or RetryIn, after its
-// wait, as if they were not taken, and returns nil. NoRetry and a panic count as at any other
-// time. The message of a handler that does not return
-// stays held for it for up to 30 seconds more, so that two handlers do not
-// run it at once, and its goroutine stays. Once Consume returned, it writes
-// nothing to the database: what such a handler returns later is not
+// wait, as if they were not taken, and returns nil. NoRetry and a panic
+// count as at any other time. The message of a handler that does not
+// return stays held for it for up to 30 seconds more, so that two handlers
+// do not run it at once, and its goroutine stays. Once Consume returned, it
+// writes nothing to the database: what such a handler returns later is not
 // written, and its message comes again.
 //
 // Consume returns an error at once when its options are wrong, when the
