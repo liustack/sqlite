@@ -6,6 +6,7 @@
 package queue
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"path/filepath"
@@ -150,6 +151,55 @@ func TestSubscriptions(t *testing.T) {
 
 // A queue has at most 64 subscriptions. A New that would make more fails
 // and declares none of its own.
+// Unsubscribe removes a subscription and its messages at once, those dead
+// too. A message with a key keeps it for 24 hours.
+func TestUnsubscribe(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 2 }))
+	for i := range 5 {
+		publish(t, q, fmt.Sprint(i))
+	}
+	publish(t, q, "keyed", Dedup("k"))
+	put(t, db, "orders", "a", stateDead, time.Now(), "")
+	put(t, db, "orders", "a", stateDead, time.Now(), "dead and keyed")
+	start := time.Now()
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if subs := subsOf(t, db, defaultTable, "orders"); fmt.Sprint(subs) != "[b]" {
+		t.Fatalf("subscriptions %v, want [b]", subs)
+	}
+	rs := rowsOf(t, db, defaultTable, "sub = 'a'")
+	if len(rs) != 2 {
+		t.Fatalf("a has %+v, want the two messages with a key kept for it", rs)
+	}
+	for _, r := range rs {
+		kept(t, db, start.Add(24*time.Hour), r.id)
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'b' AND state = 0`); n != 6 {
+		t.Fatalf("b has %d messages waiting, want 6", n)
+	}
+	publish(t, q, "after")
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'a'`); n != 2 {
+		t.Fatalf("a got a message once removed: %d rows", n)
+	}
+	if err := q.Consume(t.Context(), func(context.Context, *Message) error { return nil }, Sub("a")); err == nil || !strings.Contains(err.Error(), `"a"`) {
+		t.Fatalf("Consume of a removed subscription: %v", err)
+	}
+	for _, name := range []string{"a", "c", ""} {
+		if err := q.Unsubscribe(t.Context(), name); err == nil {
+			t.Errorf("Unsubscribe(%q): no error", name)
+		}
+	}
+
+	// What an Unsubscribe that stopped half way left, another finishes.
+	left := put(t, db, "orders", "gone", stateWaiting, time.Now(), "")
+	if err := q.Unsubscribe(t.Context(), "gone"); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, db, left)
+}
+
 func TestSubscriptionLimit(t *testing.T) {
 	db := openDB(t)
 	newQueue(t, db, "full", Subscriptions(names("s", 64)...))

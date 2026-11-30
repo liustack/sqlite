@@ -393,6 +393,47 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 	return tx.Commit()
 }
 
+// Unsubscribe removes the named subscription name of the queue, and its
+// messages at once, those dead too. A message with a key keeps it for 24
+// hours (Dedup). A message published from then on does not go to the
+// subscription, and Consume of it fails. Once a queue has no named
+// subscription left, its messages go to the default subscription again.
+//
+// The messages are deleted a batch at a time, so that other writes go on
+// in between. If Unsubscribe stops before the last batch, as when ctx
+// ends, cleanup deletes the rest, or Unsubscribe again does.
+func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
+	if name == "" {
+		return errors.New("queue: Unsubscribe with no name: the default subscription cannot be removed")
+	}
+	wctx, cancel := context.WithTimeout(ctx, q.wait)
+	res, err := q.exec(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2`, q.name, name)
+	cancel()
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		// Not declared: rows of it are left by an Unsubscribe that stopped.
+		var left bool
+		if err := q.db.QueryRowContext(ctx, q.cleanSQL().left, q.name, name).Scan(&left); err != nil {
+			return err
+		}
+		if !left {
+			return fmt.Errorf("queue: queue %q has no subscription %q", q.name, name)
+		}
+	}
+	s := q.cleanSQL()
+	now := time.Now()
+	if err := q.batches(ctx, s.undeclared, q.name, name, now.Add(q.lim.keepKey).UnixMilli(), q.lim.batch); err != nil {
+		return err
+	}
+	return q.batches(ctx, s.sweep, q.name, name, now.UnixMilli(), q.lim.batch)
+}
+
 // checkSub checks that the queue, whose named subscriptions are subs, has
 // the subscription sub when named, or else the default one: Sub must name a
 // subscription declared, and is needed once there is one.

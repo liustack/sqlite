@@ -23,7 +23,7 @@ const dropRow = `state = 2, body = x'', error = NULL, dead_at = NULL, token = 0,
 // cleanSQL is the statements of cleanup, on subscription ?2 of queue ?1.
 // Those that change rows change up to a batch of them.
 type cleanSQL struct {
-	subs, stale, expired, over, undeclared, sweep string
+	subs, stale, expired, over, undeclared, left, sweep string
 }
 
 func (q *Queue) cleanSQL() cleanSQL {
@@ -53,6 +53,8 @@ func (q *Queue) cleanSQL() cleanSQL {
 		undeclared: `UPDATE ` + t + ` SET ` + dropRow + `
 			WHERE id IN (SELECT id` + in + ` AND state IN (0, 1, 3, 4) LIMIT ?4)
 			AND NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2)`,
+		// Whether the subscription has messages that undeclared drops.
+		left: `SELECT EXISTS (SELECT 1` + in + ` AND state IN (0, 1, 3, 4))`,
 		// Deletes the rows kept for a key until ?3 or before. Up to ?4.
 		sweep: `DELETE FROM ` + t + ` WHERE id IN (SELECT id` + in + ` AND state = 2 AND run_at <= ?3 LIMIT ?4)`,
 	}

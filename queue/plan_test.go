@@ -143,6 +143,7 @@ func TestCleanPlans(t *testing.T) {
 		{"expired", s.expired, []any{"jobs", "", 1, 1, 10}},
 		{"over", s.over, []any{"jobs", "", 1, 5, 10}},
 		{"undeclared", s.undeclared, []any{"jobs", "gone", 1, 10}},
+		{"left", s.left, []any{"jobs", "gone"}},
 		{"sweep", s.sweep, []any{"jobs", "", 1, 10}},
 	})
 	for name, query := range map[string]string{"expired": s.expired, "over": s.over} {
