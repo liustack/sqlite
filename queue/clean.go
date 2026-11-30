@@ -1,0 +1,156 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package queue
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/liustack/sqlite/internal/queuehook"
+)
+
+// dropRow, set by an UPDATE, makes a row what is left of a message no
+// subscription has to handle any more: with a key, kept for it until ?3,
+// and else deleted by the next sweep.
+const dropRow = `state = 2, body = x'', error = NULL, dead_at = NULL, token = 0,
+	run_at = CASE WHEN dedup_key IS NULL THEN 0 ELSE ?3 END`
+
+// cleanSQL is the statements of cleanup, on subscription ?2 of queue ?1.
+// Those that change rows change up to a batch of them.
+type cleanSQL struct {
+	subs, stale, expired, over, undeclared, sweep string
+}
+
+func (q *Queue) cleanSQL() cleanSQL {
+	t := q.table
+	in := ` FROM ` + t + ` WHERE queue = ?1 AND sub = ?2`
+	return cleanSQL{
+		// The subscriptions with rows in the queue, each found in the index
+		// after the one before it, so that the rows are not read.
+		subs: `WITH RECURSIVE s(sub) AS (
+				SELECT (SELECT min(sub) FROM ` + t + ` WHERE queue = ?1)
+				UNION ALL
+				SELECT (SELECT min(sub) FROM ` + t + ` WHERE queue = ?1 AND sub > s.sub) FROM s WHERE s.sub IS NOT NULL)
+			SELECT sub FROM s WHERE sub IS NOT NULL`,
+		// Makes dead at ?4, with error ?5, the messages in state ?3 (0, or
+		// 1 for a hold that ended) that came due by ?6. Up to ?7.
+		stale: `UPDATE ` + t + ` SET state = 3, run_at = ?4, dead_at = ?4, token = 0, error = ?5
+			WHERE id IN (SELECT id` + in + ` AND state = ?3 AND run_at <= ?6 ORDER BY run_at, id LIMIT ?7)`,
+		// Drops the dead messages that died by ?4. Up to ?5.
+		expired: `UPDATE ` + t + ` SET ` + dropRow + `
+			WHERE id IN (SELECT id` + in + ` AND dead_at <= ?4 LIMIT ?5)`,
+		// Drops the oldest dead messages past ?4 of them. Up to ?5.
+		over: `UPDATE ` + t + ` SET ` + dropRow + `
+			WHERE id IN (SELECT id` + in + ` AND dead_at IS NOT NULL ORDER BY dead_at, id
+				LIMIT max(0, min(?5, (SELECT count(*)` + in + ` AND dead_at IS NOT NULL) - ?4)))`,
+		// Drops the messages of a subscription that is not declared, while
+		// it is not. Up to ?4.
+		undeclared: `UPDATE ` + t + ` SET ` + dropRow + `
+			WHERE id IN (SELECT id` + in + ` AND state IN (0, 1, 3, 4) LIMIT ?4)
+			AND NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2)`,
+		// Deletes the rows kept for a key until ?3 or before. Up to ?4.
+		sweep: `DELETE FROM ` + t + ` WHERE id IN (SELECT id` + in + ` AND state = 2 AND run_at <= ?3 LIMIT ?4)`,
+	}
+}
+
+// clean runs a round of cleanup of the queue, on each subscription with
+// rows: a message that came due and is not taken for a while is dead, a
+// dead message is dropped once it is old or its subscription has too many,
+// the messages of a subscription no longer declared are dropped, and the
+// rows kept for a key are deleted once the key is no longer kept. A
+// message dropped with a key is kept for it. Each statement changes up to
+// a batch of rows, so that other writes go on in between.
+func (q *Queue) clean(ctx context.Context) error {
+	s := q.cleanSQL()
+	have, err := q.strings(ctx, s.subs, q.name)
+	if err != nil {
+		return err
+	}
+	declared, err := q.subscriptions(ctx)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	keep, batch := now.Add(q.lim.keepKey).UnixMilli(), q.lim.batch
+	for _, sub := range have {
+		if sub != "" && !slices.Contains(declared, sub) {
+			if err := q.batches(ctx, s.undeclared, q.name, sub, keep, batch); err != nil {
+				return err
+			}
+		} else {
+			why := fmt.Sprintf("queue: due for %s and not taken: no Consume handles the subscription, or not as fast as messages come", span(q.lim.stale))
+			due := now.Add(-q.lim.stale).UnixMilli()
+			for _, state := range []int{stateWaiting, stateTaken} {
+				if err := q.batches(ctx, s.stale, q.name, sub, state, now.UnixMilli(), why, due, batch, queuehook.Wake{}); err != nil {
+					return err
+				}
+			}
+			if err := q.batches(ctx, s.expired, q.name, sub, keep, now.Add(-q.lim.deadFor).UnixMilli(), batch); err != nil {
+				return err
+			}
+			if err := q.batches(ctx, s.over, q.name, sub, keep, q.lim.maxDead, batch); err != nil {
+				return err
+			}
+		}
+		if err := q.batches(ctx, s.sweep, q.name, sub, now.UnixMilli(), batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// batches runs a statement of cleanup again until it changes less than a
+// batch of rows. Each run is a write of its own, which waits for a
+// connection and the write lock as Publish does.
+func (q *Queue) batches(ctx context.Context, query string, args ...any) error {
+	for {
+		sctx, cancel := context.WithTimeout(ctx, q.wait)
+		res, err := q.exec(sctx, query, args...)
+		cancel()
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n < int64(q.lim.batch) {
+			return nil
+		}
+	}
+}
+
+// strings gives the first column of the rows of a query.
+func (q *Queue) strings(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// span says d in days when it is whole days, as the limits are.
+func span(d time.Duration) string {
+	const day = 24 * time.Hour
+	switch {
+	case d == day:
+		return "1 day"
+	case d > 0 && d%day == 0:
+		return fmt.Sprintf("%d days", d/day)
+	}
+	return d.String()
+}

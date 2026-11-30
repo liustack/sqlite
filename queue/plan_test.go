@@ -130,6 +130,40 @@ func TestStatsPlans(t *testing.T) {
 	}
 }
 
+// Cleanup finds its rows by the index of the subscription, state and
+// run_at, or by that of the dead messages, and the subscriptions with rows
+// by stepping through the index.
+func TestCleanPlans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	s := q.cleanSQL()
+	noScans(t, q, []stmt{
+		{"subs", s.subs, []any{"jobs"}},
+		{"stale", s.stale, []any{"jobs", "", 0, 1, "why", 1, 10}},
+		{"expired", s.expired, []any{"jobs", "", 1, 1, 10}},
+		{"over", s.over, []any{"jobs", "", 1, 5, 10}},
+		{"undeclared", s.undeclared, []any{"jobs", "gone", 1, 10}},
+		{"sweep", s.sweep, []any{"jobs", "", 1, 10}},
+	})
+	for name, query := range map[string]string{"expired": s.expired, "over": s.over} {
+		if p := strings.Join(plan(t, q, query, "jobs", "", 1, 1, 10), "\n"); !strings.Contains(p, defaultTable+"_dead") {
+			t.Errorf("%s does not read %s_dead:\n%s", name, defaultTable, p)
+		}
+	}
+	if p := strings.Join(plan(t, q, s.over, "jobs", "", 1, 5, 10), "\n"); strings.Contains(p, "TEMP B-TREE") {
+		t.Errorf("over sorts the dead messages:\n%s", p)
+	}
+}
+
+// The rule of noScans sees a statement that reads a whole table.
+func TestNoScansSeesScans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	if p := plan(t, q, `SELECT id FROM `+q.table+` WHERE body = x''`); len(p) != 1 || !strings.HasPrefix(p[0], "SCAN main.") {
+		t.Fatalf("a scan of the table: %q", p)
+	}
+}
+
 // stmt is a statement and arguments to plan it with.
 type stmt struct {
 	name  string
@@ -137,16 +171,17 @@ type stmt struct {
 	args  []any
 }
 
-// noScans fails the test when a statement reads a whole table: a step that
-// scans other than a constant row, a subquery's rows or a JSON array.
+// noScans fails the test when a statement reads a whole table, or a whole
+// index of one: the statements name the tables with their database, so
+// such a step starts "SCAN main.". Steps that scan a constant row, the
+// rows of a subquery, a JSON array or a common table expression are fine.
 func noScans(t *testing.T, q *Queue, stmts []stmt) {
 	t.Helper()
 	for _, c := range stmts {
 		p := plan(t, q, c.query, c.args...)
 		t.Logf("%s:\n%s", c.name, strings.Join(p, "\n"))
 		for _, step := range p {
-			if strings.HasPrefix(step, "SCAN ") && !strings.HasPrefix(step, "SCAN CONSTANT ROW") &&
-				!strings.HasPrefix(step, "SCAN (subquery") && !strings.HasPrefix(step, "SCAN json_each") {
+			if strings.HasPrefix(step, "SCAN main.") {
 				t.Errorf("%s: %s", c.name, step)
 			}
 		}
