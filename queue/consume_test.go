@@ -744,6 +744,7 @@ var shortHold = timed(func(t *timing) { t.lease, t.renew = time.Second, 100*time
 func TestHandOverCancels(t *testing.T) {
 	for _, dead := range []bool{false, true} {
 		t.Run(fmt.Sprint("dead=", dead), func(t *testing.T) {
+			t.Parallel()
 			db := openDB(t)
 			q := newQueue(t, db, "orders")
 			opts := []ConsumeOption{shortHold}
