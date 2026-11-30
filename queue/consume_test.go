@@ -1093,6 +1093,42 @@ func TestCancelledResults(t *testing.T) {
 	}
 }
 
+// A result that cannot be written for giveUp is given up: the hold of its
+// message is no longer renewed, so that the message is taken again once the
+// hold ends, the take counted, and its worker is free. Holds that are
+// renewed in the meantime do not hide the failure.
+func TestResultNotWritten(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "x")
+	type call struct {
+		attempt int
+		at      time.Time
+	}
+	calls := make(chan call, 8)
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		calls <- call{m.Attempt, time.Now()}
+		return nil
+	}, Workers(2), timed(func(t *timing) {
+		t.lease, t.renew = 300*time.Millisecond, 50*time.Millisecond
+		t.giveUp, t.shutdown = 500*time.Millisecond, 100*time.Millisecond
+		t.retryWait = [2]time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
+	}))
+	first := recv(t, calls, "the first attempt")
+	second := recv(t, calls, "the second attempt")
+	if d := second.at.Sub(first.at); second.attempt != 2 || d < 500*time.Millisecond || d > 1500*time.Millisecond {
+		t.Fatalf("attempt %d %v after the first, want attempt 2 once the result was given up and the hold ended", second.attempt, d)
+	}
+	select {
+	case <-r.ended:
+		t.Fatalf("Consume returned %v", r.err)
+	default:
+	}
+}
+
 // A handler that calls runtime.Goexit, as t.Fatal does, fails as one that
 // panics: the row keeps where it stopped, and its worker is free again.
 func TestConsumeGoexit(t *testing.T) {

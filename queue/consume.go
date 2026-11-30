@@ -712,9 +712,11 @@ func cut(s string) string {
 }
 
 // finish writes the result r of the message of j, trying again while the
-// database fails until Consume returns, and frees its worker. Once Consume
-// returned, it writes nothing, so that the program may close the database:
-// the message comes again once its hold ends.
+// database fails, and frees its worker. It gives up once the result failed
+// for giveUp, or Consume returned: then the hold of the message is no
+// longer renewed, and the message comes again once the hold ends, the take
+// counted. Once Consume returned, it writes nothing, so that the program
+// may close the database.
 func (c *consumer) finish(j *job, r result) {
 	defer func() {
 		c.mu.Lock()
@@ -736,6 +738,7 @@ func (c *consumer) finish(j *job, r result) {
 	defer c.writing.Done()
 	c.logResult(j, r)
 	wait := c.cfg.t.retryWait[0]
+	var failing time.Time
 	for {
 		err := c.write(j, r)
 		if err == nil {
@@ -746,6 +749,11 @@ func (c *consumer) finish(j *job, r result) {
 			return
 		}
 		c.failed(err)
+		if failing.IsZero() {
+			failing = time.Now()
+		} else if time.Since(failing) >= c.cfg.t.giveUp {
+			return
+		}
 		sleep(wait, c.quit, nil, nil)
 		c.mu.Lock()
 		closed := c.closed
@@ -848,11 +856,10 @@ func (c *consumer) renew() error {
 	now := time.Now()
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
-	if _, err := c.q.exec(sctx, c.sql.renew, runAt(now, now.Add(c.cfg.t.lease)), string(list)); err != nil {
-		return err
-	}
-	c.worked()
-	return nil
+	// A renewal that works does not count as the database working: it
+	// would hide results that cannot be written.
+	_, err = c.q.exec(sctx, c.sql.renew, runAt(now, now.Add(c.cfg.t.lease)), string(list))
+	return err
 }
 
 // shutdown ends Consume once ctx ended, or the database failed for too
