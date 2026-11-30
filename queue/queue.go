@@ -391,9 +391,10 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 			// ID v0.2 gave: none is one that v0.2 gave, or gives as long as
 			// it runs beside this version, unless it publishes 4 billion
 			// messages meanwhile. SQLite gives the next ID past the larger of
-			// the sequence of the table and its largest ID.
+			// the sequence of the table and its largest ID. The sequence has
+			// the name of the table as it was made, in any case of letters.
 			if _, err := tx.ExecContext(ctx, `INSERT INTO main.sqlite_sequence (name, seq)
-				SELECT ?1, max(coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2), 0),
+				SELECT ?1, max(coalesce((SELECT max(seq) FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0),
 					coalesce((SELECT max(id) FROM main.`+oldTable+`), 0)) + ?3`, table, oldTable, idGap); err != nil {
 				return fmt.Errorf("queue: table %s: %w", table, err)
 			}

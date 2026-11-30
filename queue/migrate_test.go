@@ -674,6 +674,29 @@ func TestMigrateIDs(t *testing.T) {
 	}
 }
 
+// So it is when v0.2 was given Table("LIUSTACK_QUEUE"): SQLite takes it
+// for liustack_queue, and keeps the last ID it gave under the name in that
+// case.
+func TestMigrateIDsUpperCase(t *testing.T) {
+	db := openDB(t)
+	for _, s := range v02Schema {
+		if _, err := db.Exec(strings.Replace(s, v02+" ", "main.LIUSTACK_QUEUE ", 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push(t, db, "jobs", "a", time.Now(), "")
+	push(t, db, "jobs", "b", time.Now(), "")
+	// v0.2 gave IDs up to 40, and the messages 3 to 40 are gone.
+	if n := v02Do(t, db, `UPDATE main.sqlite_sequence SET seq = 40 WHERE name = 'LIUSTACK_QUEUE'`); n != 1 {
+		t.Fatalf("%d rows of sqlite_sequence for LIUSTACK_QUEUE", n)
+	}
+	q := newQueue(t, db, "other")
+	publish(t, q, "of v0.3")
+	if rs := rowsOf(t, db, defaultTable, "queue = 'other'"); len(rs) != 1 || rs[0].id != 40+1<<32+1 {
+		t.Fatalf("rows %+v, want ID %d", rs, 40+1<<32+1)
+	}
+}
+
 // A message moved to the default subscription keeps the ID v0.2 gave it, so
 // that a handler that keys its work by the ID sees the message it ran. One
 // whose ID the table has, as when the table of v0.2 was made again, gets a
