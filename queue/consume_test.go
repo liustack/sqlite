@@ -817,6 +817,43 @@ func TestDeleteCancels(t *testing.T) {
 	}
 }
 
+// The result of a handler whose message is no longer held for it is not
+// written, and its record says so: not that the message comes again, and
+// also when the handler handled it.
+func TestNotHeldRecord(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint("fail=", fail), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "orders")
+			id := insertDead(t, db, "orders", "", time.Now(), "m", "")
+			b := newBlocking()
+			rs := &records{}
+			r := consume(t, q, func(ctx context.Context, m *Message) error {
+				if err := b.h(ctx, m); fail {
+					return err
+				}
+				return nil
+			}, Dead(), shortHold, Logger(slog.New(rs)))
+			recv(t, b.started, "the handler runs")
+			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
+				t.Fatalf("deleted %d: %v, want 1", n, err)
+			}
+			recv(t, b.cause, "the handler ends")
+			if err := r.stop(t, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			e := ""
+			if fail {
+				e = context.Canceled.Error()
+			}
+			want := []string{fmt.Sprintf(`WARN queue: result not written: the message is no longer held for this handler queue=orders sub= id=%d attempt=1 error=%q`, id, e)}
+			if got := rs.lines(); !slices.Equal(got, want) {
+				t.Fatalf("the records:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+		})
+	}
+}
+
 // A renewal that works after some that failed says the database works
 // again: with each worker busy, Consume does not give up on it.
 func TestRenewRecovers(t *testing.T) {

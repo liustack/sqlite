@@ -157,9 +157,10 @@ func MaxRun(d time.Duration) ConsumeOption {
 }
 
 // Logger has Consume write a record for each failure of a handler, each
-// panic and each message that dies. Without it, Consume writes nothing: the
-// last error of a live message is kept in the table either way, but the
-// errors of a handler of dead messages are written here only.
+// panic and each message that dies, and for each result not written as its
+// message was no longer held for the handler. Without it, Consume writes
+// nothing: the last error of a live message is kept in the table either
+// way, but the errors of a handler of dead messages are written here only.
 func Logger(l *slog.Logger) ConsumeOption {
 	return consumeFunc(func(c *consumeConfig) { c.logger = l })
 }
@@ -988,58 +989,85 @@ func (c *consumer) finish(j *job, r result) {
 	c.writing.Add(1)
 	c.mu.Unlock()
 	defer c.writing.Done()
-	c.logResult(j, r)
+	// The record comes after the write, which says whether the message was
+	// still held for j.
+	if n, written := c.writeResult(j, r); written && n == 0 {
+		c.logNotHeld(j, r)
+	} else {
+		c.logResult(j, r)
+	}
+}
+
+// writeResult writes the result r of the message of j, trying again while
+// the database fails, until finish gives up. It says how many rows the
+// write changed, and whether it was written.
+func (c *consumer) writeResult(j *job, r result) (int64, bool) {
 	wait := c.cfg.t.retryWait[0]
 	var failing time.Time
 	for {
-		err := c.write(j, r)
+		n, err := changed(c.write(j, r))
 		if err == nil {
 			c.worked()
-			return
+			return n, true
 		}
 		if closedDB(err) {
-			return
+			return 0, false
 		}
 		c.failed(err)
 		if failing.IsZero() {
 			failing = time.Now()
 		} else if time.Since(failing) >= c.cfg.t.giveUp {
-			return
+			return 0, false
 		}
 		sleep(wait, c.quit, nil, nil)
 		c.mu.Lock()
 		closed := c.closed
 		c.mu.Unlock()
 		if closed {
-			return
+			return 0, false
 		}
 		wait = min(2*wait, c.cfg.t.retryWait[1])
 	}
 }
 
-// write writes the result r of the message of j, while it is held for j.
-func (c *consumer) write(j *job, r result) error {
+// write writes the result r of the message of j, while it is held for j:
+// it changes no row once the message is no longer held for j.
+func (c *consumer) write(j *job, r result) (sql.Result, error) {
 	q := c.q
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
 	now := time.Now()
-	var err error
 	switch r.kind {
 	case done:
 		if j.keyed {
-			_, err = q.exec(sctx, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds())
-		} else {
-			_, err = q.exec(sctx, c.sql.done, j.m.ID, j.token)
+			return q.exec(sctx, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds())
 		}
+		return q.exec(sctx, c.sql.done, j.m.ID, j.token)
 	case retry:
-		_, err = q.exec(sctx, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{})...)
+		return q.exec(sctx, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{})...)
 	case dead:
 		// A Consume of the dead messages waits for one that died.
-		_, err = q.exec(sctx, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{})...)
+		return q.exec(sctx, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{})...)
 	default: // again
-		_, err = q.exec(sctx, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
+		return q.exec(sctx, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
 	}
-	return err
+}
+
+// logNotHeld writes the record of a result that was not written, as the
+// message of j was no longer held for it: the message went to the
+// subscriptions the queue got, was removed or deleted, or was taken again
+// once its hold ended. Whatever the result, it says only that, with the
+// error of the handler: the message does not come again from it. A panic
+// is still an error of the program.
+func (c *consumer) logNotHeld(j *job, r result) {
+	if c.cfg.logger == nil {
+		return
+	}
+	level := slog.LevelWarn
+	if r.panicked {
+		level = slog.LevelError
+	}
+	c.log(level, "queue: result not written: the message is no longer held for this handler", j.m.ID, j.m.Attempt, r.err)
 }
 
 // logResult writes a record of a failure, a panic or a death.
