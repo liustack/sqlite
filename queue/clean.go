@@ -80,21 +80,29 @@ type cleanerKey struct {
 // a database file has one Signal for as long as the process runs.
 var cleaners sync.Map
 
-func cleanerOf(k cleanerKey) *cleaner {
-	c, _ := cleaners.LoadOrStore(k, &cleaner{})
-	return c.(*cleaner)
+// cleanerOf gives the cleaner of a queue. The first round may start every
+// after the first use of the queue in the process.
+func cleanerOf(k cleanerKey, every time.Duration) *cleaner {
+	if c, ok := cleaners.Load(k); ok {
+		return c.(*cleaner)
+	}
+	c := &cleaner{}
+	c.next.Store(time.Now().Add(every).UnixNano())
+	have, _ := cleaners.LoadOrStore(k, c)
+	return have.(*cleaner)
 }
 
-// claim says whether a round may start now: none runs, and none started
-// within every. Then it gives the channel to give end as the round ends.
-func (c *cleaner) claim(every time.Duration) (chan struct{}, bool) {
+// claim says whether a round may start now: none runs and, unless early,
+// none started within every and the queue was first used before. Then it
+// gives the channel to give end as the round ends.
+func (c *cleaner) claim(every time.Duration, early bool) (chan struct{}, bool) {
 	now := time.Now().UnixNano()
-	if now < c.next.Load() {
+	if !early && now < c.next.Load() {
 		return nil, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.done != nil || now < c.next.Load() {
+	if c.done != nil || !early && now < c.next.Load() {
 		return nil, false
 	}
 	c.next.Store(now + int64(every))
@@ -128,12 +136,14 @@ func (c *cleaner) wait() {
 }
 
 // startClean starts a round of cleanup of the queue in a goroutine of its
-// own, unless one runs or one started within every in this process. It
-// does not wait for it, and the round writes outside any transaction of
-// the caller. A round that fails stops: the next one tries again. Once the
-// program closes the database, the round finds it closed and stops.
+// own, unless one runs, or one started within every in this process, or
+// the process first used the queue within every. It does not wait for it,
+// and the round writes outside any transaction of the caller. A round that
+// fails stops: the next one tries again. Once the program closes the
+// database, the round finds it closed and stops, but a statement of it
+// that runs then still ends: database/sql does not wait for it.
 func (q *Queue) startClean() {
-	done, ok := q.cl.claim(q.lim.every)
+	done, ok := q.cl.claim(q.lim.every, false)
 	if !ok {
 		return
 	}

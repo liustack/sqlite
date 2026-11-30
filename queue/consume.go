@@ -271,15 +271,15 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	return err
 }
 
-// cleanLoop starts a round of cleanup of the queue as Consume starts, and
-// then each every, unless one runs or one started within every in this
-// process. The round of Consume ends with ctx, which ends before Consume
-// returns: the round writes nothing after.
+// cleanLoop starts a round of cleanup of the queue as Consume starts,
+// unless one runs, and then each every, unless one runs or one started
+// within every in this process. The round of Consume ends with ctx, which
+// ends before Consume returns: the round writes nothing after.
 func (c *consumer) cleanLoop(ctx context.Context) {
 	t := time.NewTicker(c.q.lim.every)
 	defer t.Stop()
-	for {
-		if done, ok := c.q.cl.claim(c.q.lim.every); ok {
+	for first := true; ; first = false {
+		if done, ok := c.q.cl.claim(c.q.lim.every, first); ok {
 			c.q.clean(ctx)
 			c.q.cl.end(done)
 		}

@@ -25,10 +25,13 @@
 // for 7 days is dead. A dead message is deleted 30 days after it died, or
 // once its subscription has 10,000 dead messages that died after it. What is
 // left of a message kept for its key is deleted once the key is no longer
-// kept. New, Publish, PublishTx and Consume start a round of cleanup in a
-// goroutine of its own, at most once a minute for each queue in a process,
-// and do not wait for it. A round that fails stops, and the next one tries
-// again.
+// kept. A process cleans up each queue it uses at most once a minute, in a
+// round that runs in a goroutine of its own. Consume starts one as it
+// starts and then each minute, and waits for it before it returns. New,
+// Publish and PublishTx start one once the process has used the queue for
+// a minute, and do not wait for it: when the program closes the database,
+// such a round stops, but may still end the statement it runs after Close
+// returned. A round that fails stops, and the next one tries again.
 package queue
 
 import (
@@ -157,9 +160,9 @@ func Subscriptions(names ...string) Option {
 // file opened with github.com/liustack/sqlite. It makes the tables on first
 // use and declares the subscriptions given.
 //
-// A Queue has nothing to close. A round of cleanup that New or Publish
-// started stops once the program closes the database, and the one a Consume
-// started stops before Consume returns.
+// A Queue has nothing to close. A round of cleanup that Publish started
+// stops once the program closes the database, and the one a Consume started
+// stops before Consume returns.
 func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, error) {
 	c := config{table: defaultTable, lim: defaultLimits()}
 	for _, o := range opts {
@@ -213,7 +216,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	q.publishKey = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at, dedup_key)
 		SELECT ?1, sub, 0, ?2, ?3, ?4, ?5 FROM (` + subs + `)
 		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND NOT (state = 2 AND run_at <= ?4))`
-	q.cl = cleanerOf(cleanerKey{q.sig, c.table, name})
+	q.cl = cleanerOf(cleanerKey{q.sig, c.table, name}, c.lim.every)
 	q.startClean()
 	return q, nil
 }
