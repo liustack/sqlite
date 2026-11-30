@@ -928,15 +928,23 @@ func TestNotHeldRecord(t *testing.T) {
 }
 
 // A renewal that works after some that failed says the database works
-// again: with each worker busy, Consume does not give up on it.
+// again: with each worker busy, Consume does not give up on it. The first
+// two renewals fail, 50ms apart, with 300ms before Consume gives up. The
+// failures end with no write of the test, which on a slow disk could come
+// after those 300ms.
 func TestRenewRecovers(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "x")
-	if _, err := db.Exec(`CREATE TRIGGER refuse BEFORE UPDATE ON ` + defaultTable + `
-		WHEN OLD.state = 1 AND NEW.state = 1 BEGIN SELECT RAISE(ABORT, 'renewal refused'); END`); err != nil {
-		t.Fatal(err)
+	var renewals atomic.Int32
+	f := func() error {
+		if renewals.Add(1) <= 2 {
+			return errors.New("renewal refused")
+		}
+		return nil
 	}
+	renewHook.Store(&f)
+	t.Cleanup(func() { renewHook.Store(nil) })
 	started := make(chan struct{}, 1)
 	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		started <- struct{}{}
@@ -950,10 +958,6 @@ func TestRenewRecovers(t *testing.T) {
 		t.renew, t.poll, t.giveUp, t.shutdown = 50*time.Millisecond, 10*time.Millisecond, 300*time.Millisecond, 0
 	}))
 	recv(t, started, "the handler runs")
-	time.Sleep(120 * time.Millisecond) // renewals fail
-	if _, err := db.Exec(`DROP TRIGGER refuse`); err != nil {
-		t.Fatal(err)
-	}
 	eventually(t, 5*time.Second, "the message is handled, or Consume returns", func() bool {
 		select {
 		case <-r.ended:
@@ -966,6 +970,9 @@ func TestRenewRecovers(t *testing.T) {
 	case <-r.ended:
 		t.Fatalf("Consume returned %v once renewals worked again", r.err)
 	default:
+	}
+	if n := renewals.Load(); n < 3 {
+		t.Fatalf("%d renewals, want 2 that failed and then one that worked", n)
 	}
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
