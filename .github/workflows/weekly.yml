@@ -33,6 +33,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      # Temporary files and Go caches off C: (see the action).
+      - uses: ./.github/actions/windows-disk
+        if: runner.os == 'Windows'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -70,6 +73,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      # Temporary files and Go caches off C: (see the action).
+      - uses: ./.github/actions/windows-disk
+        if: runner.os == 'Windows'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
