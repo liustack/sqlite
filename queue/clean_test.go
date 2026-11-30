@@ -271,6 +271,38 @@ func TestCleanEndsWithConsume(t *testing.T) {
 	}
 }
 
+// A Consume that stops while a statement of its round of cleanup runs
+// does not interrupt it: an interrupt would roll back the whole batch of
+// group commit, and a write of the program that ran before the statement
+// in the batch would fail with SQLITE_ABORT_ROLLBACK. The statement runs
+// to its end, and the round stops after it.
+func TestStopDoesNotInterruptCleanup(t *testing.T) {
+	db, b := blockingDB(t)
+	q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+	// A message of b, due a month ago: the first write of the round makes
+	// it dead, and calls block().
+	id := put(t, db, "jobs", "b", stateWaiting, time.Now().Add(-30*24*time.Hour), "")
+	if _, err := db.Exec(`CREATE TRIGGER dying AFTER UPDATE ON ` + defaultTable + `
+		WHEN OLD.state = 0 AND NEW.state = 3 BEGIN SELECT block(); END`); err != nil {
+		t.Fatal(err)
+	}
+	var r *running
+	wrote := inBatchAfter(t, db, func() {
+		r = consume(t, q, func(context.Context, *Message) error { return nil }, Sub("a"))
+	})
+	recv(t, b.in, "the round makes the message dead")
+	r.cancel()
+	time.Sleep(100 * time.Millisecond) // an interrupt would have come
+	close(b.release)
+	if err := recv(t, wrote, "the write of the program returns"); err != nil {
+		t.Fatalf("the write of the program, in a batch with the round: %v", err)
+	}
+	if err := r.wait(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	in(t, db, stateDead, id)
+}
+
 // A round ends with no error to anyone once the program closes the
 // database, and writes nothing more: the test then deletes the directory.
 func TestCleanClosed(t *testing.T) {
