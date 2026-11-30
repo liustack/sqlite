@@ -531,18 +531,23 @@ type job struct {
 
 func (j *job) key() holdKey { return holdKey{j.m.ID, j.token} }
 
-// stmtCtx is the context of a statement of Consume, which waits for a
-// connection and the write lock as Publish does: a wait that ends is a
-// failure of the database. It does not end with the caller's context, so
-// that results are written after it ended.
+// stmtCtx is the context of a statement of Consume that writes, which
+// waits for a connection and the write lock as Publish does: a wait that
+// ends is a failure of the database. It does not end with the caller's
+// context, so that results are written after it ended, and so that the
+// end of that context does not interrupt a write that runs. The driver
+// may run a write in one transaction with those of other callers (group
+// commit), and an interrupt rolls back the whole transaction: the others
+// would fail with SQLITE_ABORT_ROLLBACK. Each write of Consume is one
+// short statement, so it holds the write lock no longer for that.
 func (c *consumer) stmtCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(c.bg, c.q.wait)
 }
 
-// lookCtx is the context of a statement that looks for messages or takes
-// them. It waits as stmtCtx does, and ends with the caller's context ctx,
-// so that Consume does not wait for a connection or the write lock once
-// ctx ended.
+// lookCtx is the context of a statement that looks for messages: a read,
+// which no other caller's write waits on. It waits as stmtCtx does, and
+// ends with the caller's context ctx, so that Consume does not wait for a
+// connection once ctx ended.
 func (c *consumer) lookCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, c.q.wait)
 }
@@ -748,21 +753,27 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 // says how many messages the statement took or made dead.
 func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
-	sctx, cancel := c.lookCtx(ctx)
+	// A write: the end of ctx does not interrupt it (stmtCtx). It may then
+	// still wait for the write lock and run.
+	sctx, cancel := c.stmtCtx()
 	defer cancel()
 	// The hold counts from when the statement runs, after this.
 	holdEnds := time.Now().Add(c.cfg.t.lease)
 	res, err := c.q.exec(sctx, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
 	if err != nil {
-		// When it is that ctx ended, the take did nothing, so there is
-		// nothing to give back: the driver does not run a statement whose
-		// caller left, and a statement it interrupts leaves nothing. A give
-		// back would wait for the write lock that the take did not get.
+		// The take committed nothing, so there is nothing to give back.
 		return 0, err
 	}
 	taken, err := res.RowsAffected()
 	if err != nil || taken == 0 {
 		return 0, err
+	}
+	if ctx.Err() != nil {
+		// ctx ended as they were taken: they are not handled, and go back
+		// at once. Those the take made dead stay dead.
+		err := c.release(token)
+		c.gone(token)
+		return taken, err
 	}
 	jobs, err := c.fetch(ctx, token)
 	if err != nil {
