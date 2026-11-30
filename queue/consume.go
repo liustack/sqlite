@@ -921,10 +921,14 @@ func (c *consumer) renew() error {
 	}
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
-	// A renewal that works does not count as the database working: it
-	// would hide results that cannot be written.
-	_, err = c.q.exec(sctx, c.sql.renew, c.leaseMS(), string(list))
-	return err
+	if _, err := c.q.exec(sctx, c.sql.renew, c.leaseMS(), string(list)); err != nil {
+		return err
+	}
+	// With each worker busy, a renewal is what says that the database
+	// works again. A result that cannot be written still is given up on
+	// by finish, which counts its own failures.
+	c.worked()
+	return nil
 }
 
 // shutdown ends Consume once ctx ended, or the database failed for too
