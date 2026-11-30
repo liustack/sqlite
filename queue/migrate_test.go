@@ -959,11 +959,12 @@ func TestV02TableDropped(t *testing.T) {
 	}
 }
 
-// Putting the triggers on writes the marks of the rows that v0.2 holds,
-// of every queue, and no others, however many rows with keys the table of
-// v0.2 has that wait, were confirmed and keep their keys, or are dead. The
-// move takes those, with their keys, so Publish with any of the keys
-// publishes nothing, and neither does Push of v0.2.
+// Putting the triggers on writes nothing else, however many rows with keys
+// the table of v0.2 has. The move of a queue then marks the rows of the
+// queue that v0.2 holds, a batch at a time, and takes the others, which
+// wait, were confirmed and keep their keys, or are dead, with their keys:
+// Publish with any of the keys publishes nothing, and neither does Push of
+// v0.2. The rows of another queue are marked by the New of that queue.
 func TestAddTriggersMarksHeld(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch = 4 }))
@@ -982,27 +983,39 @@ func TestAddTriggersMarksHeld(t *testing.T) {
 		}
 		keys = append(keys, w, a, d)
 	}
-	held := []int64{v02Held(t, db, "jobs", "h0"), v02Held(t, db, "jobs", "h1"), v02Held(t, db, "other", "h0")}
-	if err := q.addTriggers(t.Context(), q.markSQL()); err != nil {
+	var held, heldKeys []string
+	var left []int64
+	for i := range 6 {
+		k := fmt.Sprint("h", i)
+		left = append(left, v02Held(t, db, "jobs", k))
+		held, heldKeys = append(held, k), append(heldKeys, k)
+	}
+	left = append(left, v02Held(t, db, "other", "h0"))
+	m := q.markSQL()
+	if err := q.addTriggers(t.Context(), m); err != nil {
 		t.Fatal(err)
 	}
 	if tr := triggers(t, db); !slices.Equal(tr, v02Triggers) {
 		t.Fatalf("triggers %v, want %v", tr, v02Triggers)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 3 {
-		t.Fatalf("putting the triggers on wrote %d rows, want the 3 marks of the rows v0.2 holds", n)
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 0 {
+		t.Fatalf("putting the triggers on wrote %d rows, want none", n)
 	}
-	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[h0 h1]" {
-		t.Fatalf("the table of the queue holds keys %v for v0.2, want [h0 h1]", m)
-	}
-	if m := marks(t, db, "other"); fmt.Sprint(m) != "[h0]" {
-		t.Fatalf("the table of the queue holds keys %v of other for v0.2, want [h0]", m)
+	// A write marks a batch of them at most.
+	if n, err := changed(db.Exec(m.markHeld, "jobs", 4)); err != nil || n != 4 {
+		t.Fatalf("a batch marked %d: %v, want 4", n, err)
 	}
 	clean(t, q)
-	if left := v02Left(t, db); fmt.Sprint(left) != fmt.Sprint(held) {
-		t.Fatalf("left in the table of v0.2: %v, want those held %v", left, held)
+	if l := v02Left(t, db); fmt.Sprint(l) != fmt.Sprint(left) {
+		t.Fatalf("left in the table of v0.2: %v, want those held %v", l, left)
 	}
-	for _, k := range append(keys, "h0", "h1") {
+	if mk := marks(t, db, "jobs"); fmt.Sprint(mk) != fmt.Sprint(held) {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want %v", mk, held)
+	}
+	if mk := marks(t, db, "other"); len(mk) != 0 {
+		t.Fatalf("the table of the queue holds keys %v of other for v0.2, want none before its New", mk)
+	}
+	for _, k := range append(keys, heldKeys...) {
 		publish(t, q, "of v0.3", Dedup(k))
 	}
 	if n := published(t, db, "of v0.3"); n != 0 {
@@ -1012,6 +1025,37 @@ func TestAddTriggersMarksHeld(t *testing.T) {
 		if v02PushKey(t, db, "jobs", "of v0.2", k) {
 			t.Errorf("v0.2 pushed key %s of a message moved", k)
 		}
+	}
+	other := newQueue(t, db, "other")
+	if mk := marks(t, db, "other"); fmt.Sprint(mk) != "[h0]" {
+		t.Fatalf("the table of the queue holds keys %v of other for v0.2, want [h0]", mk)
+	}
+	publish(t, other, "of v0.3", Dedup("h0"))
+	if n := published(t, db, "of v0.3"); n != 0 {
+		t.Fatal("published a key of other that v0.2 holds")
+	}
+}
+
+// A message that v0.2 held as the triggers were put on, and confirms before
+// it is marked, has its key kept as v0.2 keeps it.
+func TestV02AckBeforeMark(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	makeV02(t, db)
+	id := v02Held(t, db, "jobs", "k")
+	if err := q.addTriggers(t.Context(), q.markSQL()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if v02Do(t, db, v02AckKeep, ms(now.Add(v02Keep)), ms(now), id, 1) != 1 {
+		t.Fatal("v0.2 could not confirm")
+	}
+	if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 1 || rs[0].key.String != "k" || rs[0].state != stateDone || rs[0].runAt != ms(now.Add(v02Keep)) {
+		t.Fatalf("rows %+v, want the key kept until v0.2 lets it go", rs)
+	}
+	publish(t, q, "of v0.3", Dedup("k"))
+	if n := published(t, db, "of v0.3"); n != 0 {
+		t.Fatal("published a key v0.2 keeps")
 	}
 }
 

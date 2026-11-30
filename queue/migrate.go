@@ -63,14 +63,18 @@ const isOld = `(SELECT coalesce(sum(name IN ('created_at', 'ended_at')), 0) = 2 
 //   - unmarkTrigger deletes the mark once v0.2 deletes the row: once it
 //     was confirmed and its key kept no more, or moved here.
 //
-// As the triggers are put on, only the rows that v0.2 holds are marked
-// (addTriggers), so that the transaction writes no more marks than the
-// messages that processes of v0.2 hold at once, however many rows the
-// table of v0.2 has. The others need none: the move that follows takes
-// each row of the queue that v0.2 does not hold, with its key, before New
-// returns, and the move of another queue does so before the New of that
-// queue returns, so before it publishes. A row that v0.2 takes or requeues
-// before it moves gets its mark from stateTrigger.
+// The transaction that puts the triggers on writes nothing else, however
+// many rows the table of v0.2 has (addTriggers). Before each move, New and
+// each round mark the rows of the queue that v0.2 holds and that have no
+// mark, a batch at a time (markHeld): rows that v0.2 took before the
+// triggers were there, and never confirmed, stay held. The other rows of
+// the queue need no mark: the move takes each one, with its key, before
+// New returns, and one that v0.2 takes or requeues first gets its mark
+// from stateTrigger, one it confirms has its key kept. The rows of another
+// queue are marked and moved by the New of that queue, before it returns,
+// so before it publishes. A process whose New returned before the triggers
+// were there, as when the table of v0.2 is made after it, gets them, and
+// the marks of its queue, in its next round.
 //
 // A mark is a row of the default table with the queue and the key, in the
 // default subscription, in state 2 (kept for its key) until never. Publish
@@ -123,13 +127,14 @@ type markSQL struct {
 	// of the triggers it has, and whether queue ?2 has marks.
 	state string
 	// unmarkStale deletes up to ?1 marks of keys that no row of the table
-	// of v0.2 has, and markHeld marks the keys of the rows v0.2 holds,
-	// unless they are marked. Each reads the queues one by one, each found
-	// in the index after the one before it, and the rows of a queue by its
-	// index: markHeld those held only, by the index of v0.2 on queue, state
-	// and run_at. The + keeps SQLite from reading all the keys of the queue
-	// by the index of keys of v0.2 instead.
-	unmarkStale, markHeld string
+	// of v0.2 has, of every queue, each queue found in the index after the
+	// one before it.
+	unmarkStale string
+	// markHeld marks up to ?2 keys of the rows of queue ?1 that v0.2
+	// holds, unless they are marked. It reads those rows only, by the index
+	// of v0.2 on queue, state and run_at: the + keeps SQLite from reading
+	// all the keys of the queue by the index of keys of v0.2 instead.
+	markHeld string
 	// sweep deletes up to ?2 marks of queue ?1.
 	sweep string
 }
@@ -172,23 +177,20 @@ func (q *Queue) markSQL() markSQL {
 		(SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger'
 			AND name IN ('` + skipTrigger + `', '` + markTrigger + `', '` + stateTrigger + `', '` + unmarkTrigger + `')),
 		EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?2 AND ` + inQueue + `)`
-	// The queues of table t, as qs.
-	queues := func(t string) string {
-		return `WITH RECURSIVE qs(queue) AS (
-			SELECT (SELECT min(queue) FROM ` + t + `)
+	m.unmarkStale = `DELETE FROM ` + q.table + ` WHERE id IN (
+		WITH RECURSIVE qs(queue) AS (
+			SELECT (SELECT min(queue) FROM ` + q.table + `)
 			UNION ALL
-			SELECT (SELECT min(queue) FROM ` + t + ` WHERE queue > qs.queue) FROM qs WHERE qs.queue IS NOT NULL)`
-	}
-	m.unmarkStale = `DELETE FROM ` + q.table + ` WHERE id IN (` + queues(q.table) + `
+			SELECT (SELECT min(queue) FROM ` + q.table + ` WHERE queue > qs.queue) FROM qs WHERE qs.queue IS NOT NULL)
 		SELECT m.id FROM qs, ` + q.table + ` AS m WHERE m.queue = qs.queue AND m.sub = '' AND m.state = 2 AND m.run_at = ` + markAt + `
 			AND NOT EXISTS (SELECT 1 FROM ` + o + ` WHERE queue = m.queue AND dedup_key = m.dedup_key)
 		LIMIT ?1)`
-	m.markHeld = queues(o) + `
-		INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, dedup_key, published_at)
-		SELECT o.queue, '', 2, ` + markAt + `, x'', o.dedup_key, o.created_at FROM qs, ` + o + ` AS o
-		WHERE o.queue = qs.queue AND o.state = 1 AND +o.dedup_key IS NOT NULL
+	m.markHeld = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, dedup_key, published_at)
+		SELECT o.queue, '', 2, ` + markAt + `, x'', o.dedup_key, o.created_at FROM ` + o + ` AS o
+		WHERE o.queue = ?1 AND o.state = 1 AND +o.dedup_key IS NOT NULL
 			AND NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = o.queue AND dedup_key = o.dedup_key
-				AND +sub = '' AND +state = 2 AND +run_at = ` + markAt + `)`
+				AND +sub = '' AND +state = 2 AND +run_at = ` + markAt + `)
+		LIMIT ?2`
 	m.sweep = `DELETE FROM ` + q.table + ` WHERE id IN (SELECT id FROM ` + q.table + ` WHERE queue = ?1 AND ` + inQueue + ` LIMIT ?2)`
 	return m
 }
@@ -298,6 +300,15 @@ func (q *Queue) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	// The keys of the queue that v0.2 holds are marked before any of its
+	// messages move, a batch at a time, each batch a write of its own. No
+	// key is published in between: a process of this version publishes to
+	// the queue only once its New returns, and New returns only after this
+	// and the move. A process whose New returned before did both then, with
+	// the triggers on, and they marked each key that v0.2 took since.
+	if err := q.batches(ctx, m.markHeld, q.name, q.lim.batch); err != nil {
+		return err
+	}
 	// A batch copies a message for each subscription: so that it writes
 	// about a batch of rows, it moves fewer messages when there are more.
 	subs, err := q.subscriptions(ctx)
@@ -320,13 +331,12 @@ func (q *Queue) migrate(ctx context.Context) error {
 	return nil
 }
 
-// addTriggers puts the triggers on the table of v0.2, and marks the keys of
-// the rows that v0.2 holds, in one transaction: from then on each key that
-// v0.2 holds is marked, and each one it pushes or takes is marked as it
-// does. The first statement writes: a deferred transaction takes the write
-// lock with it, and reads what is there then. When the table of v0.2 was
-// dropped since migrate looked, it fails, as the move would, and the next
-// round deletes the marks of the queue.
+// addTriggers puts the triggers on the table of v0.2 in one transaction,
+// which writes nothing else, so that it is short however large that table
+// is: from then on each key that v0.2 pushes or takes is marked as it does.
+// The keys it held before are marked by migrate next. When the table of
+// v0.2 was dropped since migrate looked, it fails, as the move would, and
+// the next round deletes the marks of the queue.
 func (q *Queue) addTriggers(ctx context.Context, m markSQL) error {
 	wctx, cancel := context.WithTimeout(ctx, q.wait)
 	defer cancel()
@@ -335,7 +345,7 @@ func (q *Queue) addTriggers(ctx context.Context, m markSQL) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, s := range append(m.triggers, m.markHeld) {
+	for _, s := range m.triggers {
 		if _, err := tx.ExecContext(wctx, s); err != nil {
 			return fmt.Errorf("queue: the triggers on %s: %w", oldTable, err)
 		}

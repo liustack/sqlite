@@ -271,7 +271,7 @@ func TestMarkPlans(t *testing.T) {
 	}
 	noScans(t, q, []stmt{
 		{"unmarkStale", m.unmarkStale, []any{10}},
-		{"markHeld", m.markHeld, nil},
+		{"markHeld", m.markHeld, []any{"jobs", 10}},
 		{"sweep", m.sweep, []any{"jobs", 10}},
 	})
 	// state reads the schema, which has a row for each table, index and
@@ -289,7 +289,7 @@ func TestMarkPlans(t *testing.T) {
 	if p := strings.Join(plan(t, q, m.unmarkStale, 10), "\n"); !strings.Contains(p, "INDEX "+oldTable+"_key (queue=? AND dedup_key=?)") {
 		t.Errorf("unmarkStale does not look the key up in %s_key:\n%s", oldTable, p)
 	}
-	p := strings.Join(plan(t, q, m.markHeld), "\n")
+	p := strings.Join(plan(t, q, m.markHeld, "jobs", 10), "\n")
 	t.Logf("markHeld:\n%s", p)
 	if !strings.Contains(p, "INDEX "+oldTable+"_due (queue=? AND state=?)") || !strings.Contains(p, "INDEX "+defaultTable+"_key (queue=? AND dedup_key=?)") {
 		t.Errorf("markHeld does not read the rows v0.2 holds by %s_due, and look their keys up in %s_key:\n%s", oldTable, defaultTable, p)
