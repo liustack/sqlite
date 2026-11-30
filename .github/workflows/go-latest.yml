@@ -47,6 +47,8 @@ jobs:
             goarch: amd64
           - name: windows/amd64
             os: windows-2025
+          - name: windows/arm64
+            os: windows-11-arm
     defaults:
       run:
         # Git Bash on windows.
@@ -62,7 +64,15 @@ jobs:
           check-latest: true
       - run: go version
       - run: go vet -asmdecl=false -tags sqlite_anygo ./...
-      - run: go test -count=1 -tags sqlite_anygo ./...
+      # As in test.yml: on the system disk of the Windows runners a flush
+      # has waited seconds, so the tests keep their files on the disk of the
+      # workspace and the packages run one at a time.
+      - name: temporary files on Windows
+        if: runner.os == 'Windows'
+        run: |
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - run: go test -count=1 ${{ runner.os == 'Windows' && '-p 1' || '' }} -tags sqlite_anygo ./...
 
   # The Go releases the module lets build: the go line of go.mod and the
   # newest patch release of each minor version up to the one
@@ -82,8 +92,12 @@ jobs:
             os: ubuntu-24.04-arm
           - name: darwin/arm64
             os: macos-15
+          - name: darwin/amd64
+            os: macos-15-intel
           - name: windows/amd64
             os: windows-2025
+          - name: windows/arm64
+            os: windows-11-arm
     defaults:
       run:
         shell: bash
@@ -93,6 +107,15 @@ jobs:
         with:
           go-version-file: go.mod
       - run: GO_VERSIONS_LIST=1 scripts/go-versions.sh
+      # As in test.yml: on the system disk of the Windows runners a flush
+      # has waited seconds, so the tests keep their files on the disk of the
+      # workspace and the packages run one at a time.
+      - name: temporary files on Windows
+        if: runner.os == 'Windows'
+        run: |
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "GO_VERSIONS_TESTFLAGS=-p 1" >> "$GITHUB_ENV"
       - name: Tests with each release
         run: scripts/go-versions.sh
       - name: Keep the logs
