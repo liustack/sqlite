@@ -199,8 +199,20 @@ func publishHelper(ctx context.Context, q *Queue) int {
 // messages, each with a write of the program. It says "ready", and starts
 // once it reads a line, for QUEUE_TEST_RUN milliseconds. Each goroutine
 // writes QUEUE_TEST_RATE times a second at most, as fast as it can when it
-// is 0. It says "published B" and "handled B", "error E" for each error of
-// any of them, "wrote N" with the writes of the program alone, and "done"
+// is 0.
+//
+// The run ends by a flag, not by a context: a call still running then runs
+// to its end. The end of a context would interrupt its statement, and with
+// it the others of its batch of group commit, which then fail with
+// SQLITE_ABORT_ROLLBACK: what the driver does then is not what this tests.
+// Consume, whose context is the only way to stop it, is stopped once no
+// other call runs and the handlers no longer write.
+//
+// It says "published B" and "handled B" for each message, "error E" for
+// each error, "late K T" for a call of kind K (publish, publishTx, handled,
+// write) that began in the run and returned after its end, T after it
+// began, "work A X H W" with the calls of each kind that returned in the
+// run (published alone, in a transaction, handled, written), and "done"
 // once it stopped.
 func busyHelper(ctx context.Context, q *Queue) int {
 	say("ready")
@@ -208,62 +220,102 @@ func busyHelper(ctx context.Context, q *Queue) int {
 		say("error %v", err)
 		return 1
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(envInt("QUEUE_TEST_RUN"))*time.Millisecond)
-	defer cancel()
+	run := time.Duration(envInt("QUEUE_TEST_RUN")) * time.Millisecond
+	ends := time.Now().Add(run)
+	end := make(chan struct{})
+	time.AfterFunc(run, func() { close(end) })
+	over := func() bool {
+		select {
+		case <-end:
+			return true
+		default:
+			return false
+		}
+	}
 	rate := envInt("QUEUE_TEST_RATE")
 	// turns gives a func that waits for the next turn of a goroutine, false
 	// once the run ends.
 	turns := func() (next func() bool, stop func()) {
 		if rate == 0 {
-			return func() bool { return ctx.Err() == nil }, func() {}
+			return func() bool { return !over() }, func() {}
 		}
 		tick := time.NewTicker(time.Second / time.Duration(rate))
 		return func() bool {
 			select {
 			case <-tick.C:
-				return true
-			case <-ctx.Done():
+				return !over()
+			case <-end:
 				return false
 			}
 		}, tick.Stop
 	}
-	var errs, wrote atomic.Int64
-	fail := func(err error) {
-		// Once the run ends, a call cut short by its end, or a transaction
-		// database/sql rolled back for it, is no error.
-		if ctx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone)) {
-			return
+	const (
+		kindPublish = iota
+		kindPublishTx
+		kindHandled
+		kindWrite
+	)
+	kinds := [...]string{"publish", "publishTx", "handled", "write"}
+	var errs atomic.Int64
+	var work [len(kinds)]atomic.Int64
+	// call runs one call of kind k, and says how it went.
+	call := func(k int, f func() error) error {
+		began := time.Now()
+		err := f()
+		if returned := time.Now(); returned.After(ends) && began.Before(ends) {
+			say("late %s %v", kinds[k], returned.Sub(began).Round(100*time.Microsecond))
+		} else if err == nil && returned.Before(ends) {
+			work[k].Add(1)
 		}
-		errs.Add(1)
-		say("error %v", err)
+		if err != nil {
+			errs.Add(1)
+			say("error %s: %v", kinds[k], err)
+		}
+		return err
 	}
 	db := q.db
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		err := q.Consume(ctx, func(ctx context.Context, m *Message) error {
-			if _, err := db.Exec(`UPDATE counts SET n = n + 1 WHERE name = 'handled'`); err != nil {
-				fail(err)
-				return err
+	// The handlers write rows of the program while writes is true. Setting
+	// it false waits for the handlers that write.
+	var writing sync.RWMutex
+	writes := true
+	cctx, stopConsume := context.WithCancel(ctx)
+	defer stopConsume()
+	consumed := make(chan struct{})
+	go func() {
+		defer close(consumed)
+		err := q.Consume(cctx, func(_ context.Context, m *Message) error {
+			writing.RLock()
+			defer writing.RUnlock()
+			if writes {
+				if err := call(kindHandled, func() error {
+					_, err := db.Exec(`UPDATE counts SET n = n + 1 WHERE name = 'handled'`)
+					return err
+				}); err != nil {
+					return err
+				}
 			}
 			say("handled %s", m.Body)
 			return nil
 		}, Workers(8))
 		if err != nil {
-			fail(err)
+			errs.Add(1)
+			say("error Consume: %v", err)
 		}
-	})
+	}()
+	// The calls have a context with no end, and wait for the write lock up
+	// to the busy timeout.
+	bg := context.Background()
 	pid := os.Getpid()
+	var wg sync.WaitGroup
 	for g := range 4 {
 		wg.Go(func() {
 			next, stop := turns()
 			defer stop()
 			for i := 0; next(); i++ {
 				body := fmt.Sprintf("%d-p%d-%d", pid, g, i)
-				if err := q.Publish(ctx, []byte(body)); err != nil {
-					fail(err)
-					continue
+				if call(kindPublish, func() error { return q.Publish(bg, []byte(body)) }) == nil {
+					say("published %s", body)
 				}
-				say("published %s", body)
 			}
 		})
 	}
@@ -273,8 +325,8 @@ func busyHelper(ctx context.Context, q *Queue) int {
 			defer stop()
 			for i := 0; next(); i++ {
 				body := fmt.Sprintf("%d-t%d-%d", pid, g, i)
-				err := func() error {
-					tx, err := db.BeginTx(ctx, nil)
+				err := call(kindPublishTx, func() error {
+					tx, err := db.BeginTx(bg, nil)
 					if err != nil {
 						return err
 					}
@@ -282,16 +334,14 @@ func busyHelper(ctx context.Context, q *Queue) int {
 					if _, err := tx.Exec(`INSERT INTO orders (body) VALUES (?)`, body); err != nil {
 						return err
 					}
-					if err := q.PublishTx(ctx, tx, []byte(body)); err != nil {
+					if err := q.PublishTx(bg, tx, []byte(body)); err != nil {
 						return err
 					}
 					return tx.Commit()
-				}()
-				if err != nil {
-					fail(err)
-					continue
+				})
+				if err == nil {
+					say("published %s", body)
 				}
-				say("published %s", body)
 			}
 		})
 	}
@@ -300,16 +350,20 @@ func busyHelper(ctx context.Context, q *Queue) int {
 			next, stop := turns()
 			defer stop()
 			for next() {
-				if _, err := db.ExecContext(ctx, `UPDATE counts SET n = n + 1 WHERE name = 'written'`); err != nil {
-					fail(err)
-					continue
-				}
-				wrote.Add(1)
+				call(kindWrite, func() error {
+					_, err := db.ExecContext(bg, `UPDATE counts SET n = n + 1 WHERE name = 'written'`)
+					return err
+				})
 			}
 		})
 	}
 	wg.Wait()
-	say("wrote %d", wrote.Load())
+	writing.Lock()
+	writes = false
+	writing.Unlock()
+	stopConsume()
+	<-consumed
+	say("work %d %d %d %d", work[kindPublish].Load(), work[kindPublishTx].Load(), work[kindHandled].Load(), work[kindWrite].Load())
 	say("done")
 	if errs.Load() > 0 {
 		return 1
@@ -722,22 +776,24 @@ func busyRun(t *testing.T, n, rate int, run time.Duration) {
 	inTx := map[string]bool{}
 	for i, h := range hs {
 		code, said := h.wait()
-		alone, withTx, got, wrote := 0, 0, 0, 0
+		var work []int
+		var late []string
 		for _, l := range said {
 			switch f := strings.Fields(l); f[0] {
 			case "published":
 				published[f[1]] = true
 				if strings.Contains(f[1], "-t") {
 					inTx[f[1]] = true
-					withTx++
-				} else {
-					alone++
 				}
 			case "handled":
 				handled[f[1]] = true
-				got++
-			case "wrote":
-				wrote, _ = strconv.Atoi(f[1])
+			case "late":
+				late = append(late, strings.Join(f[1:], " "))
+			case "work":
+				for _, s := range f[1:] {
+					n, _ := strconv.Atoi(s)
+					work = append(work, n)
+				}
 			case "ready", "done":
 			default:
 				t.Errorf("process %d said %q", i, l)
@@ -746,9 +802,14 @@ func busyRun(t *testing.T, n, rate int, run time.Duration) {
 		if code != 0 {
 			t.Errorf("process %d: exit code %d", i, code)
 		}
-		t.Logf("process %d: %d published alone, %d in a transaction, %d handled, %d rows written alone", i, alone, withTx, got, wrote)
-		if alone == 0 || withTx == 0 || got == 0 || wrote == 0 {
-			t.Errorf("process %d did not do each kind of work", i)
+		if len(work) != 4 {
+			t.Errorf("process %d said no work: %q", i, said[max(0, len(said)-5):])
+			continue
+		}
+		t.Logf("process %d: in the run %d published alone, %d in a transaction, %d handled, %d rows written alone. Running at its end: %q",
+			i, work[0], work[1], work[2], work[3], late)
+		if slices.Contains(work, 0) {
+			t.Errorf("process %d did not do each kind of work in the run", i)
 		}
 	}
 	if t.Failed() {
