@@ -21,7 +21,9 @@ type DeadMessage struct {
 	Body []byte
 	// Attempt is how many times the message was taken before it died.
 	Attempt int
-	// Error is the last error of a handler of the message, or why it died.
+	// Error is why the message died: the error of its last attempt, or
+	// what the queue says, such as a hold that ended or a message due and
+	// not taken. A Consume with Dead does not change it.
 	Error       string
 	PublishedAt time.Time
 	DeadAt      time.Time

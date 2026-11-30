@@ -124,9 +124,13 @@ func Sub(name string) SubOption { return SubOption{name} }
 // and one with a key is kept for it as a message handled. When h fails,
 // the message comes again as a live one does, its takes counted from 0
 // again. A dead message taken MaxAttempts times and not handled, or whose
-// handler returns NoRetry, is given up: it stays dead with its last error,
-// and listed by Dead, and no Consume hands it out again. Requeue makes it
-// live, and Delete or the limits on dead messages delete it.
+// handler returns NoRetry, is given up: it stays dead and listed by Dead,
+// and no Consume hands it out again. Requeue makes it live, and Delete or
+// the limits on dead messages delete it.
+//
+// A dead message keeps why it died as its error, the Error that Dead lists
+// and that h gets: the errors of h go to the Logger, if one is given, and
+// not to the table.
 func Dead() ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.dead = true }) }
 
 // Workers is how many messages Consume handles at once, each in a goroutine
@@ -153,7 +157,8 @@ func MaxRun(d time.Duration) ConsumeOption {
 
 // Logger has Consume write a record for each failure of a handler, each
 // panic and each message that dies. Without it, Consume writes nothing: the
-// last error of a message is kept in the table either way.
+// last error of a live message is kept in the table either way, but the
+// errors of a handler of dead messages are written here only.
 func Logger(l *slog.Logger) ConsumeOption {
 	return consumeFunc(func(c *consumeConfig) { c.logger = l })
 }
@@ -342,10 +347,15 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	waiting, held, attempt := "0", "1", "attempt"
 	goneRunAt, goneDeadAt := nowMS, nowMS
 	keep := `state = 2, run_at = ` + nowMS + ` + ?3, body = x'', error = NULL`
+	// The errors of a hold that ended (take), of a handler that failed
+	// (retry) and of one that failed for the last time (dead).
+	takeErr, retryErr, deadErr := `, error = CASE WHEN state = 1 THEN ?7 ELSE error END`, `, error = ?4`, `, error = ?3`
 	if dead {
 		waiting, held, attempt = "3", "4", "dead_attempt"
 		goneRunAt, goneDeadAt = strconv.FormatInt(never, 10), "dead_at"
 		keep = keepRow
+		// A dead message keeps why it died as its error (errArgs).
+		takeErr, retryErr, deadErr = "", "", ""
 	}
 	t := q.table
 	in := ` FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = `
@@ -369,8 +379,7 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 				` + attempt + ` = CASE WHEN ` + last + ` THEN ` + attempt + ` ELSE ` + attempt + ` + 1 END,
 				token = ?3,
 				run_at = CASE WHEN ` + last + ` THEN ` + goneRunAt + ` ELSE ` + nowMS + ` + ?4 END,
-				dead_at = CASE WHEN ` + last + ` THEN ` + goneDeadAt + ` ELSE dead_at END,
-				error = CASE WHEN state = ` + held + ` THEN ?7 ELSE error END
+				dead_at = CASE WHEN ` + last + ` THEN ` + goneDeadAt + ` ELSE dead_at END` + takeErr + `
 			WHERE id IN (SELECT id FROM (
 				SELECT id, run_at FROM (SELECT id, run_at` + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
 				UNION ALL
@@ -391,9 +400,9 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))`,
 		done:  `DELETE FROM ` + t + byToken,
 		keep:  `UPDATE ` + t + ` SET ` + keep + byToken,
-		retry: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3, error = ?4` + byToken,
+		retry: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3` + retryErr + byToken,
 		again: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3, ` + attempt + ` = ` + attempt + ` - 1` + byToken,
-		dead:  `UPDATE ` + t + ` SET state = 3, run_at = ` + goneRunAt + `, dead_at = ` + goneDeadAt + `, error = ?3` + byToken,
+		dead:  `UPDATE ` + t + ` SET state = 3, run_at = ` + goneRunAt + `, dead_at = ` + goneDeadAt + deadErr + byToken,
 	}
 }
 
@@ -639,7 +648,7 @@ func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
 	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
-	res, err := c.q.exec(sctx, c.sql.take, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts, leaseEnded)
+	res, err := c.q.exec(sctx, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
 	if err != nil {
 		// When it is that ctx ended, the take did nothing, so there is
 		// nothing to give back: the driver does not run a statement whose
@@ -733,9 +742,28 @@ func (c *consumer) gone(token int64) {
 		var attempt int
 		var text string
 		if rows.Scan(&id, &attempt, &text) == nil {
+			if c.cfg.dead {
+				text = deadTakenOut // the row keeps why it died
+			}
 			c.log(slog.LevelError, c.goneMsg(), id, attempt, text)
 		}
 	}
+}
+
+// deadTakenOut is what the record of a dead message given up as it is
+// taken says: most often the hold of its last take ended, but it may also
+// be that a Consume before had a higher MaxAttempts.
+const deadTakenOut = "queue: taken MaxAttempts times as a dead message and not handled"
+
+// errArgs gives args, and then e for the statements of Consume that write
+// the error of a message: not for a dead message, which keeps why it died
+// as its error. The errors of a handler of dead messages go to the Logger
+// only.
+func (c *consumer) errArgs(e string, args ...any) []any {
+	if c.cfg.dead {
+		return args
+	}
+	return append(args, e)
 }
 
 // goneMsg is the record of a message taken as many times as it may be, or
@@ -932,10 +960,10 @@ func (c *consumer) write(j *job, r result) error {
 			_, err = q.exec(sctx, c.sql.done, j.m.ID, j.token)
 		}
 	case retry:
-		_, err = q.exec(sctx, c.sql.retry, j.m.ID, j.token, runAt(now, r.at), r.err, queuehook.Wake{})
+		_, err = q.exec(sctx, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{})...)
 	case dead:
 		// A Consume of the dead messages waits for one that died.
-		_, err = q.exec(sctx, c.sql.dead, j.m.ID, j.token, r.err, queuehook.Wake{})
+		_, err = q.exec(sctx, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{})...)
 	default: // again
 		_, err = q.exec(sctx, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
 	}

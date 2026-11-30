@@ -68,19 +68,27 @@ func TestConsumePlans(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	for _, dead := range []bool{false, true} {
 		s := q.consumeSQL(dead)
+		// A dead message keeps why it died: the statements of a Consume with
+		// Dead write no error.
+		errs := func(args []any) []any {
+			if dead {
+				return args[:len(args)-1]
+			}
+			return args
+		}
 		held := []any{1, 2, 3, "error"}
 		noScans(t, q, []stmt{
 			{"next", s.next, []any{"jobs", ""}},
-			{"take", s.take, []any{"jobs", "", 1, 2, 10, 20, "error"}},
+			{"take", s.take, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
 			{"fetch", s.fetch, []any{"jobs", "", 1}},
 			{"release", s.release, []any{"jobs", "", 1}},
 			{"died", s.died, []any{"jobs", "", 1}},
 			{"renew", s.renew, []any{1, "[[1,2],[3,4]]"}},
 			{"done", s.done, held[:2]},
 			{"keep", s.keep, held[:3]},
-			{"retry", s.retry, held},
+			{"retry", s.retry, errs(held)},
 			{"again", s.again, held[:3]},
-			{"dead", s.dead, []any{1, 2, "error"}},
+			{"dead", s.dead, errs([]any{1, 2, "error"})},
 		})
 	}
 }

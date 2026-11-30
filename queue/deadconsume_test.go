@@ -91,8 +91,9 @@ func TestConsumeDead(t *testing.T) {
 // A handler of dead messages that fails gets the message again after the
 // backoff, its takes counted apart from those before it died. Once they
 // run out, or the handler returns NoRetry, the message is given up: it
-// stays dead and listed, with its last error, and is not handed out again.
-// Requeue makes it live with its takes from 0.
+// stays dead and listed, and is not handed out again. Its error stays why
+// it died: the errors of the handler of dead messages go to the Logger
+// only. Requeue makes it live with its takes from 0.
 func TestConsumeDeadRetry(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -125,10 +126,10 @@ func TestConsumeDeadRetry(t *testing.T) {
 	}
 	mu.Unlock()
 	for id, want := range map[int64]deadRow{
-		failing: {state: stateDead, attempt: 20, deadAttempt: 3, err: "boom 3"},
-		bad:     {state: stateDead, attempt: 20, deadAttempt: 1, err: "bad"},
+		failing: {state: stateDead, attempt: 20, deadAttempt: 3},
+		bad:     {state: stateDead, attempt: 20, deadAttempt: 1},
 	} {
-		want.runAt, want.deadAt = never, sql.NullInt64{Int64: ms(deadAt), Valid: true}
+		want.runAt, want.deadAt, want.err = never, sql.NullInt64{Int64: ms(deadAt), Valid: true}, "failed"
 		if r := deadRowOf(t, db, id); r != want {
 			t.Errorf("message %d given up: %+v, want %+v", id, r, want)
 		}
@@ -136,6 +137,11 @@ func TestConsumeDeadRetry(t *testing.T) {
 	list, err := q.Dead(t.Context(), 10)
 	if err != nil || fmt.Sprint(idsOf(list)) != fmt.Sprint([]int64{failing, bad}) {
 		t.Fatalf("Dead: %v, %v, want both listed", idsOf(list), err)
+	}
+	for _, m := range list {
+		if m.Error != "failed" {
+			t.Errorf("Dead lists message %d with error %q, want why it died", m.ID, m.Error)
+		}
 	}
 	got := rs.lines()
 	slices.Sort(got)
@@ -160,7 +166,7 @@ func TestConsumeDeadRetry(t *testing.T) {
 
 // A dead message whose hold ended before it had a result is taken again,
 // and the take counts. One taken MaxAttempts times is given up, without
-// going to a handler.
+// going to a handler. Each keeps why it died as its error.
 func TestConsumeDeadHoldEnded(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -175,17 +181,18 @@ func TestConsumeDeadHoldEnded(t *testing.T) {
 		got <- *m
 		return nil
 	}, Dead(), MaxAttempts(3), Logger(slog.New(rs)))
-	if m := recv(t, got, "the message whose hold ended is handled"); m.ID != ended || m.Attempt != 2 {
-		t.Fatalf("handled %+v, want message %d at attempt 2", m, ended)
+	if m := recv(t, got, "the message whose hold ended is handled"); m.ID != ended || m.Attempt != 2 || m.Error != "failed" {
+		t.Fatalf("handled %+v, want message %d at attempt 2 with why it died", m, ended)
 	}
 	eventually(t, 5*time.Second, "the message handled is deleted", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, ended) == 0
 	})
-	if r := deadRowOf(t, db, last); r.state != stateDead || r.deadAttempt != 3 || r.runAt != never || r.err != leaseEnded {
-		t.Fatalf("the message taken for the last time: %+v, want it given up", r)
+	if r := deadRowOf(t, db, last); r.state != stateDead || r.deadAttempt != 3 || r.runAt != never || r.err != "failed" {
+		t.Fatalf("the message taken for the last time: %+v, want it given up with why it died", r)
 	}
-	if l := rs.lines(); len(l) != 1 || !strings.Contains(l[0], "dead message given up") || !strings.Contains(l[0], fmt.Sprintf("id=%d attempt=3", last)) {
-		t.Fatalf("records: %q, want message %d given up", l, last)
+	want := fmt.Sprintf(`ERROR queue: dead message given up queue=jobs sub= id=%d attempt=3 error=%q`, last, deadTakenOut)
+	if l := rs.lines(); len(l) != 1 || l[0] != want {
+		t.Fatalf("records: %q, want %q", l, want)
 	}
 	select {
 	case m := <-got:
@@ -292,7 +299,7 @@ func TestConsumeDeadSub(t *testing.T) {
 }
 
 // A handler gets the error of the attempt before, none the first time, and
-// a handler of dead messages gets why the message died, and when.
+// a handler of dead messages gets why the message died, and when, each time.
 // A message requeued starts again with no error.
 func TestMessageError(t *testing.T) {
 	type seen struct {
@@ -343,7 +350,7 @@ func TestMessageError(t *testing.T) {
 		deadAt := time.Now().Add(-time.Hour)
 		insertDead(t, db, "jobs", "", deadAt, "x", "")
 		at := ms(deadAt)
-		check(t, run(t, q, 2, Dead()), seen{"failed", at}, seen{"failed 1", at})
+		check(t, run(t, q, 2, Dead()), seen{"failed", at}, seen{"failed", at})
 	})
 	t.Run("requeued", func(t *testing.T) {
 		db := openDB(t)
