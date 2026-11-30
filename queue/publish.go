@@ -115,7 +115,7 @@ func (q *Queue) Publish(ctx context.Context, body []byte, opts ...PublishOption)
 	}
 	wctx, cancel := context.WithTimeout(ctx, q.wait)
 	defer cancel()
-	err = q.exec(wctx, query, args...)
+	_, err = q.exec(wctx, query, args...)
 	var e interface{ Code() int }
 	switch {
 	case err == nil:
@@ -160,11 +160,11 @@ const abortRollback = 4 | 2<<8
 // no batch, so no other caller can end it, and a program whose writes are
 // cut short again and again cannot keep the queue from its turn. Nothing
 // else gives that code to a statement that is not in a transaction.
-func (q *Queue) exec(ctx context.Context, query string, args ...any) error {
-	_, err := q.db.ExecContext(ctx, query, args...)
+func (q *Queue) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	res, err := q.db.ExecContext(ctx, query, args...)
 	var e interface{ ExtendedCode() int }
 	if err == nil || !errors.As(err, &e) || e.ExtendedCode() != abortRollback {
-		return err
+		return res, err
 	}
 	return q.rerun(ctx, query, args...)
 }
@@ -174,14 +174,15 @@ func (q *Queue) exec(ctx context.Context, query string, args ...any) error {
 var rerunHook func(*sql.Tx)
 
 // rerun runs a statement of the queue again, in a transaction of its own.
-func (q *Queue) rerun(ctx context.Context, query string, args ...any) error {
+func (q *Queue) rerun(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	tx, err := q.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
 		tx.Rollback()
-		return err
+		return nil, err
 	}
 	if rerunHook != nil {
 		rerunHook(tx)
@@ -190,7 +191,10 @@ func (q *Queue) rerun(ctx context.Context, query string, args ...any) error {
 	if errors.Is(err, sql.ErrTxDone) && ctx.Err() != nil {
 		// database/sql rolled the transaction back as ctx ended, and says
 		// only that it is done.
-		return fmt.Errorf("%w: %w", ctx.Err(), err)
+		return nil, fmt.Errorf("%w: %w", ctx.Err(), err)
 	}
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }

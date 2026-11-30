@@ -1,0 +1,879 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"math/rand/v2"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/liustack/sqlite/internal/queuehook"
+)
+
+// The defaults of the options of Consume.
+const (
+	defaultWorkers     = 10
+	defaultMaxAttempts = 20
+	defaultMaxRun      = 30 * time.Minute
+)
+
+const (
+	// maxBackoff is the longest a message waits after its handler failed.
+	maxBackoff = 24 * time.Hour
+	// keepKey is how long a handled message with a key keeps the key, from
+	// when it was handled.
+	keepKey = 24 * time.Hour
+	// maxError is the most bytes of an error a row keeps.
+	maxError = 4 << 10
+)
+
+// timing is how long Consume waits for what, apart from its options. Tests
+// make it short.
+type timing struct {
+	// lease is how long a message is held from when it is taken or its
+	// hold renewed, and renew how often the holds are renewed.
+	lease, renew time.Duration
+	// poll is the longest Consume waits before it looks for messages
+	// again, for those that other processes publish.
+	poll time.Duration
+	// shutdown is how long the handlers have to return once ctx ends, and
+	// cancelled how long those cancelled then have, so that their
+	// messages are given back.
+	shutdown, cancelled time.Duration
+	// stuck is how long a handler cancelled at MaxRun has to return before
+	// it counts as stuck.
+	stuck time.Duration
+	// giveUp is how long the database may fail with no success before
+	// Consume returns the error.
+	giveUp time.Duration
+	// retryWait is the first and the longest wait before a statement that
+	// failed runs again.
+	retryWait [2]time.Duration
+	// backoff is how long a message waits after its handler failed on
+	// attempt n.
+	backoff func(n int) time.Duration
+}
+
+func defaultTiming() timing {
+	return timing{
+		lease:     30 * time.Second,
+		renew:     10 * time.Second,
+		poll:      time.Second,
+		shutdown:  8 * time.Second,
+		cancelled: time.Second,
+		stuck:     30 * time.Second,
+		giveUp:    time.Minute,
+		retryWait: [2]time.Duration{100 * time.Millisecond, 5 * time.Second},
+		backoff:   func(n int) time.Duration { return backoff(n, rand.Float64()) },
+	}
+}
+
+// backoff is how long a message waits after its handler failed on attempt
+// n: n⁴ seconds, 10% less to 10% more as r goes from 0 to 1, and at most
+// maxBackoff.
+func backoff(n int, r float64) time.Duration {
+	s := math.Pow(float64(n), 4) * (0.9 + 0.2*r)
+	if s >= maxBackoff.Seconds() {
+		return maxBackoff
+	}
+	return time.Duration(s * float64(time.Second))
+}
+
+type consumeConfig struct {
+	sub         string
+	named       bool
+	workers     int
+	maxAttempts int
+	maxRun      time.Duration
+	logger      *slog.Logger
+	t           timing
+}
+
+// ConsumeOption is an option of Consume.
+type ConsumeOption interface{ consumeOption(*consumeConfig) }
+
+type consumeFunc func(*consumeConfig)
+
+func (f consumeFunc) consumeOption(c *consumeConfig) { f(c) }
+
+// SubOption names a named subscription of the queue. Sub gives it.
+type SubOption struct{ name string }
+
+func (o SubOption) consumeOption(c *consumeConfig) { c.sub, c.named = o.name, true }
+
+// Sub names the subscription to handle, one declared with Subscriptions.
+// Without it, Consume handles the default subscription, that of a queue with
+// no named subscription.
+func Sub(name string) SubOption { return SubOption{name} }
+
+// Workers is how many messages Consume handles at once, each in a goroutine
+// of its own: 10 if not given. Consume takes a message only for a worker
+// that is free, so it holds at most n.
+func Workers(n int) ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.workers = n }) }
+
+// MaxAttempts is how many times a message may be taken: 20 if not given.
+// Each take counts, also when the process stops or dies before the handler
+// returns, so that a message that makes the process crash stops coming. A
+// message taken that many times and not handled is dead.
+func MaxAttempts(n int) ConsumeOption {
+	return consumeFunc(func(c *consumeConfig) { c.maxAttempts = n })
+}
+
+// MaxRun is how long a handler may run: 30 minutes if not given. Then its
+// context is cancelled, the attempt is a failure, and its message is no
+// longer held for it, so that another Consume takes it once the hold ends.
+func MaxRun(d time.Duration) ConsumeOption {
+	return consumeFunc(func(c *consumeConfig) { c.maxRun = d })
+}
+
+// Logger has Consume write a record for each failure of a handler, each
+// panic and each message that dies. Without it, Consume writes nothing: the
+// last error of a message is kept in the table either way.
+func Logger(l *slog.Logger) ConsumeOption {
+	return consumeFunc(func(c *consumeConfig) { c.logger = l })
+}
+
+type noRetry struct{ err error }
+
+func (e *noRetry) Error() string {
+	if e.err == nil {
+		return "queue: no retry"
+	}
+	return e.err.Error()
+}
+
+func (e *noRetry) Unwrap() error { return e.err }
+
+// NoRetry, returned by a handler, makes the message dead now with err as
+// its error, however many attempts it has left.
+func NoRetry(err error) error { return &noRetry{err} }
+
+type retryIn struct{ d time.Duration }
+
+func (e *retryIn) Error() string { return fmt.Sprintf("queue: retry in %v", e.d) }
+
+// RetryIn, returned by a handler, gives the message back to be taken again
+// after d, and this take does not count: for a handler that cannot do its
+// work yet, as when a service it calls asks it to wait.
+func RetryIn(d time.Duration) error { return &retryIn{d} }
+
+// The causes of the end of the context of a handler.
+var (
+	errMaxRun   = errors.New("queue: the handler ran past MaxRun")
+	errShutdown = errors.New("queue: Consume is shutting down")
+	errClosed   = errors.New("queue: the database is closed")
+)
+
+// leaseEnded is the error of a message that was taken and whose hold ended
+// before its handler had a result.
+const leaseEnded = "queue: taken and not handled before the hold ended: the process stopped or died, or the handler ran past MaxRun"
+
+// Consume hands the messages of a subscription of the queue to h, until ctx
+// ends: up to Workers at once, each in a goroutine of its own, the oldest
+// first. When h returns nil, the message is handled. When h returns an
+// error or panics, the message comes again after n⁴ seconds, n the number
+// of times it was taken, 10% less to 10% more, and at most 24 hours. A
+// message taken MaxAttempts times and not handled is dead: it is not taken
+// again, and keeps its last error. NoRetry and RetryIn, returned by h, say
+// otherwise.
+//
+// A message may be handled more than once: when the process dies after h
+// did its work, or its result could not be written. Write h so that a
+// second run does no harm.
+//
+// While h runs, its message is held for it, and no other Consume takes it.
+// The context h gets ends at MaxRun, and at shutdown.
+//
+// When ctx ends, Consume takes no new message and gives the handlers up to
+// 8 seconds to return. Then it cancels their contexts, gives back at once
+// the messages of those that return with an error, as if they were not
+// taken, and returns nil. The message of a handler that does not return
+// stays held for it for up to 30 seconds more, so that two handlers do not
+// run it at once, and its goroutine stays. Once Consume returned, it writes
+// nothing to the database: what such a handler returns later is not
+// written, and its message comes again.
+//
+// Consume returns an error at once when its options are wrong, when the
+// subscription is not declared, and when the database is closed. When the
+// database fails, Consume tries again, and returns its error once it failed
+// for a minute with no success. It also returns an error when each worker
+// is held by a handler that ran past MaxRun and does not return.
+func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
+	cfg := consumeConfig{workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming()}
+	for _, o := range opts {
+		o.consumeOption(&cfg)
+	}
+	switch {
+	case h == nil:
+		return errors.New("queue: Consume with no handler")
+	case cfg.workers < 1:
+		return fmt.Errorf("queue: Workers(%d): want 1 or more", cfg.workers)
+	case cfg.maxAttempts < 1:
+		return fmt.Errorf("queue: MaxAttempts(%d): want 1 or more", cfg.maxAttempts)
+	case cfg.maxRun <= 0:
+		return fmt.Errorf("queue: MaxRun(%v): want more than 0", cfg.maxRun)
+	case cfg.named && cfg.sub == "":
+		return errors.New("queue: Sub with no name")
+	}
+	bg := context.WithoutCancel(ctx)
+	sctx, cancel := context.WithTimeout(bg, q.wait)
+	subs, err := q.subscriptions(sctx)
+	cancel()
+	if err != nil {
+		return err
+	}
+	switch {
+	case cfg.named && !slices.Contains(subs, cfg.sub):
+		have := "none"
+		if len(subs) > 0 {
+			have = strings.Join(subs, ", ")
+		}
+		return fmt.Errorf("queue: queue %q has no subscription %q: it has %s", q.name, cfg.sub, have)
+	case !cfg.named && len(subs) > 0:
+		return fmt.Errorf("queue: queue %q has named subscriptions, give one with Sub: %s", q.name, strings.Join(subs, ", "))
+	}
+	c := &consumer{
+		q: q, h: h, cfg: cfg, bg: bg, sql: q.consumeSQL(),
+		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}),
+	}
+	renewed := make(chan struct{})
+	go func() {
+		defer close(renewed)
+		c.renewLoop()
+	}()
+	err = c.run(ctx)
+	<-renewed
+	return err
+}
+
+// consumeSQL is the statements of Consume.
+type consumeSQL struct {
+	next, take, fetch, release, died, renew, done, keep, retry, again, dead string
+}
+
+func (q *Queue) consumeSQL() consumeSQL {
+	t := q.table
+	// A message of subscription ?2 of queue ?1 taken is held for the take
+	// with state 1 until run_at. Each take has a token, chosen at random,
+	// so that a result is written only while the message is held for the
+	// take that handed it out.
+	held := ` WHERE id = ?1 AND token = ?2 AND state = 1`
+	return consumeSQL{
+		// When the first waiting message comes due, and when the first
+		// hold ends.
+		next: `SELECT (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = 0),
+			(SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = 1)`,
+		// Holds until ?4 for token ?3 up to ?6 messages that came due at
+		// ?5 or whose hold ended, the oldest first. A message taken ?7
+		// times is dead instead. ?8 is the error of a hold that ended.
+		take: `UPDATE ` + t + ` SET
+				state = CASE WHEN attempt >= ?7 THEN 3 ELSE 1 END,
+				attempt = CASE WHEN attempt >= ?7 THEN attempt ELSE attempt + 1 END,
+				token = ?3,
+				run_at = CASE WHEN attempt >= ?7 THEN ?5 ELSE ?4 END,
+				dead_at = CASE WHEN attempt >= ?7 THEN ?5 END,
+				error = CASE WHEN state = 1 THEN ?8 ELSE error END
+			WHERE id IN (SELECT id FROM (
+				SELECT id, run_at FROM (SELECT id, run_at FROM ` + t + `
+					WHERE queue = ?1 AND sub = ?2 AND state = 0 AND run_at <= ?5 ORDER BY run_at, id LIMIT ?6)
+				UNION ALL
+				SELECT id, run_at FROM (SELECT id, run_at FROM ` + t + `
+					WHERE queue = ?1 AND sub = ?2 AND state = 1 AND run_at <= ?5 ORDER BY run_at, id LIMIT ?6)
+				) ORDER BY run_at, id LIMIT ?6)`,
+		fetch: `SELECT id, body, attempt, published_at, dedup_key IS NOT NULL FROM ` + t + `
+			WHERE queue = ?1 AND sub = ?2 AND state = 1 AND run_at = ?3 AND token = ?4 ORDER BY id`,
+		// Gives back the messages of a take, as if they were not taken.
+		release: `UPDATE ` + t + ` SET state = 0, run_at = ?5, attempt = attempt - 1
+			WHERE queue = ?1 AND sub = ?2 AND state = 1 AND run_at = ?3 AND token = ?4`,
+		// The messages a take made dead.
+		died: `SELECT id, attempt, error FROM ` + t + `
+			WHERE queue = ?1 AND sub = ?2 AND state = 3 AND run_at = ?3 AND token = ?4 ORDER BY id`,
+		// Holds until ?1 the messages of ?2, a JSON array of [id, token].
+		renew: `UPDATE ` + t + ` SET run_at = ?1
+			WHERE state = 1 AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))`,
+		done:  `DELETE FROM ` + t + held,
+		keep:  `UPDATE ` + t + ` SET state = 2, run_at = ?3, body = x'', error = NULL` + held,
+		retry: `UPDATE ` + t + ` SET state = 0, run_at = ?3, error = ?4` + held,
+		again: `UPDATE ` + t + ` SET state = 0, run_at = ?3, attempt = attempt - 1` + held,
+		dead:  `UPDATE ` + t + ` SET state = 3, run_at = ?3, dead_at = ?3, error = ?4` + held,
+	}
+}
+
+// consumer is a Consume that runs.
+type consumer struct {
+	q   *Queue
+	h   func(context.Context, *Message) error
+	cfg consumeConfig
+	sql consumeSQL
+	// bg is the caller's context without its end: the parent of the
+	// contexts of the handlers, and of the writes, which must land after
+	// ctx ended.
+	bg context.Context
+	// quit is closed when Consume returns.
+	quit chan struct{}
+
+	mu sync.Mutex
+	// held is the messages taken and not yet given a result in the table,
+	// by id and token: a message whose hold ended may be taken again
+	// while its first handler still runs.
+	held map[holdKey]*job
+	// freed gets a value when a message leaves held.
+	freed chan struct{}
+	// failing is when the database began to fail, zero while it works,
+	// and lastErr its last error.
+	failing time.Time
+	lastErr error
+	// closed is set when Consume returns: a result that fails to be
+	// written is not tried again. writing counts the results being
+	// written that Consume waits for.
+	closed  bool
+	writing sync.WaitGroup
+}
+
+type holdKey struct{ id, token int64 }
+
+// job is a message taken.
+type job struct {
+	m      Message
+	token  int64
+	keyed  bool
+	start  time.Time
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	// returned says its handler returned.
+	returned bool
+}
+
+func (j *job) key() holdKey { return holdKey{j.m.ID, j.token} }
+
+// stmtCtx is the context of a statement of Consume, which waits for a
+// connection and the write lock as Publish does: a wait that ends is a
+// failure of the database. It does not end with the caller's context, so
+// that results are written after it ended.
+func (c *consumer) stmtCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(c.bg, c.q.wait)
+}
+
+// failed notes that the database failed with err, and worked that it
+// worked.
+func (c *consumer) failed(err error) {
+	c.mu.Lock()
+	if c.failing.IsZero() {
+		c.failing = time.Now()
+	}
+	c.lastErr = err
+	c.mu.Unlock()
+}
+
+func (c *consumer) worked() {
+	c.mu.Lock()
+	c.failing = time.Time{}
+	c.mu.Unlock()
+}
+
+// givenUp gives the error of the database once it failed for giveUp with
+// no success.
+func (c *consumer) givenUp() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.failing.IsZero() && time.Since(c.failing) >= c.cfg.t.giveUp {
+		return fmt.Errorf("queue: the database failed for %v: %w", c.cfg.t.giveUp, c.lastErr)
+	}
+	return nil
+}
+
+// closedDB says err is that of a database that was closed.
+func closedDB(err error) bool {
+	// database/sql does not export the error.
+	return err != nil && strings.Contains(err.Error(), "sql: database is closed")
+}
+
+// sleep waits for d, or until one of a, b and c is ready. A nil channel is
+// never ready.
+func sleep(d time.Duration, a, b, c <-chan struct{}) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-a:
+	case <-b:
+	case <-c:
+	}
+}
+
+// run takes messages and starts their handlers until ctx ends, the
+// database fails for too long or is closed, or every worker is stuck.
+func (c *consumer) run(ctx context.Context) error {
+	wait := c.cfg.t.retryWait[0]
+	for {
+		if ctx.Err() != nil {
+			return c.shutdown(nil)
+		}
+		if err := c.givenUp(); err != nil {
+			return c.shutdown(err)
+		}
+		free, stuck := c.slots()
+		if free == 0 {
+			if !stuck.IsZero() && !time.Now().Before(stuck) {
+				return c.stop(fmt.Errorf("queue: each of the %d workers is held by a handler that ran past MaxRun (%v) and does not return", c.cfg.workers, c.cfg.maxRun), nil)
+			}
+			d := c.cfg.t.poll // to see whether the database failed too long
+			if !stuck.IsZero() {
+				d = min(d, time.Until(stuck))
+			}
+			sleep(d, ctx.Done(), c.freed, nil)
+			continue
+		}
+		// The signal is read before the table, so that a commit after the
+		// read ends the sleep.
+		_, fired := c.q.sig.Wait()
+		until, err := c.next()
+		if err == nil && until.IsZero() {
+			err = c.take(ctx, free)
+		}
+		switch {
+		case closedDB(err):
+			return c.stop(err, errClosed)
+		case err != nil:
+			c.failed(err)
+			sleep(wait, ctx.Done(), nil, nil)
+			wait = min(2*wait, c.cfg.t.retryWait[1])
+			continue
+		}
+		wait = c.cfg.t.retryWait[0]
+		c.worked()
+		if !until.IsZero() {
+			sleep(time.Until(until), ctx.Done(), fired, nil)
+		}
+	}
+}
+
+// slots gives how many workers are free and, when none is, when all of
+// them count as stuck if none returns before.
+func (c *consumer) slots() (free int, stuck time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	free = c.cfg.workers - len(c.held)
+	if free > 0 {
+		return free, time.Time{}
+	}
+	for _, j := range c.held {
+		if j.returned {
+			return 0, time.Time{}
+		}
+		if t := j.start.Add(c.cfg.maxRun + c.cfg.t.stuck); t.After(stuck) {
+			stuck = t
+		}
+	}
+	return 0, stuck
+}
+
+// next says when to look for messages again: zero when one may be taken
+// now, else when the next comes due or the next hold ends, at the latest
+// after poll.
+func (c *consumer) next() (time.Time, error) {
+	sctx, cancel := c.stmtCtx()
+	defer cancel()
+	var waiting, held *int64
+	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub).Scan(&waiting, &held); err != nil {
+		return time.Time{}, err
+	}
+	now := time.Now()
+	until := now.Add(c.cfg.t.poll)
+	for _, at := range []*int64{waiting, held} {
+		if at == nil {
+			continue
+		}
+		t := time.UnixMilli(*at)
+		if !t.After(now) {
+			return time.Time{}, nil
+		}
+		if t.Before(until) {
+			until = t
+		}
+	}
+	return until, nil
+}
+
+// take takes up to n messages with one statement and starts their
+// handlers. A message taken MaxAttempts times is made dead instead.
+func (c *consumer) take(ctx context.Context, n int) error {
+	now := time.Now()
+	token := rand.Int64N(math.MaxInt64) + 1
+	lease := runAt(now, now.Add(c.cfg.t.lease))
+	sctx, cancel := c.stmtCtx()
+	defer cancel()
+	res, err := c.q.exec(sctx, c.sql.take, c.q.name, c.cfg.sub, token, lease, now.UnixMilli(), n, c.cfg.maxAttempts, leaseEnded)
+	if err != nil {
+		return err
+	}
+	taken, err := res.RowsAffected()
+	if err != nil || taken == 0 {
+		return err
+	}
+	jobs, err := c.fetch(lease, token)
+	if err != nil {
+		c.release(lease, token)
+		return err
+	}
+	if int(taken) > len(jobs) && c.cfg.logger != nil {
+		c.logDied(token, now)
+	}
+	if ctx.Err() != nil {
+		// ctx ended as they were taken: they are not handled.
+		return c.release(lease, token)
+	}
+	for _, j := range jobs {
+		c.start(j)
+	}
+	return nil
+}
+
+// fetch reads the messages taken until lease for token.
+func (c *consumer) fetch(lease, token int64) ([]*job, error) {
+	sctx, cancel := c.stmtCtx()
+	defer cancel()
+	rows, err := c.q.db.QueryContext(sctx, c.sql.fetch, c.q.name, c.cfg.sub, lease, token)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []*job
+	for rows.Next() {
+		j := &job{token: token}
+		var published int64
+		if err := rows.Scan(&j.m.ID, &j.m.Body, &j.m.Attempt, &published, &j.keyed); err != nil {
+			return nil, err
+		}
+		j.m.PublishedAt = time.UnixMilli(published)
+		jobs = append(jobs, j)
+	}
+	return jobs, rows.Err()
+}
+
+// release gives back the messages taken until lease for token, as if they
+// were not taken. If it fails, they come again once the hold ends, with the
+// take counted.
+func (c *consumer) release(lease, token int64) error {
+	sctx, cancel := c.stmtCtx()
+	defer cancel()
+	_, err := c.q.exec(sctx, c.sql.release, c.q.name, c.cfg.sub, lease, token, time.Now().UnixMilli(), queuehook.Wake{})
+	return err
+}
+
+// logDied logs the messages the take for token made dead at now.
+func (c *consumer) logDied(token int64, now time.Time) {
+	sctx, cancel := c.stmtCtx()
+	defer cancel()
+	rows, err := c.q.db.QueryContext(sctx, c.sql.died, c.q.name, c.cfg.sub, now.UnixMilli(), token)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var attempt int
+		var text string
+		if rows.Scan(&id, &attempt, &text) == nil {
+			c.log(slog.LevelError, "queue: message is dead", id, attempt, text)
+		}
+	}
+}
+
+// start runs the handler of j in a goroutine of its own.
+func (c *consumer) start(j *job) {
+	ctx, cancel := context.WithCancelCause(c.bg)
+	ctx, stop := context.WithTimeoutCause(ctx, c.cfg.maxRun, errMaxRun)
+	j.start, j.ctx, j.cancel = time.Now(), ctx, cancel
+	c.mu.Lock()
+	c.held[j.key()] = j
+	c.mu.Unlock()
+	go func() {
+		err := c.call(ctx, j)
+		cause := context.Cause(ctx) // before stop, which ends ctx
+		stop()
+		cancel(nil)
+		c.finish(j, c.outcome(j, err, cause))
+	}()
+}
+
+// panicked is a panic of a handler, as an error.
+type panicked struct {
+	v     any
+	stack []byte
+}
+
+func (p *panicked) Error() string { return fmt.Sprintf("panic: %v\n\n%s", p.v, p.stack) }
+
+// call runs the handler, and gives a panic as an error.
+func (c *consumer) call(ctx context.Context, j *job) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = &panicked{v, debug.Stack()}
+		}
+	}()
+	m := j.m // the handler may change its copy
+	return c.h(ctx, &m)
+}
+
+// The results of a message.
+const (
+	done  = iota // handled
+	retry        // failed: taken again from at on
+	dead         // failed for the last time, or NoRetry
+	again        // given back: taken again from at on, the take not counted
+)
+
+type result struct {
+	kind     int
+	at       time.Time
+	err      string // the error the row keeps
+	panicked bool
+}
+
+// outcome is the result of the message of j, whose handler returned err,
+// with its context ended by cause, or not ended.
+func (c *consumer) outcome(j *job, err, cause error) result {
+	now := time.Now()
+	var nr *noRetry
+	var ri *retryIn
+	var p *panicked
+	switch {
+	case err == nil:
+		return result{kind: done}
+	case errors.Is(cause, errShutdown):
+		return result{kind: again, at: now}
+	case errors.Is(cause, errMaxRun):
+		err = fmt.Errorf("queue: the handler ran past MaxRun (%v): %w", c.cfg.maxRun, err)
+	case errors.As(err, &nr):
+		return result{kind: dead, err: cut(err.Error())}
+	case errors.As(err, &ri):
+		return result{kind: again, at: now.Add(ri.d)}
+	}
+	r := result{kind: retry, err: cut(err.Error()), panicked: errors.As(err, &p)}
+	if j.m.Attempt >= c.cfg.maxAttempts {
+		r.kind = dead
+	} else {
+		r.at = now.Add(c.cfg.t.backoff(j.m.Attempt))
+	}
+	return r
+}
+
+// cut is s cut to maxError bytes, at the start of a character.
+func cut(s string) string {
+	if len(s) <= maxError {
+		return s
+	}
+	i := maxError
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
+// finish writes the result r of the message of j, trying again while the
+// database fails until Consume returns, and frees its worker. Once Consume
+// returned, it writes nothing, so that the program may close the database:
+// the message comes again once its hold ends.
+func (c *consumer) finish(j *job, r result) {
+	defer func() {
+		c.mu.Lock()
+		delete(c.held, j.key())
+		c.mu.Unlock()
+		select {
+		case c.freed <- struct{}{}:
+		default:
+		}
+	}()
+	c.mu.Lock()
+	j.returned = true
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.writing.Add(1)
+	c.mu.Unlock()
+	defer c.writing.Done()
+	c.logResult(j, r)
+	wait := c.cfg.t.retryWait[0]
+	for {
+		err := c.write(j, r)
+		if err == nil {
+			c.worked()
+			return
+		}
+		if closedDB(err) {
+			return
+		}
+		c.failed(err)
+		sleep(wait, c.quit, nil, nil)
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return
+		}
+		wait = min(2*wait, c.cfg.t.retryWait[1])
+	}
+}
+
+// write writes the result r of the message of j, while it is held for j.
+func (c *consumer) write(j *job, r result) error {
+	q := c.q
+	sctx, cancel := c.stmtCtx()
+	defer cancel()
+	now := time.Now()
+	var err error
+	switch r.kind {
+	case done:
+		if j.keyed {
+			_, err = q.exec(sctx, c.sql.keep, j.m.ID, j.token, now.Add(keepKey).UnixMilli())
+		} else {
+			_, err = q.exec(sctx, c.sql.done, j.m.ID, j.token)
+		}
+	case retry:
+		_, err = q.exec(sctx, c.sql.retry, j.m.ID, j.token, runAt(now, r.at), r.err, queuehook.Wake{})
+	case dead:
+		_, err = q.exec(sctx, c.sql.dead, j.m.ID, j.token, now.UnixMilli(), r.err)
+	default: // again
+		_, err = q.exec(sctx, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
+	}
+	return err
+}
+
+// logResult writes a record of a failure, a panic or a death.
+func (c *consumer) logResult(j *job, r result) {
+	if c.cfg.logger == nil {
+		return
+	}
+	switch {
+	case r.kind == dead:
+		c.log(slog.LevelError, "queue: message is dead", j.m.ID, j.m.Attempt, r.err)
+	case r.kind == retry && r.panicked:
+		c.log(slog.LevelError, "queue: handler panicked", j.m.ID, j.m.Attempt, r.err, slog.Duration("retry_in", time.Until(r.at)))
+	case r.kind == retry:
+		c.log(slog.LevelWarn, "queue: handler failed", j.m.ID, j.m.Attempt, r.err, slog.Duration("retry_in", time.Until(r.at)))
+	}
+}
+
+func (c *consumer) log(level slog.Level, msg string, id int64, attempt int, err string, more ...slog.Attr) {
+	attrs := append([]slog.Attr{
+		slog.String("queue", c.q.name), slog.String("sub", c.cfg.sub),
+		slog.Int64("id", id), slog.Int("attempt", attempt), slog.String("error", err),
+	}, more...)
+	c.cfg.logger.LogAttrs(c.bg, level, msg, attrs...)
+}
+
+// renewLoop renews the holds of the messages held every renew, until
+// Consume returns.
+func (c *consumer) renewLoop() {
+	t := time.NewTicker(c.cfg.t.renew)
+	defer t.Stop()
+	for {
+		select {
+		case <-c.quit:
+			return
+		case <-t.C:
+		}
+		err := c.renew()
+		switch {
+		case err == nil:
+		case closedDB(err):
+			return
+		default:
+			c.failed(err)
+		}
+	}
+}
+
+// renew renews, with one statement, the holds of the messages whose
+// handlers run with their contexts not ended, or returned with their
+// results not yet written.
+func (c *consumer) renew() error {
+	var held [][2]int64
+	c.mu.Lock()
+	for _, j := range c.held {
+		if j.returned || j.ctx.Err() == nil {
+			held = append(held, [2]int64{j.m.ID, j.token})
+		}
+	}
+	c.mu.Unlock()
+	if len(held) == 0 {
+		return nil
+	}
+	list, err := json.Marshal(held)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	sctx, cancel := c.stmtCtx()
+	defer cancel()
+	if _, err := c.q.exec(sctx, c.sql.renew, runAt(now, now.Add(c.cfg.t.lease)), string(list)); err != nil {
+		return err
+	}
+	c.worked()
+	return nil
+}
+
+// shutdown ends Consume once ctx ended, or the database failed for too
+// long (err): it waits for the handlers, cancels those that do not return,
+// and waits a little more for them, so that their messages are given back.
+func (c *consumer) shutdown(err error) error {
+	c.waitHeld(c.cfg.t.shutdown)
+	c.cancel(errShutdown)
+	c.waitHeld(c.cfg.t.cancelled)
+	return c.stop(err, nil)
+}
+
+// cancel cancels the contexts of the handlers that run.
+func (c *consumer) cancel(cause error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, j := range c.held {
+		if !j.returned {
+			j.cancel(cause)
+		}
+	}
+}
+
+// waitHeld waits up to d for the messages held to have their results.
+func (c *consumer) waitHeld(d time.Duration) {
+	end := time.Now().Add(d)
+	for {
+		c.mu.Lock()
+		n := len(c.held)
+		c.mu.Unlock()
+		if n == 0 || !time.Now().Before(end) {
+			return
+		}
+		sleep(time.Until(end), c.freed, nil, nil)
+	}
+}
+
+// stop ends Consume with err, first cancelling the handlers that run when
+// cause is not nil. It waits for the results being written, and those that
+// come later are not written.
+func (c *consumer) stop(err, cause error) error {
+	if cause != nil {
+		c.cancel(cause)
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	close(c.quit)
+	c.writing.Wait()
+	return err
+}

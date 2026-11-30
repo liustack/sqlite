@@ -57,3 +57,38 @@ func TestPublishPlans(t *testing.T) {
 		}
 	}
 }
+
+// No statement of Consume reads a whole table either: each finds its rows
+// by the index of the subscription, state and run_at, or by id.
+func TestConsumePlans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	s := q.consumeSQL()
+	held := []any{1, 2, 3, "error"}
+	for _, c := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"next", s.next, []any{"jobs", ""}},
+		{"take", s.take, []any{"jobs", "", 1, 2, 3, 10, 20, "error"}},
+		{"fetch", s.fetch, []any{"jobs", "", 1, 2}},
+		{"release", s.release, []any{"jobs", "", 1, 2, 3}},
+		{"died", s.died, []any{"jobs", "", 1, 2}},
+		{"renew", s.renew, []any{1, "[[1,2],[3,4]]"}},
+		{"done", s.done, held[:2]},
+		{"keep", s.keep, held[:3]},
+		{"retry", s.retry, held},
+		{"again", s.again, held[:3]},
+		{"dead", s.dead, held},
+	} {
+		p := plan(t, q, c.query, c.args...)
+		t.Logf("%s:\n%s", c.name, strings.Join(p, "\n"))
+		for _, step := range p {
+			if strings.HasPrefix(step, "SCAN ") && !strings.HasPrefix(step, "SCAN CONSTANT ROW") &&
+				!strings.HasPrefix(step, "SCAN (subquery") && !strings.HasPrefix(step, "SCAN json_each") {
+				t.Errorf("%s: %s", c.name, step)
+			}
+		}
+	}
+}

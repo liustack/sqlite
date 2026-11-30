@@ -9,6 +9,9 @@
 //
 //	q, err := queue.New(ctx, db, "emails")
 //	err = q.Publish(ctx, body)
+//	err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
+//		return send(ctx, m.Body) // nil: handled, an error or a panic: again later
+//	})
 //
 // A message published and committed stays in the database file until it is
 // handled. PublishTx publishes in a transaction of the program, so that the
@@ -376,8 +379,9 @@ type Message struct {
 	// subscription has a copy of a message with an ID of its own.
 	ID   int64
 	Body []byte
-	// Attempt is how many times the message was handed out to its
-	// subscription, this time with them: 1 the first time.
+	// Attempt is how many times the message was taken for its
+	// subscription, this time with them: 1 the first time. A take that
+	// RetryIn or a shutdown gave back does not count.
 	Attempt int
 	// PublishedAt is when the message was published, to the millisecond.
 	PublishedAt time.Time
