@@ -56,11 +56,8 @@ type conn struct {
 	// chosen says the driver chose begin, BEGIN IMMEDIATE: the DSN has no
 	// _txlock. A connection with PRAGMA query_only on, which cannot write,
 	// then starts its transactions with BEGIN: BEGIN IMMEDIATE would wait
-	// for the write lock, and SQLite refuses it. queryOnly is the PRAGMA as
-	// of the last statement that changed the connection, and is read again
-	// when queryOnlyKnown is false.
-	chosen                    bool
-	queryOnly, queryOnlyKnown bool
+	// for the write lock, and SQLite refuses it.
+	chosen bool
 	// alone says the connection never merges from the start: SQLite opened it
 	// read-only, or its DSN turns defer_foreign_keys on. See private.
 	alone bool
@@ -251,27 +248,19 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	begin := c.begin
 	if opts.ReadOnly {
 		begin = "BEGIN"
-		on, err := pragmaInt(c.c, "query_only")
+		was, err := c.c.SetQueryOnly(true)
 		if err != nil {
 			return nil, err
 		}
-		t.setQueryOnly = on == 0
-		if t.setQueryOnly {
-			if err := c.c.Exec("PRAGMA query_only=1"); err != nil {
-				return nil, err
-			}
-		}
+		t.setQueryOnly = !was
 		c.readOnlyTx = true
 	} else {
 		if c.chosen {
-			if !c.queryOnlyKnown {
-				on, err := pragmaInt(c.c, "query_only")
-				if err != nil {
-					return nil, err
-				}
-				c.queryOnly, c.queryOnlyKnown = on != 0, true
+			on, err := c.c.QueryOnly()
+			if err != nil {
+				return nil, err
 			}
-			if c.queryOnly {
+			if on {
 				begin = "BEGIN"
 			}
 		}
@@ -361,7 +350,7 @@ func (t *tx) restore() error {
 	if !t.setQueryOnly {
 		return nil
 	}
-	if err := t.c.c.Exec("PRAGMA query_only=0"); err != nil {
+	if _, err := t.c.c.SetQueryOnly(false); err != nil {
 		t.c.bad = true
 		return err
 	}

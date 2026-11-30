@@ -350,20 +350,19 @@ func (c *Connector) choose(conn *conn) error {
 		return nil
 	}
 	conn.chosen = c.chosen
-	conn.queryOnly, conn.queryOnlyKnown = false, true
-	var deferFK bool
+	var queryOnly, deferFK bool
 	if len(c.pragmas) > 0 {
-		on, err := pragmaInt(cc, "query_only")
-		if err != nil {
+		var err error
+		if queryOnly, err = cc.QueryOnly(); err != nil {
 			return err
 		}
-		conn.queryOnly = on != 0
-		if on, err = pragmaInt(cc, "defer_foreign_keys"); err != nil {
+		on, err := pragmaInt(cc, "defer_foreign_keys")
+		if err != nil {
 			return err
 		}
 		deferFK = on != 0
 	}
-	if !c.wal || conn.wl == nil || conn.queryOnly {
+	if !c.wal || conn.wl == nil || queryOnly {
 		return nil
 	}
 	err := conn.setWAL(chosenWAL)
