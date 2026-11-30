@@ -52,6 +52,8 @@ const (
 	v02Fail    = `UPDATE ` + v02 + ` SET state = 3, error = ?1, ended_at = ?2 WHERE id = ?3 AND token = ?4 AND state = 1`
 	v02Release = `UPDATE ` + v02 + ` SET state = 0, attempt = attempt - 1, run_at = ?1 WHERE id = ?2 AND token = ?3 AND state = 1`
 	v02Purge   = `DELETE FROM ` + v02 + ` WHERE id IN (SELECT id FROM ` + v02 + ` WHERE queue = ?1 AND state = 2 AND run_at <= ?2 LIMIT 100)`
+	// v02Requeue is how the docs of v0.2 requeue a dead message.
+	v02Requeue = `UPDATE liustack_queue SET state = 0, attempt = 0, run_at = 0, error = NULL, ended_at = NULL WHERE id = ? AND state = 3`
 )
 
 // v02PushKey pushes a message with key as Push of v0.2 does, due now, and
@@ -800,7 +802,7 @@ func published(t *testing.T, db *sql.DB, body string) int {
 }
 
 // v02Triggers is what triggers gives once New put them on the table of v0.2.
-var v02Triggers = []string{"_liustack_queue_v02_mark", "_liustack_queue_v02_skip", "_liustack_queue_v02_take", "_liustack_queue_v02_unmark"}
+var v02Triggers = []string{"_liustack_queue_v02_mark", "_liustack_queue_v02_skip", "_liustack_queue_v02_state", "_liustack_queue_v02_unmark"}
 
 // While the queue has a key, as a message published with it, Push of v0.2
 // with the key pushes nothing and returns nil, as it does for a key the
@@ -1043,6 +1045,95 @@ func TestV02TakesDuringMove(t *testing.T) {
 	}
 }
 
+// A dead message that v0.2 requeues after the move went past the messages
+// that wait, and before it reached the dead ones, is marked as it is
+// requeued: Publish with its key publishes nothing until the next round
+// moves it.
+func TestV02RequeueDuringMove(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch = 1 }))
+	makeV02(t, db)
+	now := time.Now()
+	dead := push(t, db, "jobs", "dead", now, "k")
+	acked := push(t, db, "jobs", "acked", now, "a")
+	claim(t, db, dead, 1, now.Add(time.Minute))
+	claim(t, db, acked, 1, now.Add(time.Minute))
+	if v02Do(t, db, v02Fail, "bad", ms(now), dead, 1) != 1 || v02Do(t, db, v02AckKeep, ms(now.Add(v02Keep)), ms(now), acked, 1) != 1 {
+		t.Fatal("v0.2 could not fail or confirm")
+	}
+	// v0.2 requeues it as the move copies the confirmed one.
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER main.requeue AFTER INSERT ON %s WHEN NEW.dedup_key = 'a' AND NEW.state = 2
+		BEGIN UPDATE liustack_queue SET state = 0, attempt = 0, run_at = 0, error = NULL, ended_at = NULL WHERE id = %d AND state = 3; END`,
+		defaultTable, dead)); err != nil {
+		t.Fatal(err)
+	}
+	clean(t, q)
+	if left := v02Left(t, db); fmt.Sprint(left) != fmt.Sprint([]int64{dead}) {
+		t.Fatalf("left in the table of v0.2: %v, want %d, requeued", left, dead)
+	}
+	publish(t, q, "of v0.3", Dedup("k"))
+	if n := published(t, db, "of v0.3"); n != 0 {
+		t.Fatal("published the key of a message v0.2 requeued")
+	}
+	// Requeued as the docs of v0.2 do it, outside the move.
+	dead = v02Held(t, db, "jobs", "k2")
+	if v02Do(t, db, v02Fail, "bad", ms(now), dead, 1) != 1 || v02Do(t, db, v02Requeue, dead) != 1 {
+		t.Fatal("v0.2 could not fail and requeue")
+	}
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[k k2]" {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want [k k2]", m)
+	}
+}
+
+// A message that v0.2 holds and confirms keeps its key until v0.2 lets it
+// go, and no longer, as in v0.2: then Publish with the key publishes, with
+// no round of cleanup in between. The move leaves the message confirmed,
+// as the table of the queue keeps its key already.
+func TestV02AckKeepsKey(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	soon := v02Held(t, db, "jobs", "soon")
+	later := v02Held(t, db, "jobs", "later")
+	q := newQueue(t, db, "jobs")
+	now := time.Now()
+	until := now.Add(300 * time.Millisecond)
+	if v02Do(t, db, v02AckKeep, ms(until), ms(now), soon, 1) != 1 || v02Do(t, db, v02AckKeep, ms(now.Add(v02Keep)), ms(now), later, 1) != 1 {
+		t.Fatal("v0.2 could not confirm")
+	}
+	if m := marks(t, db, "jobs"); len(m) != 0 {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want none: they are kept as v0.2 keeps them", m)
+	}
+	kept := map[string]int64{}
+	for _, r := range rowsOf(t, db, defaultTable, "1") {
+		if r.sub != "" || r.state != stateDone || len(r.body) != 0 {
+			t.Fatalf("row %+v, want one kept for its key", r)
+		}
+		kept[r.key.String] = r.runAt
+	}
+	if len(kept) != 2 || kept["soon"] != ms(until) || kept["later"] != ms(now.Add(v02Keep)) {
+		t.Fatalf("keys kept %v, want soon until %d, later until %d", kept, ms(until), ms(now.Add(v02Keep)))
+	}
+	for _, k := range []string{"soon", "later"} {
+		publish(t, q, "of v0.3 "+k, Dedup(k))
+	}
+	time.Sleep(time.Until(until.Add(10 * time.Millisecond)))
+	publish(t, q, "of v0.3 soon", Dedup("soon"))
+	publish(t, q, "of v0.3 later", Dedup("later"))
+	if published(t, db, "of v0.3 soon") != 1 || published(t, db, "of v0.3 later") != 0 {
+		t.Fatalf("published soon %d and later %d times, want once and never", published(t, db, "of v0.3 soon"), published(t, db, "of v0.3 later"))
+	}
+	clean(t, q)
+	if left := v02Left(t, db); len(left) != 0 {
+		t.Fatalf("left in the table of v0.2: %v", left)
+	}
+	if rs := rowsOf(t, db, defaultTable, "dedup_key = 'later'"); len(rs) != 1 || rs[0].state != stateDone || rs[0].runAt != ms(now.Add(v02Keep)) {
+		t.Fatalf("rows of later %+v, want the one kept for it", rs)
+	}
+	if v02PushKey(t, db, "jobs", "of v0.2", "later") {
+		t.Error("v0.2 pushed a key kept")
+	}
+}
+
 // The New of one queue puts the triggers on, and moves the messages of
 // that queue only. A message with a key of another queue that waits, and
 // that v0.2 takes after, is marked as it is taken: the New of that queue
@@ -1201,11 +1292,16 @@ func TestMarkIsNoMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	same("Unsubscribe")
-	// Confirmed, and its key kept no more, v0.2 deletes it.
+	// Confirmed, and its key kept no more, v0.2 deletes it. What held the
+	// key is kept no more either, and cleanup deletes it.
 	now := time.Now()
 	if v02Do(t, db, v02AckKeep, ms(now.Add(-time.Millisecond)), ms(now), id, 1) != 1 || v02Do(t, db, v02Purge, "jobs", ms(now)) != 1 {
 		t.Fatal("v0.2 could not confirm and delete")
 	}
+	if m := marks(t, db, "jobs"); len(m) != 0 {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, which has none", m)
+	}
+	clean(t, q)
 	if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 0 {
 		t.Fatalf("rows %+v, want none", rs)
 	}

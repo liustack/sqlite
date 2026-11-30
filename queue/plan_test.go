@@ -6,6 +6,7 @@
 package queue
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -231,26 +232,33 @@ func TestMarkPlans(t *testing.T) {
 	// The statements of a trigger, on a row of v0.2 given as parameters,
 	// with the tables named with their database, as the trigger finds them.
 	row := strings.NewReplacer("NEW.queue", "?1", "OLD.queue", "?1", "NEW.dedup_key", "?2", "OLD.dedup_key", "?2", "NEW.created_at", "?3",
-		" "+defaultTable+" ", " main."+defaultTable+" ")
+		"NEW.state", "?4", "NEW.run_at", "?5", " "+defaultTable+" ", " main."+defaultTable+" ")
 	triggers := []stmt{
 		{"taken", `SELECT ` + row.Replace(m.taken), []any{"jobs", "k"}},
 		{"mark", row.Replace(m.mark), []any{"jobs", "k", 1}},
 		{"unmark", row.Replace(m.unmark), []any{"jobs", "k"}},
+	}
+	// stateTrigger, on a row confirmed and on one taken.
+	for _, state := range []int{2, 1} {
+		triggers = append(triggers,
+			stmt{fmt.Sprint("keep in state ", state), row.Replace(m.keep), []any{"jobs", "k", nil, state, 5}},
+			stmt{fmt.Sprint("remark in state ", state), row.Replace(m.remark), []any{"jobs", "k", 1, state, 5}})
 	}
 	for _, c := range triggers {
 		if strings.Contains(c.query, "NEW.") || strings.Contains(c.query, "OLD.") || strings.Contains(c.query, " "+defaultTable+" ") {
 			t.Fatalf("%s is not all given: %s", c.name, c.query)
 		}
 	}
-	// Each trigger runs those statements: the one that marks a row v0.2
-	// takes looks the key up as the one that marks a row it pushes.
-	for i, body := range []string{m.taken, m.mark, m.mark, m.unmark} {
-		if !strings.Contains(m.triggers[i], body) {
-			t.Errorf("trigger %d does not run %s", i, body)
+	// Each trigger runs those statements.
+	for i, bodies := range [][]string{{m.taken}, {m.mark}, {m.keep, m.remark}, {m.unmark}} {
+		for _, body := range bodies {
+			if !strings.Contains(m.triggers[i], body) {
+				t.Errorf("trigger %d does not run %s", i, body)
+			}
 		}
 	}
-	if !strings.Contains(m.triggers[2], takeTrigger+" AFTER UPDATE OF state ON") {
-		t.Errorf("trigger 2 is not the one of a take: %s", m.triggers[2])
+	if !strings.Contains(m.triggers[2], stateTrigger+" AFTER UPDATE OF state ON") {
+		t.Errorf("trigger 2 is not the one of a change of state: %s", m.triggers[2])
 	}
 	noScans(t, q, triggers)
 	for _, c := range triggers {

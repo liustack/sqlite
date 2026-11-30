@@ -54,8 +54,12 @@ const isOld = `(SELECT coalesce(sum(name IN ('created_at', 'ended_at')), 0) = 2 
 //     of v0.2 then pushes nothing and returns nil.
 //   - markTrigger marks the key of a row that v0.2 pushes in the default
 //     table, so that Publish takes it as taken.
-//   - takeTrigger marks the key of a row that v0.2 takes, unless it is
-//     marked: a row that was there before the triggers.
+//   - stateTrigger follows a row whose state v0.2 changes. Confirmed, its
+//     key is kept until v0.2 lets it go (run_at), and no longer: its mark
+//     becomes a row kept for the key until then, which goes as such rows
+//     do, or there is one unless the queue has the key. In any other
+//     state, as taken by v0.2 or requeued, the row is marked, unless it
+//     is: a row that was there before the triggers has no mark.
 //   - unmarkTrigger deletes the mark once v0.2 deletes the row: once it
 //     was confirmed and its key kept no more, or moved here.
 //
@@ -65,15 +69,14 @@ const isOld = `(SELECT coalesce(sum(name IN ('created_at', 'ended_at')), 0) = 2 
 // table of v0.2 has. The others need none: the move that follows takes
 // each row of the queue that v0.2 does not hold, with its key, before New
 // returns, and the move of another queue does so before the New of that
-// queue returns, so before it publishes. A row that v0.2 takes before it
-// moves gets its mark from takeTrigger. No statement of v0.2 takes a row
-// that was confirmed or is dead.
+// queue returns, so before it publishes. A row that v0.2 takes or requeues
+// before it moves gets its mark from stateTrigger.
 //
 // A mark is a row of the default table with the queue and the key, in the
 // default subscription, in state 2 (kept for its key) until never. Publish
 // takes a row kept for its key until later as one that has the key, so it
 // does a mark. No other row is in state 2 until never: a row is kept for
-// its key for keepKey, and one moved from v0.2 until 7 days after its Ack.
+// its key for keepKey, and one of v0.2 until 7 days after its Ack.
 // So a mark is no message: Consume, live or dead, hands out rows in states
 // 0, 1, 3 and 4. Cleanup makes dead those in states 0 and 1, drops those
 // dead (dead_at set), and deletes those kept until a time that passed.
@@ -87,7 +90,7 @@ const isOld = `(SELECT coalesce(sum(name IN ('created_at', 'ended_at')), 0) = 2 
 const (
 	skipTrigger   = defaultTable + "_v02_skip"
 	markTrigger   = defaultTable + "_v02_mark"
-	takeTrigger   = defaultTable + "_v02_take"
+	stateTrigger  = defaultTable + "_v02_state"
 	unmarkTrigger = defaultTable + "_v02_unmark"
 )
 
@@ -102,14 +105,18 @@ type markSQL struct {
 	//   - taken: whether the default table has the key of NEW in its queue,
 	//     as Publish takes it, but for a mark, which holds the key of a row
 	//     of v0.2: that row has it, and the table of v0.2 tells.
-	//   - mark: marks the key of NEW, unless it is marked (markTrigger and
-	//     takeTrigger).
+	//   - mark: marks the key of NEW, unless it is marked.
+	//   - keep and remark, of stateTrigger: when NEW is confirmed (state 2),
+	//     keep turns the mark of its key into a row kept for the key until
+	//     NEW.run_at, and remark keeps the key until then when no row has
+	//     it, unless that time passed. Else remark marks the key of NEW,
+	//     unless it is marked.
 	//   - unmark: deletes the mark of the key of OLD.
 	//
 	// They find the key in the index of keys. The + keeps SQLite from
 	// reading the marks of the queue instead, by the index on queue, sub,
 	// state and run_at.
-	taken, mark, unmark string
+	taken, mark, keep, remark, unmark string
 	// triggers are the statements that make the triggers.
 	triggers []string
 	// state gives whether the database has a table of v0.2 (?1), how many
@@ -132,12 +139,17 @@ func (q *Queue) markSQL() markSQL {
 	// in the main database.
 	t := defaultTable
 	isMark := `+sub = '' AND +state = 2 AND +run_at = ` + markAt
+	key := ` FROM ` + t + ` WHERE queue = NEW.queue AND dedup_key = NEW.dedup_key`
+	insert := `INSERT INTO ` + t + ` (queue, sub, state, run_at, body, dedup_key, published_at)
+			SELECT NEW.queue, '', 2, `
 	m := markSQL{
-		taken: `EXISTS (SELECT 1 FROM ` + t + ` WHERE queue = NEW.queue AND dedup_key = NEW.dedup_key
-			AND NOT (state = 2 AND (run_at <= ` + nowMS + ` OR run_at = ` + markAt + `)))`,
-		mark: `INSERT INTO ` + t + ` (queue, sub, state, run_at, body, dedup_key, published_at)
-			SELECT NEW.queue, '', 2, ` + markAt + `, x'', NEW.dedup_key, NEW.created_at
-			WHERE NOT EXISTS (SELECT 1 FROM ` + t + ` WHERE queue = NEW.queue AND dedup_key = NEW.dedup_key AND ` + isMark + `)`,
+		taken: `EXISTS (SELECT 1` + key + ` AND NOT (state = 2 AND (run_at <= ` + nowMS + ` OR run_at = ` + markAt + `)))`,
+		mark:  insert + markAt + `, x'', NEW.dedup_key, NEW.created_at WHERE NOT EXISTS (SELECT 1` + key + ` AND ` + isMark + `)`,
+		keep:  `UPDATE ` + t + ` SET run_at = NEW.run_at WHERE NEW.state = 2 AND queue = NEW.queue AND dedup_key = NEW.dedup_key AND ` + isMark,
+		remark: insert + `CASE WHEN NEW.state = 2 THEN NEW.run_at ELSE ` + markAt + ` END, x'', NEW.dedup_key, NEW.created_at
+			WHERE CASE WHEN NEW.state = 2
+				THEN NEW.run_at > ` + nowMS + ` AND NOT EXISTS (SELECT 1` + key + ` AND NOT (state = 2 AND run_at <= ` + nowMS + `))
+				ELSE NOT EXISTS (SELECT 1` + key + ` AND ` + isMark + `) END`,
 		unmark: `DELETE FROM ` + t + ` WHERE queue = OLD.queue AND dedup_key = OLD.dedup_key AND ` + isMark,
 	}
 	o := "main." + oldTable
@@ -148,9 +160,9 @@ func (q *Queue) markSQL() markSQL {
 		`CREATE TRIGGER IF NOT EXISTS main.` + markTrigger + ` AFTER INSERT ON ` + oldTable + `
 			WHEN NEW.dedup_key IS NOT NULL
 			BEGIN ` + m.mark + `; END`,
-		`CREATE TRIGGER IF NOT EXISTS main.` + takeTrigger + ` AFTER UPDATE OF state ON ` + oldTable + `
-			WHEN NEW.dedup_key IS NOT NULL AND NEW.state = 1
-			BEGIN ` + m.mark + `; END`,
+		`CREATE TRIGGER IF NOT EXISTS main.` + stateTrigger + ` AFTER UPDATE OF state ON ` + oldTable + `
+			WHEN NEW.dedup_key IS NOT NULL
+			BEGIN ` + m.keep + `; ` + m.remark + `; END`,
 		`CREATE TRIGGER IF NOT EXISTS main.` + unmarkTrigger + ` AFTER DELETE ON ` + oldTable + `
 			WHEN OLD.dedup_key IS NOT NULL
 			BEGIN ` + m.unmark + `; END`,
@@ -158,7 +170,7 @@ func (q *Queue) markSQL() markSQL {
 	inQueue := `sub = '' AND state = 2 AND run_at = ` + markAt
 	m.state = `SELECT ` + isOld + `,
 		(SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger'
-			AND name IN ('` + skipTrigger + `', '` + markTrigger + `', '` + takeTrigger + `', '` + unmarkTrigger + `')),
+			AND name IN ('` + skipTrigger + `', '` + markTrigger + `', '` + stateTrigger + `', '` + unmarkTrigger + `')),
 		EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?2 AND ` + inQueue + `)`
 	// The queues of table t, as qs.
 	queues := func(t string) string {
@@ -214,6 +226,9 @@ func (q *Queue) migrateSQL() migrateSQL {
 		// that one is handled. A dead one was not, and is kept to be seen,
 		// or requeued. The mark of a key is no message that has it: it is
 		// the key of the message moved, and goes as its row of v0.2 does.
+		// A message confirmed once the triggers were there has its key kept
+		// already (stateTrigger), so it is not copied, and the row that
+		// keeps the key stays.
 		//
 		// The copies with IDs they keep are written first: SQLite gives a
 		// new ID past the largest the table has, so it is none of those.
