@@ -201,6 +201,28 @@ void host_randomness(char *out, int n) {
   }
 }
 void host_sleep(int us) { usleep(us); }
+/* The connection found a file locked: wait as SQLite's own busy handler
+   (sqliteDefaultBusyCallback) does, in steps that grow, until ms have gone
+   in all, and give 1 to try the lock again or 0 to give up. */
+int host_busy(int ms, int count) {
+  static const unsigned char delays[] = {1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100};
+  static const unsigned char totals[] = {0, 1, 3, 8, 18, 33, 53, 78, 103, 128, 178, 228};
+  int n = (int)(sizeof delays / sizeof delays[0]);
+  int delay, prior;
+  if (count < n) {
+    delay = delays[count];
+    prior = totals[count];
+  } else {
+    delay = delays[n - 1];
+    prior = totals[n - 1] + delay * (count - (n - 1));
+  }
+  if (prior + delay > ms) {
+    delay = ms - prior;
+    if (delay <= 0) return 0;
+  }
+  usleep(delay * 1000);
+  return 1;
+}
 long long host_now_ms(void) {
 #ifdef HOST_NOW_MS
   /* engine/diff/diff.c: the same time in C and in Go. */
