@@ -472,12 +472,18 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 	// The declaration to remove, by when it was made: when the subscription
 	// is removed and declared again as Unsubscribe runs, as by another
 	// Unsubscribe, the new one is not Unsubscribe's to remove. NULL when the
-	// subscription is not declared.
+	// subscription is not declared: then, unless a write from outside the
+	// queue left messages of it, there is nothing to write, and Unsubscribe
+	// does not wait for the write lock.
+	s := q.cleanSQL()
 	var at sql.NullInt64
-	if err := q.db.QueryRowContext(ctx, `SELECT declared_at FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2`, q.name, name).Scan(&at); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var left bool
+	if err := q.db.QueryRowContext(ctx, `SELECT (SELECT declared_at FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2), (`+s.left+`)`, q.name, name).Scan(&at, &left); err != nil {
 		return err
 	}
-	s := q.cleanSQL()
+	if !at.Valid && !left {
+		return nil
+	}
 	keep := q.lim.keepKey.Milliseconds()
 	for {
 		if err := q.batches(ctx, s.drop, q.name, name, keep, q.lim.batch, at); err != nil {

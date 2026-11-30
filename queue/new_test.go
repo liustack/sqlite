@@ -311,6 +311,19 @@ func TestUnsubscribeTwice(t *testing.T) {
 	}
 }
 
+// Unsubscribe of a subscription the queue does not have, and that has no
+// messages, writes nothing: it does not wait for the write lock.
+func TestUnsubscribeUnknown(t *testing.T) {
+	db := openDB(t, "_pragma=busy_timeout(50)")
+	q := newQueue(t, db, "orders", Subscriptions("a"))
+	q.cl.wait()
+	put(t, db, "orders", "gone", stateDone, time.Now().Add(-time.Minute), "k")
+	holdLock(t, db, time.Second)
+	if err := q.Unsubscribe(t.Context(), "gone"); err != nil {
+		t.Fatalf("Unsubscribe of a subscription the queue does not have: %v", err)
+	}
+}
+
 // A declaration is removed only once the millisecond it was made in has
 // passed: the subscription declared again then has a declared_at of its
 // own, which tells an Unsubscribe that read the first one that it is not
