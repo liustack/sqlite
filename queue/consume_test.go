@@ -8,11 +8,13 @@ package queue
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"math"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -22,6 +24,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/liustack/sqlite"
 )
 
 // timed sets the waits of Consume for a test.
@@ -733,6 +737,34 @@ func TestRenewRecovers(t *testing.T) {
 	case <-r.ended:
 		t.Fatalf("Consume returned %v once renewals worked again", r.err)
 	default:
+	}
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// When a message is due by Go's clock and not by SQLite's, as when a
+// program gives SQLite a clock of its own, Consume does not try to take it
+// again and again: after a take that finds nothing it waits a little.
+func TestTakeFindsNothing(t *testing.T) {
+	var reads atomic.Int64
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "q.db"),
+		sqlite.WithFunction("unixepoch", 1, func([]driver.Value) (driver.Value, error) {
+			reads.Add(1)
+			return int64(0), nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	r := consume(t, q, func(context.Context, *Message) error { return nil })
+	time.Sleep(500 * time.Millisecond)
+	// A take reads the clock twice, and Consume waits 100ms after one that
+	// found nothing.
+	if n := reads.Load(); n > 30 {
+		t.Fatalf("SQLite's clock was read %d times in 500ms", n)
 	}
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)

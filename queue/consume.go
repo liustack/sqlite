@@ -500,7 +500,15 @@ func (c *consumer) run(ctx context.Context) error {
 		_, fired := c.q.sig.Wait()
 		until, err := c.next(ctx)
 		if err == nil && until.IsZero() {
-			err = c.take(ctx, free)
+			var taken int64
+			if taken, err = c.take(ctx, free); err == nil && taken == 0 {
+				// next saw a message due that the take did not find. Most
+				// often another Consume took it first. It may also be that
+				// SQLite's clock is not Go's (a program can give it a
+				// unixepoch of its own): Consume does not try again at
+				// once, which would never end.
+				until = time.Now().Add(c.cfg.t.retryWait[0])
+			}
 		}
 		switch {
 		case closedDB(err):
@@ -579,8 +587,9 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 }
 
 // take takes up to n messages with one statement and starts their
-// handlers. A message taken MaxAttempts times is made dead instead.
-func (c *consumer) take(ctx context.Context, n int) error {
+// handlers. A message taken MaxAttempts times is made dead instead. It
+// says how many messages the statement took or made dead.
+func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
 	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
@@ -590,28 +599,28 @@ func (c *consumer) take(ctx context.Context, n int) error {
 		// nothing to give back: the driver does not run a statement whose
 		// caller left, and a statement it interrupts leaves nothing. A give
 		// back would wait for the write lock that the take did not get.
-		return err
+		return 0, err
 	}
 	taken, err := res.RowsAffected()
 	if err != nil || taken == 0 {
-		return err
+		return 0, err
 	}
 	jobs, err := c.fetch(ctx, token)
 	if err != nil {
 		c.release(token)
-		return err
+		return taken, err
 	}
 	if int(taken) > len(jobs) && c.cfg.logger != nil {
 		c.logDied(token)
 	}
 	if ctx.Err() != nil {
 		// ctx ended as they were taken: they are not handled.
-		return c.release(token)
+		return taken, c.release(token)
 	}
 	for _, j := range jobs {
 		c.start(j)
 	}
-	return nil
+	return taken, nil
 }
 
 // leaseMS is how long a take or a renewal holds, in milliseconds.
