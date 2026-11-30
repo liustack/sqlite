@@ -1093,6 +1093,51 @@ func TestCancelledResults(t *testing.T) {
 	}
 }
 
+// When the database is closed while each worker is busy, Consume returns
+// within a poll and cancels the handlers: also when each handler ran past
+// MaxRun, so that there is no hold to renew.
+func TestConsumeClosedBusy(t *testing.T) {
+	for _, stuck := range []bool{false, true} {
+		t.Run(fmt.Sprintf("past MaxRun %v", stuck), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "jobs")
+			publish(t, q, "x")
+			release := make(chan struct{})
+			defer close(release)
+			cancelled := make(chan error, 1)
+			opts := []ConsumeOption{Workers(1)}
+			if stuck {
+				opts = append(opts, MaxRun(50*time.Millisecond), timed(func(t *timing) { t.stuck = time.Hour }))
+			}
+			r := consume(t, q, func(ctx context.Context, m *Message) error {
+				if !stuck {
+					<-ctx.Done()
+					cancelled <- context.Cause(ctx)
+				}
+				<-release
+				return nil
+			}, opts...)
+			eventually(t, 5*time.Second, "the message is taken", func() bool {
+				return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 1
+			})
+			time.Sleep(100 * time.Millisecond) // past MaxRun
+			start := time.Now()
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			err := r.wait(t, 5*time.Second)
+			if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "database is closed") || took > 1500*time.Millisecond {
+				t.Fatalf("Consume when the database is closed: %v after %v, want it within a poll", err, took)
+			}
+			if !stuck {
+				if cause := recv(t, cancelled, "the handler is cancelled"); !errors.Is(cause, errClosed) {
+					t.Fatalf("the handler was cancelled by %v", cause)
+				}
+			}
+		})
+	}
+}
+
 // A result that cannot be written for giveUp is given up: the hold of its
 // message is no longer renewed, so that the message is taken again once the
 // hold ends, the take counted, and its worker is free. Holds that are

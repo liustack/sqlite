@@ -431,6 +431,11 @@ func (c *consumer) run(ctx context.Context) error {
 		}
 		free, stuck := c.slots()
 		if free == 0 {
+			// With nothing to take, Consume still sees the database closed,
+			// also when no hold is renewed.
+			if err := c.ping(ctx); closedDB(err) {
+				return c.stop(err, errClosed)
+			}
 			if !stuck.IsZero() && !time.Now().Before(stuck) {
 				return c.stop(fmt.Errorf("queue: each of the %d workers is held by a handler that ran past MaxRun (%v) and does not return", c.cfg.workers, c.cfg.maxRun), nil)
 			}
@@ -463,6 +468,14 @@ func (c *consumer) run(ctx context.Context) error {
 			sleep(time.Until(until), ctx.Done(), fired, nil)
 		}
 	}
+}
+
+// ping gives the error of a database that was closed. It waits for a
+// connection up to a poll: an error then says nothing of the database.
+func (c *consumer) ping(ctx context.Context) error {
+	pctx, cancel := context.WithTimeout(ctx, c.cfg.t.poll)
+	defer cancel()
+	return c.q.db.PingContext(pctx)
 }
 
 // slots gives how many workers are free and, when none is, when all of
