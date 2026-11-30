@@ -1,0 +1,155 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package queue
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/liustack/sqlite/internal/queuehook"
+)
+
+// maxBody is the most bytes the body of a message has: 1 MiB.
+const maxBody = 1 << 20
+
+type publishConfig struct {
+	// due gives when the message may be handed out, from the time it is
+	// published. nil is then.
+	due   func(now time.Time) time.Time
+	key   string
+	keyed bool
+}
+
+// PublishOption is an option of Publish and PublishTx.
+type PublishOption func(*publishConfig)
+
+// Delay keeps the message from being handed out until d has passed. Of
+// Delay and At, the last given counts.
+func Delay(d time.Duration) PublishOption {
+	return func(c *publishConfig) { c.due = func(now time.Time) time.Time { return now.Add(d) } }
+}
+
+// At keeps the message from being handed out until t. A time that passed is
+// now. Of Delay and At, the last given counts.
+func At(t time.Time) PublishOption {
+	return func(c *publishConfig) { c.due = func(time.Time) time.Time { return t } }
+}
+
+// Dedup gives the message a key, which lets one message of the queue in:
+// a Publish with a key the queue has does nothing and returns nil. The
+// queue has the key from the time the message is published until 24 hours
+// after no subscription has it to handle any more (it was handled, or its
+// subscription was removed, or it was dead and deleted). To run a message
+// that died again, requeue it: do not publish it again.
+func Dedup(key string) PublishOption {
+	return func(c *publishConfig) { c.key, c.keyed = key, true }
+}
+
+// statement gives the statement that publishes body, and its arguments,
+// the last of which tells the driver that a queue waits for the write.
+func (q *Queue) statement(body []byte, opts []PublishOption) (query string, args []any, err error) {
+	if len(body) > maxBody {
+		return "", nil, fmt.Errorf("queue: the body is %d bytes, and the limit is 1 MiB: keep large data in a table of your own, written in the transaction you publish with PublishTx, and put the ID of its row in the message", len(body))
+	}
+	var c publishConfig
+	for _, o := range opts {
+		o(&c)
+	}
+	if c.keyed && c.key == "" {
+		return "", nil, errors.New("queue: Dedup with an empty key")
+	}
+	if body == nil {
+		body = []byte{} // nil would be NULL
+	}
+	now := time.Now()
+	at := now
+	if c.due != nil {
+		at = c.due(now)
+	}
+	args = []any{q.name, runAt(now, at), body, now.UnixMilli()}
+	query = q.publish
+	if c.keyed {
+		query = q.publishKey
+		args = append(args, c.key)
+	}
+	return query, append(args, queuehook.Wake{}), nil
+}
+
+// runAt is the run_at of a message published at now that may be handed out
+// from at on. The table keeps milliseconds, so the time is rounded up:
+// rounded down, the message could come up to a millisecond early. A time
+// that passed is now: a message is not handed out before older ones that
+// came due, nor taken for one that waited long.
+func runAt(now, at time.Time) int64 {
+	if !at.After(now) {
+		return now.UnixMilli()
+	}
+	return at.Add(time.Millisecond - 1).UnixMilli()
+}
+
+// Publish adds a message to the queue: one for each of its subscriptions,
+// or for the default subscription when it has none. When Publish returns
+// nil, the message is committed, as durable as any write of the database.
+//
+// Publish writes outside any transaction, so that the driver can commit it
+// with the writes of other goroutines. Inside a transaction of the program
+// use PublishTx.
+func (q *Queue) Publish(ctx context.Context, body []byte, opts ...PublishOption) error {
+	query, args, err := q.statement(body, opts)
+	if err != nil {
+		return err
+	}
+	return q.exec(ctx, query, args...)
+}
+
+// PublishTx adds a message to the queue as Publish does, in tx, a
+// transaction of the database of the queue: the message is there once tx
+// commits, with what else tx wrote, and never if tx is rolled back.
+func (q *Queue) PublishTx(ctx context.Context, tx *sql.Tx, body []byte, opts ...PublishOption) error {
+	if tx == nil {
+		return errors.New("queue: PublishTx with no transaction")
+	}
+	query, args, err := q.statement(body, opts)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, query, args...)
+	return err
+}
+
+// abortRollback is SQLITE_ABORT_ROLLBACK, as the driver's error gives it
+// with ExtendedCode.
+const abortRollback = 4 | 2<<8
+
+// exec runs a statement of the queue's own on the database, not in a
+// transaction of the caller. Group commit may run it in a batch with the
+// writes of other callers, and when one of those ends the batch (its caller
+// left as it ran, say), every write of the batch is rolled back and the
+// others are answered SQLITE_ABORT_ROLLBACK: whether to run them again is
+// theirs to say. A statement of the queue does the same whenever it runs, so
+// it runs again, this time in a transaction of its own: a transaction is in
+// no batch, so no other caller can end it, and a program whose writes are
+// cut short again and again cannot keep the queue from its turn. Nothing
+// else gives that code to a statement that is not in a transaction.
+func (q *Queue) exec(ctx context.Context, query string, args ...any) error {
+	_, err := q.db.ExecContext(ctx, query, args...)
+	var e interface{ ExtendedCode() int }
+	if err == nil || !errors.As(err, &e) || e.ExtendedCode() != abortRollback {
+		return err
+	}
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
