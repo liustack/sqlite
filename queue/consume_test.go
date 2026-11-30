@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1008,6 +1009,35 @@ func TestConsumeSub(t *testing.T) {
 	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 0`); n != 3 {
 		t.Fatalf("%d messages of the others waiting, want 3", n)
 	}
+}
+
+// A handler that calls runtime.Goexit, as t.Fatal does, fails as one that
+// panics: the row keeps where it stopped, and its worker is free again.
+func TestConsumeGoexit(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	attempts := make(chan int, 2)
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		attempts <- m.Attempt
+		if m.Attempt == 1 {
+			runtime.Goexit()
+		}
+		return nil
+	}, Workers(1), timed(func(t *timing) { t.backoff = func(int) time.Duration { return 300 * time.Millisecond } }))
+	if a := recv(t, attempts, "the first attempt"); a != 1 {
+		t.Fatalf("attempt %d, want 1", a)
+	}
+	eventually(t, 5*time.Second, "the failure is written", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 1`) == 1
+	})
+	if e := rowsOf(t, db, defaultTable, "1")[0].err.String; !strings.HasPrefix(e, "queue: the handler called runtime.Goexit\n\n") || !strings.Contains(e, "TestConsumeGoexit") {
+		t.Fatalf("the error: %q, want runtime.Goexit and the stack", e)
+	}
+	if a := recv(t, attempts, "the second attempt"); a != 2 {
+		t.Fatalf("attempt %d, want 2", a)
+	}
+	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
 }
 
 // A MaxRun as long as a Duration goes does not make a worker that is busy

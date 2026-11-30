@@ -604,27 +604,44 @@ func (c *consumer) start(j *job) {
 	c.held[j.key()] = j
 	c.mu.Unlock()
 	go func() {
-		err := c.call(ctx, j)
-		cause := context.Cause(ctx) // before stop, which ends ctx
-		stop()
-		cancel(nil)
-		c.finish(j, c.outcome(j, err, cause))
+		var err error
+		returned := false
+		// In a defer, so that a handler that calls runtime.Goexit, as
+		// t.Fatal does, has a result and frees its worker.
+		defer func() {
+			if !returned {
+				err = &panicked{stack: debug.Stack(), goexit: true}
+			}
+			cause := context.Cause(ctx) // before stop, which ends ctx
+			stop()
+			cancel(nil)
+			c.finish(j, c.outcome(j, err, cause))
+		}()
+		err = c.call(ctx, j)
+		returned = true
 	}()
 }
 
-// panicked is a panic of a handler, as an error.
+// panicked is a panic of a handler, or its call of runtime.Goexit, as an
+// error.
 type panicked struct {
-	v     any
-	stack []byte
+	v      any
+	stack  []byte
+	goexit bool
 }
 
-func (p *panicked) Error() string { return fmt.Sprintf("panic: %v\n\n%s", p.v, p.stack) }
+func (p *panicked) Error() string {
+	if p.goexit {
+		return fmt.Sprintf("queue: the handler called runtime.Goexit\n\n%s", p.stack)
+	}
+	return fmt.Sprintf("panic: %v\n\n%s", p.v, p.stack)
+}
 
 // call runs the handler, and gives a panic as an error.
 func (c *consumer) call(ctx context.Context, j *job) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
-			err = &panicked{v, debug.Stack()}
+			err = &panicked{v: v, stack: debug.Stack()}
 		}
 	}()
 	m := j.m // the handler may change its copy
@@ -665,7 +682,7 @@ func (c *consumer) outcome(j *job, err, cause error) result {
 	case errors.As(err, &ri):
 		return result{kind: again, at: now.Add(ri.d)}
 	}
-	r := result{kind: retry, err: cut(err.Error()), panicked: errors.As(err, &p)}
+	r := result{kind: retry, err: cut(err.Error()), panicked: errors.As(err, &p) && !p.goexit}
 	if j.m.Attempt >= c.cfg.maxAttempts {
 		r.kind = dead
 	} else {
