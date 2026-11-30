@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,16 +87,22 @@ func runHelper(name, path string) int {
 }
 
 // crashHelper consumes with holds of 100ms. Its handler says "taken N", N
-// the attempt, and exits the process. When no message comes for a second,
-// it says "idle". QUEUE_TEST_ATTEMPTS sets MaxAttempts.
+// the attempt, and exits the process, but for the message "probe": then it
+// says "probe", returns nil and stops Consume 200ms later, and the helper
+// says "idle". QUEUE_TEST_ATTEMPTS sets MaxAttempts.
 func crashHelper(ctx context.Context, q *Queue) int {
 	opts := []ConsumeOption{timed(func(t *timing) { t.lease, t.renew = 100*time.Millisecond, 30*time.Millisecond })}
 	if n := envInt("QUEUE_TEST_ATTEMPTS"); n > 0 {
 		opts = append(opts, MaxAttempts(n))
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	err := q.Consume(ctx, func(ctx context.Context, m *Message) error {
+	err := q.Consume(ctx, func(_ context.Context, m *Message) error {
+		if string(m.Body) == "probe" {
+			say("probe")
+			time.AfterFunc(200*time.Millisecond, cancel)
+			return nil
+		}
 		say("taken %d", m.Attempt)
 		os.Exit(3)
 		return nil
@@ -108,16 +115,20 @@ func crashHelper(ctx context.Context, q *Queue) int {
 	return 0
 }
 
-// holdHelper consumes with holds of 500ms. Its handler says "taken" and
-// waits until the process is killed.
+// holdHelper consumes with one worker, so that it takes one message only,
+// and holds of 2 seconds, renewed each holdRenew. Its handler says "taken"
+// and waits until the process is killed.
 func holdHelper(ctx context.Context, q *Queue) int {
 	err := q.Consume(ctx, func(ctx context.Context, m *Message) error {
 		say("taken")
 		select {}
-	}, timed(func(t *timing) { t.lease, t.renew = 500*time.Millisecond, 150*time.Millisecond }))
+	}, Workers(1), timed(func(t *timing) { t.lease, t.renew = 2*time.Second, holdRenew }))
 	say("error %v", err)
 	return 1
 }
+
+// holdRenew is how often holdHelper renews its hold.
+const holdRenew = 150 * time.Millisecond
 
 // publishHelper publishes from 8 goroutines until it is killed, each
 // message with a body of its own: alone with Publish, or with PublishTx in
@@ -156,20 +167,21 @@ func publishHelper(ctx context.Context, q *Queue) int {
 					say("published %s", body)
 					continue
 				}
-				tx, err := q.db.BeginTx(ctx, nil)
+				err := func() error {
+					tx, err := q.db.BeginTx(ctx, nil)
+					if err != nil {
+						return err
+					}
+					defer tx.Rollback() // when it fails
+					if _, err := tx.Exec(`INSERT INTO orders (body) VALUES (?)`, body); err != nil {
+						return err
+					}
+					if err := q.PublishTx(ctx, tx, []byte(body)); err != nil {
+						return err
+					}
+					return tx.Commit()
+				}()
 				if err != nil {
-					fail(err)
-					return
-				}
-				if _, err := tx.Exec(`INSERT INTO orders (body) VALUES (?)`, body); err != nil {
-					fail(err)
-					return
-				}
-				if err := q.PublishTx(ctx, tx, []byte(body)); err != nil {
-					fail(err)
-					return
-				}
-				if err := tx.Commit(); err != nil {
 					fail(err)
 					return
 				}
@@ -319,6 +331,9 @@ type helper struct {
 	eof  bool
 }
 
+// helperDeadline is how long a helper may run.
+const helperDeadline = 3 * time.Minute
+
 // startHelper starts the helper name on the database file path, with the
 // environment variables env more.
 func startHelper(t *testing.T, name, path string, env ...string) *helper {
@@ -343,8 +358,17 @@ func startHelper(t *testing.T, name, path string, env ...string) *helper {
 	}
 	h := &helper{cmd: cmd, in: in, read: make(chan struct{})}
 	h.more = sync.NewCond(&h.mu)
+	// A helper that hangs is killed, and says so, so that the test fails
+	// and does not wait for it.
+	late := time.AfterFunc(helperDeadline, func() {
+		h.mu.Lock()
+		h.said = append(h.said, fmt.Sprintf("killed: it still ran %v after it started", helperDeadline))
+		h.mu.Unlock()
+		cmd.Process.Kill()
+	})
 	go func() {
 		defer close(h.read)
+		defer late.Stop()
 		r := bufio.NewReader(out)
 		for {
 			// A line cut by a kill has no end, and is left out.
@@ -441,13 +465,18 @@ func TestCrashingHandler(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "boom")
 	for run := 1; run <= want+1; run++ {
+		if run > want {
+			// The last Consume takes this one, once it runs, and not the
+			// dead message.
+			publish(t, q, "probe")
+		}
 		h := startHelper(t, "crash", path, fmt.Sprint("QUEUE_TEST_ATTEMPTS=", attempts))
 		code, said := h.wait()
 		if run <= want && (code != 3 || len(said) != 1 || said[0] != fmt.Sprint("taken ", run)) {
 			t.Fatalf("run %d: exit code %d, said %q, want taken %d and the exit", run, code, said, run)
 		}
-		if run > want && (code != 0 || len(said) != 1 || said[0] != "idle") {
-			t.Fatalf("run %d: exit code %d, said %q, want no message", run, code, said)
+		if run > want && (code != 0 || !slices.Equal(said, []string{"probe", "idle"})) {
+			t.Fatalf("run %d: exit code %d, said %q, want only the probe", run, code, said)
 		}
 	}
 	r := rowsOf(t, db, defaultTable, "1")
@@ -466,21 +495,30 @@ func TestKilledHolder(t *testing.T) {
 	publish(t, q, "x")
 	h := startHelper(t, "hold", path)
 	h.waitFor(t, "taken", 1)
-	got := make(chan time.Time, 1)
-	consume(t, q, func(context.Context, *Message) error {
-		got <- time.Now()
+	running, got := make(chan struct{}, 1), make(chan time.Time, 1)
+	consume(t, q, func(_ context.Context, m *Message) error {
+		if string(m.Body) == "y" {
+			running <- struct{}{}
+		} else {
+			got <- time.Now()
+		}
 		return nil
 	}, timed(func(t *timing) { t.poll = time.Hour }))
-	time.Sleep(100 * time.Millisecond)
-	h.kill()
-	r := rowsOf(t, db, defaultTable, "1")
+	// The Consume runs once it handled y: then it looks at x, held, and
+	// waits for the hold to end, long before it does.
+	publish(t, q, "y")
+	recv(t, running, "the Consume handles y")
+	// The hold ends at run_at, or a renewal later if one comes before the
+	// kill.
+	r := rowsOf(t, db, defaultTable, "CAST(body AS TEXT) = 'x'")
 	if len(r) != 1 || r[0].state != stateTaken || r[0].attempt != 1 {
-		t.Fatalf("after the kill: %+v, want the message held", r)
+		t.Fatalf("before the kill: %+v, want the message held", r)
 	}
 	holdEnds := time.UnixMilli(r[0].runAt)
+	h.kill()
 	at := recv(t, got, "the message is taken again")
 	t.Logf("taken %v after the hold ended", at.Sub(holdEnds))
-	if at.Before(holdEnds.Add(-5*time.Millisecond)) || at.After(holdEnds.Add(time.Second)) {
+	if at.Before(holdEnds.Add(-5*time.Millisecond)) || at.After(holdEnds.Add(holdRenew+time.Second)) {
 		t.Fatalf("taken %v after the hold ended, want within a second", at.Sub(holdEnds))
 	}
 }
