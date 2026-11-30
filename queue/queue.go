@@ -379,17 +379,28 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 	}
 	defer tx.Rollback()
 	now := time.Now().UnixMilli()
+	left := q.cleanSQL().left
 	var added int64
 	for _, s := range names {
-		res, err := tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING`, q.name, s, now)
+		n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING`, q.name, s, now))
 		if err != nil {
 			return err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
+		if n == 0 {
+			continue
+		}
+		added++
+		// Unsubscribe removes the messages of a subscription with its
+		// declaration, so only a write from outside the queue leaves
+		// some: the subscription would hand out what was published before
+		// it was declared.
+		var have bool
+		if err := tx.QueryRowContext(ctx, left, q.name, s).Scan(&have); err != nil {
 			return err
 		}
-		added += n
+		if have {
+			return fmt.Errorf("queue: queue %q has messages of subscription %q, which is not declared: Unsubscribe(%q) removes them", q.name, s, s)
+		}
 	}
 	var total int64
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+q.subs+` WHERE queue = ?1`, q.name).Scan(&total); err != nil {
@@ -422,39 +433,71 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 // subscription, and Consume of it fails. Once a queue has no named
 // subscription left, its messages go to the default subscription again.
 //
-// The messages are deleted a batch at a time, so that other writes go on
-// in between. If Unsubscribe stops before the last batch, as when ctx
-// ends, cleanup deletes the rest, or Unsubscribe again does.
+// The messages are removed a batch at a time while the subscription is
+// still declared, so that other writes go on in between, and the last of
+// them with the declaration. If Unsubscribe stops before that, as when ctx
+// ends, the subscription is still declared, with the messages not removed
+// yet: Unsubscribe again ends the work. While messages are published
+// faster than it removes them, it goes on until ctx ends. A queue that
+// does not have the subscription is left as it is, and Unsubscribe returns
+// nil.
 func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 	if name == "" {
 		return errors.New("queue: Unsubscribe with no name: the default subscription cannot be removed")
 	}
-	wctx, cancel := context.WithTimeout(ctx, q.wait)
-	res, err := q.exec(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2`, q.name, name)
-	cancel()
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		// Not declared: rows of it are left by an Unsubscribe that stopped.
-		var left bool
-		if err := q.db.QueryRowContext(ctx, q.cleanSQL().left, q.name, name).Scan(&left); err != nil {
+	s := q.cleanSQL()
+	keep := q.lim.keepKey.Milliseconds()
+	for {
+		if err := q.batches(ctx, s.drop, q.name, name, keep, q.lim.batch); err != nil {
 			return err
 		}
-		if !left {
-			return fmt.Errorf("queue: queue %q has no subscription %q", q.name, name)
+		done, err := q.undeclare(ctx, name, keep)
+		if err != nil {
+			return err
+		}
+		if done {
+			break
 		}
 	}
-	s := q.cleanSQL()
-	now := time.Now()
-	if err := q.batches(ctx, s.undeclared, q.name, name, q.lim.keepKey.Milliseconds(), q.lim.batch); err != nil {
-		return err
+	return q.batches(ctx, s.sweep, q.name, name, time.Now().UnixMilli(), q.lim.batch)
+}
+
+// undeclareHook, when set by a test, is called before each transaction of
+// Unsubscribe that removes the declaration.
+var undeclareHook func()
+
+// undeclare removes the declaration of the subscription name, with its
+// messages left, in one transaction: unless a batch or more are left, as
+// when they are published faster than Unsubscribe removes them. Then it
+// changes nothing and says it is not done, so that no transaction changes
+// many rows: the writes of others would wait for it.
+func (q *Queue) undeclare(ctx context.Context, name string, keep int64) (done bool, err error) {
+	if undeclareHook != nil {
+		undeclareHook()
 	}
-	return q.batches(ctx, s.sweep, q.name, name, now.UnixMilli(), q.lim.batch)
+	wctx, cancel := context.WithTimeout(ctx, q.wait)
+	defer cancel()
+	tx, err := q.db.BeginTx(wctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2`, q.name, name); err != nil {
+		return false, err
+	}
+	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, keep, q.lim.batch))
+	if err != nil || n >= int64(q.lim.batch) {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) && wctx.Err() != nil {
+			// database/sql rolled the transaction back as wctx ended, and
+			// says only that it is done.
+			return false, fmt.Errorf("%w: %w", wctx.Err(), err)
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // checkSub checks that the queue, whose named subscriptions are subs, has

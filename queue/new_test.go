@@ -186,18 +186,136 @@ func TestUnsubscribe(t *testing.T) {
 	if err := q.Consume(t.Context(), func(context.Context, *Message) error { return nil }, Sub("a")); err == nil || !strings.Contains(err.Error(), `"a"`) {
 		t.Fatalf("Consume of a removed subscription: %v", err)
 	}
-	for _, name := range []string{"a", "c", ""} {
-		if err := q.Unsubscribe(t.Context(), name); err == nil {
-			t.Errorf("Unsubscribe(%q): no error", name)
+	// A program may remove an old subscription each time it starts.
+	for _, name := range []string{"a", "c"} {
+		if err := q.Unsubscribe(t.Context(), name); err != nil {
+			t.Errorf("Unsubscribe(%q) of a subscription the queue does not have: %v", name, err)
 		}
 	}
+	if err := q.Unsubscribe(t.Context(), ""); err == nil {
+		t.Error(`Unsubscribe(""): no error`)
+	}
+}
 
-	// What an Unsubscribe that stopped half way left, another finishes.
-	left := put(t, db, "orders", "gone", stateWaiting, time.Now(), "")
-	if err := q.Unsubscribe(t.Context(), "gone"); err != nil {
+// An Unsubscribe that stops before its end leaves the subscription
+// declared, with the messages it did not remove, so that its key is kept
+// and Consume goes on with them. Unsubscribe again ends the work.
+func TestUnsubscribeStops(t *testing.T) {
+	for _, c := range []struct {
+		name, trigger string
+	}{
+		{"in a batch", `BEFORE UPDATE ON ` + defaultTable},
+		{"as the declaration goes", `BEFORE DELETE ON ` + defaultTable + `_subs`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "orders", Subscriptions("a"))
+			publish(t, q, "keyed", Dedup("k"))
+			publish(t, q, "plain")
+			if _, err := db.Exec(`CREATE TRIGGER stop ` + c.trigger + ` BEGIN SELECT RAISE(ABORT, 'stopped'); END`); err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Unsubscribe(t.Context(), "a"); err == nil || !strings.Contains(err.Error(), "stopped") {
+				t.Fatalf("Unsubscribe that stops: %v", err)
+			}
+			if subs := subsOf(t, db, defaultTable, "orders"); fmt.Sprint(subs) != "[a]" {
+				t.Fatalf("subscriptions %v once Unsubscribe stopped, want [a]", subs)
+			}
+			if _, err := db.Exec(`DROP TRIGGER stop`); err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+				t.Fatal(err)
+			}
+			if subs := subsOf(t, db, defaultTable, "orders"); len(subs) != 0 {
+				t.Fatalf("subscriptions %v, want none", subs)
+			}
+			rs := rowsOf(t, db, defaultTable, "1")
+			if len(rs) != 1 || rs[0].key.String != "k" {
+				t.Fatalf("rows %+v, want what is kept for the key", rs)
+			}
+			kept(t, db, time.Now().Add(24*time.Hour), rs[0].id)
+		})
+	}
+}
+
+// Messages published as Unsubscribe removes the subscription are removed
+// too: the last of them go with the declaration, a batch at most in one
+// transaction.
+func TestUnsubscribePublished(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 2 }))
+	publish(t, q, "x")
+	var calls int
+	undeclareHook = func() {
+		calls++
+		n := 2 // a batch: more may be left, so the declaration stays
+		if calls == 3 {
+			n = 1 // less: they go with it
+		}
+		for range n {
+			publish(t, q, "during")
+		}
+	}
+	t.Cleanup(func() { undeclareHook = nil })
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatalf("the declaration was removed on try %d, want 3", calls)
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'a'`); n != 0 {
+		t.Fatalf("a has %d rows left", n)
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'b'`); n != 6 {
+		t.Fatalf("b has %d messages, want 6", n)
+	}
+}
+
+// A subscription removed and declared again does not get what was
+// published before.
+func TestRedeclare(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	publish(t, q, "old")
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	newQueue(t, db, "orders", Subscriptions("a"))
+	publish(t, q, "new")
+	got := make(chan string, 2)
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		got <- string(m.Body)
+		return nil
+	}, Sub("a"))
+	if b := recv(t, got, "a message of a"); b != "new" {
+		t.Fatalf("a got %q, want new", b)
+	}
+	select {
+	case b := <-got:
+		t.Fatalf("a got %q too", b)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Messages of a subscription that is not declared, which only a write from
+// outside the queue leaves, keep New from declaring it: it would hand them
+// out. Unsubscribe removes them.
+func TestDeclareLeftRows(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders")
+	left := put(t, db, "orders", "a", stateWaiting, time.Now(), "")
+	if _, err := New(t.Context(), db, "orders", Subscriptions("b", "a")); err == nil || !strings.Contains(err.Error(), "Unsubscribe") {
+		t.Fatalf("New with messages left of a: %v", err)
+	}
+	if subs := subsOf(t, db, defaultTable, "orders"); len(subs) != 0 {
+		t.Fatalf("subscriptions %v, want none", subs)
+	}
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
 		t.Fatal(err)
 	}
 	gone(t, db, left)
+	newQueue(t, db, "orders", Subscriptions("b", "a"))
 }
 
 func TestSubscriptionLimit(t *testing.T) {

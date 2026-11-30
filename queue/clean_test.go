@@ -25,7 +25,7 @@ func put(t *testing.T, db *sql.DB, queue, sub string, state int, runAt time.Time
 	if key != "" {
 		k = key
 	}
-	if state == stateDead {
+	if state == stateDead || state == stateDeadHeld {
 		deadAt = ms(runAt)
 	}
 	res, err := db.Exec(`INSERT INTO `+defaultTable+` (queue, sub, state, attempt, run_at, token, body, published_at, dedup_key, error, dead_at)
@@ -305,21 +305,24 @@ func TestCleanBatches(t *testing.T) {
 	gone(t, db, ended...)
 }
 
-// The messages of a subscription no longer declared are deleted, as
-// Unsubscribe does: those with a key are kept for it.
-func TestCleanUndeclared(t *testing.T) {
+// Unsubscribe of a subscription that is not declared removes its messages,
+// which only a write from outside the queue leaves: those with a key are
+// kept for it.
+func TestUnsubscribeLeft(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "orders", Subscriptions("a"))
 	now := time.Now()
 	var plain, keyed []int64
-	for i, state := range []int{stateWaiting, stateTaken, stateDead} {
+	for i, state := range []int{stateWaiting, stateTaken, stateDead, stateDeadHeld} {
 		plain = append(plain, put(t, db, "orders", "gone", state, now, ""))
 		keyed = append(keyed, put(t, db, "orders", "gone", state, now, fmt.Sprint(i)))
 	}
 	a := put(t, db, "orders", "a", stateWaiting, now, "")
 	def := put(t, db, "orders", "", stateDead, now, "")
 	other := put(t, db, "other", "gone", stateWaiting, now, "")
-	clean(t, q)
+	if err := q.Unsubscribe(t.Context(), "gone"); err != nil {
+		t.Fatal(err)
+	}
 	gone(t, db, plain...)
 	kept(t, db, now.Add(24*time.Hour), keyed...)
 	in(t, db, stateWaiting, a, other)

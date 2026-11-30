@@ -8,7 +8,6 @@ package queue
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +24,7 @@ const dropRow = `state = 2, body = x'', error = NULL, dead_at = NULL, token = 0,
 // cleanSQL is the statements of cleanup, on subscription ?2 of queue ?1.
 // Those that change rows change up to a batch of them.
 type cleanSQL struct {
-	subs, stale, expired, over, undeclared, left, sweep string
+	subs, stale, expired, over, drop, left, sweep string
 }
 
 func (q *Queue) cleanSQL() cleanSQL {
@@ -50,12 +49,10 @@ func (q *Queue) cleanSQL() cleanSQL {
 		over: `UPDATE ` + t + ` SET ` + dropRow + `
 			WHERE id IN (SELECT id` + in + ` AND dead_at IS NOT NULL ORDER BY dead_at, id
 				LIMIT max(0, min(?5, (SELECT count(*)` + in + ` AND dead_at IS NOT NULL) - ?4)))`,
-		// Drops the messages of a subscription that is not declared, while
-		// it is not. Up to ?4.
-		undeclared: `UPDATE ` + t + ` SET ` + dropRow + `
-			WHERE id IN (SELECT id` + in + ` AND state IN (0, 1, 3, 4) LIMIT ?4)
-			AND NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2)`,
-		// Whether the subscription has messages that undeclared drops.
+		// Drops the messages of the subscription, for Unsubscribe. Up to ?4.
+		drop: `UPDATE ` + t + ` SET ` + dropRow + `
+			WHERE id IN (SELECT id` + in + ` AND state IN (0, 1, 3, 4) LIMIT ?4)`,
+		// Whether the subscription has messages to handle, dead or not.
 		left: `SELECT EXISTS (SELECT 1` + in + ` AND state IN (0, 1, 3, 4))`,
 		// Deletes the rows kept for a key until ?3 or before. Up to ?4.
 		sweep: `DELETE FROM ` + t + ` WHERE id IN (SELECT id` + in + ` AND state = 2 AND run_at <= ?3 LIMIT ?4)`,
@@ -149,43 +146,32 @@ func (q *Queue) startClean() {
 // clean runs a round of cleanup of the queue, on each subscription with
 // rows: a message that came due and is not taken for a while is dead, a
 // dead message is dropped once it is old or its subscription has too many,
-// the messages of a subscription no longer declared are dropped, and the
-// rows kept for a key are deleted once the key is no longer kept. A
-// message dropped with a key is kept for it. Each statement changes up to
-// a batch of rows, so that other writes go on in between.
+// and the rows kept for a key are deleted once the key is no longer kept.
+// A message dropped with a key is kept for it. Each statement changes up
+// to a batch of rows, so that other writes go on in between.
 func (q *Queue) clean(ctx context.Context) error {
 	s := q.cleanSQL()
 	rctx, cancel := context.WithTimeout(ctx, q.wait)
 	have, err := q.strings(rctx, s.subs, q.name)
-	var declared []string
-	if err == nil {
-		declared, err = q.subscriptions(rctx)
-	}
 	cancel()
 	if err != nil {
 		return err
 	}
 	now := time.Now()
 	keep, batch := q.lim.keepKey.Milliseconds(), q.lim.batch
+	why := fmt.Sprintf("queue: due for %s and not taken: no Consume handles the subscription, or not as fast as messages come", span(q.lim.stale))
+	due := now.Add(-q.lim.stale).UnixMilli()
 	for _, sub := range have {
-		if sub != "" && !slices.Contains(declared, sub) {
-			if err := q.batches(ctx, s.undeclared, q.name, sub, keep, batch); err != nil {
+		for _, state := range []int{stateWaiting, stateTaken} {
+			if err := q.batches(ctx, s.stale, q.name, sub, state, now.UnixMilli(), why, due, batch, queuehook.Wake{}); err != nil {
 				return err
 			}
-		} else {
-			why := fmt.Sprintf("queue: due for %s and not taken: no Consume handles the subscription, or not as fast as messages come", span(q.lim.stale))
-			due := now.Add(-q.lim.stale).UnixMilli()
-			for _, state := range []int{stateWaiting, stateTaken} {
-				if err := q.batches(ctx, s.stale, q.name, sub, state, now.UnixMilli(), why, due, batch, queuehook.Wake{}); err != nil {
-					return err
-				}
-			}
-			if err := q.batches(ctx, s.expired, q.name, sub, keep, now.Add(-q.lim.deadFor).UnixMilli(), batch); err != nil {
-				return err
-			}
-			if err := q.batches(ctx, s.over, q.name, sub, keep, q.lim.maxDead, batch); err != nil {
-				return err
-			}
+		}
+		if err := q.batches(ctx, s.expired, q.name, sub, keep, now.Add(-q.lim.deadFor).UnixMilli(), batch); err != nil {
+			return err
+		}
+		if err := q.batches(ctx, s.over, q.name, sub, keep, q.lim.maxDead, batch); err != nil {
+			return err
 		}
 		if err := q.batches(ctx, s.sweep, q.name, sub, now.UnixMilli(), batch); err != nil {
 			return err
