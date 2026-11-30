@@ -28,6 +28,9 @@ runs:
       uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
       with:
         drive-size: 10GB
+        # No virus scan of the drive as files are written: a disk of a
+        # runner that lives for one job.
+        trusted-dev-drive: true
     - shell: pwsh
       env:
         ROOT: ${{ steps.disk.outputs.root }}
