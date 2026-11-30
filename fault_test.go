@@ -479,7 +479,9 @@ func TestBadSQLConnRefusesWrite(t *testing.T) {
 // them: its first gives the lock back to a batch of another caller, and the
 // batch would not roll back. The first ran and committed, so the error is
 // not driver.ErrBadConn, on which database/sql would run them all again on
-// another connection, also with rows of the connection open.
+// another connection, also with rows of the connection open. The next is
+// not even prepared: SQLite applies a PRAGMA that sets something as it
+// prepares it.
 func TestExecCutOnBadConn(t *testing.T) {
 	for _, open := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rows open %v", open), func(t *testing.T) {
@@ -497,6 +499,7 @@ func TestExecCutOnBadConn(t *testing.T) {
 			wl.queue = append(wl.queue, a)
 			wl.mu.Unlock()
 			setControlFault(t, failRollback)
+			was := c.busyTimeout
 			_, err := c.ExecContext(context.Background(), `INSERT INTO h VALUES (1); PRAGMA busy_timeout=123`, nil)
 			controlFault = nil
 			if !c.bad {
@@ -505,12 +508,50 @@ func TestExecCutOnBadConn(t *testing.T) {
 			if !errors.Is(err, errExecCut) {
 				t.Errorf("got %v, want %v", err, errExecCut)
 			}
+			if c.busyTimeout != was || c.c.ChangedItself() {
+				t.Errorf("busy timeout %v, was %v: the PRAGMA was prepared on the bad connection", c.busyTimeout, was)
+			}
 			c.Close()
 			if n := countOf(t, other, `SELECT count(*) FROM h`); n != 1 {
 				t.Errorf("%d rows of the first statement, want the 1 it committed", n)
 			}
 			if n := countOf(t, other, `SELECT count(*) FROM t`); n != 0 {
 				t.Errorf("%d rows of the batch that would not roll back", n)
+			}
+		})
+	}
+}
+
+// An Exec whose statements all ran succeeds, also when the last of them
+// left its connection bad as it gave the lock back: what follows it holds
+// no statement, as SQLite reads it, so nothing of the Exec was refused.
+func TestExecDoneOnBadConn(t *testing.T) {
+	for _, tail := range []string{"", ";", " -- done", "/* never closed", " \v", "\x00PRAGMA busy_timeout=123", "\xef\xbb\xbf"} {
+		t.Run(fmt.Sprintf("%q", tail), func(t *testing.T) {
+			c, other := twoConns(t)
+			mustExec(t, c, `CREATE TABLE h(x); CREATE TABLE t(x)`)
+			a := batchReq(`INSERT INTO t VALUES (1)`)
+			a.key = c.key
+			wl := c.wl
+			wl.mu.Lock()
+			wl.queue = append(wl.queue, a)
+			wl.mu.Unlock()
+			setControlFault(t, failRollback)
+			was := c.busyTimeout
+			_, err := c.ExecContext(context.Background(), `INSERT INTO h VALUES (1)`+tail, nil)
+			controlFault = nil
+			if !c.bad {
+				t.Fatal("the test needs a batch that would not roll back")
+			}
+			if err != nil {
+				t.Errorf("the Exec ran and committed, and got %v", err)
+			}
+			if c.busyTimeout != was {
+				t.Errorf("busy timeout %v, was %v", c.busyTimeout, was)
+			}
+			c.Close()
+			if n := countOf(t, other, `SELECT count(*) FROM h`); n != 1 {
+				t.Errorf("%d rows of the Exec, want the 1 it committed", n)
 			}
 		})
 	}

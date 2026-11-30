@@ -378,20 +378,30 @@ var errExecCut = errors.New("sqlite: the connection can no longer be used: the s
 // that fails ends it: the statements before it stay done.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	defer c.unmark()
-	if c.retired() {
-		return nil, c.refusal()
-	}
 	var res result
 	for first := true; ; first = false {
+		if !first && csqlite.NoStatement(query) {
+			// What follows the last statement: the Exec is done, also when
+			// its statements left c retired.
+			break
+		}
+		// A statement before can leave c retired, as it gives the lock back
+		// to a batch that would not roll back. c then prepares nothing
+		// more: SQLite applies a PRAGMA that sets something as it prepares
+		// it, also one that sets something for the whole process
+		// (soft_heap_limit).
+		if c.retired() {
+			if !first {
+				return nil, errExecCut
+			}
+			return nil, c.refusal()
+		}
 		s, tail, err := c.prepare(ctx, query)
 		if err != nil {
 			return nil, err
 		}
 		if s == nil {
-			if len(args) > 0 {
-				return nil, errors.New("sqlite: more arguments than parameters")
-			}
-			return &res, nil
+			break
 		}
 		st := newStmt(c, s, query[:len(query)-len(tail)], false)
 		n := min(st.nparams, len(args))
@@ -414,6 +424,10 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		args = args[n:]
 		query = tail
 	}
+	if len(args) > 0 {
+		return nil, errors.New("sqlite: more arguments than parameters")
+	}
+	return &res, nil
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
