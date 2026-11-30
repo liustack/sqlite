@@ -198,8 +198,8 @@ func publishHelper(ctx context.Context, q *Queue) int {
 // 2 write rows of the program alone, and a Consume of 8 workers handles the
 // messages, each with a write of the program. It says "ready", and starts
 // once it reads a line, for QUEUE_TEST_RUN milliseconds. Each goroutine
-// writes QUEUE_TEST_RATE times a second at most, as fast as it can when it
-// is 0.
+// writes every QUEUE_TEST_EVERY_MS milliseconds on average, as fast as it
+// can when it is 0.
 //
 // The run ends by a flag, not by a context: a call still running then runs
 // to its end. The end of a context would interrupt its statement, and with
@@ -232,22 +232,21 @@ func busyHelper(ctx context.Context, q *Queue) int {
 			return false
 		}
 	}
-	rate := envInt("QUEUE_TEST_RATE")
-	// turns gives a func that waits for the next turn of a goroutine, false
-	// once the run ends.
-	turns := func() (next func() bool, stop func()) {
-		if rate == 0 {
-			return func() bool { return !over() }, func() {}
+	every := time.Duration(envInt("QUEUE_TEST_EVERY_MS")) * time.Millisecond
+	// next waits for the next turn of a goroutine, false once the run ends.
+	// A turn comes every on average, after a wait drawn from half to one and
+	// a half of it, so that the goroutines of the processes do not all write
+	// at the same moments.
+	next := func() bool {
+		if every == 0 {
+			return !over()
 		}
-		tick := time.NewTicker(time.Second / time.Duration(rate))
-		return func() bool {
-			select {
-			case <-tick.C:
-				return !over()
-			case <-end:
-				return false
-			}
-		}, tick.Stop
+		select {
+		case <-time.After(every/2 + rand.N(every)):
+			return !over()
+		case <-end:
+			return false
+		}
 	}
 	const (
 		kindPublish = iota
@@ -309,8 +308,6 @@ func busyHelper(ctx context.Context, q *Queue) int {
 	var wg sync.WaitGroup
 	for g := range 4 {
 		wg.Go(func() {
-			next, stop := turns()
-			defer stop()
 			for i := 0; next(); i++ {
 				body := fmt.Sprintf("%d-p%d-%d", pid, g, i)
 				if call(kindPublish, func() error { return q.Publish(bg, []byte(body)) }) == nil {
@@ -321,8 +318,6 @@ func busyHelper(ctx context.Context, q *Queue) int {
 	}
 	for g := range 2 {
 		wg.Go(func() {
-			next, stop := turns()
-			defer stop()
 			for i := 0; next(); i++ {
 				body := fmt.Sprintf("%d-t%d-%d", pid, g, i)
 				err := call(kindPublishTx, func() error {
@@ -347,8 +342,6 @@ func busyHelper(ctx context.Context, q *Queue) int {
 	}
 	for range 2 {
 		wg.Go(func() {
-			next, stop := turns()
-			defer stop()
 			for next() {
 				call(kindWrite, func() error {
 					_, err := db.ExecContext(bg, `UPDATE counts SET n = n + 1 WHERE name = 'written'`)
@@ -697,34 +690,56 @@ func column(t *testing.T, db *sql.DB, query string, args ...any) []string {
 	return out
 }
 
-// modestRate is how many times a second each goroutine of a busy helper
-// writes in the processes that share a database at a normal load: with
-// its 4 that publish, 2 that publish in a transaction and 2 that write
-// rows of the program, and the 3 writes of each message handled (the take,
-// the row of the program, the result), about 130 writes a second for each
-// process and 400 for the three. That is under 5% of the short transactions
-// a second the slowest runner commits (a Windows runner of the CI, 10,000
-// to 20,000 on its D: disk), and its slowest flush (44 ms there) is far from
-// the 5 seconds of busy_timeout.
-const modestRate = 5
+// normalEvery is how often each goroutine of the busy helpers writes, on
+// average, in the processes that share a database at a normal load, when
+// a commit of the file takes commit: a quarter of what the file can take.
+// Each helper writes from 8 goroutines, and handles about the 6 messages
+// they publish, each with 3 writes (the take, the row of the program, the
+// result): with 3 helpers up to 78 commits in each turn, which take a
+// quarter of it when it lasts 312 commits. It is at least 200ms.
+//
+// The load is set from the file, not fixed: a fixed one is normal on one
+// disk and more than the file can take on another. Between processes, a
+// writer that finds the file locked sleeps and looks again (SQLite's busy
+// handler), while the writers of the process that holds it go in turn. So
+// past what the file can take, one process writes and the others wait for
+// the whole run: what a commit of 10ms did to the processes of the test
+// at a fixed 5 turns a second.
+func normalEvery(commit time.Duration) time.Duration {
+	return max(200*time.Millisecond, 312*commit)
+}
+
+// commitTime is how long a write of one row takes on db, the median of 30.
+func commitTime(t *testing.T, db *sql.DB) time.Duration {
+	t.Helper()
+	var d timings
+	for range 30 {
+		start := time.Now()
+		if _, err := db.Exec(`UPDATE counts SET n = n + 1 WHERE name = 'probe'`); err != nil {
+			t.Fatal(err)
+		}
+		d = append(d, time.Since(start))
+	}
+	return d.at(0.5)
+}
 
 // A program that publishes, consumes and writes rows of its own gets no
 // "database is locked", nor any other error: one process at full load, and
 // 3 processes on one database at a normal load. Each message published is
-// handled, or waits in the table. 1.5 seconds, 30 with QUEUE_STRESS.
+// handled, or waits in the table. 1.5 seconds each, or 5 turns at a normal
+// load if longer, 30 seconds with QUEUE_STRESS. It runs alone, and so do
+// its two cases, so that the load of other tests on the disk does not
+// change what the file can take while it runs.
 func TestProcessesNoLocked(t *testing.T) {
-	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs processes")
 	}
 	run := time.Duration(sized(1500, 30_000)) * time.Millisecond
 	t.Run("one process at full load", func(t *testing.T) {
-		t.Parallel()
-		busyRun(t, 1, 0, run)
+		busyRun(t, 1, false, run)
 	})
 	t.Run("three at a normal load", func(t *testing.T) {
-		t.Parallel()
-		busyRun(t, 3, modestRate, run)
+		busyRun(t, 3, true, run)
 	})
 }
 
@@ -738,32 +753,40 @@ func TestProcessesFullLoad(t *testing.T) {
 	if os.Getenv("QUEUE_PROCESSES_FULL") == "" {
 		t.Skip("set QUEUE_PROCESSES_FULL to run it")
 	}
-	busyRun(t, 3, 0, time.Duration(sized(1500, 30_000))*time.Millisecond)
+	busyRun(t, 3, false, time.Duration(sized(1500, 30_000))*time.Millisecond)
 }
 
 // busyRun runs n busy helpers on one database at once for run, each
-// goroutine of each writing rate times a second, or as fast as it can with
-// 0. None may say an error, and each must publish alone and in a
-// transaction, handle messages and write rows of its own. Each message
-// published is then handled, or waits in the table, and the rows of the
-// program written with them are those of the messages published with them.
-func busyRun(t *testing.T, n, rate int, run time.Duration) {
+// goroutine of each writing as fast as it can, or at a normal load
+// (normalEvery), then for 5 turns at least. None may say an error, and
+// each must publish alone and in a transaction, handle messages and write
+// rows of its own in the run. Each message published is then handled, or
+// waits in the table, and the rows of the program written with them are
+// those of the messages published with them.
+func busyRun(t *testing.T, n int, normal bool, run time.Duration) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	db := openPath(t, path)
 	newQueue(t, db, "jobs") // the tables, before the processes start
 	for _, s := range []string{
 		`CREATE TABLE orders (body TEXT PRIMARY KEY) STRICT`,
 		`CREATE TABLE counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT`,
-		`INSERT INTO counts VALUES ('handled', 0), ('written', 0)`,
+		`INSERT INTO counts VALUES ('handled', 0), ('written', 0), ('probe', 0)`,
 	} {
 		if _, err := db.Exec(s); err != nil {
 			t.Fatal(err)
 		}
 	}
+	var every time.Duration
+	if normal {
+		commit := commitTime(t, db)
+		every = normalEvery(commit)
+		run = max(run, 5*every)
+		t.Logf("a commit takes %v: each goroutine writes every %v, for %v", commit, every, run)
+	}
 	var hs []*helper
 	for range n {
 		hs = append(hs, startHelper(t, "busy", path,
-			fmt.Sprint("QUEUE_TEST_RUN=", run.Milliseconds()), fmt.Sprint("QUEUE_TEST_RATE=", rate)))
+			fmt.Sprint("QUEUE_TEST_RUN=", run.Milliseconds()), fmt.Sprint("QUEUE_TEST_EVERY_MS=", every.Milliseconds())))
 	}
 	// They start at once, each set up.
 	for _, h := range hs {
