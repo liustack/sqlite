@@ -4,7 +4,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 
 ## Unreleased
 
-- **A connection that breaks no longer keeps the database locked.** After a panic in the driver's own code under SQLite, a bug of the driver, the connection was dropped with its files open and its locks held. When it was in a transaction, every write of the process, and of other processes, failed with `database is locked` until the process ended. The driver now closes the files SQLite opened for the connection, which gives back its locks as the end of its process would, and what it had not committed is rolled back.
+- **A connection that breaks no longer keeps the database locked.** After a panic in the driver's own code under SQLite, a bug of the driver, the connection was dropped with its files open and its locks held. When it was in a transaction, every write of the process, and of other processes, failed with `database is locked` until the process ended. The driver now closes the files SQLite opened for the connection, which gives back its locks as the end of its process would.
 
 ## v0.2.0 (2026-11-30)
 

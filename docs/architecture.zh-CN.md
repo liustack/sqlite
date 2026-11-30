@@ -1,4 +1,4 @@
-<!-- translatedFrom: 46152d96b00e -->
+<!-- translatedFrom: 12934a1a25d8 -->
 # 架构
 
 [English](architecture.md) · 简体中文
@@ -66,7 +66,7 @@ SQLite 有 33 个可写的全局变量：它的配置、分配器和页缓存的
 - **本地时间。** `localtime` 和 `utc` 修饰符调用 `engine/os.c` 里的 `localtime_r`，它去问 Go：时区就是 `time.Local`（`TZ` 环境变量，或者 `/etc/localtime`）。镜像里没有时区文件时得到 UTC，除非程序 import 了 `time/tzdata`。
 - **虚拟表。** Go 写的模块（`WithModule`）在 `engine/os.c` 里是一个 `sqlite3_module`，它的方法带着表或游标的句柄调用 Go。用 `ModuleWritable` 创建的模块是另一个 `sqlite3_module`，带 `xUpdate` 和事务方法。写它的表的语句从不合并：它的 Go 代码可能在数据库之外留状态，批次重跑或换个连接执行都撤不回来。`goClassify` 查到这张表，就把语句标成单独执行。读 Go 表的语句也不合并，比如从它 `INSERT INTO t SELECT ... FROM`：每个连接有自己的表实例，给出的行可能和别的连接不同。SQLite 把刚建的表放进事务时不调 `xBegin`，所以可写模块的 `xCreate` 自己调一次：收到 `xSync`、`xCommit` 或 `xRollback` 的表都先收到过 `xBegin`。SQLite 每读一行都要问一次 `xEof`，所以 `engine/os.c` 直接用 Go 在 `Filter` 和 `Next` 之后设好的字段回答。
 - **Go 代码 panic。** 函数、聚合或虚拟表的方法 panic 时，和返回错误一样，让它所在的语句失败。排序规则没有办法报错，所以 panic 时 `engine/os.c` 调用 `sqlite3OomFault`，这是 SQLite 自己记录内存分配失败的函数：SQLite 以 `SQLITE_NOMEM` 中止语句，回滚这条语句或整个事务，走的是它对每次内存分配都测过的错误路径。宿主另外还读 SQLite 的两处内部实现（见下文），在和 `sqlite3.c` 一起编译的 `engine/os.c` 里：`db->nVTrans`，以及 `Parse` 指向它所属语句的链接。一条写语句正在执行时，如果别的语句出错把它的事务回滚了，它结束时报错，不报成功（用回滚钩子计数）。
-- **宿主里的 panic。** SQLite 调用的驱动自己的代码（VFS、内存分配、互斥锁）里出现 panic，是驱动的 bug。这次调用失败，连接被标成坏的：它的 C 可能停在半路，所以之后不再在它上面跑 C。连接被丢掉时，驱动在 Go 这边关掉 SQLite 为它打开的文件，交还它拿着的锁，共享内存里的锁也一样。对别的连接来说，就像它所在的进程死了，SQLite 能从这种情况恢复：它没提交的内容在 WAL 的末尾之后，或者在一个日志里，下一个连接会把它回滚。
+- **宿主里的 panic。** SQLite 调用的驱动自己的代码（VFS、内存分配、互斥锁）里出现 panic，是驱动的 bug。这次调用失败，连接被标成坏的：它的 C 可能停在半路，所以之后不再在它上面跑 C。连接被丢掉时，驱动在 Go 这边关掉 SQLite 为它打开的文件，交还它拿着的锁，共享内存里的锁也一样。对别的连接来说，就像它所在的进程死了，SQLite 能从这种情况恢复。连接坏掉时如果正在提交，这次提交可能进了文件，也可能没有，和崩溃之后一样，那次调用不管怎样都拿到了错误。
 
 ## 查询的语句留着复用
 
