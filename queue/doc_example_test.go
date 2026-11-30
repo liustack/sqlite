@@ -484,11 +484,15 @@ func TestDocSubscriptions(t *testing.T) {
 	if len(stats) != 1 || stats[0].Sub != "receipt" {
 		t.Fatalf("stats %+v once stock is removed, want receipt alone", stats)
 	}
+	// The Consume of stock returns the next time it looks for messages, with
+	// an error that says the subscription was removed. The one of receipt
+	// runs until ctx ends.
+	if err := within(t, consumed, "the Consume of stock returns"); err == nil || !strings.Contains(err.Error(), `subscription "stock"`) {
+		t.Fatalf("the Consume of stock returned %v, want the error of its subscription removed", err)
+	}
 	cancel()
-	for range 2 {
-		if err := within(t, consumed, "Consume returns"); err != nil {
-			t.Fatal(err)
-		}
+	if err := within(t, consumed, "the Consume of receipt returns"); err != nil {
+		t.Fatal(err)
 	}
 }
 
