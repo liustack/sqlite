@@ -73,7 +73,7 @@ When ctx ends, `Consume` takes no new message, gives the handlers time to finish
 - **The database failed for a minute.** A full disk, say: every statement failed for a minute with no success. Shorter failures it waits out, trying again.
 - **The database was closed** before ctx ended.
 - **Every worker is stuck.** Each one is held by a handler that ran past `MaxRun` and did not return within 30 seconds after its context was cancelled.
-- **Its subscription was removed** with `Unsubscribe`, also when it was declared again since. `Consume` then stops as it does when ctx ends.
+- **Its subscription is gone.** `Unsubscribe` removed it, also when it was declared again since. Or, for a `Consume` of the default subscription, the queue got named subscriptions, and the error is the one a `Consume` of it started then gets. Either way `Consume` stops as it does when ctx ends, then returns the error.
 
 After one of the first three, stop the program, and let what runs it (systemd, Docker, Kubernetes) start it again. A stuck handler's goroutine ends only with the process.
 
@@ -172,7 +172,13 @@ func notify(ctx context.Context, m *queue.Message) error {
 }
 ```
 
-**The handler's context** ends at `MaxRun`, when the program stops, and within 10 seconds once its message is no longer held for it: the message went to the subscriptions the queue got, its subscription was removed with `Unsubscribe`, or it was deleted with `Delete`. What a handler returns once its message is no longer held for it is not written, and the `Logger` gets a record that says so. Another handler takes the message only once the hold ends, which comes 20 seconds after the context ended as long as the database works. So as long as handlers stop when their context ends, no message is run by two handlers at once: give the handler's context to everything it calls.
+**The handler's context** ends:
+
+- at `MaxRun`, and when the program stops.
+- within 10 seconds once its message is no longer held for it: the message went to the subscriptions the queue got, its subscription was removed with `Unsubscribe`, or it was deleted with `Delete`. What the handler returns then is not written, and the `Logger` gets a record that says so.
+- 10 seconds before its hold ends, when the hold could not be renewed by then, as while the database fails or is busy.
+
+Each time, the context ends at least 10 seconds before the hold does, and another handler takes the message only once the hold has ended. So as long as handlers stop when their context ends, no message is run by two handlers at once: give the handler's context to everything it calls.
 
 ## Options of Consume
 
@@ -276,7 +282,7 @@ err = q.Publish(ctx, order)
 - `Consume` and `Dead` need `queue.Sub(name)` once the queue has named subscriptions, and fail without it with the list of them. `Stats` gives each subscription.
 - A `Dedup` key counts for the whole queue: it is kept until no subscription has the message to handle.
 
-**The first declaration.** A queue starts with one default subscription, the one `Consume` handles without `Sub`. The first time a queue gets named subscriptions, the messages of the default subscription that are not handled yet go to each of them, the dead ones too, each copy with a new ID. So what a process published before the one that declares the subscriptions started is not left behind. `New` hands them over a batch at a time, so that other writes go on in between, and returns once it is done. A `New` that stops before, as when its ctx ends, leaves the rest to the next `New` or round of cleanup. From then on the default subscription gets no message, and a `Consume` of it that runs takes none. A message that a handler of the default subscription holds goes once its hold ends, and the context of that handler ends before: the message may be handled twice, under two IDs, but not by two handlers at once as long as handlers stop when their context ends.
+**The first declaration.** A queue starts with one default subscription, the one `Consume` handles without `Sub`. The first time a queue gets named subscriptions, the messages of the default subscription that are not handled yet go to each of them, the dead ones too, each copy with a new ID. So what a process published before the one that declares the subscriptions started is not left behind. `New` hands them over a batch at a time, so that other writes go on in between, and returns once it is done. A `New` that stops before, as when its ctx ends, leaves the rest to the next `New` or round of cleanup. From then on the default subscription gets no message, and a `Consume` of it that runs takes none and returns the error a `Consume` of it started then gets. A message that a handler of the default subscription holds goes once its hold ends, and the context of that handler ends before: the message may be handled twice, under two IDs, but not by two handlers at once as long as handlers stop when their context ends.
 
 **Unsubscribe.** `q.Unsubscribe(ctx, name)` removes a subscription and its messages, the dead ones too. A message with a key keeps it for 24 hours. A message published from then on does not go to the subscription. A `Consume` of it that runs returns an error the next time it looks for messages, also when the subscription was declared again by then, and one started from then on fails. The contexts of its handlers end within 10 seconds, and what they return is not written. Once a queue has no named subscription left, its messages go to the default subscription again.
 
