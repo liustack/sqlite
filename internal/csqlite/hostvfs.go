@@ -57,7 +57,9 @@ func host_open(sp, name, flags, a uintptr) (ret uintptr) {
 	if r != sqliteOK {
 		return rc(r)
 	}
-	*(*int64)(at(a + 8)) = int64(files.add(f))
+	h := files.add(f)
+	fileOpened(sp, h)
+	*(*int64)(at(a + 8)) = int64(h)
 	putInt(a+20, out)
 	putInt(a+24, f.DeviceCharacteristics())
 	return sqliteOK
@@ -192,6 +194,7 @@ func host_close(sp, f uintptr) (ret uintptr) {
 	r := file.Close()
 	noteLock(sp, held, keeps, false, false)
 	files.remove(f)
+	fileClosed(sp, f)
 	return rc(r)
 }
 

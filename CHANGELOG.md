@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **A connection that breaks no longer keeps the database locked.** After a panic in the driver's own code under SQLite, a bug of the driver, the connection was dropped with its files open and its locks held. When it was in a transaction, every write of the process, and of other processes, failed with `database is locked` until the process ended. The driver now closes the files SQLite opened for the connection, which gives back its locks as the end of its process would.
+
 ## v0.2.0 (2026-11-30)
 
 - **The driver now chooses WAL mode and `BEGIN IMMEDIATE`, and `sqlite.Open` sets up the pool.** A database opened with nothing but its name is put in WAL mode, and its transactions start with `BEGIN IMMEDIATE`, so a transaction that reads and then writes waits its turn instead of failing with `database is locked`. Before, both had to be asked for in the name of the database (`_pragma=journal_mode(WAL)&_txlock=immediate`). `sqlite.Open("app.db")` opens a database with a pool of up to 128 connections that are kept when idle, and `sqlite.OptimizePool(db)` gives that pool to a `*sql.DB` that something else opened. **What changes for a program that asked for neither:** its file is converted to WAL mode the next time it is opened, when it can be (a file in a directory that cannot be written opens as it is), and a transaction started with a plain `db.Begin()` holds the write lock from `BEGIN`, also when it only reads, so start those with `sql.TxOptions{ReadOnly: true}`: one that runs for longer than `busy_timeout` makes the writers that wait for it fail with `database is locked`. A commit over several attached databases is no longer atomic across the files after a power loss, which is SQLite's rule for WAL. `_txlock=deferred` and `_pragma=journal_mode(delete)` give back what was.
