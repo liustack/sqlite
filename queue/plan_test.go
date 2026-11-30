@@ -118,6 +118,18 @@ func byID(t *testing.T, q *Queue, stmts []stmt) {
 	}
 }
 
+// Stats counts by the indexes, which it reads only.
+func TestStatsPlans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	noScans(t, q, []stmt{{"stats", q.statsSQL(), []any{"jobs", "", 1}}})
+	for _, step := range plan(t, q, q.statsSQL(), "jobs", "", 1) {
+		if strings.HasPrefix(step, "SEARCH ") && !strings.Contains(step, "COVERING INDEX") {
+			t.Errorf("stats reads the table: %s", step)
+		}
+	}
+}
+
 // stmt is a statement and arguments to plan it with.
 type stmt struct {
 	name  string
