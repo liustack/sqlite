@@ -70,7 +70,8 @@ type cleaner struct {
 	done chan struct{}
 }
 
-// cleanerKey is a queue of a database file.
+// cleanerKey is a queue of a database file: table is the name of its
+// table in lower case.
 type cleanerKey struct {
 	sig          *queuehook.Signal
 	table, queue string

@@ -141,6 +141,19 @@ func TestCleanStarts(t *testing.T) {
 	}
 }
 
+// Queues of one table clean up as one, also when they name it in other
+// cases: SQLite does not tell those names apart.
+func TestCleanerTableCase(t *testing.T) {
+	db := openDB(t)
+	a := newQueue(t, db, "q", Table("Mixed"))
+	if b := newQueue(t, db, "q", Table("MIXED")); b.cl != a.cl {
+		t.Fatal("Table(Mixed) and Table(MIXED) clean up on their own")
+	}
+	if c := newQueue(t, db, "Q", Table("Mixed")); c.cl == a.cl {
+		t.Fatal("queues q and Q clean up as one")
+	}
+}
+
 // Consume starts a round as it starts, also within every of the first use
 // of the queue.
 func TestCleanConsumeStarts(t *testing.T) {

@@ -216,7 +216,9 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	q.publishKey = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at, dedup_key)
 		SELECT ?1, sub, 0, ?2, ?3, ?4, ?5 FROM (` + subs + `)
 		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND NOT (state = 2 AND run_at <= ?4))`
-	q.cl = cleanerOf(cleanerKey{q.sig, c.table, name}, c.lim.every)
+	// SQLite does not tell apart names of tables in other cases of ASCII
+	// letters, and the name has no other letters (validTable).
+	q.cl = cleanerOf(cleanerKey{q.sig, strings.ToLower(c.table), name}, c.lim.every)
 	q.startClean()
 	return q, nil
 }
