@@ -364,17 +364,30 @@ func TestFileStopsGrowing(t *testing.T) {
 		peak = pages(t, db)
 		var handled atomic.Int64
 		done := make(chan struct{})
+		start := time.Now()
 		r := consume(t, q, func(context.Context, *Message) error {
 			if handled.Add(1) == int64(n) {
 				close(done)
 			}
 			return nil
 		}, Workers(64))
-		select {
-		case <-done:
-		case <-time.After(10 * time.Minute):
-			t.Fatalf("%d of %d handled", handled.Load(), n)
+		// A million messages take minutes on one core: the test waits as
+		// long as messages are handled, and fails once none was for a
+		// minute.
+		for last, lastAt := int64(0), time.Now(); ; {
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				if h := handled.Load(); h != last {
+					last, lastAt = h, time.Now()
+				} else if time.Since(lastAt) > time.Minute {
+					t.Fatalf("%d of %d handled in %v, none in the last minute", h, n, time.Since(start).Round(time.Second))
+				}
+				continue
+			}
+			break
 		}
+		t.Logf("%d handled in %v", n, time.Since(start).Round(time.Millisecond))
 		if err := r.stop(t, 10*time.Second); err != nil {
 			t.Fatal(err)
 		}
