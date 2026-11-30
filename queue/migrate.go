@@ -55,13 +55,17 @@ func (q *Queue) migrateSQL() migrateSQL {
 		// its subscriptions (subsSQL), as Publish does:
 		//
 		//   - waiting (0), or held by a Pop whose hold ended (1): waiting
-		//     from when they came due, their takes counted. The error is
-		//     the one of the attempt before: of a Retry, or ?6 for a hold
-		//     that ended.
+		//     from when they came due. In the default subscription their
+		//     takes count, and the error is the one of the attempt before: of
+		//     a Retry, or ?6 for a hold that ended. A named subscription gets
+		//     them as published, as the first declaration of one hands over
+		//     those of the default subscription: so they are the same,
+		//     whether the subscriptions were declared before the move or
+		//     after.
 		//   - confirmed (2): kept for the key until v0.2 would have let it
 		//     go, 7 days from the Ack. None once that passed.
-		//   - dead (3): dead at ?5, with their error, and for a Consume with
-		//     Dead from then on.
+		//   - dead (3): dead at ?5, with their takes and their error, and
+		//     for a Consume with Dead from then on.
 		//
 		// A message with a key the queue has, as one that a process of this
 		// version published meanwhile, is not copied, unless it is dead: the
@@ -74,9 +78,9 @@ func (q *Queue) migrateSQL() migrateSQL {
 			SELECT CASE WHEN ` + keepID + ` THEN o.id END, o.queue, s.sub,
 				CASE o.state WHEN 2 THEN 2 WHEN 3 THEN 3 ELSE 0 END,
 				CASE o.state WHEN 3 THEN ?5 ELSE o.run_at END,
-				CASE o.state WHEN 2 THEN 0 ELSE o.attempt END,
+				CASE WHEN o.state = 3 THEN o.attempt WHEN o.state = 2 OR s.sub <> '' THEN 0 ELSE o.attempt END,
 				o.body, o.dedup_key,
-				CASE o.state WHEN 1 THEN ?6 WHEN 2 THEN NULL ELSE o.error END,
+				CASE WHEN o.state = 3 THEN o.error WHEN o.state = 2 OR s.sub <> '' THEN NULL WHEN o.state = 1 THEN ?6 ELSE o.error END,
 				o.created_at,
 				CASE o.state WHEN 3 THEN ?5 END
 			FROM ` + o + ` AS o, (` + q.subsSQL() + `) AS s

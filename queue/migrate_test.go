@@ -299,9 +299,16 @@ func TestMigrateSubscriptions(t *testing.T) {
 			now := time.Now()
 			push(t, db, "jobs", "waiting", now.Add(-time.Minute), "")
 			push(t, db, "jobs", "keyed", now.Add(-time.Minute), "k")
+			retried := push(t, db, "jobs", "retried", now.Add(-time.Minute), "")
+			claim(t, db, retried, 1, now.Add(time.Minute))
+			if v02Do(t, db, v02Retry, 10, ms(now.Add(-time.Second)), "boom", ms(now), retried, 1) != 1 {
+				t.Fatal("v0.2 could not retry")
+			}
+			ended := push(t, db, "jobs", "ended", now.Add(-time.Minute), "")
+			claim(t, db, ended, 2, now.Add(-time.Second))
 			dead := push(t, db, "jobs", "dead", now.Add(-time.Minute), "")
-			claim(t, db, dead, 1, now.Add(time.Minute))
-			if v02Do(t, db, v02Fail, "bad", ms(now), dead, 1) != 1 {
+			claim(t, db, dead, 3, now.Add(time.Minute))
+			if v02Do(t, db, v02Fail, "bad", ms(now), dead, 3) != 1 {
 				t.Fatal("v0.2 could not fail")
 			}
 			newQueue(t, db, "jobs", Subscriptions("a", "b"))
@@ -310,8 +317,22 @@ func TestMigrateSubscriptions(t *testing.T) {
 			}
 			for _, sub := range []string{"a", "b"} {
 				rows := movedRows(t, db, "sub = ?", sub)
-				if w, k, d := rows["waiting"], rows["keyed"], rows["dead"]; len(rows) != 3 || len(w) != 1 || len(k) != 1 || k[0].key.String != "k" || w[0].state != stateWaiting || len(d) != 1 || d[0].state != stateDead || d[0].err.String != "bad" {
-					t.Errorf("%s: %+v, want the messages waiting, one with its key, and the one dead", sub, rows)
+				if len(rows) != 5 {
+					t.Errorf("%s: %+v, want 5 messages", sub, rows)
+				}
+				// As the first declaration hands them over: those not dead as
+				// published, the dead ones as they are.
+				for name, rs := range rows {
+					state, attempt, err := stateWaiting, 0, ""
+					if name == "dead" {
+						state, attempt, err = stateDead, 1, "bad"
+					}
+					if len(rs) != 1 || rs[0].state != state || rs[0].attempt != attempt || rs[0].err.String != err || rs[0].err.Valid != (err != "") {
+						t.Errorf("%s: %s: %+v, want state %d, attempt %d, error %q", sub, name, rs, state, attempt, err)
+					}
+				}
+				if k := rows["keyed"]; len(k) != 1 || k[0].key.String != "k" {
+					t.Errorf("%s: %+v, want the key", sub, k)
 				}
 			}
 			if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = ''`); n != 0 {
