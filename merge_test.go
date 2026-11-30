@@ -2117,16 +2117,30 @@ func heldBatchRun(t *testing.T, b *heldBatch, begin func() (*sql.Tx, error), ctx
 }
 
 // checkHeldBatch checks what the two callers of heldBatchRun got against
-// the database. The statement of the first caller ran and succeeded: the
-// call must succeed and its row must be there, whatever became of the
-// second. The second must be told what became of its rows.
-func checkHeldBatch(t *testing.T, b *heldBatch, first, second execAnswer, secondCtx context.Context) {
+// the database: each must be told what became of its rows. The first may
+// lose its write only to the second's own context, which ended the whole
+// transaction (cancelled): it then gets SQLITE_ABORT_ROLLBACK over the
+// interrupt, and its row is not there. Otherwise it must succeed. The
+// holder's row, committed before the batch, is there whatever happens.
+func checkHeldBatch(t *testing.T, b *heldBatch, first, second execAnswer, secondCtx context.Context, cancelled bool) {
 	t.Helper()
-	if first.err != nil {
-		t.Errorf("the first caller of the batch got %v, want its own result", first.err)
+	if n := mCount(t, b.db, `SELECT count(*) FROM h`); n != 1 {
+		t.Errorf("h holds %d rows, want the 1 of the holder", n)
 	}
-	if n := mCount(t, b.db, `SELECT count(*) FROM t`); n != 1 {
-		t.Errorf("t holds %d rows, want the 1 of the first caller", n)
+	var e *Error
+	rows := mCount(t, b.db, `SELECT count(*) FROM t`)
+	switch {
+	case first.err == nil:
+		if first.n != 1 || rows != 1 {
+			t.Errorf("the first caller succeeded with %d rows, and t holds %d: want 1 and 1", first.n, rows)
+		}
+	case cancelled && errors.As(first.err, &e) && e.ExtendedCode() == ABORT_ROLLBACK && !errors.Is(first.err, context.Canceled) &&
+		errors.As(errors.Unwrap(first.err), &e) && e.Code() == INTERRUPT:
+		if rows != 0 {
+			t.Errorf("the first caller got %v, and t holds its row", first.err)
+		}
+	default:
+		t.Errorf("the first caller got %v (t holds %d rows), want its own result", first.err, rows)
 	}
 	n := mCount(t, b.db, `SELECT count(*) FROM u`)
 	switch {
@@ -2144,16 +2158,16 @@ func checkHeldBatch(t *testing.T, b *heldBatch, first, second execAnswer, second
 }
 
 // The context of one caller ends while its statement runs in a batch, after
-// the statement of another caller ran in the same transaction. The other
-// caller did nothing wrong and its statement succeeded: it must not lose
-// its write to that context, as it never would on a connection of its own.
-func TestMergeCancelKeepsEarlierWrites(t *testing.T) {
-	t.Skip("waiting for the decision on cancels in a batch")
+// the statement of another caller ran in the same transaction. The driver
+// interrupts the statement, and SQLite rolls the whole transaction back:
+// the other caller's write is gone too. Each caller must be told so, and
+// none may be told a write succeeded that is not there.
+func TestMergeCancelAnswersTruly(t *testing.T) {
 	b := newHeldBatch(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	first, second := heldBatchRun(t, b, func() (*sql.Tx, error) { return b.db.Begin() }, ctx, cancel)
-	checkHeldBatch(t, b, first, second, ctx)
+	checkHeldBatch(t, b, first, second, ctx, true)
 }
 
 // The connection that runs a batch has rows open that hold no transaction
@@ -2176,7 +2190,7 @@ func TestMergeRowsCancelKeepsBatch(t *testing.T) {
 	}
 	defer rows.Close()
 	first, second := heldBatchRun(t, b, func() (*sql.Tx, error) { return sc.BeginTx(context.Background(), nil) }, context.Background(), rcancel)
-	checkHeldBatch(t, b, first, second, context.Background())
+	checkHeldBatch(t, b, first, second, context.Background(), false)
 }
 
 // A connection with a statement not done runs no batch for others, neither
