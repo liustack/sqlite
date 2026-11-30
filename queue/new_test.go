@@ -886,7 +886,7 @@ func TestSubscriptionsHandOverConsume(t *testing.T) {
 }
 
 // Once the queue has named subscriptions, a Consume of the default
-// subscription that runs sees no message to take, and takes none, also
+// subscription that runs sees that it ends, and its take takes none, also
 // while messages of the default subscription are left to hand over.
 func TestDefaultTakesNothingWithSubscriptions(t *testing.T) {
 	for _, dead := range []bool{false, true} {
@@ -907,11 +907,44 @@ func TestDefaultTakesNothingWithSubscriptions(t *testing.T) {
 			if _, err := db.Exec(`INSERT INTO ` + defaultTable + `_subs (queue, sub, declared_at) VALUES ('orders', 'a', 1)`); err != nil {
 				t.Fatal(err)
 			}
-			if until, err := c.next(t.Context()); err != nil || until.IsZero() {
-				t.Fatalf("next: %v, %v, want nothing due", until, err)
+			if _, err := c.next(t.Context()); !errors.Is(err, errRemoved) {
+				t.Fatalf("next: %v, want %v", err, errRemoved)
 			}
 			if n, err := changed(db.Exec(c.sql.take, c.errArgs(leaseEnded, "orders", "", 1, 1000, 10, defaultMaxAttempts)...)); err != nil || n != 0 {
 				t.Fatalf("took %d: %v, want none", n, err)
+			}
+		})
+	}
+}
+
+// A Consume of the default subscription that runs as another process gives
+// the queue its first named subscriptions returns the error that a Consume
+// started then gets, once its handlers had their time, as when its
+// subscription is removed: what they run went to the subscriptions.
+func TestDefaultConsumeEndsWithSubscriptions(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprint("busy=", busy), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "orders")
+			b := newBlocking()
+			r := consume(t, q, b.h, Workers(1), shortHold)
+			if busy {
+				publish(t, q, "m")
+				recv(t, b.started, "the handler runs")
+			}
+			newQueue(t, db, "orders", Subscriptions("a"))
+			err := r.wait(t, 5*time.Second)
+			if b.running.Load() {
+				t.Fatal("Consume returned while its handler ran")
+			}
+			if busy {
+				if c := recv(t, b.cause, "the handler ends"); !errors.Is(c, errNotHeld) {
+					t.Fatalf("the context of the handler ended with %v, want %v", c, errNotHeld)
+				}
+			}
+			fresh := q.Consume(t.Context(), b.h)
+			if fresh == nil || !errors.Is(err, errRemoved) || !strings.Contains(err.Error(), fresh.Error()) {
+				t.Fatalf("Consume returned %v, want what one started now returns: %v", err, fresh)
 			}
 		})
 	}

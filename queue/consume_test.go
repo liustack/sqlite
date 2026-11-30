@@ -733,8 +733,9 @@ func (b *blocking) h(ctx context.Context, m *Message) error {
 	return ctx.Err()
 }
 
-// shortHold has holds of 300ms, renewed each 100ms.
-var shortHold = timed(func(t *timing) { t.lease, t.renew = 300*time.Millisecond, 100*time.Millisecond })
+// shortHold has holds of 1s, renewed each 100ms: a renewal may come late
+// by 800ms before a handler is cancelled for it.
+var shortHold = timed(func(t *timing) { t.lease, t.renew = time.Second, 100*time.Millisecond })
 
 // A handler whose message the queue's first subscriptions get while it
 // runs has its context cancelled at the next renewal, with a cause that
@@ -755,7 +756,7 @@ func TestHandOverCancels(t *testing.T) {
 			b := newBlocking()
 			consume(t, q, b.h, append(opts, Workers(1))...)
 			recv(t, b.started, "the handler of the default subscription runs")
-			time.Sleep(500 * time.Millisecond) // past its first hold
+			time.Sleep(1200 * time.Millisecond) // past its first hold
 			a := newQueue(t, db, "orders", Subscriptions("a"))
 			overlap := make(chan bool, 1)
 			consume(t, a, func(ctx context.Context, m *Message) error {
@@ -814,6 +815,77 @@ func TestDeleteCancels(t *testing.T) {
 				t.Fatalf("the context of the handler ended with %v, want %v", err, errNotHeld)
 			}
 		})
+	}
+}
+
+// refuseRenewals has each renewal of the holds fail until the test ends, as
+// when the database fails, also one that would find no message held.
+func refuseRenewals(t *testing.T) {
+	f := func() error { return errors.New("renewal refused") }
+	renewHook.Store(&f)
+	t.Cleanup(func() { renewHook.Store(nil) })
+}
+
+// When its hold cannot be renewed, a handler has its context cancelled
+// once the hold would end before the next renewal, with a cause that says
+// so: before the hold ends, so that a handler that stops then is done
+// before another Consume may take the message.
+func TestHoldNotRenewed(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders")
+	publish(t, q, "m")
+	type end struct {
+		cause error
+		at    time.Time
+	}
+	started, ended := make(chan struct{}, 1), make(chan end, 1)
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+		}
+		ended <- end{context.Cause(ctx), time.Now()}
+		return ctx.Err()
+	}, Workers(1), shortHold)
+	recv(t, started, "the handler runs")
+	refuseRenewals(t)
+	time.Sleep(200 * time.Millisecond) // a renewal that ran as they began to fail is done
+	runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`)))
+	e := recv(t, ended, "the handler ends")
+	if !errors.Is(e.cause, errHoldNotRenewed) {
+		t.Fatalf("the context of the handler ended with %v, want %v", e.cause, errHoldNotRenewed)
+	}
+	if left := runAt.Sub(e.at); left < 50*time.Millisecond {
+		t.Fatalf("the context of the handler ended %v before the hold, want a renewal (100ms) before", left)
+	}
+}
+
+// When the queue gets its first subscriptions while the hold of a message
+// of the default subscription cannot be renewed, its handler still has its
+// context cancelled before the subscriptions take the message.
+func TestHandOverHoldNotRenewed(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders")
+	publish(t, q, "m")
+	b := newBlocking()
+	consume(t, q, b.h, Workers(1), shortHold)
+	recv(t, b.started, "the handler of the default subscription runs")
+	refuseRenewals(t)
+	a := newQueue(t, db, "orders", Subscriptions("a"))
+	overlap := make(chan bool, 1)
+	consume(t, a, func(ctx context.Context, m *Message) error {
+		select {
+		case overlap <- b.running.Load():
+		default:
+		}
+		return nil
+	}, Sub("a"), shortHold)
+	if err := recv(t, b.cause, "the handler of the default subscription ends"); !errors.Is(err, errHoldNotRenewed) {
+		t.Fatalf("the context of the handler ended with %v, want %v", err, errHoldNotRenewed)
+	}
+	if recv(t, overlap, "a runs the message") {
+		t.Fatal("a ran the message while the handler of the default subscription ran it")
 	}
 }
 
@@ -986,8 +1058,8 @@ func TestRenewWaits(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "x")
-	lease := 500 * time.Millisecond
-	short := timed(func(t *timing) { t.lease, t.renew, t.shutdown = lease, 250*time.Millisecond, 0 })
+	lease := time.Second
+	short := timed(func(t *timing) { t.lease, t.renew, t.shutdown = lease, 100*time.Millisecond, 0 })
 	started := make(chan struct{}, 1)
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		started <- struct{}{}
@@ -1003,7 +1075,7 @@ func TestRenewWaits(t *testing.T) {
 		return int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`))
 	}
 	held := runAt()
-	time.Sleep(time.Second) // longer than a renewal and a hold
+	time.Sleep(500 * time.Millisecond) // longer than a renewal, shorter than the hold less one
 	free := time.Now()
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
@@ -1539,7 +1611,7 @@ func TestStuckAfterPing(t *testing.T) {
 		<-ret
 		return nil
 	}, Workers(1), MaxRun(180*time.Millisecond), timed(func(t *timing) {
-		t.stuck, t.poll, t.renew = 20*time.Millisecond, 300*time.Millisecond, time.Hour
+		t.stuck, t.poll, t.lease, t.renew = 20*time.Millisecond, 300*time.Millisecond, 2*time.Hour, time.Hour
 	}))
 	recv(t, held, "the handler holds the connection")
 	eventually(t, time.Second, "Consume waits for the connection", func() bool { return db.Stats().WaitCount > 0 })

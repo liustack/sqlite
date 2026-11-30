@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -200,6 +201,14 @@ var (
 // errRemoved is what Consume returns once its subscription is removed.
 var errRemoved = errors.New("queue: Consume ended")
 
+// renewHook, when set by a test, is called before each renewal of the
+// holds, and the error it gives is that of the renewal.
+var renewHook atomic.Pointer[func() error]
+
+// errHoldNotRenewed is the cause of the end of the context of a handler
+// whose hold would end before the next renewal could extend it.
+var errHoldNotRenewed = errors.New("queue: the hold of the message could not be renewed, and would end before the next renewal: the database fails or is busy, and once the hold ends another Consume may take the message")
+
 // errNotHeld is the cause of the end of the context of a handler whose
 // message is no longer held for it.
 var errNotHeld = errors.New("queue: the message is no longer held for this handler: it went to the subscriptions the queue got, it was removed with its subscription (Unsubscribe) or deleted (Delete), or its hold ended and it was taken again")
@@ -228,7 +237,10 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // message goes to them, when Unsubscribe removes its subscription, or when
 // Delete deletes it. The subscriptions take the message only once the hold
 // ends, 20 seconds later: a handler that stops when its context ends does
-// not run it at once with theirs, as with MaxRun.
+// not run it at once with theirs, as with MaxRun. And it ends 10 seconds
+// before the hold would, when the hold could not be renewed by then, as
+// while the database fails or is busy: once the hold ends, another Consume
+// may take the message.
 //
 // When ctx ends, Consume takes no new message and gives the handlers up to
 // 8 seconds to return. Then it cancels their contexts, gives back the
@@ -244,10 +256,12 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // subscription is not declared, and when the database is closed. When the
 // database fails, Consume tries again, and returns its error once it failed
 // for a minute with no success. It also returns an error when each worker
-// is held by a handler that ran past MaxRun and does not return, and once
+// is held by a handler that ran past MaxRun and does not return, once
 // Unsubscribe removed its subscription, also when it was declared again
-// since: then it ends as when ctx ends, and the contexts of the handlers
-// that run end as their messages are no longer held for them.
+// since, and once the queue of the default subscription got named ones,
+// with the error a Consume started then gets. Then it ends as when ctx
+// ends, and the contexts of the handlers that run end as their messages
+// are no longer held for them.
 func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
 	cfg := consumeConfig{workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming()}
 	for _, o := range opts {
@@ -507,6 +521,12 @@ type job struct {
 	cancel context.CancelCauseFunc
 	// returned says its handler returned.
 	returned bool
+	// holdEnds is when the hold of the message ends at the earliest, by
+	// the clock of Go: a hold counted from just before the take or the
+	// last renewal that found the message. watch cancels the handler once
+	// less than a renewal is left of it (watchHold).
+	holdEnds time.Time
+	watch    *time.Timer
 }
 
 func (j *job) key() holdKey { return holdKey{j.m.ID, j.token} }
@@ -627,9 +647,10 @@ func (c *consumer) run(ctx context.Context) error {
 		case closedDB(err):
 			return c.stop(err, errClosed)
 		case errors.Is(err, errRemoved):
-			// As when ctx ends, but the messages went with the subscription:
-			// the next renewal cancels the contexts of the handlers that
-			// run, and what they write finds no row.
+			// As when ctx ends, but the messages went with the subscription,
+			// or to the named subscriptions the queue got: the next renewal
+			// cancels the contexts of the handlers that run, and what they
+			// write finds no row.
 			return c.shutdown(err)
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
@@ -680,7 +701,8 @@ func (c *consumer) slots() (free int, stuck time.Time) {
 // next says when to look for messages again: zero when one may be taken
 // now, else when the next comes due or the next hold ends, at the latest
 // after poll. It fails with errRemoved once the subscription is removed,
-// also when it was declared again since.
+// also when it was declared again since, and once the queue of the default
+// subscription has named ones.
 func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
@@ -695,9 +717,16 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	now := time.Now()
 	until := now.Add(c.cfg.t.poll)
 	if !open {
-		// The default subscription of a queue that has named ones: it gets
-		// messages again once they are all removed.
-		return until, nil
+		// The default subscription of a queue that got named ones: it ends
+		// with the error of a Consume of it started now.
+		subs, err := c.q.subscriptions(sctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if err := c.q.checkSub(subs, false, ""); err != nil {
+			return time.Time{}, fmt.Errorf("%w: %w", errRemoved, err)
+		}
+		return until, nil // they were all removed since
 	}
 	for _, at := range []*int64{waiting, held} {
 		if at == nil {
@@ -721,6 +750,8 @@ func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
 	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
+	// The hold counts from when the statement runs, after this.
+	holdEnds := time.Now().Add(c.cfg.t.lease)
 	res, err := c.q.exec(sctx, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
 	if err != nil {
 		// When it is that ctx ended, the take did nothing, so there is
@@ -746,6 +777,7 @@ func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 		return taken, c.release(token)
 	}
 	for _, j := range jobs {
+		j.holdEnds = holdEnds
 		c.start(j)
 	}
 	return taken, nil
@@ -855,6 +887,7 @@ func (c *consumer) start(j *job) {
 	j.start, j.ctx, j.cancel = time.Now(), ctx, cancel
 	c.mu.Lock()
 	c.held[j.key()] = j
+	j.watch = time.AfterFunc(time.Until(j.holdEnds)-c.cfg.t.renew, func() { c.watchHold(j) })
 	c.mu.Unlock()
 	go func() {
 		var err error
@@ -873,6 +906,25 @@ func (c *consumer) start(j *job) {
 		err = c.call(ctx, j)
 		returned = true
 	}()
+}
+
+// watchHold cancels the handler of j once its hold would end before the
+// next renewal could extend it: the renewals failed, or were too slow. It
+// is then cancelled a renewal before the hold ends, so that a handler that
+// stops is done before another Consume may take the message, as at MaxRun.
+// While renewals extend the hold, it looks again a renewal before the new
+// end.
+func (c *consumer) watchHold(j *job) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if j.returned {
+		return
+	}
+	if left := time.Until(j.holdEnds); left > c.cfg.t.renew {
+		j.watch.Reset(left - c.cfg.t.renew)
+		return
+	}
+	j.cancel(errHoldNotRenewed)
 }
 
 // panicked is a panic of a handler, or its call of runtime.Goexit, as an
@@ -982,6 +1034,7 @@ func (c *consumer) finish(j *job, r result) {
 	}()
 	c.mu.Lock()
 	j.returned = true
+	j.watch.Stop()
 	if c.closed {
 		c.mu.Unlock()
 		return
@@ -1140,8 +1193,15 @@ func (c *consumer) renew() error {
 	if err != nil {
 		return err
 	}
+	if h := renewHook.Load(); h != nil {
+		if err := (*h)(); err != nil {
+			return err
+		}
+	}
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
+	// The hold counts from when the statement runs, after this.
+	holdEnds := time.Now().Add(c.cfg.t.lease)
 	// Read to the end: the renewal commits as its rows are done. A query
 	// is in no batch of group commit, so no other caller can end it.
 	rows, err := c.q.db.QueryContext(sctx, c.sql.renew, c.leaseMS(), string(list))
@@ -1165,7 +1225,12 @@ func (c *consumer) renew() error {
 	c.mu.Lock()
 	for _, h := range held {
 		k := holdKey{h[0], h[1]}
-		if j := c.held[k]; j != nil && !j.returned && !renewed[k] {
+		j := c.held[k]
+		switch {
+		case j == nil:
+		case renewed[k]:
+			j.holdEnds = holdEnds
+		case !j.returned:
 			j.cancel(errNotHeld)
 		}
 	}
