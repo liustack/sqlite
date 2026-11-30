@@ -59,6 +59,14 @@ The driver decides this for its callers, who do not know they were merged. The r
 
 **Nothing runs again.** The driver does not know what a statement did beside writing the database (side effects of Go functions, the state of a virtual table outside it), and running it again could do those twice. A whole batch failing together is the price of merging.
 
+The driver did run them again until 2026-11-08: when a failure ended the transaction of a batch, it took out the statement that failed and ran the others again in a new transaction. Tests then showed three ways this went wrong:
+
+- A Go function with side effects ran twice for one statement. The most common cause was another caller of the batch whose context ended: its statement was interrupted, SQLite rolled back the whole transaction, and the statement before it, which had called the function, ran again.
+- Each statement that ended the transaction sent the others round once more. A batch of 128 plain inserts mixed with 128 `INSERT OR ROLLBACK` that conflicted ran the inserts 8,384 times, holding the write lock all along.
+- A statement whose second run did nothing reported the `LastInsertId` of its first run, which had been rolled back: a row that did not exist.
+
+So a change that saves the other requests of a failed batch by running them again is not taken, whatever it gains. They get `SQLITE_ABORT_ROLLBACK`, which says their write was rolled back, and their callers decide whether to try again.
+
 Each request taken into a batch ends one way only, once: it gets its result, or it goes back to the queue. Below, a request "ran" when its `sqlite3_step` was called.
 
 | Step | Result |
