@@ -488,7 +488,6 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 	for _, r := range dead {
 		deadRows[r.id] = deadRowOf(t, db, r.id)
 	}
-	start := time.Now()
 	newQueue(t, db, "orders", Subscriptions("email", "billing"))
 	if rs := rowsOf(t, db, defaultTable, "sub = ''"); len(rs) != 1 || rs[0].state != stateDone {
 		t.Fatalf("left in the default subscription: %+v, want the done", rs)
@@ -504,11 +503,10 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 				!slices.Equal(r.body, b.body) || r.key != b.key || r.publishedAt != b.publishedAt {
 				t.Fatalf("%s: %+v, from %+v", sub, r, b)
 			}
-			switch {
-			case b.state == stateWaiting && r.runAt != b.runAt:
+			// One held comes due as its hold ends: not while a handler
+			// of the default subscription may still run it.
+			if r.runAt != b.runAt {
 				t.Fatalf("%s: %q runs at %d, it was %d", sub, r.body, r.runAt, b.runAt)
-			case b.state == stateTaken && (r.runAt < ms(start) || r.runAt > ms(time.Now())):
-				t.Fatalf("%s: %q, taken, runs at %d, want now", sub, r.body, r.runAt)
 			}
 		}
 		rs = rowsOf(t, db, defaultTable, "sub = ? AND state <> 0", sub)
@@ -521,16 +519,13 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 				t.Fatalf("%s: %+v, from %+v", sub, r, b)
 			}
 			// It keeps when it died and its takes as a dead message, and
-			// one held comes due now.
+			// one held comes due as its hold ends.
 			d, bd := deadRowOf(t, db, r.id), deadRows[b.id]
 			if d.deadAt != bd.deadAt || d.deadAttempt != bd.deadAttempt {
 				t.Fatalf("%s: %+v, from %+v", sub, d, bd)
 			}
-			switch {
-			case b.state == stateDead && r.runAt != b.runAt:
+			if r.runAt != b.runAt {
 				t.Fatalf("%s: %q runs at %d, it was %d", sub, r.body, r.runAt, b.runAt)
-			case b.state == stateDeadHeld && (r.runAt < ms(start) || r.runAt > ms(time.Now())):
-				t.Fatalf("%s: %q, held, runs at %d, want now", sub, r.body, r.runAt)
 			}
 		}
 	}
@@ -548,5 +543,41 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 	}
 	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = ''`); n != 1 {
 		t.Fatalf("the default subscription has %d rows, want 1", n)
+	}
+}
+
+// A message that a handler of the default subscription runs as the queue
+// gets its first subscriptions is not run by them while that handler runs.
+func TestSubscriptionsTakeOverHeld(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		t.Run(fmt.Sprint("dead=", dead), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "orders")
+			var opts []ConsumeOption
+			if dead {
+				insertDead(t, db, "orders", "", time.Now(), "x", "")
+				opts = append(opts, Dead())
+			} else {
+				publish(t, q, "x")
+			}
+			started, end := make(chan int64, 2), make(chan struct{})
+			free := sync.OnceFunc(func() { close(end) })
+			h := func(ctx context.Context, m *Message) error {
+				started <- m.ID
+				<-end
+				return nil
+			}
+			consume(t, q, h, opts...)
+			t.Cleanup(free) // before Consume is stopped
+			recv(t, started, "the handler of the default subscription runs")
+			newQueue(t, db, "orders", Subscriptions("a"))
+			consume(t, q, h, append(opts, Sub("a"))...)
+			t.Cleanup(free)
+			select {
+			case id := <-started:
+				t.Fatalf("a runs message %d while the default subscription runs it", id)
+			case <-time.After(200 * time.Millisecond):
+			}
+		})
 	}
 }

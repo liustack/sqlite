@@ -149,9 +149,11 @@ func Table(name string) Option { return func(c *config) { c.table = name } }
 // The first time a queue gets named subscriptions, the messages of its
 // default subscription that are not handled yet go to each of them, the
 // dead ones too, so that what a process published before the one that
-// declares them started is not left behind. From then on the default subscription gets no
-// message. A subscription declared later gets only what is published after
-// it: declare all the subscriptions of a queue in one New.
+// declares them started is not left behind. A message that a handler of
+// the default subscription holds goes once the hold ends: it may then be
+// handled twice, but not at once. From then on the default subscription
+// gets no message. A subscription declared later gets only what is
+// published after it: declare all the subscriptions of a queue in one New.
 func Subscriptions(names ...string) Option {
 	return func(c *config) { c.subs = append(c.subs, names...) }
 }
@@ -391,7 +393,6 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 		return err
 	}
 	defer tx.Rollback()
-	now := time.Now().UnixMilli()
 	left := q.cleanSQL().left
 	var added int64
 	for _, s := range names {
@@ -424,22 +425,23 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 	}
 	if added > 0 && added == total {
 		// The first: those waiting and those handed out go to each, as
-		// they were published, and come due when they would have (a
-		// message handed out comes due now). Those dead go too, as they
-		// are: when they died, how many times they were taken, their
-		// error.
+		// they were published, and come due when they would have. One
+		// handed out comes due as its hold ends, so that a subscription
+		// does not run it while a handler of the default subscription may
+		// still run it: what that handler then writes finds no row, and
+		// the subscriptions run it again. Those dead go too, as they are:
+		// when they died, how many times they were taken, their error.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO `+q.table+`
 				(queue, sub, state, run_at, body, dedup_key, published_at, attempt, error, dead_at, dead_attempt)
 			SELECT m.queue, s.sub,
 				CASE WHEN m.state IN (0, 1) THEN 0 ELSE 3 END,
-				CASE WHEN m.state IN (0, 3) THEN m.run_at ELSE ?2 END,
-				m.body, m.dedup_key, m.published_at,
+				m.run_at, m.body, m.dedup_key, m.published_at,
 				CASE WHEN m.state IN (0, 1) THEN 0 ELSE m.attempt END,
 				CASE WHEN m.state IN (0, 1) THEN NULL ELSE m.error END,
 				m.dead_at, m.dead_attempt
 			FROM `+q.table+` AS m JOIN `+q.subs+` AS s ON s.queue = m.queue
 			WHERE m.queue = ?1 AND m.sub = '' AND m.state IN (0, 1, 3, 4)
-			ORDER BY m.id, s.sub`, q.name, now, queuehook.Wake{}); err != nil {
+			ORDER BY m.id, s.sub`, q.name, queuehook.Wake{}); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+q.table+` WHERE queue = ?1 AND sub = '' AND state IN (0, 1, 3, 4)`, q.name); err != nil {
