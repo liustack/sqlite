@@ -49,7 +49,10 @@
 // process of v0.2 runs and it has no rows, the program may drop it, and its
 // triggers go with it. The triggers write to the table of this version: as
 // long as they are there, a write of v0.2 that adds or deletes a message
-// fails without that table.
+// fails without that table. Going back to v0.2 once its table was dropped,
+// or on a database this version made, is not supported: v0.2 would start
+// from nothing, giving IDs from 1 again and knowing none of the keys the
+// queue has.
 package queue
 
 import (
