@@ -10,38 +10,28 @@
 # 5 seconds. On D: the same process never waited 50 ms.
 #
 # This puts what a job writes most, its temporary files and the Go caches,
-# on another disk: D: when the runner has one (windows-2025), else a Dev
-# Drive, a ReFS disk in a file (windows-11-arm, which has only C:). Use it
-# after actions/checkout and before actions/setup-go, so that setup-go
-# restores its cache there. The checkout stays where the runner puts it.
+# on D: when the runner has one (windows-2025). Use it after
+# actions/checkout and before actions/setup-go, so that setup-go restores its
+# cache there. The checkout stays where the runner puts it.
 #
-# The Dev Drive gets a drive letter of its own. Mounted in a folder of C:
-# instead (mount-path), it made filepath.EvalSymlinks fail under it.
+# The Arm runner (windows-11-arm) has only C:, and it stays there. A Dev
+# Drive (a ReFS disk in a file on C:) made its tests slower: the test step
+# took 409 to 529 s on it against 320 to 553 s, 360 s most often, on C:.
 name: Windows work disk
-description: Puts TEMP, TMP, GOTMPDIR, GOCACHE and GOMODCACHE on D:, or on a Dev Drive when there is no D:.
+description: Puts TEMP, TMP, GOTMPDIR, GOCACHE and GOMODCACHE on D: when the runner has one.
 runs:
   using: composite
   steps:
-    - id: disk
-      shell: pwsh
+    - shell: pwsh
       run: |
         $d = Get-Volume -DriveLetter D -ErrorAction SilentlyContinue
-        if ($d -and $d.DriveType -eq 'Fixed') { "root=D:\work" >> $env:GITHUB_OUTPUT } else { "root=" >> $env:GITHUB_OUTPUT }
-    - if: steps.disk.outputs.root == ''
-      uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
-      with:
-        drive-size: 10GB
-        # No virus scan of the drive as files are written: a disk of a
-        # runner that lives for one job.
-        trusted-dev-drive: true
-    - shell: pwsh
-      env:
-        ROOT: ${{ steps.disk.outputs.root }}
-      run: |
-        $root = if ($env:ROOT) { $env:ROOT } else { "$($env:DEV_DRIVE)\work" }
+        if (-not ($d -and $d.DriveType -eq 'Fixed')) {
+          Write-Output "No D:, the work stays on C:"
+          exit 0
+        }
         $dirs = @{ TEMP = 'tmp'; TMP = 'tmp'; GOTMPDIR = 'gotmp'; GOCACHE = 'go-build'; GOMODCACHE = 'gomod' }
         foreach ($name in $dirs.Keys) {
-          $dir = Join-Path $root $dirs[$name]
+          $dir = Join-Path 'D:\work' $dirs[$name]
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           "$name=$dir" >> $env:GITHUB_ENV
           Write-Output "$name=$dir"
