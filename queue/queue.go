@@ -206,9 +206,8 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 			return nil, err
 		}
 	}
-	// The subscriptions of the queue when the message is published, or the
-	// default one when it has none.
-	subs := `SELECT sub FROM ` + q.subs + ` WHERE queue = ?1 UNION ALL SELECT '' WHERE NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`
+	// The subscriptions of the queue when the message is published.
+	subs := q.subsSQL()
 	q.publish = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at)
 		SELECT ?1, sub, 0, ?2, ?3, ?4 FROM (` + subs + `)`
 	// A row with the key takes it, but for a message handled whose key is
@@ -221,6 +220,13 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	q.cl = cleanerOf(cleanerKey{q.sig, strings.ToLower(c.table), name}, c.lim.every)
 	q.startClean()
 	return q, nil
+}
+
+// subsSQL gives the subscriptions of queue ?1, one in each row (sub): its
+// named subscriptions, or the default one when it has none.
+func (q *Queue) subsSQL() string {
+	return `SELECT sub FROM ` + q.subs + ` WHERE queue = ?1
+		UNION ALL SELECT '' WHERE NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`
 }
 
 // validTable says whether name can stand in a statement as it is.

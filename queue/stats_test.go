@@ -6,6 +6,7 @@
 package queue
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -50,5 +51,41 @@ func TestStats(t *testing.T) {
 	}
 	if got := fmt.Sprintf("%+v", st); len(st) != 2 || st[0].Sub != "a" || st[1].Sub != "b" || st[0].Waiting != 1 || st[1].Waiting != 1 {
 		t.Fatalf("%s, want a and b with a message each", got)
+	}
+}
+
+// Stats reads all the subscriptions at one time: a message published goes
+// to each in one write, so each has as many waiting while no Consume runs.
+func TestStatsAtOnce(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	stop, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := q.Publish(context.Background(), []byte("x")); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-ended
+	}()
+	end := time.Now().Add(time.Second)
+	for time.Now().Before(end) {
+		st, err := q.Stats(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st) != 2 || st[0].Waiting != st[1].Waiting {
+			t.Fatalf("%+v, want a and b with as many waiting", st)
+		}
 	}
 }

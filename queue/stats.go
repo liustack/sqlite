@@ -28,41 +28,40 @@ type SubStats struct {
 	OldestWait time.Duration
 }
 
-// statsSQL counts the messages of subscription ?2 of queue ?1 at ?3, and
-// gives when the first waiting one, and the first held one, came due.
+// statsSQL counts, for each subscription of queue ?1, its messages at ?2,
+// and gives when the first waiting one, and the first held one, came due.
+// It is one statement, so that it reads the table at one time.
 func (q *Queue) statsSQL() string {
-	in := ` FROM ` + q.table + ` WHERE queue = ?1 AND sub = ?2`
-	return `SELECT
-		(SELECT count(*)` + in + ` AND state = 0 AND run_at <= ?3) + (SELECT count(*)` + in + ` AND state = 1 AND run_at <= ?3),
-		(SELECT count(*)` + in + ` AND state = 0 AND run_at > ?3),
-		(SELECT count(*)` + in + ` AND state = 1 AND run_at > ?3),
+	in := ` FROM ` + q.table + ` WHERE queue = ?1 AND sub = s.sub`
+	return `SELECT s.sub,
+		(SELECT count(*)` + in + ` AND state = 0 AND run_at <= ?2) + (SELECT count(*)` + in + ` AND state = 1 AND run_at <= ?2),
+		(SELECT count(*)` + in + ` AND state = 0 AND run_at > ?2),
+		(SELECT count(*)` + in + ` AND state = 1 AND run_at > ?2),
 		(SELECT count(*)` + in + ` AND dead_at IS NOT NULL),
 		(SELECT min(run_at)` + in + ` AND state = 0),
-		(SELECT min(run_at)` + in + ` AND state = 1)`
+		(SELECT min(run_at)` + in + ` AND state = 1)
+		FROM (` + q.subsSQL() + `) AS s ORDER BY s.sub`
 }
 
 // Stats gives how the messages of each subscription of the queue stand, by
 // name: of the default subscription when the queue has no named one. A
-// message held whose hold ended, as when its process died, is waiting.
+// message held whose hold ended, as when its process died, is waiting. It
+// reads all the subscriptions at one time.
 //
 // Stats reads an entry of an index for each message of the queue, so with
 // a large backlog it takes longer.
 func (q *Queue) Stats(ctx context.Context) ([]SubStats, error) {
-	subs, err := q.subscriptions(ctx)
+	now := time.Now()
+	rows, err := q.db.QueryContext(ctx, q.statsSQL(), q.name, now.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
-	if len(subs) == 0 {
-		subs = []string{""}
-	}
-	query := q.statsSQL()
-	out := make([]SubStats, 0, len(subs))
-	for _, sub := range subs {
-		now := time.Now()
-		s := SubStats{Sub: sub}
+	defer rows.Close()
+	var out []SubStats
+	for rows.Next() {
+		var s SubStats
 		var waiting, held *int64
-		if err := q.db.QueryRowContext(ctx, query, q.name, sub, now.UnixMilli()).Scan(
-			&s.Waiting, &s.Delayed, &s.Held, &s.Dead, &waiting, &held); err != nil {
+		if err := rows.Scan(&s.Sub, &s.Waiting, &s.Delayed, &s.Held, &s.Dead, &waiting, &held); err != nil {
 			return nil, err
 		}
 		for _, at := range []*int64{waiting, held} {
@@ -75,5 +74,5 @@ func (q *Queue) Stats(ctx context.Context) ([]SubStats, error) {
 		}
 		out = append(out, s)
 	}
-	return out, nil
+	return out, rows.Err()
 }
