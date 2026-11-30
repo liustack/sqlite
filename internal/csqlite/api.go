@@ -535,6 +535,21 @@ func (c *Conn) InTx() bool { return int32(sqlite3_txn_state(c.sp, c.db, 0)) != 0
 // statement that wrote since, which commit together when it is.
 func (c *Conn) InWrite() bool { return int32(sqlite3_txn_state(c.sp, c.db, 0)) == 2 }
 
+// Active says a statement of the connection is not done: it stepped, and
+// neither ran to its end nor was reset (sqlite3_stmt_busy), as the rows of
+// a query not read to the end, also one of no table, which holds no
+// transaction. While one is, SQLite keeps an interrupt of the connection
+// until it is, and every statement the connection starts meanwhile fails
+// with it.
+func (c *Conn) Active() bool {
+	for p := sqlite3_next_stmt(c.sp, c.db, 0); p != 0; p = sqlite3_next_stmt(c.sp, c.db, p) {
+		if int32(sqlite3_stmt_busy(c.sp, p)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // BusyTimeout sets how long a statement waits for a lock.
 func (c *Conn) BusyTimeout(ms int) error {
 	if err := c.brokenErr(); err != nil {

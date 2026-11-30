@@ -292,7 +292,9 @@ func (l *writeLock) acquire(ctx context.Context, timeout time.Duration) error {
 // A request whose caller left is dropped there: no one would take the lock.
 func (l *writeLock) release(c *conn) {
 	l.mu.Lock()
-	if c != nil && c.canMerge() {
+	// An empty queue first: canMerge asks SQLite about every statement of
+	// c, which one writer alone need not pay for.
+	if c != nil && len(l.queue) > 0 && c.canMerge() {
 		if batch := l.take(c, nil); len(batch) > 0 {
 			l.mu.Unlock()
 			back := c.runBatch(batch)
@@ -566,8 +568,16 @@ func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, er
 // canMerge says c may run statements of other connections of its key: it
 // runs them exactly as theirs would, since no connection of the key that
 // changed itself (conn.private) ever joins the queue.
+//
+// Nor while a statement of c is not done (rows not read to their end), also
+// one that holds no transaction, such as SELECT 1. The context of its rows
+// interrupts c when it ends, and SQLite keeps an interrupt of a connection
+// until no statement of it runs: the interrupt would reach every statement
+// of the batch, of callers whose own context did not end. The interrupt of a
+// merged statement that comes as the statement ends is let go by the next
+// statement the batch starts, once no other statement of c runs.
 func (c *conn) canMerge() bool {
-	return !c.private() && !c.closed && !c.bad && !c.readOnlyTx && !c.c.Broken() && !c.c.Spent() && c.c.AutoCommit() && !c.c.InTx()
+	return !c.private() && !c.closed && !c.bad && !c.readOnlyTx && !c.c.Broken() && !c.c.Spent() && c.c.AutoCommit() && !c.c.InTx() && !c.c.Active()
 }
 
 // beginWrite takes the write lock before a statement that may write. A

@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: 4dd8dd140151
+translatedFrom: 3bf27ba06c55
 ---
 
 # 合并提交的规则
@@ -38,7 +38,7 @@ translatedFrom: 4dd8dd140151
    - 准备过会改连接的语句：设值的 PRAGMA、ATTACH、DETACH、建或删临时对象。从准备那一刻算，不管它有没有执行、准备有没有成功
    - 以只读方式打开
    - DSN 里打开了 `defer_foreign_keys`（SQLite 每个事务结束会关掉它，同一 DSN 的连接因此不一样）
-7. **暂时不能合并的连接**，状态结束后恢复：在事务中（包括只读事务、还没读完的查询持有的读快照）。已关闭、已出错、已失效的连接不替别人跑，返回过 `SQLITE_NOMEM`、`SQLITE_IOERR` 或 `SQLITE_FULL` 的连接也不替别人跑（见 [architecture.zh-CN.md](architecture.zh-CN.md#内存不足io-错误磁盘满之后)）。
+7. **暂时不能合并的连接**，状态结束后恢复：在事务中（包括只读事务、还没读完的查询持有的读快照）。有语句没跑完的连接（结果集没读到底，包括不读表、所以不持有事务的查询，比如 `SELECT 1`）照样把自己的语句交给队列，但不替别人跑。原因：这些结果集的 context 一结束就会打断这个连接，而 SQLite 要等这个连接上没有语句在跑才清掉这个中断，在那之前它会打断别人的语句，哪怕那些调用方自己的 context 没有结束。已关闭、已出错、已失效的连接不替别人跑，返回过 `SQLITE_NOMEM`、`SQLITE_IOERR` 或 `SQLITE_FULL` 的连接也不替别人跑（见 [architecture.zh-CN.md](architecture.zh-CN.md#内存不足io-错误磁盘满之后)）。
 
 ## 三、一批怎么跑
 

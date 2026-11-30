@@ -4,6 +4,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 
 ## Unreleased
 
+- **Rows left open on a connection no longer fail the writes of other goroutines.** A connection that still had the rows of a query of no table open (`SELECT 1`, `VALUES`), on a `sql.Conn` for example, could run the merged writes of other goroutines as it gave the write lock back. When the context of those rows ended meanwhile, those writes failed with `interrupted` or `SQLITE_ABORT_ROLLBACK`, though their own contexts had not ended. Such a connection now leaves the merged writes to another.
 - **Read-only transactions are as fast as plain ones.** A transaction begun with `sql.TxOptions{ReadOnly: true}` turned SQLite's `query_only` on and off with a PRAGMA, which made SQLite prepare every statement of the connection again and the driver let go of the queries it kept. The driver now sets the flag itself and keeps them. A transaction of three reads by key takes 38% less time on one goroutine and 26% less with eight, on a Mac.
 
 ## v0.2.1 (2026-11-30)

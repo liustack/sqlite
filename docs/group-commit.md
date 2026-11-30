@@ -38,7 +38,7 @@ The driver decides this for its callers, who do not know they were merged. The r
    - it prepared a statement that changes the connection: a PRAGMA that sets something, ATTACH, DETACH, creating or dropping a temporary object. This counts from the prepare, whether the statement ran or its prepare succeeded
    - it was opened read-only
    - its DSN turns `defer_foreign_keys` on (SQLite turns it off at the end of each transaction, so connections of the same DSN differ)
-7. **A connection that cannot merge for a while**, until that state ends: one in a transaction (a read-only one too, and the read snapshot of a query not yet read to its end). A connection that is closed, failed or broken runs nothing for others, and neither does one that gave `SQLITE_NOMEM`, `SQLITE_IOERR` or `SQLITE_FULL` (see [architecture.md](architecture.md#after-out-of-memory-an-io-error-or-a-full-disk)).
+7. **A connection that cannot merge for a while**, until that state ends: one in a transaction (a read-only one too, and the read snapshot of a query not yet read to its end). A connection with a statement not done (rows not read to their end, also those of a query that reads no table, such as `SELECT 1`, which holds no transaction) gives its statements to the queue but runs none for others. Why: the context of those rows interrupts the connection when it ends, and SQLite keeps an interrupt until no statement of the connection runs, so it would stop the statements of callers whose own context did not end. A connection that is closed, failed or broken runs nothing for others, and neither does one that gave `SQLITE_NOMEM`, `SQLITE_IOERR` or `SQLITE_FULL` (see [architecture.md](architecture.md#after-out-of-memory-an-io-error-or-a-full-disk)).
 
 ## 3. How a batch runs
 

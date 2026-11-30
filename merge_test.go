@@ -2178,3 +2178,58 @@ func TestMergeRowsCancelKeepsBatch(t *testing.T) {
 	first, second := heldBatchRun(t, b, func() (*sql.Tx, error) { return sc.BeginTx(context.Background(), nil) }, context.Background(), rcancel)
 	checkHeldBatch(t, b, first, second, context.Background())
 }
+
+// A connection with a statement not done runs no batch for others, neither
+// as it gives the lock back nor as it is handed the lock for a request of
+// its own. SQLite keeps an interrupt of a connection for as long as one of
+// its statements is not done, and every statement the connection starts
+// meanwhile fails with it. Here an interrupt is left on the connection, as
+// one that came just after the statement it was for ended.
+func TestBusyConnRunsNoBatch(t *testing.T) {
+	for _, way := range []string{"release", "lead"} {
+		t.Run(way, func(t *testing.T) {
+			c, other := twoConns(t)
+			mustExec(t, c, `CREATE TABLE t(x)`)
+			const q = `INSERT INTO t VALUES (2)`
+			ds, err := c.PrepareContext(context.Background(), q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ds.Close()
+			rows, err := c.QueryContext(context.Background(), `SELECT 1`, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			if err := c.c.Interrupt(); err != nil {
+				t.Fatal(err)
+			}
+			queued := batchReq(`INSERT INTO t VALUES (1)`)
+			queued.key = c.key
+			wl := c.wl
+			wl.mu.Lock()
+			wl.held = true
+			wl.queue = append(wl.queue, queued)
+			wl.mu.Unlock()
+			switch way {
+			case "release":
+				wl.release(c)
+			case "lead":
+				own := batchReq(q)
+				own.key, own.handed = c.key, true
+				// The request of c itself runs alone on c, and SQLite gives
+				// it the interrupt of its own connection, as it would
+				// without group commit.
+				if _, err := c.answered(context.Background(), ds.(*stmt), own); !isCode(err, INTERRUPT) {
+					t.Errorf("c's own request got %v, want the interrupt of its connection", err)
+				}
+			}
+			if queued.err != nil || !queued.handed {
+				t.Fatalf("the queued request got %v, handed %v: want the lock handed to its caller", queued.err, queued.handed)
+			}
+			if n := countOf(t, other, `SELECT count(*) FROM t`); n != 0 {
+				t.Fatalf("%d rows: c ran a statement for another caller", n)
+			}
+		})
+	}
+}
