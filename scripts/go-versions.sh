@@ -16,6 +16,7 @@
 # Environment:
 #   GO_VERSIONS_LOGS  folder of the logs, one file per release (default .build/go-versions)
 #   GO_VERSIONS_LIST  1: print the releases and stop
+#   GO_VERSIONS_TESTFLAGS  more flags for go test, such as -p 1
 set -u
 
 cd "$(dirname "$0")/.." || exit 2
@@ -69,7 +70,8 @@ for v in $versions; do
 		test "$(go env GOVERSION)" = "$v"
 		go build ./...
 		go vet -asmdecl=false ./...
-		go test -count=1 ./...
+		# shellcheck disable=SC2086 # several flags
+		go test -count=1 ${GO_VERSIONS_TESTFLAGS:-} ./...
 	) >"$log" 2>&1
 	if [ $? -eq 0 ]; then
 		summary="$summary
