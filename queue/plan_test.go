@@ -59,7 +59,9 @@ func TestPublishPlans(t *testing.T) {
 }
 
 // No statement of Consume reads a whole table either: each finds its rows
-// by the index of the subscription, state and run_at, or by id.
+// by the index of the subscription, state and run_at, or by id. Those that
+// look for the rows of one take read the rows of the subscription in that
+// state: those held, or those dead after a take made some dead.
 func TestConsumePlans(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -71,10 +73,10 @@ func TestConsumePlans(t *testing.T) {
 		args  []any
 	}{
 		{"next", s.next, []any{"jobs", ""}},
-		{"take", s.take, []any{"jobs", "", 1, 2, 3, 10, 20, "error"}},
-		{"fetch", s.fetch, []any{"jobs", "", 1, 2}},
-		{"release", s.release, []any{"jobs", "", 1, 2, 3}},
-		{"died", s.died, []any{"jobs", "", 1, 2}},
+		{"take", s.take, []any{"jobs", "", 1, 2, 10, 20, "error"}},
+		{"fetch", s.fetch, []any{"jobs", "", 1}},
+		{"release", s.release, []any{"jobs", "", 1}},
+		{"died", s.died, []any{"jobs", "", 1}},
 		{"renew", s.renew, []any{1, "[[1,2],[3,4]]"}},
 		{"done", s.done, held[:2]},
 		{"keep", s.keep, held[:3]},

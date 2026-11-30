@@ -694,6 +694,94 @@ func TestRenew(t *testing.T) {
 	}
 }
 
+// SQLite's clock in this driver is Go's: the time a statement runs at lies
+// between the times Go reads before and after it, to the millisecond.
+func TestNowMS(t *testing.T) {
+	db := openDB(t)
+	for range 100 {
+		before := time.Now().UnixMilli()
+		var now int64
+		if err := db.QueryRow(`SELECT ` + nowMS).Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		after := time.Now().UnixMilli()
+		if now < before || now > after {
+			t.Fatalf("SQLite says %d, between %d and %d by Go", now, before, after)
+		}
+	}
+}
+
+// A hold lasts from when the take runs, not from when it began to wait: a
+// take that waited for the write lock longer than the hold still holds its
+// messages, and another Consume neither takes them nor makes them dead
+// before the first gets them.
+func TestTakeWaits(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	tx, err := db.Begin() // holds the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	short := timed(func(t *timing) { t.lease, t.renew = 300*time.Millisecond, 100*time.Millisecond })
+	handled := make(chan struct{}, 2)
+	h := func(ctx context.Context, m *Message) error {
+		handled <- struct{}{}
+		return nil
+	}
+	consume(t, q, h, short, MaxAttempts(1))
+	consume(t, q, h, short, MaxAttempts(1))
+	time.Sleep(800 * time.Millisecond) // both take and wait for the lock
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	recv(t, handled, "the message is handled")
+	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+	select {
+	case <-handled:
+		t.Fatal("the message was handled twice")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// A renewal holds from when it runs, not from when it began to wait for the
+// write lock.
+func TestRenewWaits(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	lease := 500 * time.Millisecond
+	short := timed(func(t *timing) { t.lease, t.renew, t.shutdown = lease, 250*time.Millisecond, 0 })
+	started := make(chan struct{}, 1)
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}, short, Workers(1))
+	recv(t, started, "the handler runs")
+	tx, err := db.Begin() // holds the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	runAt := func() int64 {
+		return int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`))
+	}
+	held := runAt()
+	time.Sleep(time.Second) // longer than a renewal and a hold
+	free := time.Now()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var renewed int64
+	eventually(t, 5*time.Second, "the hold is renewed", func() bool {
+		renewed = runAt()
+		return renewed != held
+	})
+	if want := free.Add(lease).UnixMilli(); renewed < want {
+		t.Fatalf("renewed until %v, before %v: the lock was freed at %v", time.UnixMilli(renewed), time.UnixMilli(want), free)
+	}
+}
+
 // Past MaxRun, the context of a handler ends, the attempt is a failure, and
 // the hold is not renewed: a handler that ignores its context keeps its
 // worker, and its message is taken again once the hold ends.

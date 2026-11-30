@@ -287,6 +287,11 @@ func (q *Queue) readSubs(ctx context.Context, t timing) ([]string, error) {
 	}
 }
 
+// nowMS is the time a statement runs at, in milliseconds since 1970.
+// SQLite reads the clock once for each run of a statement, and in this
+// driver its clock is Go's.
+const nowMS = `CAST(round(unixepoch('subsec') * 1000) AS INTEGER)`
+
 // consumeSQL is the statements of Consume.
 type consumeSQL struct {
 	next, take, fetch, release, died, renew, done, keep, retry, again, dead string
@@ -304,33 +309,39 @@ func (q *Queue) consumeSQL() consumeSQL {
 		// hold ends.
 		next: `SELECT (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = 0),
 			(SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = 1)`,
-		// Holds until ?4 for token ?3 up to ?6 messages that came due at
-		// ?5 or whose hold ended, the oldest first. A message taken ?7
-		// times is dead instead. ?8 is the error of a hold that ended.
+		// Holds for ?4 ms from when it runs, for token ?3, up to ?5
+		// messages that came due or whose hold ended, the oldest first. A
+		// message taken ?6 times is dead instead. ?7 is the error of a hold
+		// that ended. The hold is counted from when the statement runs, not
+		// from when it began to wait for the write lock.
 		take: `UPDATE ` + t + ` SET
-				state = CASE WHEN attempt >= ?7 THEN 3 ELSE 1 END,
-				attempt = CASE WHEN attempt >= ?7 THEN attempt ELSE attempt + 1 END,
+				state = CASE WHEN attempt >= ?6 THEN 3 ELSE 1 END,
+				attempt = CASE WHEN attempt >= ?6 THEN attempt ELSE attempt + 1 END,
 				token = ?3,
-				run_at = CASE WHEN attempt >= ?7 THEN ?5 ELSE ?4 END,
-				dead_at = CASE WHEN attempt >= ?7 THEN ?5 END,
-				error = CASE WHEN state = 1 THEN ?8 ELSE error END
+				run_at = ` + nowMS + ` + CASE WHEN attempt >= ?6 THEN 0 ELSE ?4 END,
+				dead_at = CASE WHEN attempt >= ?6 THEN ` + nowMS + ` END,
+				error = CASE WHEN state = 1 THEN ?7 ELSE error END
 			WHERE id IN (SELECT id FROM (
 				SELECT id, run_at FROM (SELECT id, run_at FROM ` + t + `
-					WHERE queue = ?1 AND sub = ?2 AND state = 0 AND run_at <= ?5 ORDER BY run_at, id LIMIT ?6)
+					WHERE queue = ?1 AND sub = ?2 AND state = 0 AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
 				UNION ALL
 				SELECT id, run_at FROM (SELECT id, run_at FROM ` + t + `
-					WHERE queue = ?1 AND sub = ?2 AND state = 1 AND run_at <= ?5 ORDER BY run_at, id LIMIT ?6)
-				) ORDER BY run_at, id LIMIT ?6)`,
+					WHERE queue = ?1 AND sub = ?2 AND state = 1 AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
+				) ORDER BY run_at, id LIMIT ?5)`,
+		// The messages still held for token ?3. A take holds all of its
+		// messages until the same time, so they come in the order of id.
 		fetch: `SELECT id, body, attempt, published_at, dedup_key IS NOT NULL FROM ` + t + `
-			WHERE queue = ?1 AND sub = ?2 AND state = 1 AND run_at = ?3 AND token = ?4 ORDER BY id`,
-		// Gives back the messages of a take, as if they were not taken.
-		release: `UPDATE ` + t + ` SET state = 0, run_at = ?5, attempt = attempt - 1
-			WHERE queue = ?1 AND sub = ?2 AND state = 1 AND run_at = ?3 AND token = ?4`,
-		// The messages a take made dead.
+			WHERE queue = ?1 AND sub = ?2 AND state = 1 AND token = ?3 ORDER BY run_at, id`,
+		// Gives back the messages still held for token ?3, as if they were
+		// not taken.
+		release: `UPDATE ` + t + ` SET state = 0, run_at = ` + nowMS + `, attempt = attempt - 1
+			WHERE queue = ?1 AND sub = ?2 AND state = 1 AND token = ?3`,
+		// The messages the take with token ?3 made dead.
 		died: `SELECT id, attempt, error FROM ` + t + `
-			WHERE queue = ?1 AND sub = ?2 AND state = 3 AND run_at = ?3 AND token = ?4 ORDER BY id`,
-		// Holds until ?1 the messages of ?2, a JSON array of [id, token].
-		renew: `UPDATE ` + t + ` SET run_at = ?1
+			WHERE queue = ?1 AND sub = ?2 AND state = 3 AND token = ?3 ORDER BY run_at, id`,
+		// Holds for ?1 ms from when it runs the messages of ?2, a JSON
+		// array of [id, token].
+		renew: `UPDATE ` + t + ` SET run_at = ` + nowMS + ` + ?1
 			WHERE state = 1 AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))`,
 		done:  `DELETE FROM ` + t + held,
 		keep:  `UPDATE ` + t + ` SET state = 2, run_at = ?3, body = x'', error = NULL` + held,
@@ -554,12 +565,10 @@ func (c *consumer) next() (time.Time, error) {
 // take takes up to n messages with one statement and starts their
 // handlers. A message taken MaxAttempts times is made dead instead.
 func (c *consumer) take(ctx context.Context, n int) error {
-	now := time.Now()
 	token := rand.Int64N(math.MaxInt64) + 1
-	lease := runAt(now, now.Add(c.cfg.t.lease))
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
-	res, err := c.q.exec(sctx, c.sql.take, c.q.name, c.cfg.sub, token, lease, now.UnixMilli(), n, c.cfg.maxAttempts, leaseEnded)
+	res, err := c.q.exec(sctx, c.sql.take, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts, leaseEnded)
 	if err != nil {
 		return err
 	}
@@ -567,17 +576,17 @@ func (c *consumer) take(ctx context.Context, n int) error {
 	if err != nil || taken == 0 {
 		return err
 	}
-	jobs, err := c.fetch(lease, token)
+	jobs, err := c.fetch(token)
 	if err != nil {
-		c.release(lease, token)
+		c.release(token)
 		return err
 	}
 	if int(taken) > len(jobs) && c.cfg.logger != nil {
-		c.logDied(token, now)
+		c.logDied(token)
 	}
 	if ctx.Err() != nil {
 		// ctx ended as they were taken: they are not handled.
-		return c.release(lease, token)
+		return c.release(token)
 	}
 	for _, j := range jobs {
 		c.start(j)
@@ -585,11 +594,17 @@ func (c *consumer) take(ctx context.Context, n int) error {
 	return nil
 }
 
-// fetch reads the messages taken until lease for token.
-func (c *consumer) fetch(lease, token int64) ([]*job, error) {
+// leaseMS is how long a take or a renewal holds, in milliseconds.
+func (c *consumer) leaseMS() int64 {
+	return (c.cfg.t.lease + time.Millisecond - 1).Milliseconds()
+}
+
+// fetch reads the messages still held for token. A message whose hold
+// ended and that another Consume took is not.
+func (c *consumer) fetch(token int64) ([]*job, error) {
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
-	rows, err := c.q.db.QueryContext(sctx, c.sql.fetch, c.q.name, c.cfg.sub, lease, token)
+	rows, err := c.q.db.QueryContext(sctx, c.sql.fetch, c.q.name, c.cfg.sub, token)
 	if err != nil {
 		return nil, err
 	}
@@ -607,21 +622,21 @@ func (c *consumer) fetch(lease, token int64) ([]*job, error) {
 	return jobs, rows.Err()
 }
 
-// release gives back the messages taken until lease for token, as if they
-// were not taken. If it fails, they come again once the hold ends, with the
-// take counted.
-func (c *consumer) release(lease, token int64) error {
+// release gives back the messages still held for token, as if they were
+// not taken. If it fails, they come again once the hold ends, with the take
+// counted.
+func (c *consumer) release(token int64) error {
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
-	_, err := c.q.exec(sctx, c.sql.release, c.q.name, c.cfg.sub, lease, token, time.Now().UnixMilli(), queuehook.Wake{})
+	_, err := c.q.exec(sctx, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{})
 	return err
 }
 
-// logDied logs the messages the take for token made dead at now.
-func (c *consumer) logDied(token int64, now time.Time) {
+// logDied logs the messages the take for token made dead.
+func (c *consumer) logDied(token int64) {
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
-	rows, err := c.q.db.QueryContext(sctx, c.sql.died, c.q.name, c.cfg.sub, now.UnixMilli(), token)
+	rows, err := c.q.db.QueryContext(sctx, c.sql.died, c.q.name, c.cfg.sub, token)
 	if err != nil {
 		return
 	}
@@ -890,12 +905,11 @@ func (c *consumer) renew() error {
 	if err != nil {
 		return err
 	}
-	now := time.Now()
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
 	// A renewal that works does not count as the database working: it
 	// would hide results that cannot be written.
-	_, err = c.q.exec(sctx, c.sql.renew, runAt(now, now.Add(c.cfg.t.lease)), string(list))
+	_, err = c.q.exec(sctx, c.sql.renew, c.leaseMS(), string(list))
 	return err
 }
 
