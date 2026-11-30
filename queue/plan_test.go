@@ -218,6 +218,61 @@ func TestMigratePlans(t *testing.T) {
 	}
 }
 
+// The statements of the triggers on the table of v0.2 find a key in the
+// index of keys of the default table, and those on the marks of a queue
+// read them in the index of the queue: none reads the table of the queue.
+// Only markAll reads all the keys of the table of v0.2, once, as the
+// triggers are put on.
+func TestMarkPlans(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	q := newQueue(t, db, "jobs")
+	m := q.markSQL()
+	// The statements of a trigger, on a row of v0.2 given as parameters,
+	// with the tables named with their database, as the trigger finds them.
+	row := strings.NewReplacer("NEW.queue", "?1", "OLD.queue", "?1", "NEW.dedup_key", "?2", "OLD.dedup_key", "?2", "NEW.created_at", "?3",
+		" "+defaultTable+" ", " main."+defaultTable+" ")
+	triggers := []stmt{
+		{"taken", `SELECT ` + row.Replace(m.taken), []any{"jobs", "k"}},
+		{"mark", row.Replace(m.mark), []any{"jobs", "k", 1}},
+		{"unmark", row.Replace(m.unmark), []any{"jobs", "k"}},
+	}
+	for _, c := range triggers {
+		if strings.Contains(c.query, "NEW.") || strings.Contains(c.query, "OLD.") || strings.Contains(c.query, " "+defaultTable+" ") {
+			t.Fatalf("%s is not all given: %s", c.name, c.query)
+		}
+	}
+	noScans(t, q, triggers)
+	for _, c := range triggers {
+		p := plan(t, q, c.query, c.args...)
+		for _, step := range p {
+			if strings.HasPrefix(step, "SEARCH main."+defaultTable+" ") && !strings.Contains(step, "INDEX "+defaultTable+"_key (queue=? AND dedup_key=?)") {
+				t.Errorf("%s does not find the key by %s_key: %s", c.name, defaultTable, step)
+			}
+		}
+	}
+	noScans(t, q, []stmt{
+		{"unmarkAll", m.unmarkAll, nil},
+		{"sweep", m.sweep, []any{"jobs", 10}},
+	})
+	// state reads the schema, which has a row for each table, index and
+	// trigger.
+	for _, step := range plan(t, q, m.state, oldTable, "jobs") {
+		if strings.HasPrefix(step, "SCAN main.") && step != "SCAN main.sqlite_schema" {
+			t.Errorf("state: %s", step)
+		}
+	}
+	for _, c := range []stmt{{"state", m.state, []any{oldTable, "jobs"}}, {"unmarkAll", m.unmarkAll, nil}, {"sweep", m.sweep, []any{"jobs", 10}}} {
+		if p := strings.Join(plan(t, q, c.query, c.args...), "\n"); !strings.Contains(p, "INDEX "+defaultTable+"_due (queue=? AND sub=? AND state=? AND run_at=?)") {
+			t.Errorf("%s does not read the marks by %s_due:\n%s", c.name, defaultTable, p)
+		}
+	}
+	p := plan(t, q, m.markAll)
+	if len(p) != 1 || p[0] != "SCAN main."+oldTable+" USING INDEX "+oldTable+"_key" {
+		t.Errorf("markAll does not read the keys of v0.2 by %s_key, and those only:\n%s", oldTable, strings.Join(p, "\n"))
+	}
+}
+
 // The rule of noScans sees a statement that reads a whole table.
 func TestNoScansSeesScans(t *testing.T) {
 	db := openDB(t)

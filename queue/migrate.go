@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/liustack/sqlite/internal/queuehook"
@@ -37,8 +38,117 @@ type migrateSQL struct {
 
 // isOldSQL says whether the table ?1 is a table of queue v0.2: it has the
 // columns of v0.2 and not those of this version. It reads the schema only.
-const isOldSQL = `SELECT coalesce(sum(name IN ('created_at', 'ended_at')), 0) = 2 AND coalesce(sum(name = 'sub'), 0) = 0
-	FROM pragma_table_info(?1, 'main')`
+const isOldSQL = `SELECT ` + isOld
+
+// isOld is isOldSQL as a value in a statement.
+const isOld = `(SELECT coalesce(sum(name IN ('created_at', 'ended_at')), 0) = 2 AND coalesce(sum(name = 'sub'), 0) = 0
+	FROM pragma_table_info(?1, 'main'))`
+
+// A process of v0.2 and one of this version that run at once let in one
+// message with a key in a queue, as each does alone: three triggers on the
+// table of v0.2, which run inside the writes of v0.2, keep the keys of the
+// two tables apart.
+//
+//   - skipTrigger skips a row that v0.2 pushes with a key the queue has in
+//     the default table, as a row with it does in the table of v0.2: Push
+//     of v0.2 then pushes nothing and returns nil.
+//   - markTrigger marks the key of a row that v0.2 pushes in the default
+//     table, so that Publish takes it as taken.
+//   - unmarkTrigger deletes the mark once v0.2 deletes the row: once it
+//     was confirmed and its key kept no more, or moved here.
+//
+// A mark is a row of the default table with the queue and the key, in the
+// default subscription, in state 2 (kept for its key) until never. Publish
+// takes a row kept for its key until later as one that has the key, so it
+// does a mark. No other row is in state 2 until never: a row is kept for
+// its key for keepKey, and one moved from v0.2 until 7 days after its Ack.
+// So a mark is no message: Consume, live or dead, hands out rows in states
+// 0, 1, 3 and 4. Cleanup makes dead those in states 0 and 1, drops those
+// dead (dead_at set), and deletes those kept until a time that passed.
+// Dead, Requeue and Delete find dead rows, and the first declaration of a
+// subscription hands over, and Unsubscribe drops, those in states 0, 1, 3
+// and 4. Stats counts a mark as nothing, as it does a row kept for its
+// key.
+//
+// The names of the triggers start with the name of the default table, as
+// those of its indexes do, so that they are not the program's.
+const (
+	skipTrigger   = defaultTable + "_v02_skip"
+	markTrigger   = defaultTable + "_v02_mark"
+	unmarkTrigger = defaultTable + "_v02_unmark"
+)
+
+// markAt is the run_at of a mark.
+var markAt = strconv.FormatInt(never, 10)
+
+// markSQL is the statements on the marks.
+type markSQL struct {
+	// The statements of the triggers, on the row of v0.2 that a statement
+	// of v0.2 writes, NEW or OLD:
+	//
+	//   - taken: whether the default table has the key of NEW in its queue,
+	//     as Publish takes it, but for a mark, which holds the key of a row
+	//     of v0.2: that row has it, and the table of v0.2 tells.
+	//   - mark: marks the key of NEW, unless it is marked.
+	//   - unmark: deletes the mark of the key of OLD.
+	//
+	// They find the key in the index of keys. The + keeps SQLite from
+	// reading the marks of the queue instead, by the index on queue, sub,
+	// state and run_at.
+	taken, mark, unmark string
+	// triggers are the statements that make the triggers.
+	triggers []string
+	// state gives whether the database has a table of v0.2 (?1), how many
+	// of the triggers it has, and whether queue ?2 has marks.
+	state string
+	// unmarkAll deletes the marks of every queue, each found in the index
+	// after the one before it, and markAll marks each key the table of
+	// v0.2 has.
+	unmarkAll, markAll string
+	// sweep deletes up to ?2 marks of queue ?1.
+	sweep string
+}
+
+func (q *Queue) markSQL() markSQL {
+	// A trigger of the main database finds the tables its statements name
+	// in the main database.
+	t := defaultTable
+	isMark := `+sub = '' AND +state = 2 AND +run_at = ` + markAt
+	m := markSQL{
+		taken: `EXISTS (SELECT 1 FROM ` + t + ` WHERE queue = NEW.queue AND dedup_key = NEW.dedup_key
+			AND NOT (state = 2 AND (run_at <= ` + nowMS + ` OR run_at = ` + markAt + `)))`,
+		mark: `INSERT INTO ` + t + ` (queue, sub, state, run_at, body, dedup_key, published_at)
+			SELECT NEW.queue, '', 2, ` + markAt + `, x'', NEW.dedup_key, NEW.created_at
+			WHERE NOT EXISTS (SELECT 1 FROM ` + t + ` WHERE queue = NEW.queue AND dedup_key = NEW.dedup_key AND ` + isMark + `)`,
+		unmark: `DELETE FROM ` + t + ` WHERE queue = OLD.queue AND dedup_key = OLD.dedup_key AND ` + isMark,
+	}
+	o := "main." + oldTable
+	m.triggers = []string{
+		`CREATE TRIGGER IF NOT EXISTS main.` + skipTrigger + ` BEFORE INSERT ON ` + oldTable + `
+			WHEN NEW.dedup_key IS NOT NULL AND ` + m.taken + `
+			BEGIN SELECT RAISE(IGNORE); END`,
+		`CREATE TRIGGER IF NOT EXISTS main.` + markTrigger + ` AFTER INSERT ON ` + oldTable + `
+			WHEN NEW.dedup_key IS NOT NULL
+			BEGIN ` + m.mark + `; END`,
+		`CREATE TRIGGER IF NOT EXISTS main.` + unmarkTrigger + ` AFTER DELETE ON ` + oldTable + `
+			WHEN OLD.dedup_key IS NOT NULL
+			BEGIN ` + m.unmark + `; END`,
+	}
+	inQueue := `sub = '' AND state = 2 AND run_at = ` + markAt
+	m.state = `SELECT ` + isOld + `,
+		(SELECT count(*) FROM main.sqlite_schema WHERE type = 'trigger' AND name IN ('` + skipTrigger + `', '` + markTrigger + `', '` + unmarkTrigger + `')),
+		EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?2 AND ` + inQueue + `)`
+	m.unmarkAll = `DELETE FROM ` + q.table + ` WHERE id IN (
+		WITH RECURSIVE qs(queue) AS (
+			SELECT (SELECT min(queue) FROM ` + q.table + `)
+			UNION ALL
+			SELECT (SELECT min(queue) FROM ` + q.table + ` WHERE queue > qs.queue) FROM qs WHERE qs.queue IS NOT NULL)
+		SELECT m.id FROM qs, ` + q.table + ` AS m WHERE m.queue = qs.queue AND m.sub = '' AND m.state = 2 AND m.run_at = ` + markAt + `)`
+	m.markAll = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, dedup_key, published_at)
+		SELECT queue, '', 2, ` + markAt + `, x'', dedup_key, created_at FROM ` + o + ` WHERE dedup_key IS NOT NULL`
+	m.sweep = `DELETE FROM ` + q.table + ` WHERE id IN (SELECT id FROM ` + q.table + ` WHERE queue = ?1 AND ` + inQueue + ` LIMIT ?2)`
+	return m
+}
 
 func (q *Queue) migrateSQL() migrateSQL {
 	o := "main." + oldTable
@@ -68,9 +178,11 @@ func (q *Queue) migrateSQL() migrateSQL {
 		//     for a Consume with Dead from then on.
 		//
 		// A message with a key the queue has, as one that a process of this
-		// version published meanwhile, is not copied, unless it is dead: the
-		// queue lets in one message with a key, and that one is handled. A
-		// dead one was not, and is kept to be seen, or requeued.
+		// version published before the triggers were there, is not copied,
+		// unless it is dead: the queue lets in one message with a key, and
+		// that one is handled. A dead one was not, and is kept to be seen,
+		// or requeued. The mark of a key is no message that has it: it is
+		// the key of the message moved, and goes as its row of v0.2 does.
 		//
 		// The copies with IDs they keep are written first: SQLite gives a
 		// new ID past the largest the table has, so it is none of those.
@@ -87,7 +199,7 @@ func (q *Queue) migrateSQL() migrateSQL {
 			WHERE o.id IN (` + pick + `)
 				AND (o.state <> 2 OR o.run_at > ?5)
 				AND (o.state = 3 OR o.dedup_key IS NULL OR NOT EXISTS (SELECT 1 FROM ` + q.table + `
-					WHERE queue = ?1 AND dedup_key = o.dedup_key AND NOT (state = 2 AND run_at <= ?5)))
+					WHERE queue = ?1 AND dedup_key = o.dedup_key AND NOT (state = 2 AND (run_at <= ?5 OR run_at = ` + markAt + `))))
 			ORDER BY NOT (` + keepID + `), o.run_at, o.id, s.sub`,
 		// Deletes them from the table of v0.2.
 		drop: `DELETE FROM ` + o + ` WHERE id IN (` + pick + `)`,
@@ -106,19 +218,36 @@ func (q *Queue) migrateSQL() migrateSQL {
 // one transaction: so each moves once, also when processes of this version
 // move them at once, and other writes go on in between. The table of v0.2
 // is left in place, with its schema: a process of v0.2 that runs still
-// writes to it.
+// writes to it. Before the first move, migrate puts the triggers on it
+// (markSQL), unless it has them. Once it is dropped, which runs no
+// trigger, migrate deletes the marks of the queue.
 func (q *Queue) migrate(ctx context.Context) error {
 	if !q.fromV02 {
 		// The messages of the default table of v0.2 go to the default table
 		// only: a queue of the same name on another table is another queue.
 		return nil
 	}
+	m := q.markSQL()
 	rctx, cancel := context.WithTimeout(ctx, q.wait)
-	var old bool
-	err := q.db.QueryRowContext(rctx, isOldSQL, oldTable).Scan(&old)
+	var old, marked bool
+	var triggers int
+	err := q.db.QueryRowContext(rctx, m.state, oldTable, q.name).Scan(&old, &triggers, &marked)
 	cancel()
-	if err != nil || !old {
+	switch {
+	case err != nil:
 		return err
+	case !old && marked:
+		// The table of v0.2 was dropped, which ran no trigger: the marks of
+		// the queue are of keys no row has.
+		return q.batches(ctx, m.sweep, q.name, q.lim.batch)
+	case !old:
+		return nil
+	case triggers < len(m.triggers):
+		// When the table of v0.2 was dropped since, the next round deletes
+		// the marks of the queue.
+		if old, err := q.addTriggers(ctx, m); err != nil || !old {
+			return err
+		}
 	}
 	// A batch copies a message for each subscription: so that it writes
 	// about a batch of rows, it moves fewer messages when there are more.
@@ -140,6 +269,43 @@ func (q *Queue) migrate(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// addTriggers puts the triggers on the table of v0.2, and marks the keys it
+// has, in one transaction: so that each key of v0.2 is marked from then on.
+// It deletes the marks there are first: those left by a table of v0.2 that
+// was dropped are of keys the table no longer has. When the table of v0.2
+// was dropped since migrate looked, it changes nothing, and says so.
+func (q *Queue) addTriggers(ctx context.Context, m markSQL) (old bool, err error) {
+	wctx, cancel := context.WithTimeout(ctx, q.wait)
+	defer cancel()
+	tx, err := q.db.BeginTx(wctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// The first statement writes: a deferred transaction takes the write
+	// lock with it, and reads what is there then.
+	if _, err := tx.ExecContext(wctx, m.unmarkAll); err != nil {
+		return false, fmt.Errorf("queue: the triggers on %s: %w", oldTable, err)
+	}
+	if err := tx.QueryRowContext(wctx, isOldSQL, oldTable).Scan(&old); err != nil || !old {
+		return false, err
+	}
+	for _, s := range append(m.triggers, m.markAll) {
+		if _, err := tx.ExecContext(wctx, s); err != nil {
+			return false, fmt.Errorf("queue: the triggers on %s: %w", oldTable, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) && wctx.Err() != nil {
+			// database/sql rolled the transaction back as wctx ended, and
+			// says only that it is done.
+			return false, fmt.Errorf("%w: %w", wctx.Err(), err)
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // moveBatch moves up to n messages of the queue in state state of v0.2,

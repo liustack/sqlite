@@ -51,7 +51,62 @@ const (
 		ended_at = CASE WHEN attempt >= ?1 THEN ?4 END WHERE id = ?5 AND token = ?6 AND state = 1`
 	v02Fail    = `UPDATE ` + v02 + ` SET state = 3, error = ?1, ended_at = ?2 WHERE id = ?3 AND token = ?4 AND state = 1`
 	v02Release = `UPDATE ` + v02 + ` SET state = 0, attempt = attempt - 1, run_at = ?1 WHERE id = ?2 AND token = ?3 AND state = 1`
+	v02Purge   = `DELETE FROM ` + v02 + ` WHERE id IN (SELECT id FROM ` + v02 + ` WHERE queue = ?1 AND state = 2 AND run_at <= ?2 LIMIT 100)`
 )
+
+// v02PushKey pushes a message with key as Push of v0.2 does, due now, and
+// says whether it went in. Push of v0.2 returns the error of the statement
+// only, so it returns nil when the message did not go in.
+func v02PushKey(t *testing.T, db *sql.DB, queue, body, key string) bool {
+	t.Helper()
+	now := ms(time.Now())
+	res, err := db.Exec(v02Push, queue, []byte(body), now, key, now)
+	if err != nil {
+		t.Fatalf("Push of v0.2 with key %s: %v", key, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n == 1
+}
+
+// marks gives the keys of the queue that the table of the queue holds for
+// messages of v0.2: in state 2, kept until the largest time.
+func marks(t *testing.T, db *sql.DB, queue string) []string {
+	t.Helper()
+	var out []string
+	for _, r := range rowsOf(t, db, defaultTable, "queue = ? AND state = 2 AND run_at = 9223372036854775807", queue) {
+		if r.sub != "" || len(r.body) != 0 || r.err.Valid {
+			t.Fatalf("a mark that is more: %+v", r)
+		}
+		out = append(out, r.key.String)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// triggers gives the names of the triggers on the table of v0.2.
+func triggers(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rs, err := db.Query(`SELECT name FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = 'liustack_queue' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	var out []string
+	for rs.Next() {
+		var s string
+		if err := rs.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	if err := rs.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
 
 // v02Keep is how long v0.2 keeps a key once its message is confirmed.
 const v02Keep = 7 * 24 * time.Hour
@@ -67,10 +122,10 @@ func makeV02(t *testing.T, db *sql.DB) {
 }
 
 // v02Schemas gives the statements that make the table of v0.2 and its
-// indexes, as the database has them.
+// indexes, as the database has them: not its triggers.
 func v02Schemas(t *testing.T, db *sql.DB) string {
 	t.Helper()
-	rs, err := db.Query(`SELECT sql FROM main.sqlite_schema WHERE tbl_name = 'liustack_queue' ORDER BY name`)
+	rs, err := db.Query(`SELECT sql FROM main.sqlite_schema WHERE tbl_name = 'liustack_queue' AND type <> 'trigger' ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,6 +296,9 @@ func TestMigrate(t *testing.T) {
 	if s := v02Schemas(t, db); s != schema {
 		t.Fatalf("the table of v0.2 changed:\n%s\nwas\n%s", s, schema)
 	}
+	if tr := triggers(t, db); !slices.Equal(tr, v02Triggers) {
+		t.Fatalf("triggers %v, want %v", tr, v02Triggers)
+	}
 	rows := movedRows(t, db, "1")
 	if len(rows) != 7 {
 		t.Fatalf("moved %d messages, want 7: %+v", len(rows), rows)
@@ -410,7 +468,8 @@ func TestMigrateRounds(t *testing.T) {
 // The processes of v0.3 that move the messages at once, and those of v0.2
 // that push, take and confirm them meanwhile, as in a rolling upgrade: each
 // message is handled by v0.2 or moved, once, and each Ack of v0.2 finds its
-// message.
+// message. The keys of v0.2 are marked while its table has them, and no
+// longer once it is empty.
 func TestMigrateConcurrent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	db := openPath(t, path)
@@ -426,7 +485,11 @@ func TestMigrateConcurrent(t *testing.T) {
 	wg.Go(func() {
 		defer close(pushed)
 		for i := range n {
-			if _, err := db.Exec(v02Push, "jobs", []byte(fmt.Sprint("m", i)), ms(time.Now()), nil, ms(time.Now())); err != nil {
+			var key any
+			if i%3 == 0 {
+				key = fmt.Sprint("k", i)
+			}
+			if _, err := db.Exec(v02Push, "jobs", []byte(fmt.Sprint("m", i)), ms(time.Now()), key, ms(time.Now())); err != nil {
 				t.Error(err)
 				return
 			}
@@ -478,7 +541,11 @@ func TestMigrateConcurrent(t *testing.T) {
 					}
 					continue
 				}
-				res, err = db.Exec(v02AckDelete, id, token)
+				if keyed {
+					res, err = db.Exec(v02AckKeep, ms(time.Now().Add(v02Keep)), ms(time.Now()), id, token)
+				} else {
+					res, err = db.Exec(v02AckDelete, id, token)
+				}
 				if err != nil {
 					t.Error(err)
 					return
@@ -514,8 +581,12 @@ func TestMigrateConcurrent(t *testing.T) {
 	cancel()
 	wg.Wait()
 	byV02 := len(handled)
-	for _, r := range rowsOf(t, db, defaultTable, "1") {
+	// Those v0.2 confirmed with a key moved as what is kept for it.
+	for _, r := range rowsOf(t, db, defaultTable, "state <> 2") {
 		handled = append(handled, string(r.body))
+	}
+	if m := marks(t, db, "jobs"); len(m) != 0 {
+		t.Errorf("the table of the queue holds keys %v for v0.2, which has none", m)
 	}
 	t.Logf("%d handled by v0.2, %d moved", byV02, len(handled)-byV02)
 	if len(handled) == byV02 {
@@ -657,6 +728,9 @@ func TestMigrateOtherTable(t *testing.T) {
 	if n := count(t, db, `SELECT count(*) FROM billing`); n != 0 {
 		t.Fatalf("billing has %d rows", n)
 	}
+	if tr := triggers(t, db); len(tr) != 0 {
+		t.Fatalf("triggers %v on the table of v0.2", tr)
+	}
 }
 
 // A queue given a table of v0.2 with Table fails with why: this version
@@ -672,10 +746,338 @@ func TestMigrateTableV02(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "v0.2") || !strings.Contains(err.Error(), "Table") {
 		t.Fatalf("New with the table of v0.2: %v, want why", err)
 	}
-	if s := v02Schemas(t, db); s != schema {
-		t.Fatalf("the table of v0.2 changed:\n%s\nwas\n%s", s, schema)
+	if s := v02Schemas(t, db); s != schema || len(triggers(t, db)) != 0 {
+		t.Fatalf("the table of v0.2 changed:\n%s\nwas\n%s\ntriggers %v", s, schema, triggers(t, db))
 	}
 	if left := v02Left(t, db); len(left) != 1 {
 		t.Fatalf("left in the table of v0.2: %v", left)
+	}
+}
+
+// v02Held pushes a message with key as Push of v0.2 does, and takes it as a
+// Pop of v0.2 does, with token 1 for an hour: it stays in the table of
+// v0.2. It gives its ID.
+func v02Held(t *testing.T, db *sql.DB, queue, key string) int64 {
+	t.Helper()
+	if !v02PushKey(t, db, queue, "held by v0.2", key) {
+		t.Fatalf("v0.2 could not push key %s", key)
+	}
+	var id int64
+	if err := db.QueryRow(`SELECT id FROM `+v02+` WHERE queue = ? AND dedup_key = ?`, queue, key).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	claim(t, db, id, 1, time.Now().Add(time.Hour))
+	return id
+}
+
+// published says how many rows of the table of the queue have body.
+func published(t *testing.T, db *sql.DB, body string) int {
+	t.Helper()
+	return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE body = ?`, []byte(body))
+}
+
+// v02Triggers is what triggers gives once New put them on the table of v0.2.
+var v02Triggers = []string{"_liustack_queue_v02_mark", "_liustack_queue_v02_skip", "_liustack_queue_v02_unmark"}
+
+// While the queue has a key, as a message published with it, Push of v0.2
+// with the key pushes nothing and returns nil, as it does for a key the
+// table of v0.2 has. A key the queue keeps no more is free, and so is the
+// key of another queue. So it is once both processes start again.
+func TestV02PushKeyTaken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	db := openPath(t, path)
+	makeV02(t, db)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "of v0.3", Dedup("waits"))
+	put(t, db, "jobs", "", stateDone, time.Now().Add(time.Hour), "kept")
+	put(t, db, "jobs", "", stateDead, time.Now(), "dead")
+	expired(t, db, "expired")
+	for i, db := range []*sql.DB{db, openPath(t, path)} {
+		if i == 1 {
+			// Both processes started again, as New of each does.
+			makeV02(t, db)
+			newQueue(t, db, "jobs")
+		}
+		for _, k := range []string{"waits", "kept", "dead"} {
+			if v02PushKey(t, db, "jobs", "of v0.2", k) {
+				t.Errorf("v0.2 pushed key %s, which the queue has", k)
+			}
+		}
+	}
+	if !v02PushKey(t, db, "jobs", "of v0.2", "expired") || !v02PushKey(t, db, "other", "of v0.2", "waits") {
+		t.Error("v0.2 did not push a key the queue does not have")
+	}
+	if left := v02Left(t, db); len(left) != 2 {
+		t.Fatalf("left in the table of v0.2: %v, want the two pushed", left)
+	}
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[expired]" {
+		t.Errorf("the table of the queue holds keys %v for v0.2, want [expired]", m)
+	}
+	if m := marks(t, db, "other"); fmt.Sprint(m) != "[waits]" {
+		t.Errorf("the table of the queue holds keys %v of other for v0.2, want [waits]", m)
+	}
+}
+
+// While v0.2 has a key in its table, in a message that waits, is held, was
+// confirmed and keeps its key, or is dead, Publish and PublishTx with the
+// key publish nothing, as for a key the queue has. So it is for a message
+// v0.2 held as New began, and once both processes start again.
+func TestPublishKeyTakenByV02(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	db := openPath(t, path)
+	makeV02(t, db)
+	v02Held(t, db, "jobs", "before")
+	q := newQueue(t, db, "jobs")
+	now := time.Now()
+	push(t, db, "jobs", "waits", now, "waits")
+	v02Held(t, db, "jobs", "held")
+	acked := v02Held(t, db, "jobs", "acked")
+	if v02Do(t, db, v02AckKeep, ms(now.Add(v02Keep)), ms(now), acked, 1) != 1 {
+		t.Fatal("v0.2 could not confirm")
+	}
+	dead := v02Held(t, db, "jobs", "dead")
+	if v02Do(t, db, v02Fail, "bad", ms(now), dead, 1) != 1 {
+		t.Fatal("v0.2 could not fail")
+	}
+	for i, db := range []*sql.DB{db, openPath(t, path)} {
+		q := q
+		if i == 1 {
+			makeV02(t, db)
+			q = newQueue(t, db, "jobs")
+		}
+		for _, k := range []string{"before", "waits", "held", "acked", "dead"} {
+			if err := q.Publish(t.Context(), []byte("of v0.3"), Dedup(k)); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := q.PublishTx(t.Context(), tx, []byte("of v0.3"), Dedup(k)); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := published(t, db, "of v0.3"); n != 0 {
+			t.Fatalf("published %d messages with keys v0.2 has", n)
+		}
+	}
+	publish(t, q, "of v0.3", Dedup("free"))
+	if n := published(t, db, "of v0.3"); n != 1 {
+		t.Fatalf("published %d messages with a key no one has, want 1", n)
+	}
+}
+
+// A table of v0.2 made after New gets its triggers in the next round of
+// cleanup, with the keys it has then.
+func TestV02TableAfterNew(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	makeV02(t, db)
+	v02Held(t, db, "jobs", "held")
+	clean(t, q)
+	if tr := triggers(t, db); !slices.Equal(tr, v02Triggers) {
+		t.Fatalf("triggers %v, want %v", tr, v02Triggers)
+	}
+	publish(t, q, "of v0.3", Dedup("held"))
+	publish(t, q, "of v0.3", Dedup("mine"))
+	if n := published(t, db, "of v0.3"); n != 1 {
+		t.Fatalf("published %d messages, want the one with a key v0.2 does not have", n)
+	}
+	if v02PushKey(t, db, "jobs", "of v0.2", "mine") {
+		t.Error("v0.2 pushed a key the queue has")
+	}
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[held]" {
+		t.Errorf("the table of the queue holds keys %v for v0.2, want [held]", m)
+	}
+}
+
+// Dropping the table of v0.2 runs no trigger: the next round of cleanup
+// deletes the keys that the table of the queue held for it, a batch at a
+// time. Those of another queue go with its own rounds, or once a table of
+// v0.2 is made again.
+func TestV02TableDropped(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch = 2 }))
+	for i := range 5 {
+		v02Held(t, db, "jobs", fmt.Sprint("k", i))
+	}
+	v02Held(t, db, "other", "k0")
+	if _, err := db.Exec(`DROP TABLE ` + v02); err != nil {
+		t.Fatal(err)
+	}
+	if m := marks(t, db, "jobs"); len(m) != 5 {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want 5", m)
+	}
+	clean(t, q)
+	if m := marks(t, db, "jobs"); len(m) != 0 {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, which is dropped", m)
+	}
+	if m := marks(t, db, "other"); fmt.Sprint(m) != "[k0]" {
+		t.Fatalf("the table of the queue holds keys %v of other for v0.2, want [k0] until a round of other", m)
+	}
+	publish(t, q, "of v0.3", Dedup("k0"))
+	if n := published(t, db, "of v0.3"); n != 1 {
+		t.Fatalf("published %d messages, want 1", n)
+	}
+	// Made again, as by New of v0.2.
+	makeV02(t, db)
+	clean(t, q)
+	if tr := triggers(t, db); !slices.Equal(tr, v02Triggers) {
+		t.Fatalf("triggers %v, want %v", tr, v02Triggers)
+	}
+	if m := marks(t, db, "other"); len(m) != 0 {
+		t.Fatalf("the table of the queue holds keys %v of other for a table of v0.2 with none", m)
+	}
+}
+
+// A message with a key moves with it: then the table of the queue holds
+// the key for v0.2 as a message, not as a key of v0.2.
+func TestMigrateKeyed(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	q := newQueue(t, db, "jobs")
+	push(t, db, "jobs", "of v0.2", time.Now(), "k")
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[k]" {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want [k]", m)
+	}
+	clean(t, q)
+	if left := v02Left(t, db); len(left) != 0 {
+		t.Fatalf("left in the table of v0.2: %v", left)
+	}
+	if m := marks(t, db, "jobs"); len(m) != 0 {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, which has none", m)
+	}
+	if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 1 || string(rs[0].body) != "of v0.2" || rs[0].key.String != "k" || rs[0].state != stateWaiting {
+		t.Fatalf("rows %+v, want the message moved with its key", rs)
+	}
+	if v02PushKey(t, db, "jobs", "of v0.2", "k") {
+		t.Error("v0.2 pushed the key of the message moved")
+	}
+	publish(t, q, "of v0.3", Dedup("k"))
+	if n := published(t, db, "of v0.3"); n != 0 {
+		t.Error("published the key of the message moved")
+	}
+}
+
+// A transaction that drops the table of v0.2, publishes, and is rolled
+// back leaves the table of v0.2 as it was, with its triggers, and the keys
+// held for it.
+func TestPublishTxDropV02(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	v02Held(t, db, "jobs", "held")
+	q := newQueue(t, db, "jobs")
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`DROP TABLE ` + v02); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"held", "new"} {
+		if err := q.PublishTx(t.Context(), tx, []byte("in tx"), Dedup(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if tr := triggers(t, db); !slices.Equal(tr, v02Triggers) {
+		t.Fatalf("triggers %v, want %v", tr, v02Triggers)
+	}
+	if left := v02Left(t, db); len(left) != 1 {
+		t.Fatalf("left in the table of v0.2: %v, want the one held", left)
+	}
+	publish(t, q, "of v0.3", Dedup("held"))
+	publish(t, q, "of v0.3", Dedup("mine"))
+	if n := published(t, db, "of v0.3"); n != 1 {
+		t.Fatalf("published %d messages, want the one with a key v0.2 does not have", n)
+	}
+	if v02PushKey(t, db, "jobs", "of v0.2", "mine") || !v02PushKey(t, db, "jobs", "of v0.2", "new") {
+		t.Error("v0.2 pushed a key the queue has, or not one it does not have")
+	}
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[held new]" {
+		t.Errorf("the table of the queue holds keys %v for v0.2, want [held new]", m)
+	}
+}
+
+// What the table of the queue holds for a key of v0.2 is no message: no
+// Consume hands it out, live or dead, Stats counts it as nothing, Dead does
+// not list it, Requeue and Delete do not find it, and cleanup leaves it.
+// The first subscriptions declared do not get it, and Unsubscribe leaves
+// it. It goes with the message of v0.2.
+func TestMarkIsNoMessage(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	id := v02Held(t, db, "jobs", "k")
+	lim := limited(func(l *limits) {
+		l.stale, l.deadFor, l.maxDead, l.keepKey = time.Millisecond, time.Millisecond, 1, time.Millisecond
+	})
+	q := newQueue(t, db, "jobs", lim)
+	rs := rowsOf(t, db, defaultTable, "1")
+	if len(rs) != 1 {
+		t.Fatalf("rows %+v, want what is held for the key of v0.2", rs)
+	}
+	mark := rs[0]
+	same := func(what string) {
+		t.Helper()
+		if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 1 || fmt.Sprint(rs[0]) != fmt.Sprint(mark) {
+			t.Fatalf("%s: rows %+v, want %+v", what, rs, mark)
+		}
+	}
+	zero := func(q *Queue, sub string) {
+		t.Helper()
+		st, err := q.Stats(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st) != 1 || st[0] != (SubStats{Sub: sub}) {
+			t.Fatalf("Stats %+v, want nothing in %q", st, sub)
+		}
+	}
+	zero(q, "")
+	for _, opts := range [][]ConsumeOption{nil, {Dead()}} {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		err := q.Consume(ctx, func(context.Context, *Message) error {
+			t.Error("Consume handed out what is held for a key of v0.2")
+			return nil
+		}, opts...)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	same("Consume")
+	if d, err := q.Dead(t.Context(), 10); err != nil || len(d) != 0 {
+		t.Fatalf("Dead: %v, %v", d, err)
+	}
+	for name, f := range map[string]func(context.Context, ...int64) (int, error){"Requeue": q.Requeue, "Delete": q.Delete} {
+		if n, err := f(t.Context(), mark.id); err != nil || n != 0 {
+			t.Fatalf("%s: %d, %v", name, n, err)
+		}
+	}
+	same("Requeue and Delete")
+	clean(t, q)
+	same("cleanup")
+	sub := newQueue(t, db, "jobs", lim, Subscriptions("a"))
+	same("the first subscription")
+	zero(sub, "a")
+	clean(t, sub)
+	same("cleanup with a subscription")
+	if err := sub.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	same("Unsubscribe")
+	// Confirmed, and its key kept no more, v0.2 deletes it.
+	now := time.Now()
+	if v02Do(t, db, v02AckKeep, ms(now.Add(-time.Millisecond)), ms(now), id, 1) != 1 || v02Do(t, db, v02Purge, "jobs", ms(now)) != 1 {
+		t.Fatal("v0.2 could not confirm and delete")
+	}
+	if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 0 {
+		t.Fatalf("rows %+v, want none", rs)
 	}
 }

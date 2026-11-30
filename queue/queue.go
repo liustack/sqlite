@@ -38,13 +38,18 @@
 // Table. New of a queue given no Table moves the messages of the queue from
 // there, and each round of cleanup moves those that processes of v0.2 left
 // since: a message that waits, or whose hold ended, waits here, with when
-// it is due, its key and its takes. One that
-// was confirmed keeps its key as long as v0.2 would have. One that is dead
-// is dead from the move on. A message that a process of v0.2 holds moves
-// once it is confirmed or its hold ends, so that processes of both versions
-// can run at once while the program is deployed. The table of v0.2 is left
-// in place: once no process of v0.2 runs and it has no rows, the program
-// may drop it.
+// it is due, its key and its takes. One that was confirmed keeps its key as
+// long as v0.2 would have. One that is dead is dead from the move on. A
+// message that a process of v0.2 holds moves once it is confirmed or its
+// hold ends, so that processes of both versions can run at once while the
+// program is deployed. Meanwhile a queue lets in one message with a key,
+// whichever version pushes or publishes it: New puts triggers on the table
+// of v0.2, which run inside the writes of v0.2 and check its keys against
+// the table of this version. The table of v0.2 is left in place: once no
+// process of v0.2 runs and it has no rows, the program may drop it, and its
+// triggers go with it. The triggers write to the table of this version: as
+// long as they are there, a write of v0.2 that adds or deletes a message
+// fails without that table.
 package queue
 
 import (
