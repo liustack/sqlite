@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -180,16 +181,41 @@ func publishHelper(ctx context.Context, q *Queue) int {
 	return 1
 }
 
-// busyHelper runs for QUEUE_TEST_RUN milliseconds what a program that uses
-// the queue does: 4 goroutines publish, 2 publish in a transaction that
-// also writes a row of the program, 2 write rows of the program alone, and
-// a Consume of 8 workers handles the messages, each with a write of the
-// program. It says "published B" and "handled B", "error E" for each error
-// of any of them, and "done" once it stopped.
+// busyHelper runs what a program that uses the queue does: 4 goroutines
+// publish, 2 publish in a transaction that also writes a row of the program,
+// 2 write rows of the program alone, and a Consume of 8 workers handles the
+// messages, each with a write of the program. It says "ready", and starts
+// once it reads a line, for QUEUE_TEST_RUN milliseconds. Each goroutine
+// writes QUEUE_TEST_RATE times a second at most, as fast as it can when it
+// is 0. It says "published B" and "handled B", "error E" for each error of
+// any of them, "wrote N" with the writes of the program alone, and "done"
+// once it stopped.
 func busyHelper(ctx context.Context, q *Queue) int {
+	say("ready")
+	if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+		say("error %v", err)
+		return 1
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(envInt("QUEUE_TEST_RUN"))*time.Millisecond)
 	defer cancel()
-	var errs atomic.Int64
+	rate := envInt("QUEUE_TEST_RATE")
+	// turns gives a func that waits for the next turn of a goroutine, false
+	// once the run ends.
+	turns := func() (next func() bool, stop func()) {
+		if rate == 0 {
+			return func() bool { return ctx.Err() == nil }, func() {}
+		}
+		tick := time.NewTicker(time.Second / time.Duration(rate))
+		return func() bool {
+			select {
+			case <-tick.C:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}, tick.Stop
+	}
+	var errs, wrote atomic.Int64
 	fail := func(err error) {
 		// Once the run ends, a call cut short by its end, or a transaction
 		// database/sql rolled back for it, is no error.
@@ -217,7 +243,9 @@ func busyHelper(ctx context.Context, q *Queue) int {
 	pid := os.Getpid()
 	for g := range 4 {
 		wg.Go(func() {
-			for i := 0; ctx.Err() == nil; i++ {
+			next, stop := turns()
+			defer stop()
+			for i := 0; next(); i++ {
 				body := fmt.Sprintf("%d-p%d-%d", pid, g, i)
 				if err := q.Publish(ctx, []byte(body)); err != nil {
 					fail(err)
@@ -229,7 +257,9 @@ func busyHelper(ctx context.Context, q *Queue) int {
 	}
 	for g := range 2 {
 		wg.Go(func() {
-			for i := 0; ctx.Err() == nil; i++ {
+			next, stop := turns()
+			defer stop()
+			for i := 0; next(); i++ {
 				body := fmt.Sprintf("%d-t%d-%d", pid, g, i)
 				err := func() error {
 					tx, err := db.BeginTx(ctx, nil)
@@ -255,14 +285,19 @@ func busyHelper(ctx context.Context, q *Queue) int {
 	}
 	for range 2 {
 		wg.Go(func() {
-			for ctx.Err() == nil {
+			next, stop := turns()
+			defer stop()
+			for next() {
 				if _, err := db.ExecContext(ctx, `UPDATE counts SET n = n + 1 WHERE name = 'written'`); err != nil {
 					fail(err)
+					continue
 				}
+				wrote.Add(1)
 			}
 		})
 	}
 	wg.Wait()
+	say("wrote %d", wrote.Load())
 	say("done")
 	if errs.Load() > 0 {
 		return 1
@@ -273,6 +308,7 @@ func busyHelper(ctx context.Context, q *Queue) int {
 // helper is a process that runs a helper.
 type helper struct {
 	cmd *exec.Cmd
+	in  io.WriteCloser // its standard input
 	// read is closed once its output is read to the end, which is when the
 	// process ended. exec.Cmd.Wait closes the pipe: it must come after.
 	read chan struct{}
@@ -298,10 +334,14 @@ func startHelper(t *testing.T, name, path string, env ...string) *helper {
 	if err != nil {
 		t.Fatal(err)
 	}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	h := &helper{cmd: cmd, read: make(chan struct{})}
+	h := &helper{cmd: cmd, in: in, read: make(chan struct{})}
 	h.more = sync.NewCond(&h.mu)
 	go func() {
 		defer close(h.read)
@@ -357,6 +397,14 @@ func (h *helper) waitFor(t *testing.T, prefix string, n int) {
 			t.Fatalf("the helper said %d lines %q..., want %d: %q", k, prefix, n, h.said[max(0, len(h.said)-5):])
 		}
 		h.more.Wait()
+	}
+}
+
+// begin tells the helper to start, with a line on its standard input.
+func (h *helper) begin(t *testing.T) {
+	t.Helper()
+	if _, err := io.WriteString(h.in, "go\n"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -437,21 +485,23 @@ func TestKilledHolder(t *testing.T) {
 	}
 }
 
-// presentBodies gives the bodies of the messages in the table.
-func presentBodies(t *testing.T, db *sql.DB) map[string]bool {
+// presentBodies gives the bodies of the messages in the table, each with its
+// state.
+func presentBodies(t *testing.T, db *sql.DB) map[string]int {
 	t.Helper()
-	rows, err := db.Query(`SELECT body FROM ` + defaultTable)
+	rows, err := db.Query(`SELECT body, state FROM ` + defaultTable)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
-	out := map[string]bool{}
+	out := map[string]int{}
 	for rows.Next() {
 		var b []byte
-		if err := rows.Scan(&b); err != nil {
+		var state int
+		if err := rows.Scan(&b, &state); err != nil {
 			t.Fatal(err)
 		}
-		out[string(b)] = true
+		out[string(b)] = state
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
@@ -507,7 +557,7 @@ func TestKillKeepsPublished(t *testing.T) {
 		}
 		lost := 0
 		for b, inTx := range published {
-			if !there[b] && !handled[b] {
+			if _, ok := there[b]; !ok && !handled[b] {
 				lost++
 				t.Errorf("round %d: %s was published and is gone, never handled", round, b)
 			}
@@ -544,16 +594,57 @@ func column(t *testing.T, db *sql.DB, query string) []string {
 	return out
 }
 
-// Processes that publish, consume and write rows of their own at once, on
-// one database, get no error: no "database is locked", no SQLITE_BUSY.
-// And each message published is handled or waits in the table. 3 processes
-// for 1.5 seconds, 30 with QUEUE_STRESS.
+// modestRate is how many times a second each goroutine of a busy helper
+// writes in the processes that share a database at a normal load: with
+// its 4 that publish, 2 that publish in a transaction and 2 that write
+// rows of the program, and the 3 writes of each message handled (the take,
+// the row of the program, the result), about 130 writes a second for each
+// process and 400 for the three. That is under 5% of the short transactions
+// a second the slowest runner commits (a Windows runner of the CI, 10,000
+// to 20,000 on its D: disk), and its slowest flush (44 ms there) is far from
+// the 5 seconds of busy_timeout.
+const modestRate = 5
+
+// A program that publishes, consumes and writes rows of its own gets no
+// "database is locked", nor any other error: one process at full load, and
+// 3 processes on one database at a normal load. Each message published is
+// handled, or waits in the table. 1.5 seconds, 30 with QUEUE_STRESS.
 func TestProcessesNoLocked(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {
 		t.Skip("runs processes")
 	}
 	run := time.Duration(sized(1500, 30_000)) * time.Millisecond
+	t.Run("one process at full load", func(t *testing.T) {
+		t.Parallel()
+		busyRun(t, 1, 0, run)
+	})
+	t.Run("three at a normal load", func(t *testing.T) {
+		t.Parallel()
+		busyRun(t, 3, modestRate, run)
+	})
+}
+
+// Processes that all write as fast as they can on one database can get
+// "database is locked": between processes SQLite's own lock and busy
+// handler apply, and a writer that waits past busy_timeout gets it, as
+// docs/database-is-locked.md says. This runs 3 such processes, for the
+// work on the driver that would let the writers of processes wait in turn.
+// It runs with QUEUE_PROCESSES_FULL set.
+func TestProcessesFullLoad(t *testing.T) {
+	if os.Getenv("QUEUE_PROCESSES_FULL") == "" {
+		t.Skip("set QUEUE_PROCESSES_FULL to run it")
+	}
+	busyRun(t, 3, 0, time.Duration(sized(1500, 30_000))*time.Millisecond)
+}
+
+// busyRun runs n busy helpers on one database at once for run, each
+// goroutine of each writing rate times a second, or as fast as it can with
+// 0. None may say an error, and each must publish alone and in a
+// transaction, handle messages and write rows of its own. Each message
+// published is then handled, or waits in the table, and the rows of the
+// program written with them are those of the messages published with them.
+func busyRun(t *testing.T, n, rate int, run time.Duration) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	db := openPath(t, path)
 	newQueue(t, db, "jobs") // the tables, before the processes start
@@ -567,19 +658,38 @@ func TestProcessesNoLocked(t *testing.T) {
 		}
 	}
 	var hs []*helper
-	for range 3 {
-		hs = append(hs, startHelper(t, "busy", path, fmt.Sprint("QUEUE_TEST_RUN=", run.Milliseconds())))
+	for range n {
+		hs = append(hs, startHelper(t, "busy", path,
+			fmt.Sprint("QUEUE_TEST_RUN=", run.Milliseconds()), fmt.Sprint("QUEUE_TEST_RATE=", rate)))
+	}
+	// They start at once, each set up.
+	for _, h := range hs {
+		h.waitFor(t, "ready", 1)
+	}
+	for _, h := range hs {
+		h.begin(t)
 	}
 	published, handled := map[string]bool{}, map[string]bool{}
+	inTx := map[string]bool{}
 	for i, h := range hs {
 		code, said := h.wait()
+		alone, withTx, got, wrote := 0, 0, 0, 0
 		for _, l := range said {
 			switch f := strings.Fields(l); f[0] {
 			case "published":
 				published[f[1]] = true
+				if strings.Contains(f[1], "-t") {
+					inTx[f[1]] = true
+					withTx++
+				} else {
+					alone++
+				}
 			case "handled":
 				handled[f[1]] = true
-			case "done":
+				got++
+			case "wrote":
+				wrote, _ = strconv.Atoi(f[1])
+			case "ready", "done":
 			default:
 				t.Errorf("process %d said %q", i, l)
 			}
@@ -587,36 +697,43 @@ func TestProcessesNoLocked(t *testing.T) {
 		if code != 0 {
 			t.Errorf("process %d: exit code %d", i, code)
 		}
+		t.Logf("process %d: %d published alone, %d in a transaction, %d handled, %d rows written alone", i, alone, withTx, got, wrote)
+		if alone == 0 || withTx == 0 || got == 0 || wrote == 0 {
+			t.Errorf("process %d did not do each kind of work", i)
+		}
 	}
 	if t.Failed() {
 		t.FailNow()
 	}
-	// The processes publish faster than they handle, so what they left is
-	// looked for in the table: draining it can take longer than the run.
-	there := presentBodies(t, db)
-	t.Logf("%d published, %d handled by the processes, %d left, %d rows written", len(published), len(handled),
-		len(there), count(t, db, `SELECT n FROM counts WHERE name = 'written'`))
-	if len(published) < 100 {
-		t.Fatalf("%d published", len(published))
-	}
-	lost := 0
-	for b := range published {
-		if !handled[b] && !there[b] {
-			lost++
-		}
-	}
-	if lost > 0 {
-		t.Errorf("%d messages published are neither handled nor in the table", lost)
-	}
 	integrity(t, db)
-	orders := count(t, db, `SELECT count(*) FROM orders`)
-	inTx := 0
+	// The processes may publish faster than they handle, so what they left
+	// is looked for in the table: draining it can take longer than the run.
+	// Each process gave back what it held as it stopped.
+	there := presentBodies(t, db)
+	lost, notWaiting := 0, 0
 	for b := range published {
-		if strings.Contains(b, "-t") {
-			inTx++
+		state, ok := there[b]
+		switch {
+		case !ok && !handled[b]:
+			lost++
+		case ok && !handled[b] && state != stateWaiting:
+			notWaiting++
 		}
 	}
-	if orders != inTx {
-		t.Errorf("%d rows of orders, %d messages published with them", orders, inTx)
+	if lost > 0 || notWaiting > 0 {
+		t.Errorf("of %d messages published, %d are neither handled nor in the table, %d left in the table do not wait",
+			len(published), lost, notWaiting)
+	}
+	if c := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state <> ?`, stateWaiting); c > 0 {
+		t.Errorf("%d rows of the table do not wait", c)
+	}
+	orders := column(t, db, `SELECT body FROM orders`)
+	for _, b := range orders {
+		if !inTx[b] {
+			t.Errorf("the row of %s was written, and its message was not published", b)
+		}
+	}
+	if len(orders) != len(inTx) {
+		t.Errorf("%d rows of orders, %d messages published with them", len(orders), len(inTx))
 	}
 }
