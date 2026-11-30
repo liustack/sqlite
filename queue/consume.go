@@ -474,7 +474,9 @@ func (c *consumer) slots() (free int, stuck time.Time) {
 		if j.returned {
 			return 0, time.Time{}
 		}
-		if t := j.start.Add(c.cfg.maxRun + c.cfg.t.stuck); t.After(stuck) {
+		// Added one by one: Time.Add stops at the latest time, and the sum
+		// of the durations could overflow.
+		if t := j.start.Add(c.cfg.maxRun).Add(c.cfg.t.stuck); t.After(stuck) {
 			stuck = t
 		}
 	}

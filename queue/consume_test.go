@@ -1009,3 +1009,23 @@ func TestConsumeSub(t *testing.T) {
 		t.Fatalf("%d messages of the others waiting, want 3", n)
 	}
 }
+
+// A MaxRun as long as a Duration goes does not make a worker that is busy
+// count as stuck.
+func TestMaxRunLongest(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	handled := make(chan struct{}, 1)
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		time.Sleep(300 * time.Millisecond)
+		handled <- struct{}{}
+		return nil
+	}, Workers(1), MaxRun(math.MaxInt64))
+	recv(t, handled, "the message is handled")
+	select {
+	case <-r.ended:
+		t.Fatalf("Consume returned %v with its one worker busy", r.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
