@@ -2247,3 +2247,142 @@ func TestBusyConnRunsNoBatch(t *testing.T) {
 		})
 	}
 }
+
+// An interrupt that comes as a merged statement ends stays on the
+// connection: the watch of the statement stops only once the interrupt is
+// done, and SQLite lets an interrupt go only as a statement starts while no
+// other statement of the connection runs. In a batch none does (canMerge),
+// and each request is reset before its RELEASE, so the next statement of the
+// batch, whatever it is, lets the interrupt go and runs as usual. With a
+// statement of the connection running, the interrupt stays and fails it.
+// Either way the transaction stays open only on a connection that is bad,
+// and each caller is told the truth: a success for a write that is there
+// once the connection closes, an error for one that is not, and nothing for
+// a request that goes back to the queue, which never ran.
+func TestLateInterrupt(t *testing.T) {
+	reqs := []struct {
+		sql   string
+		count string // its row, as the other connection counts it
+		alone int    // the extended code it gets when nothing comes late
+	}{
+		{`INSERT INTO t VALUES (1)`, `SELECT count(*) FROM t WHERE x = 1`, 0},
+		// Undone by ROLLBACK TO merge, as its own COMMIT would fail.
+		{`INSERT INTO f VALUES (5)`, `SELECT count(*) FROM f`, CONSTRAINT_FOREIGNKEY},
+		// Its step leaves rows to read: it must be reset before its RELEASE.
+		{`INSERT INTO t VALUES (2) RETURNING x`, `SELECT count(*) FROM t WHERE x = 2`, 0},
+		{`INSERT INTO t VALUES (3)`, `SELECT count(*) FROM t WHERE x = 3`, 0},
+	}
+	// Each statement of the batch the driver runs itself, each time it runs.
+	for _, at := range []struct {
+		sql string
+		n   int
+	}{
+		{"BEGIN IMMEDIATE", 1},
+		{"SAVEPOINT merge", 1}, {"SAVEPOINT merge", 2}, {"SAVEPOINT merge", 3}, {"SAVEPOINT merge", 4},
+		{"ROLLBACK TO merge", 1},
+		{"RELEASE merge", 1}, {"RELEASE merge", 2}, {"RELEASE merge", 3}, {"RELEASE merge", 4},
+		{"COMMIT", 1},
+	} {
+		for _, running := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s %d/running %v", at.sql, at.n, running), func(t *testing.T) {
+				cn, err := NewConnector("file:" + mPath(t) + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var cs [2]*conn
+				for i := range cs {
+					dc, err := cn.Connect(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					cs[i] = dc.(*conn)
+					t.Cleanup(func() { cs[i].Close() })
+				}
+				c, other := cs[0], cs[1]
+				mustExec(t, c, `CREATE TABLE t(x); CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE f(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)`)
+				var rows driver.Rows
+				if running {
+					// Only a batch run from here can have one: canMerge
+					// refuses it.
+					if rows, err = c.QueryContext(context.Background(), `SELECT 1`, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				batch := make([]*request, len(reqs))
+				for i, q := range reqs {
+					batch[i] = batchReq(q.sql)
+				}
+				seen := 0
+				setControlFault(t, func(cc *conn, sql string) error {
+					if cc != c || sql != at.sql {
+						return nil
+					}
+					if !running && c.c.Active() {
+						t.Errorf("a statement of the batch is not done as %s starts", sql)
+					}
+					if seen++; seen == at.n {
+						c.c.Interrupt()
+					}
+					return nil
+				})
+				back := c.runBatch(batch)
+				controlFault = nil
+				if seen < at.n {
+					t.Fatalf("%s ran %d times, want %d", at.sql, seen, at.n)
+				}
+				if !c.c.AutoCommit() && !c.bad {
+					t.Fatal("the transaction of the batch is open on a connection that is not bad")
+				}
+				if rows != nil {
+					rows.Close()
+				}
+				c.Close()
+				queued := map[*request]bool{}
+				for _, r := range back {
+					queued[r] = true
+				}
+				for i, r := range batch {
+					n := countOf(t, other, reqs[i].count)
+					if queued[r] {
+						select {
+						case <-r.done:
+							t.Errorf("%s: back in the queue, and answered", r.sql)
+						default:
+						}
+						if n != 0 {
+							t.Errorf("%s: back in the queue, and its row is there", r.sql)
+						}
+						continue
+					}
+					select {
+					case <-r.done:
+					default:
+						t.Fatalf("%s: neither answered nor back in the queue", r.sql)
+					}
+					if r.err == nil && n != 1 || r.err != nil && n != 0 {
+						t.Errorf("%s: got %v, and %d of its rows are there", r.sql, r.err, n)
+					}
+					if !running && codeOf(r.err) != reqs[i].alone {
+						t.Errorf("%s: got %v, want what it gets alone (code %d)", r.sql, r.err, reqs[i].alone)
+					}
+				}
+				if !running && len(back) != 0 {
+					t.Errorf("%d requests back in the queue: the late interrupt stopped the batch", len(back))
+				}
+			})
+		}
+	}
+}
+
+// codeOf is the extended code of err, 0 for nil and -1 for an error that is
+// not SQLite's.
+func codeOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		return e.ExtendedCode()
+	}
+	return -1
+}
