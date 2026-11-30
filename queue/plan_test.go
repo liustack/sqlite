@@ -154,7 +154,7 @@ func TestCleanPlans(t *testing.T) {
 		{"stale", s.stale, []any{"jobs", "", 0, 1, "why", 1, 10}},
 		{"expired", s.expired, []any{"jobs", "", 1, 1, 10}},
 		{"over", s.over, []any{"jobs", "", 1, 5, 10}},
-		{"drop", s.drop, []any{"jobs", "gone", 1, 10}},
+		{"drop", s.drop, []any{"jobs", "gone", 1, 10, 1}},
 		{"left", s.left, []any{"jobs", "gone"}},
 		{"sweep", s.sweep, []any{"jobs", "", 1, 10}},
 	})

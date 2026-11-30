@@ -51,9 +51,12 @@ func (q *Queue) cleanSQL() cleanSQL {
 		// are, and keeps the newest ?4 that are there as it runs.
 		over: `UPDATE ` + t + ` SET ` + dropRow + `
 			WHERE id IN (SELECT id` + in + ` AND dead_at IS NOT NULL ORDER BY dead_at DESC, id DESC LIMIT ?5 OFFSET ?4)`,
-		// Drops the messages of the subscription, for Unsubscribe. Up to ?4.
+		// Drops the messages of the subscription, for Unsubscribe, while
+		// its declaration is the one made at ?5 (NULL: while it has none).
+		// Up to ?4.
 		drop: `UPDATE ` + t + ` SET ` + dropRow + `
-			WHERE id IN (SELECT id` + in + ` AND state IN (0, 1, 3, 4) LIMIT ?4)`,
+			WHERE id IN (SELECT id` + in + ` AND state IN (0, 1, 3, 4)
+				AND (SELECT declared_at FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2) IS ?5 LIMIT ?4)`,
 		// Whether the subscription has messages to handle, dead or not.
 		left: `SELECT EXISTS (SELECT 1` + in + ` AND state IN (0, 1, 3, 4))`,
 		// Deletes the rows kept for a key until ?3 or before. Up to ?4.

@@ -395,7 +395,7 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 	left := q.cleanSQL().left
 	var added int64
 	for _, s := range names {
-		n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING`, q.name, s, now))
+		n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at) VALUES (?1, ?2, `+nowMS+`) ON CONFLICT DO NOTHING`, q.name, s))
 		if err != nil {
 			return err
 		}
@@ -462,18 +462,31 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 // yet: Unsubscribe again ends the work. While messages are published
 // faster than it removes them, it goes on until ctx ends. A queue that
 // does not have the subscription is left as it is, and Unsubscribe returns
-// nil.
+// nil. So is a subscription removed and declared again while Unsubscribe
+// runs, as by another Unsubscribe: the new one is not Unsubscribe's to
+// remove.
 func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 	if name == "" {
 		return errors.New("queue: Unsubscribe with no name: the default subscription cannot be removed")
 	}
+	// The declaration to remove, by when it was made: when the subscription
+	// is removed and declared again as Unsubscribe runs, as by another
+	// Unsubscribe, the new one is not Unsubscribe's to remove. NULL when the
+	// subscription is not declared.
+	var at sql.NullInt64
+	if err := q.db.QueryRowContext(ctx, `SELECT declared_at FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2`, q.name, name).Scan(&at); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	s := q.cleanSQL()
 	keep := q.lim.keepKey.Milliseconds()
 	for {
-		if err := q.batches(ctx, s.drop, q.name, name, keep, q.lim.batch); err != nil {
+		if err := q.batches(ctx, s.drop, q.name, name, keep, q.lim.batch, at); err != nil {
 			return err
 		}
-		done, err := q.undeclare(ctx, name, keep)
+		if !at.Valid {
+			break
+		}
+		done, err := q.undeclare(ctx, name, keep, at.Int64)
 		if err != nil {
 			return err
 		}
@@ -488,14 +501,24 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 // Unsubscribe that removes the declaration.
 var undeclareHook func()
 
-// undeclare removes the declaration of the subscription name, with its
-// messages left, in one transaction: unless a batch or more are left, as
-// when they are published faster than Unsubscribe removes them. Then it
-// changes nothing and says it is not done, so that no transaction changes
-// many rows: the writes of others would wait for it.
-func (q *Queue) undeclare(ctx context.Context, name string, keep int64) (done bool, err error) {
+// undeclare removes the declaration of the subscription name made at at,
+// with its messages left, in one transaction: unless a batch or more are
+// left, as when they are published faster than Unsubscribe removes them.
+// Then it changes nothing and says it is not done, so that no transaction
+// changes many rows: the writes of others would wait for it. It is done,
+// and changes nothing, when the subscription has no declaration made at at
+// any more.
+//
+// The transaction ends once the millisecond the declaration was made in
+// has passed, and declare reads the time once it has the write lock: so the
+// subscription declared again after it has a later declared_at.
+func (q *Queue) undeclare(ctx context.Context, name string, keep, at int64) (done bool, err error) {
 	if undeclareHook != nil {
 		undeclareHook()
+	}
+	// The clock may also have gone back since: then it is not waited for.
+	if d := time.UnixMilli(at + 1).Sub(time.Now()); d > 0 && d <= time.Millisecond {
+		time.Sleep(d)
 	}
 	wctx, cancel := context.WithTimeout(ctx, q.wait)
 	defer cancel()
@@ -504,12 +527,16 @@ func (q *Queue) undeclare(ctx context.Context, name string, keep int64) (done bo
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2`, q.name, name); err != nil {
-		return false, err
-	}
-	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, keep, q.lim.batch))
+	// The first statement writes: a deferred transaction takes the write
+	// lock with it, and reads what is there then.
+	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, keep, q.lim.batch, at))
 	if err != nil || n >= int64(q.lim.batch) {
 		return false, err
+	}
+	m, err := changed(tx.ExecContext(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3`, q.name, name, at))
+	if err != nil || m == 0 {
+		// Not declared at at any more: the drop above changed nothing.
+		return err == nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		if errors.Is(err, sql.ErrTxDone) && wctx.Err() != nil {

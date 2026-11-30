@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -269,6 +270,66 @@ func TestUnsubscribePublished(t *testing.T) {
 	}
 	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'b'`); n != 6 {
 		t.Fatalf("b has %d messages, want 6", n)
+	}
+}
+
+// Two Unsubscribes of a subscription at once, and the subscription declared
+// again once one of them ended: the other leaves the new declaration and
+// its messages alone.
+func TestUnsubscribeTwice(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	publish(t, q, "old")
+	var calls atomic.Int32
+	paused, goOn := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(goOn) })
+	undeclareHook = func() {
+		if calls.Add(1) == 1 {
+			close(paused)
+			<-goOn
+		}
+	}
+	t.Cleanup(func() { undeclareHook = nil })
+	t.Cleanup(resume)
+	first := make(chan error, 1)
+	go func() { first <- q.Unsubscribe(t.Context(), "a") }()
+	recv(t, paused, "the first Unsubscribe removes the messages")
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	newQueue(t, db, "orders", Subscriptions("a"))
+	publish(t, q, "new", Dedup("k"))
+	resume()
+	if err := recv(t, first, "the first Unsubscribe ends"); err != nil {
+		t.Fatal(err)
+	}
+	if subs := subsOf(t, db, defaultTable, "orders"); fmt.Sprint(subs) != "[a b]" {
+		t.Fatalf("subscriptions %v, want [a b]", subs)
+	}
+	if rs := rowsOf(t, db, defaultTable, "sub = 'a'"); len(rs) != 1 || string(rs[0].body) != "new" || rs[0].state != stateWaiting {
+		t.Fatalf("a has %+v, want the new message waiting", rs)
+	}
+}
+
+// A declaration is removed only once the millisecond it was made in has
+// passed: the subscription declared again then has a declared_at of its
+// own, which tells an Unsubscribe that read the first one that it is not
+// the one to remove.
+func TestUnsubscribeAfterDeclared(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders")
+	for range 20 {
+		newQueue(t, db, "orders", Subscriptions("a"))
+		var at int64
+		if err := db.QueryRow(`UPDATE ` + defaultTable + `_subs SET declared_at = ` + nowMS + ` RETURNING declared_at`).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+			t.Fatal(err)
+		}
+		if now := time.Now().UnixMilli(); now <= at {
+			t.Fatalf("Unsubscribe ended at %d, in the millisecond the subscription was declared", now)
+		}
 	}
 }
 
