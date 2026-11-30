@@ -9,6 +9,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -158,6 +160,50 @@ func TestCleanerTableCase(t *testing.T) {
 	if c := newQueue(t, db, "Q", Table("Mixed")); c.cl == a.cl {
 		t.Fatal("queues q and Q clean up as one")
 	}
+}
+
+// A database opened again with sql.Open is new to its queues, as in a new
+// process: it has cleaners of its own, which start no round within every
+// of its first use. That holds also for a file made where another was
+// deleted, which may have the same inode.
+func TestCleanerPerDB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	first := openPath(t, path)
+	a := newQueue(t, first, "jobs")
+	a.cl.due() // as if the first use was long ago
+	second := openPath(t, path)
+	b := newQueue(t, second, "jobs")
+	if b.cl == a.cl {
+		t.Fatal("a database opened again cleans up with the cleaner of the first")
+	}
+	if done, ok := b.cl.claim(b.lim.every, false); ok {
+		b.cl.end(done)
+		t.Fatal("a round may start within every of the first use of the database opened again")
+	}
+}
+
+// The cleaners of a database go once the program no longer has it.
+func TestCleanerFreed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	func() {
+		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := New(t.Context(), db, "freed"); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	eventually(t, 5*time.Second, "the cleaner of the database is dropped", func() bool {
+		runtime.GC()
+		left := false
+		cleaners.Range(func(k, _ any) bool {
+			left = left || k.(cleanerKey).queue == "freed"
+			return true
+		})
+		return !left
+	})
 }
 
 // Consume starts a round as it starts, also within every of the first use

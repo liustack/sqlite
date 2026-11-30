@@ -222,7 +222,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND NOT (state = 2 AND run_at <= ` + nowMS + `))`
 	// SQLite does not tell apart names of tables in other cases of ASCII
 	// letters, and the name has no other letters (validTable).
-	q.cl = cleanerOf(cleanerKey{q.sig, strings.ToLower(c.table), name}, c.lim.every)
+	q.cl = cleanerOf(db, strings.ToLower(c.table), name, c.lim.every)
 	q.startClean()
 	return q, nil
 }

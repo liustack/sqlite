@@ -7,10 +7,13 @@ package queue
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/liustack/sqlite/internal/queuehook"
 )
@@ -68,8 +71,9 @@ func (q *Queue) cleanSQL() cleanSQL {
 	}
 }
 
-// A cleaner starts the rounds of cleanup of a queue in this process: one at
-// a time, and at most one each every.
+// A cleaner starts the rounds of cleanup of a queue of a database, as the
+// program opened it with sql.Open: one at a time, and at most one each
+// every.
 type cleaner struct {
 	// next is when the next round may start, in Unix nanoseconds, but for
 	// the first of a Consume: every after the last round started, and
@@ -83,26 +87,32 @@ type cleaner struct {
 	done chan struct{}
 }
 
-// cleanerKey is a queue of a database file: table is the name of its
-// table in lower case.
+// cleanerKey is a queue of a database: table is the name of its table in
+// lower case. It does not keep the database from being freed.
 type cleanerKey struct {
-	sig          *queuehook.Signal
+	db           weak.Pointer[sql.DB]
 	table, queue string
 }
 
-// cleaners has the cleaner of each queue this process used, by cleanerKey:
-// a database file has one Signal for as long as the process runs.
+// cleaners has the cleaner of each queue of each database the program has,
+// by cleanerKey. A database opened again is new to it, as in a new
+// process, also when its file is new and has the inode of one deleted.
 var cleaners sync.Map
 
-// cleanerOf gives the cleaner of a queue. The first round may start every
-// after the first use of the queue in the process.
-func cleanerOf(k cleanerKey, every time.Duration) *cleaner {
+// cleanerOf gives the cleaner of the queue named queue in table of db. The
+// first round may start every after the first use of the queue with db.
+// The cleaner goes once db is freed.
+func cleanerOf(db *sql.DB, table, queue string, every time.Duration) *cleaner {
+	k := cleanerKey{weak.Make(db), table, queue}
 	if c, ok := cleaners.Load(k); ok {
 		return c.(*cleaner)
 	}
 	c := &cleaner{}
 	c.next.Store(time.Now().Add(every).UnixNano())
-	have, _ := cleaners.LoadOrStore(k, c)
+	have, loaded := cleaners.LoadOrStore(k, c)
+	if !loaded {
+		runtime.AddCleanup(db, func(k cleanerKey) { cleaners.Delete(k) }, k)
+	}
 	return have.(*cleaner)
 }
 
@@ -151,12 +161,13 @@ func (c *cleaner) wait() {
 }
 
 // startClean starts a round of cleanup of the queue in a goroutine of its
-// own, unless one runs, or one started within every in this process, or
-// the process first used the queue within every. It does not wait for it,
-// and the round writes outside any transaction of the caller. A round that
-// fails stops: the next one tries again. Once the program closes the
-// database, the round finds it closed and stops, but a statement of it
-// that runs then still ends: database/sql does not wait for it.
+// own, unless one runs, or one started within every with the database of
+// q, or the queue was first used with it within every. It does not wait
+// for it, and the round writes outside any transaction of the caller. A
+// round that fails stops: the next one tries again. Once the program
+// closes the database, the round finds it closed and stops, but a
+// statement of it that runs then still ends: database/sql does not wait
+// for it.
 func (q *Queue) startClean() {
 	done, ok := q.cl.claim(q.lim.every, false)
 	if !ok {
