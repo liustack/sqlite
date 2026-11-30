@@ -71,11 +71,44 @@ type Queue struct {
 	// The statements of Publish, with the names of the tables in them:
 	// without a key and with one.
 	publish, publishKey string
+
+	lim limits
+}
+
+// limits is how long the queue keeps what, and how it cleans up. Tests make
+// them short.
+type limits struct {
+	// keepKey is how long a message keeps its key once no subscription has
+	// it to handle: from when it was handled, or deleted while dead.
+	keepKey time.Duration
+	// deadFor is how long a dead message is kept from when it died, and
+	// maxDead how many a subscription keeps at most.
+	deadFor time.Duration
+	maxDead int
+	// stale is how long a message that came due waits to be taken before
+	// it is dead.
+	stale time.Duration
+	// every is how often a process cleans a queue up, and batch the most
+	// rows one statement of cleanup changes.
+	every time.Duration
+	batch int
+}
+
+func defaultLimits() limits {
+	return limits{
+		keepKey: 24 * time.Hour,
+		deadFor: 30 * 24 * time.Hour,
+		maxDead: 10000,
+		stale:   7 * 24 * time.Hour,
+		every:   time.Minute,
+		batch:   1000,
+	}
 }
 
 type config struct {
 	table string
 	subs  []string
+	lim   limits
 }
 
 // Option is an option of New.
@@ -108,7 +141,7 @@ func Subscriptions(names ...string) Option {
 //
 // A Queue has nothing to close.
 func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, error) {
-	c := config{table: defaultTable}
+	c := config{table: defaultTable, lim: defaultLimits()}
 	for _, o := range opts {
 		o(&c)
 	}
@@ -128,7 +161,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 			return nil, fmt.Errorf("queue: subscription %q is given twice", s)
 		}
 	}
-	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs"}
+	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs", lim: c.lim}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
 	}
@@ -219,16 +252,19 @@ var (
 //     next comes due, the hold that ends first, and those to clean up.
 //   - _key finds the rows with a key, for Publish to know whether the key
 //     is taken in the queue.
+//   - _dead has the dead messages only, by subscription and when they
+//     died: to count them, list them, and delete the oldest. A row is dead
+//     when dead_at is set.
 func (q *Queue) setUp(ctx context.Context, table string) error {
 	subs := table + "_subs"
 	var have int
 	err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
-		WHERE type = 'table' AND name IN (?1, ?2) OR type = 'index' AND tbl_name = ?1 AND name IN (?3, ?4)`,
-		table, subs, table+"_due", table+"_key").Scan(&have)
+		WHERE type = 'table' AND name IN (?1, ?2) OR type = 'index' AND tbl_name = ?1 AND name IN (?3, ?4, ?5)`,
+		table, subs, table+"_due", table+"_key", table+"_dead").Scan(&have)
 	if err != nil {
 		return err
 	}
-	if have < 4 {
+	if have < 5 {
 		tx, err := q.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -251,6 +287,7 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 			) STRICT`,
 			`CREATE INDEX IF NOT EXISTS main.` + table + `_due ON ` + table + `(queue, sub, state, run_at)`,
 			`CREATE INDEX IF NOT EXISTS main.` + table + `_key ON ` + table + `(queue, dedup_key) WHERE dedup_key IS NOT NULL`,
+			`CREATE INDEX IF NOT EXISTS main.` + table + `_dead ON ` + table + `(queue, sub, dead_at) WHERE dead_at IS NOT NULL`,
 			`CREATE TABLE IF NOT EXISTS main.` + subs + ` (
 				queue       TEXT    NOT NULL,
 				sub         TEXT    NOT NULL,
@@ -354,6 +391,25 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// checkSub checks that the queue, whose named subscriptions are subs, has
+// the subscription sub when named, or else the default one: Sub must name a
+// subscription declared, and is needed once there is one.
+func (q *Queue) checkSub(subs []string, named bool, sub string) error {
+	switch {
+	case named && sub == "":
+		return errors.New("queue: Sub with no name")
+	case named && !slices.Contains(subs, sub):
+		have := "none"
+		if len(subs) > 0 {
+			have = strings.Join(subs, ", ")
+		}
+		return fmt.Errorf("queue: queue %q has no subscription %q: it has %s", q.name, sub, have)
+	case !named && len(subs) > 0:
+		return fmt.Errorf("queue: queue %q has named subscriptions, give one with Sub: %s", q.name, strings.Join(subs, ", "))
+	}
+	return nil
 }
 
 // subscriptions gives the named subscriptions of the queue.

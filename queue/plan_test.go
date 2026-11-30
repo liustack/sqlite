@@ -67,11 +67,7 @@ func TestConsumePlans(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	s := q.consumeSQL()
 	held := []any{1, 2, 3, "error"}
-	for _, c := range []struct {
-		name  string
-		query string
-		args  []any
-	}{
+	noScans(t, q, []stmt{
 		{"next", s.next, []any{"jobs", ""}},
 		{"take", s.take, []any{"jobs", "", 1, 2, 10, 20, "error"}},
 		{"fetch", s.fetch, []any{"jobs", "", 1}},
@@ -83,7 +79,57 @@ func TestConsumePlans(t *testing.T) {
 		{"retry", s.retry, held},
 		{"again", s.again, held[:3]},
 		{"dead", s.dead, held},
-	} {
+	})
+}
+
+// The statements on dead messages read the dead ones of a subscription by
+// their index, or find messages by ID.
+func TestDeadPlans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	s := q.deadSQL()
+	noScans(t, q, []stmt{
+		{"list", s.list, []any{"jobs", "", 0, 10}},
+		{"requeue", s.requeue, []any{"jobs", "[1,2]", 1}},
+		{"remove", s.remove, []any{"jobs", "[1,2]"}},
+		{"keep", s.keep, []any{"jobs", "[1,2]", 1}},
+	})
+	if p := strings.Join(plan(t, q, s.list, "jobs", "", 0, 10), "\n"); !strings.Contains(p, defaultTable+"_dead") {
+		t.Errorf("the list does not read %s_dead:\n%s", defaultTable, p)
+	}
+	byID(t, q, []stmt{
+		{"requeue", s.requeue, []any{"jobs", "[1,2]", 1}},
+		{"remove", s.remove, []any{"jobs", "[1,2]"}},
+		{"keep", s.keep, []any{"jobs", "[1,2]", 1}},
+	})
+}
+
+// byID fails the test unless each statement finds its rows by ID only: a
+// statement on a list of IDs that reads an index of the queue instead reads
+// all the rows of the queue that index has.
+func byID(t *testing.T, q *Queue, stmts []stmt) {
+	t.Helper()
+	for _, c := range stmts {
+		for _, step := range plan(t, q, c.query, c.args...) {
+			if strings.HasPrefix(step, "SEARCH ") && !strings.Contains(step, "INTEGER PRIMARY KEY") {
+				t.Errorf("%s: %s", c.name, step)
+			}
+		}
+	}
+}
+
+// stmt is a statement and arguments to plan it with.
+type stmt struct {
+	name  string
+	query string
+	args  []any
+}
+
+// noScans fails the test when a statement reads a whole table: a step that
+// scans other than a constant row, a subquery's rows or a JSON array.
+func noScans(t *testing.T, q *Queue, stmts []stmt) {
+	t.Helper()
+	for _, c := range stmts {
 		p := plan(t, q, c.query, c.args...)
 		t.Logf("%s:\n%s", c.name, strings.Join(p, "\n"))
 		for _, step := range p {

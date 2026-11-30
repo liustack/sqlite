@@ -14,7 +14,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,9 +32,6 @@ const (
 const (
 	// maxBackoff is the longest a message waits after its handler failed.
 	maxBackoff = 24 * time.Hour
-	// keepKey is how long a handled message with a key keeps the key, from
-	// when it was handled.
-	keepKey = 24 * time.Hour
 	// maxError is the most bytes of an error a row keeps.
 	maxError = 4 << 10
 )
@@ -236,15 +232,8 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	if err != nil || ctx.Err() != nil {
 		return err
 	}
-	switch {
-	case cfg.named && !slices.Contains(subs, cfg.sub):
-		have := "none"
-		if len(subs) > 0 {
-			have = strings.Join(subs, ", ")
-		}
-		return fmt.Errorf("queue: queue %q has no subscription %q: it has %s", q.name, cfg.sub, have)
-	case !cfg.named && len(subs) > 0:
-		return fmt.Errorf("queue: queue %q has named subscriptions, give one with Sub: %s", q.name, strings.Join(subs, ", "))
+	if err := q.checkSub(subs, cfg.named, cfg.sub); err != nil {
+		return err
 	}
 	c := &consumer{
 		q: q, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(),
@@ -860,7 +849,7 @@ func (c *consumer) write(j *job, r result) error {
 	switch r.kind {
 	case done:
 		if j.keyed {
-			_, err = q.exec(sctx, c.sql.keep, j.m.ID, j.token, now.Add(keepKey).UnixMilli())
+			_, err = q.exec(sctx, c.sql.keep, j.m.ID, j.token, now.Add(q.lim.keepKey).UnixMilli())
 		} else {
 			_, err = q.exec(sctx, c.sql.done, j.m.ID, j.token)
 		}

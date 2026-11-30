@@ -131,16 +131,20 @@ func rowOf(t *testing.T, db *sql.DB, id int64) row {
 	return rs[0]
 }
 
-// The defaults are part of what Consume promises: the docs give them.
+// The defaults are part of what the queue promises: the docs give them.
 func TestConsumeDefaults(t *testing.T) {
 	d := defaultTiming()
+	l := defaultLimits()
 	for _, c := range []struct {
 		name       string
 		have, want time.Duration
 	}{
 		{"MaxRun", defaultMaxRun, 30 * time.Minute},
 		{"the longest backoff", maxBackoff, 24 * time.Hour},
-		{"how long a key is kept after its message was handled", keepKey, 24 * time.Hour},
+		{"how long a key is kept once no subscription has the message", l.keepKey, 24 * time.Hour},
+		{"how long a dead message is kept", l.deadFor, 30 * 24 * time.Hour},
+		{"how long a message due waits to be taken before it is dead", l.stale, 7 * 24 * time.Hour},
+		{"how often a process cleans up", l.every, time.Minute},
 		{"the hold", d.lease, 30 * time.Second},
 		{"the renewal of the holds", d.renew, 10 * time.Second},
 		{"the poll", d.poll, time.Second},
@@ -155,6 +159,9 @@ func TestConsumeDefaults(t *testing.T) {
 	}
 	if defaultWorkers != 10 || defaultMaxAttempts != 20 || maxError != 4096 {
 		t.Errorf("Workers %d, MaxAttempts %d, the error kept %d bytes: want 10, 20, 4096", defaultWorkers, defaultMaxAttempts, maxError)
+	}
+	if l.maxDead != 10000 || l.batch != 1000 {
+		t.Errorf("dead messages kept %d, rows a statement of cleanup changes %d: want 10000, 1000", l.maxDead, l.batch)
 	}
 	for n := 1; n <= 30; n++ {
 		s := math.Pow(float64(n), 4)
