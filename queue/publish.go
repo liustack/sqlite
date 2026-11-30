@@ -166,6 +166,15 @@ func (q *Queue) exec(ctx context.Context, query string, args ...any) error {
 	if err == nil || !errors.As(err, &e) || e.ExtendedCode() != abortRollback {
 		return err
 	}
+	return q.rerun(ctx, query, args...)
+}
+
+// rerunHook, when set by a test, is called with the transaction of a
+// statement that runs again, before it commits.
+var rerunHook func(*sql.Tx)
+
+// rerun runs a statement of the queue again, in a transaction of its own.
+func (q *Queue) rerun(ctx context.Context, query string, args ...any) error {
 	tx, err := q.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -174,5 +183,14 @@ func (q *Queue) exec(ctx context.Context, query string, args ...any) error {
 		tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if rerunHook != nil {
+		rerunHook(tx)
+	}
+	err = tx.Commit()
+	if errors.Is(err, sql.ErrTxDone) && ctx.Err() != nil {
+		// database/sql rolled the transaction back as ctx ended, and says
+		// only that it is done.
+		return fmt.Errorf("%w: %w", ctx.Err(), err)
+	}
+	return err
 }
