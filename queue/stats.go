@@ -28,19 +28,22 @@ type SubStats struct {
 	OldestWait time.Duration
 }
 
-// statsSQL counts, for each subscription of queue ?1, its messages at ?2,
-// and gives when the first waiting one, and the first held one, came due.
-// It is one statement, so that it reads the table at one time.
+// statsSQL counts, for each subscription of queue ?1, its messages at the
+// time it runs, and gives when the first waiting one, and the first held
+// one, came due, and that time. It is one statement, so that it reads the
+// table at one time, and reads the clock once, as it starts.
 func (q *Queue) statsSQL() string {
 	in := ` FROM ` + q.table + ` WHERE queue = ?1 AND sub = s.sub`
-	return `SELECT s.sub,
-		(SELECT count(*)` + in + ` AND state = 0 AND run_at <= ?2) + (SELECT count(*)` + in + ` AND state = 1 AND run_at <= ?2),
-		(SELECT count(*)` + in + ` AND state = 0 AND run_at > ?2),
-		(SELECT count(*)` + in + ` AND state = 1 AND run_at > ?2),
+	return `WITH c(now) AS MATERIALIZED (SELECT ` + nowMS + `)
+		SELECT s.sub,
+		(SELECT count(*)` + in + ` AND state = 0 AND run_at <= c.now) + (SELECT count(*)` + in + ` AND state = 1 AND run_at <= c.now),
+		(SELECT count(*)` + in + ` AND state = 0 AND run_at > c.now),
+		(SELECT count(*)` + in + ` AND state = 1 AND run_at > c.now),
 		(SELECT count(*)` + in + ` AND dead_at IS NOT NULL),
 		(SELECT min(run_at)` + in + ` AND state = 0),
-		(SELECT min(run_at)` + in + ` AND state = 1)
-		FROM (` + q.subsSQL() + `) AS s ORDER BY s.sub`
+		(SELECT min(run_at)` + in + ` AND state = 1),
+		c.now
+		FROM (` + q.subsSQL() + `) AS s, c ORDER BY s.sub`
 }
 
 // Stats gives how the messages of each subscription of the queue stand, by
@@ -51,8 +54,7 @@ func (q *Queue) statsSQL() string {
 // Stats reads an entry of an index for each message of the queue, so with
 // a large backlog it takes longer.
 func (q *Queue) Stats(ctx context.Context) ([]SubStats, error) {
-	now := time.Now()
-	rows, err := q.db.QueryContext(ctx, q.statsSQL(), q.name, now.UnixMilli())
+	rows, err := q.db.QueryContext(ctx, q.statsSQL(), q.name)
 	if err != nil {
 		return nil, err
 	}
@@ -61,14 +63,15 @@ func (q *Queue) Stats(ctx context.Context) ([]SubStats, error) {
 	for rows.Next() {
 		var s SubStats
 		var waiting, held *int64
-		if err := rows.Scan(&s.Sub, &s.Waiting, &s.Delayed, &s.Held, &s.Dead, &waiting, &held); err != nil {
+		var now int64
+		if err := rows.Scan(&s.Sub, &s.Waiting, &s.Delayed, &s.Held, &s.Dead, &waiting, &held, &now); err != nil {
 			return nil, err
 		}
 		for _, at := range []*int64{waiting, held} {
 			if at == nil {
 				continue
 			}
-			if w := now.Sub(time.UnixMilli(*at)); w > s.OldestWait {
+			if w := time.Duration(now-*at) * time.Millisecond; w > s.OldestWait {
 				s.OldestWait = w
 			}
 		}

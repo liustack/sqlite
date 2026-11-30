@@ -134,8 +134,8 @@ func byID(t *testing.T, q *Queue, stmts []stmt) {
 func TestStatsPlans(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	noScans(t, q, []stmt{{"stats", q.statsSQL(), []any{"jobs", 1}}})
-	for _, step := range plan(t, q, q.statsSQL(), "jobs", 1) {
+	noScans(t, q, []stmt{{"stats", q.statsSQL(), []any{"jobs"}}})
+	for _, step := range plan(t, q, q.statsSQL(), "jobs") {
 		if strings.HasPrefix(step, "SEARCH main."+defaultTable+" ") && !strings.Contains(step, "COVERING INDEX") {
 			t.Errorf("stats reads the table: %s", step)
 		}

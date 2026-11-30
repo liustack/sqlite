@@ -54,6 +54,40 @@ func TestStats(t *testing.T) {
 	}
 }
 
+// Stats tells how the messages stand at the time it reads them, not at the
+// time it began to wait for a connection: a message due as it was
+// published is not delayed.
+func TestStatsWaited(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	q.cl.wait()
+	db.SetMaxOpenConns(1)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	got := make(chan []SubStats, 1)
+	go func() {
+		st, err := q.Stats(t.Context())
+		if err != nil {
+			t.Error(err)
+		}
+		got <- st
+	}()
+	eventually(t, 5*time.Second, "Stats waits for a connection", func() bool { return db.Stats().WaitCount > 0 })
+	time.Sleep(10 * time.Millisecond)
+	if err := q.PublishTx(t.Context(), tx, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if st := recv(t, got, "Stats ends"); len(st) != 1 || st[0].Waiting != 1 || st[0].Delayed != 0 || st[0].OldestWait < 0 {
+		t.Fatalf("%+v, want the message waiting", st)
+	}
+}
+
 // Stats reads all the subscriptions at one time: a message published goes
 // to each in one write, so each has as many waiting while no Consume runs.
 func TestStatsAtOnce(t *testing.T) {
