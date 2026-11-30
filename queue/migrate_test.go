@@ -552,6 +552,36 @@ func TestMigrateDeadKeyTaken(t *testing.T) {
 	}
 }
 
+// The default table, made where the table of v0.2 is, gives IDs 2³² past
+// the last that v0.2 gave: none is one that v0.2 gave, or gives while the
+// two versions run. A table made with none of v0.2, or another table, gives
+// IDs from 1.
+func TestMigrateIDs(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	push(t, db, "jobs", "a", time.Now(), "")
+	push(t, db, "jobs", "b", time.Now(), "")
+	// v0.2 gave IDs up to 40, and the messages 3 to 40 are gone.
+	if _, err := db.Exec(`UPDATE main.sqlite_sequence SET seq = 40 WHERE name = 'liustack_queue'`); err != nil {
+		t.Fatal(err)
+	}
+	q := newQueue(t, db, "other")
+	publish(t, q, "of v0.3")
+	billing := newQueue(t, db, "other", Table("billing"))
+	publish(t, billing, "of v0.3")
+	if rs := rowsOf(t, db, defaultTable, "queue = 'other'"); len(rs) != 1 || rs[0].id != 40+1<<32+1 {
+		t.Fatalf("rows %+v, want ID %d", rs, 40+1<<32+1)
+	}
+	if rs := rowsOf(t, db, "billing", "1"); len(rs) != 1 || rs[0].id != 1 {
+		t.Fatalf("rows of billing %+v, want ID 1", rs)
+	}
+	fresh := newQueue(t, openDB(t), "jobs")
+	publish(t, fresh, "of v0.3")
+	if rs := rowsOf(t, fresh.db, defaultTable, "1"); len(rs) != 1 || rs[0].id != 1 {
+		t.Fatalf("rows with no table of v0.2 %+v, want ID 1", rs)
+	}
+}
+
 // Only a queue on the default table gets the messages of the table of v0.2
 // when it was given no Table: a queue of the same name on another table is
 // another queue.

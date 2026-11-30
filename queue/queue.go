@@ -340,6 +340,15 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 			return err
 		}
 		defer tx.Rollback()
+		var made, old bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE)`, table).Scan(&made); err != nil {
+			return err
+		}
+		if !made && q.fromV02 {
+			if err := tx.QueryRowContext(ctx, isOldSQL, oldTable).Scan(&old); err != nil {
+				return err
+			}
+		}
 		for _, s := range []string{
 			`CREATE TABLE IF NOT EXISTS main.` + table + ` (
 				id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -367,6 +376,20 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 			) STRICT, WITHOUT ROWID`,
 		} {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
+				return fmt.Errorf("queue: table %s: %w", table, err)
+			}
+		}
+		if old {
+			// The messages of v0.2 that move to the default subscription keep
+			// their IDs, and a program may use an ID as the key of the work a
+			// message did. So the IDs of the table start 2³² past the last
+			// ID v0.2 gave: none is one that v0.2 gave, or gives as long as
+			// it runs beside this version, unless it publishes 4 billion
+			// messages meanwhile. SQLite gives the next ID past the larger of
+			// the sequence of the table and its largest ID.
+			if _, err := tx.ExecContext(ctx, `INSERT INTO main.sqlite_sequence (name, seq)
+				SELECT ?1, max(coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2), 0),
+					coalesce((SELECT max(id) FROM main.`+oldTable+`), 0)) + ?3`, table, oldTable, idGap); err != nil {
 				return fmt.Errorf("queue: table %s: %w", table, err)
 			}
 		}

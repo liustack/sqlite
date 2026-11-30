@@ -25,6 +25,10 @@ import (
 // and ended_at.
 const oldTable = "liustack_queue"
 
+// idGap is how far past the last ID of the table of v0.2 the IDs of the
+// default table start, when it is made beside it (setUp).
+const idGap = 1 << 32
+
 // migrateSQL is the statements that move the messages of queue ?1 from the
 // table of v0.2.
 type migrateSQL struct {
