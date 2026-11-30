@@ -382,8 +382,9 @@ func TestSubscriptionLimitConcurrent(t *testing.T) {
 }
 
 // The first time a queue gets named subscriptions, the messages of its
-// default subscription that are not handled yet go to each of them: a
-// process that only publishes may start before the one that declares them.
+// default subscription that are not handled yet go to each of them, the
+// dead ones too: a process that only publishes may start before the one
+// that declares them.
 func TestSubscriptionsTakeOver(t *testing.T) {
 	db := openDB(t)
 	p := newQueue(t, db, "orders")
@@ -391,25 +392,37 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 	publish(t, p, "b", Delay(time.Hour))
 	publish(t, p, "c", Dedup("k"))
 	// As a handler of the default subscription would leave them: one
-	// taken and tried before, one done and kept for its key, one dead.
+	// taken and tried before, one done and kept for its key, one dead and
+	// tried twice by a handler of dead messages, one dead and held for
+	// one.
 	if _, err := db.Exec(`INSERT INTO ` + defaultTable + ` (queue, sub, state, run_at, attempt, token, body, error, published_at)
 		VALUES ('orders', '', 1, 9999999999999, 3, 42, CAST('taken' AS BLOB), 'failed', 1)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO ` + defaultTable + ` (queue, sub, state, run_at, attempt, body, dedup_key, published_at)
-		VALUES ('orders', '', 2, 9999999999999, 1, x'', 'done', 1), ('orders', '', 3, 0, 20, CAST('dead' AS BLOB), NULL, 1)`); err != nil {
+		VALUES ('orders', '', 2, 9999999999999, 1, x'', 'done', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ` + defaultTable + ` (queue, sub, state, run_at, attempt, token, body, error, published_at, dead_at, dead_attempt)
+		VALUES ('orders', '', 3, 5000, 20, 43, CAST('dead' AS BLOB), 'boom', 1, 4000, 2),
+			('orders', '', 4, 9999999999999, 20, 44, CAST('held' AS BLOB), 'bad', 1, 3000, 1)`); err != nil {
 		t.Fatal(err)
 	}
 	before := rowsOf(t, db, defaultTable, "sub = '' AND state IN (0, 1)")
+	dead := rowsOf(t, db, defaultTable, "sub = '' AND state IN (3, 4)")
+	deadRows := map[int64]deadRow{}
+	for _, r := range dead {
+		deadRows[r.id] = deadRowOf(t, db, r.id)
+	}
 	start := time.Now()
 	newQueue(t, db, "orders", Subscriptions("email", "billing"))
-	if rs := rowsOf(t, db, defaultTable, "sub = ''"); len(rs) != 2 || rs[0].state != stateDone || rs[1].state != stateDead {
-		t.Fatalf("left in the default subscription: %+v, want the done and the dead", rs)
+	if rs := rowsOf(t, db, defaultTable, "sub = ''"); len(rs) != 1 || rs[0].state != stateDone {
+		t.Fatalf("left in the default subscription: %+v, want the done", rs)
 	}
 	for _, sub := range []string{"billing", "email"} {
-		rs := rowsOf(t, db, defaultTable, "sub = ?", sub)
+		rs := rowsOf(t, db, defaultTable, "sub = ? AND state = 0", sub)
 		if len(rs) != len(before) {
-			t.Fatalf("%s has %d rows, want %d", sub, len(rs), len(before))
+			t.Fatalf("%s has %d rows waiting, want %d", sub, len(rs), len(before))
 		}
 		for i, r := range rs {
 			b := before[i]
@@ -422,6 +435,28 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 				t.Fatalf("%s: %q runs at %d, it was %d", sub, r.body, r.runAt, b.runAt)
 			case b.state == stateTaken && (r.runAt < ms(start) || r.runAt > ms(time.Now())):
 				t.Fatalf("%s: %q, taken, runs at %d, want now", sub, r.body, r.runAt)
+			}
+		}
+		rs = rowsOf(t, db, defaultTable, "sub = ? AND state <> 0", sub)
+		if len(rs) != len(dead) {
+			t.Fatalf("%s has %+v, want %d dead", sub, rs, len(dead))
+		}
+		for i, r := range rs {
+			b := dead[i]
+			if r.id <= b.id || r.state != stateDead || r.attempt != b.attempt || r.err != b.err || !slices.Equal(r.body, b.body) || r.publishedAt != b.publishedAt {
+				t.Fatalf("%s: %+v, from %+v", sub, r, b)
+			}
+			// It keeps when it died and its takes as a dead message, and
+			// one held comes due now.
+			d, bd := deadRowOf(t, db, r.id), deadRows[b.id]
+			if d.deadAt != bd.deadAt || d.deadAttempt != bd.deadAttempt {
+				t.Fatalf("%s: %+v, from %+v", sub, d, bd)
+			}
+			switch {
+			case b.state == stateDead && r.runAt != b.runAt:
+				t.Fatalf("%s: %q runs at %d, it was %d", sub, r.body, r.runAt, b.runAt)
+			case b.state == stateDeadHeld && (r.runAt < ms(start) || r.runAt > ms(time.Now())):
+				t.Fatalf("%s: %q, held, runs at %d, want now", sub, r.body, r.runAt)
 			}
 		}
 	}
@@ -437,7 +472,7 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'audit'`); n != 1 {
 		t.Fatalf("audit has %d rows, want 1", n)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = ''`); n != 2 {
-		t.Fatalf("the default subscription has %d rows, want 2", n)
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = ''`); n != 1 {
+		t.Fatalf("the default subscription has %d rows, want 1", n)
 	}
 }

@@ -144,9 +144,9 @@ func Table(name string) Option { return func(c *config) { c.table = name } }
 // need not declare them. A queue has at most 64.
 //
 // The first time a queue gets named subscriptions, the messages of its
-// default subscription that are not handled yet go to each of them, so
-// that what a process published before the one that declares them started
-// is not left behind. From then on the default subscription gets no
+// default subscription that are not handled yet go to each of them, the
+// dead ones too, so that what a process published before the one that
+// declares them started is not left behind. From then on the default subscription gets no
 // message. A subscription declared later gets only what is published after
 // it: declare all the subscriptions of a queue in one New.
 func Subscriptions(names ...string) Option {
@@ -363,8 +363,8 @@ func (q *Queue) checkColumns(ctx context.Context, table string, want []string) e
 // declare declares the subscriptions names of the queue, in one
 // transaction: all of them, or none when the queue would have more than
 // maxSubscriptions. When they are the first of the queue, the messages of
-// the default subscription that are not handled yet go to each of them in
-// the same transaction.
+// the default subscription that are not handled yet, dead or not, go to
+// each of them in the same transaction.
 func (q *Queue) declare(ctx context.Context, names []string) error {
 	have, err := q.subscriptions(ctx)
 	if err != nil {
@@ -412,15 +412,24 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 	if added > 0 && added == total {
 		// The first: those waiting and those handed out go to each, as
 		// they were published, and come due when they would have (a
-		// message handed out comes due now).
-		if _, err := tx.ExecContext(ctx, `INSERT INTO `+q.table+` (queue, sub, state, run_at, body, dedup_key, published_at)
-			SELECT m.queue, s.sub, 0, CASE WHEN m.state = 0 THEN m.run_at ELSE ?2 END, m.body, m.dedup_key, m.published_at
+		// message handed out comes due now). Those dead go too, as they
+		// are: when they died, how many times they were taken, their
+		// error.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO `+q.table+`
+				(queue, sub, state, run_at, body, dedup_key, published_at, attempt, error, dead_at, dead_attempt)
+			SELECT m.queue, s.sub,
+				CASE WHEN m.state IN (0, 1) THEN 0 ELSE 3 END,
+				CASE WHEN m.state IN (0, 3) THEN m.run_at ELSE ?2 END,
+				m.body, m.dedup_key, m.published_at,
+				CASE WHEN m.state IN (0, 1) THEN 0 ELSE m.attempt END,
+				CASE WHEN m.state IN (0, 1) THEN NULL ELSE m.error END,
+				m.dead_at, m.dead_attempt
 			FROM `+q.table+` AS m JOIN `+q.subs+` AS s ON s.queue = m.queue
-			WHERE m.queue = ?1 AND m.sub = '' AND m.state IN (0, 1)
+			WHERE m.queue = ?1 AND m.sub = '' AND m.state IN (0, 1, 3, 4)
 			ORDER BY m.id, s.sub`, q.name, now, queuehook.Wake{}); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+q.table+` WHERE queue = ?1 AND sub = '' AND state IN (0, 1)`, q.name); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+q.table+` WHERE queue = ?1 AND sub = '' AND state IN (0, 1, 3, 4)`, q.name); err != nil {
 			return err
 		}
 	}
