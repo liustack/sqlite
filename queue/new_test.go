@@ -927,7 +927,20 @@ func TestDefaultConsumeEndsWithSubscriptions(t *testing.T) {
 			db := openDB(t)
 			q := newQueue(t, db, "orders")
 			b := newBlocking()
-			r := consume(t, q, b.h, Workers(1), shortHold)
+			h := func(ctx context.Context, m *Message) error {
+				if string(m.Body) == "first" {
+					return nil
+				}
+				return b.h(ctx, m)
+			}
+			r := consume(t, q, h, Workers(1), shortHold)
+			// The Consume runs, past the checks a Consume makes as it
+			// starts: one that starts once the subscriptions are there
+			// returns the error of its start, not that of its end.
+			publish(t, q, "first")
+			eventually(t, 5*time.Second, "the first message is handled", func() bool {
+				return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+			})
 			if busy {
 				publish(t, q, "m")
 				recv(t, b.started, "the handler runs")
