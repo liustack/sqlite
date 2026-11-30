@@ -283,6 +283,19 @@ func TestDedup(t *testing.T) {
 	}
 }
 
+// A key that stops being kept while Publish waits for the write lock is
+// free when Publish writes: Publish reads the time as its write runs.
+func TestDedupFreeAtWrite(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	put(t, db, "jobs", "", stateDone, time.Now().Add(200*time.Millisecond), "k")
+	holdLock(t, db, 400*time.Millisecond)
+	publish(t, q, "again", Dedup("k"))
+	if rs := rowsOf(t, db, defaultTable, "state = ?", stateWaiting); len(rs) != 1 {
+		t.Fatalf("waiting: %+v, want the message, published once its key was free", rs)
+	}
+}
+
 // With named subscriptions the key is the queue's, not each subscription's:
 // while one subscription has a row with it, no subscription gets the
 // message again.
