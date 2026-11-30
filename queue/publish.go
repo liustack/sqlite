@@ -93,9 +93,10 @@ func runAt(now, at time.Time) int64 {
 	return at.Add(time.Millisecond - 1).UnixMilli()
 }
 
-// inTx is what Publish says when it waited for the database: in a
-// transaction, it would wait for that transaction.
-const inTx = "inside a transaction, use PublishTx with it: Publish runs outside the transaction and waits for it to end"
+// whyWait is what Publish says when it waited for the database: another writer
+// held it, or Publish was called inside a transaction and waited for that
+// transaction.
+const whyWait = "another writer, of this process or another, was writing, or Publish was called inside a transaction: there use PublishTx, as Publish runs outside the transaction and waits for it to end"
 
 // Publish adds a message to the queue: one for each of its subscriptions,
 // or for the default subscription when it has none. When Publish returns
@@ -122,12 +123,12 @@ func (q *Queue) Publish(ctx context.Context, body []byte, opts ...PublishOption)
 	case err == nil:
 		return nil
 	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
-		return fmt.Errorf("queue: Publish stopped waiting for a connection and the write lock (%s): %w", inTx, err)
+		return fmt.Errorf("queue: Publish stopped waiting for a connection and the write lock (%s): %w", whyWait, err)
 	case wctx.Err() != nil && errors.Is(err, wctx.Err()):
 		// The wait of Publish, not the caller's context, ended.
-		return fmt.Errorf("queue: Publish waited %v for a connection and the write lock (%s)", q.wait, inTx)
+		return fmt.Errorf("queue: Publish waited %v for a connection and the write lock (%s)", q.wait, whyWait)
 	case errors.As(err, &e) && e.Code() == 5: // SQLITE_BUSY
-		return fmt.Errorf("queue: Publish waited for the write lock (%s): %w", inTx, err)
+		return fmt.Errorf("queue: Publish waited for the write lock (%s): %w", whyWait, err)
 	}
 	return err
 }

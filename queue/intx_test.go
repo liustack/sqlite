@@ -82,6 +82,12 @@ func TestPublishInTx(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "PublishTx") {
 				t.Fatalf("Publish in a transaction: %v, want an error that says to use PublishTx", err)
 			}
+			// The same wait comes when another writer, of this process or
+			// another, holds the lock: the error must not say the
+			// transaction is the cause.
+			if !strings.Contains(err.Error(), "another writer") {
+				t.Fatalf("Publish in a transaction: %v, want an error that names another writer as a cause too", err)
+			}
 			if errors.Is(err, context.DeadlineExceeded) != (c.ctx > 0) {
 				t.Fatalf("%v: errors.Is context.DeadlineExceeded is %v, want it only when the caller's context ended", err, !(c.ctx > 0))
 			}
