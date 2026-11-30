@@ -16,7 +16,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // The peer helper runs the statements it reads from its standard input, one
@@ -92,10 +94,11 @@ func peerRun(ctx context.Context, conn *sql.Conn, q string) error {
 // A peer is another process with the database open: this driver in the
 // test binary run again, or the sqlite3 shell, which is SQLite's own VFS.
 type peer struct {
-	t   *testing.T
-	cmd *exec.Cmd
-	in  io.WriteCloser
-	out *bufio.Reader
+	t       *testing.T
+	cmd     *exec.Cmd
+	in      io.WriteCloser
+	out     *bufio.Reader
+	stopped bool
 }
 
 // peerKinds are the peers the machine has.
@@ -129,7 +132,8 @@ func startPeerDSN(t *testing.T, kind, path, dsn string) *peer {
 			t.Fatal(err)
 		}
 		cmd = exec.Command(exe)
-		cmd.Env = append(os.Environ(), peerEnv+"="+dsn)
+		// Every goroutine in the dump of a peer that hangs (stop).
+		cmd.Env = append(os.Environ(), peerEnv+"="+dsn, "GOTRACEBACK=all")
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -192,8 +196,35 @@ func (p *peer) want(q, want string) {
 	}
 }
 
-// stop ends the peer, which closes its connection.
+// stop ends the peer, which closes its connection. A peer still running
+// 10 s after its input closed fails the test: it gets SIGQUIT where there
+// is one, so that the test shows where its goroutines were, and is killed
+// where there is none.
 func (p *peer) stop() {
+	if p.stopped {
+		return
+	}
+	p.stopped = true
 	p.in.Close()
-	p.cmd.Wait()
+	exited := make(chan struct{})
+	go func() {
+		p.cmd.Process.Wait()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		if err := p.cmd.Process.Signal(syscall.SIGQUIT); err != nil {
+			p.cmd.Process.Kill()
+		}
+		// One that SIGQUIT does not end is killed. The output ends as the
+		// peer exits.
+		kill := time.AfterFunc(10*time.Second, func() { p.cmd.Process.Kill() })
+		rest, _ := io.ReadAll(p.out)
+		kill.Stop()
+		<-exited
+		p.cmd.Wait() // closes the pipes
+		p.t.Fatalf("peer %d did not exit 10 s after its input closed:\n%s", p.cmd.Process.Pid, rest)
+	}
+	p.cmd.Wait() // closes the pipes
 }
