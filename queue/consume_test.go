@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"runtime"
 	"slices"
@@ -1008,6 +1009,87 @@ func TestConsumeSub(t *testing.T) {
 	}
 	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 0`); n != 3 {
 		t.Fatalf("%d messages of the others waiting, want 3", n)
+	}
+}
+
+// What a handler returns once its context was cancelled decides its message
+// as at any other time, but for the cause. At shutdown, an error or RetryIn
+// gives the message back with the take not counted. Past MaxRun, they are
+// a failure. Either way nil handles it, NoRetry makes it dead, and a panic
+// is a failure.
+func TestCancelledResults(t *testing.T) {
+	results := map[string]func() error{
+		"nil":      func() error { return nil },
+		"error":    func() error { return errors.New("stopped") },
+		"no retry": func() error { return NoRetry(errors.New("bad")) },
+		"retry in": func() error { return RetryIn(time.Hour) },
+		"panic":    func() error { panic("boom") },
+	}
+	const gone = -1
+	type want struct {
+		state, attempt int
+		err            string // how the error starts
+	}
+	for _, c := range []struct {
+		name   string
+		maxRun bool
+		want   map[string]want
+	}{
+		{"shutdown", false, map[string]want{
+			"nil":      {gone, 0, ""},
+			"error":    {stateWaiting, 0, ""},
+			"no retry": {stateDead, 1, "bad"},
+			"retry in": {stateWaiting, 0, ""},
+			"panic":    {stateWaiting, 1, "panic: boom\n\n"},
+		}},
+		{"MaxRun", true, map[string]want{
+			"nil":      {gone, 0, ""},
+			"error":    {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): stopped"},
+			"no retry": {stateDead, 1, "bad"},
+			"retry in": {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): queue: retry in 1h0m0s"},
+			"panic":    {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): panic: boom\n\n"},
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "jobs")
+			names := slices.Sorted(maps.Keys(results))
+			for _, n := range names {
+				publish(t, q, n)
+			}
+			var started atomic.Int32
+			opts := []ConsumeOption{Workers(len(names)), timed(func(t *timing) {
+				t.shutdown, t.cancelled = 100*time.Millisecond, time.Second
+				t.backoff = func(int) time.Duration { return time.Hour }
+			})}
+			if c.maxRun {
+				opts = append(opts, MaxRun(100*time.Millisecond))
+			}
+			r := consume(t, q, func(ctx context.Context, m *Message) error {
+				started.Add(1)
+				<-ctx.Done()
+				return results[string(m.Body)]()
+			}, opts...)
+			eventually(t, 5*time.Second, "each handler runs", func() bool { return int(started.Load()) == len(names) })
+			if c.maxRun {
+				eventually(t, 5*time.Second, "each message has a result", func() bool {
+					return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 0
+				})
+			} else if err := r.stop(t, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			for i, n := range names {
+				w := c.want[n]
+				rs := rowsOf(t, db, defaultTable, "id = ?", i+1)
+				switch {
+				case w.state == gone && len(rs) != 0:
+					t.Errorf("%s: %+v, want it handled", n, rs[0])
+				case w.state == gone:
+				case len(rs) != 1 || rs[0].state != w.state || rs[0].attempt != w.attempt || !strings.HasPrefix(rs[0].err.String, w.err):
+					t.Errorf("%s: %+v, want state %d, attempt %d and an error that starts %q", n, rs, w.state, w.attempt, w.err)
+				}
+			}
+		})
 	}
 }
 

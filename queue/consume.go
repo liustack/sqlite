@@ -133,8 +133,10 @@ func MaxAttempts(n int) ConsumeOption {
 }
 
 // MaxRun is how long a handler may run: 30 minutes if not given. Then its
-// context is cancelled, the attempt is a failure, and its message is no
-// longer held for it, so that another Consume takes it once the hold ends.
+// context is cancelled, and its message is no longer held for it, so that
+// another Consume takes it once the hold ends. If the handler then returns
+// an error, RetryIn too, the attempt is a failure. If it returns nil, the
+// message is handled, and NoRetry still makes it dead.
 func MaxRun(d time.Duration) ConsumeOption {
 	return consumeFunc(func(c *consumeConfig) { c.maxRun = d })
 }
@@ -158,7 +160,8 @@ func (e *noRetry) Error() string {
 func (e *noRetry) Unwrap() error { return e.err }
 
 // NoRetry, returned by a handler, makes the message dead now with err as
-// its error, however many attempts it has left.
+// its error, however many attempts it has left, also once the context of
+// the handler was cancelled.
 func NoRetry(err error) error { return &noRetry{err} }
 
 type retryIn struct{ d time.Duration }
@@ -199,8 +202,9 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 //
 // When ctx ends, Consume takes no new message and gives the handlers up to
 // 8 seconds to return. Then it cancels their contexts, gives back at once
-// the messages of those that return with an error, as if they were not
-// taken, and returns nil. The message of a handler that does not return
+// the messages of those that return an error or RetryIn, as if they were
+// not taken, and returns nil. NoRetry and a panic count as at any other
+// time. The message of a handler that does not return
 // stays held for it for up to 30 seconds more, so that two handlers do not
 // run it at once, and its goroutine stays. Once Consume returned, it writes
 // nothing to the database: what such a handler returns later is not
@@ -664,25 +668,29 @@ type result struct {
 }
 
 // outcome is the result of the message of j, whose handler returned err,
-// with its context ended by cause, or not ended.
+// with its context ended by cause, or not ended. nil handles the message
+// and NoRetry makes it dead, whatever the cause. Once cancelled at
+// shutdown, a handler that fails other than by a panic gives the message
+// back, as it may only have stopped. Past MaxRun, the attempt failed.
 func (c *consumer) outcome(j *job, err, cause error) result {
 	now := time.Now()
 	var nr *noRetry
 	var ri *retryIn
 	var p *panicked
+	isPanic := errors.As(err, &p)
 	switch {
 	case err == nil:
 		return result{kind: done}
-	case errors.Is(cause, errShutdown):
+	case errors.As(err, &nr):
+		return result{kind: dead, err: cut(err.Error())}
+	case errors.Is(cause, errShutdown) && !isPanic:
 		return result{kind: again, at: now}
 	case errors.Is(cause, errMaxRun):
 		err = fmt.Errorf("queue: the handler ran past MaxRun (%v): %w", c.cfg.maxRun, err)
-	case errors.As(err, &nr):
-		return result{kind: dead, err: cut(err.Error())}
 	case errors.As(err, &ri):
 		return result{kind: again, at: now.Add(ri.d)}
 	}
-	r := result{kind: retry, err: cut(err.Error()), panicked: errors.As(err, &p) && !p.goexit}
+	r := result{kind: retry, err: cut(err.Error()), panicked: isPanic && !p.goexit}
 	if j.m.Attempt >= c.cfg.maxAttempts {
 		r.kind = dead
 	} else {
