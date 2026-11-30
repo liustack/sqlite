@@ -199,6 +199,10 @@ var (
 // errRemoved is what Consume returns once its subscription is removed.
 var errRemoved = errors.New("queue: Consume ended")
 
+// errNotHeld is the cause of the end of the context of a handler whose
+// message is no longer held for it.
+var errNotHeld = errors.New("queue: the message is no longer held for this handler: it went to the subscriptions the queue got, it was removed with its subscription (Unsubscribe) or deleted (Delete), or its hold ended and it was taken again")
+
 // leaseEnded is the error of a message that was taken and whose hold ended
 // before its handler had a result.
 const leaseEnded = "queue: taken and not handled before the hold ended: the process stopped or died, or the handler ran past MaxRun"
@@ -217,7 +221,13 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // second run does no harm.
 //
 // While h runs, its message is held for it, and no other Consume takes it.
-// The context h gets ends at MaxRun, and at shutdown.
+// The context h gets ends at MaxRun, and at shutdown. It also ends once the
+// message is no longer held for it, at the next renewal of the hold (each
+// 10 seconds): when the queue gets its first named subscriptions and the
+// message goes to them, when Unsubscribe removes its subscription, or when
+// Delete deletes it. The subscriptions take the message only once the hold
+// ends, 20 seconds later: a handler that stops when its context ends does
+// not run it at once with theirs, as with MaxRun.
 //
 // When ctx ends, Consume takes no new message and gives the handlers up to
 // 8 seconds to return. Then it cancels their contexts, gives back the
@@ -235,7 +245,8 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // for a minute with no success. It also returns an error when each worker
 // is held by a handler that ran past MaxRun and does not return, and once
 // Unsubscribe removed its subscription, also when it was declared again
-// since: then the handlers that run have their time, as when ctx ends.
+// since: then it ends as when ctx ends, and the contexts of the handlers
+// that run end as their messages are no longer held for them.
 func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
 	cfg := consumeConfig{workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming()}
 	for _, o := range opts {
@@ -437,9 +448,10 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// The messages the take with token ?3 made gone.
 		died: `SELECT id, ` + attempt + `, error` + in + `3 AND token = ?3 ORDER BY run_at, id`,
 		// Holds for ?1 ms from when it runs the messages of ?2, a JSON
-		// array of [id, token].
+		// array of [id, token], and gives those still held.
 		renew: `UPDATE ` + t + ` SET run_at = ` + nowMS + ` + ?1
-			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))`,
+			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))
+			RETURNING id, token`,
 		done:  `DELETE FROM ` + t + byToken,
 		keep:  `UPDATE ` + t + ` SET ` + keep + byToken,
 		retry: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3` + retryErr + byToken,
@@ -614,9 +626,9 @@ func (c *consumer) run(ctx context.Context) error {
 		case closedDB(err):
 			return c.stop(err, errClosed)
 		case errors.Is(err, errRemoved):
-			// As when ctx ends: the handlers that run have their time. What
-			// they write finds no row, as the messages went with the
-			// subscription.
+			// As when ctx ends, but the messages went with the subscription:
+			// the next renewal cancels the contexts of the handlers that
+			// run, and what they write finds no row.
 			return c.shutdown(err)
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
@@ -1077,7 +1089,13 @@ func (c *consumer) renewLoop() {
 
 // renew renews, with one statement, the holds of the messages whose
 // handlers run with their contexts not ended, or returned with their
-// results not yet written.
+// results not yet written. It cancels the context of a handler that runs
+// and whose message is no longer held for it: the message went to the
+// subscriptions the queue got, was removed with its subscription or
+// deleted, or its hold ended and it was taken again. The copies of the
+// subscriptions come due as the hold renewed last ends, after this
+// renewal: a handler that stops when its context is cancelled does not
+// run at once with theirs, as one past MaxRun does not with the next take.
 func (c *consumer) renew() error {
 	var held [][2]int64
 	c.mu.Lock()
@@ -1096,9 +1114,34 @@ func (c *consumer) renew() error {
 	}
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
-	if _, err := c.q.exec(sctx, c.sql.renew, c.leaseMS(), string(list)); err != nil {
+	// Read to the end: the renewal commits as its rows are done. A query
+	// is in no batch of group commit, so no other caller can end it.
+	rows, err := c.q.db.QueryContext(sctx, c.sql.renew, c.leaseMS(), string(list))
+	if err != nil {
 		return err
 	}
+	defer rows.Close()
+	renewed := make(map[holdKey]bool, len(held))
+	for rows.Next() {
+		var k holdKey
+		if err := rows.Scan(&k.id, &k.token); err != nil {
+			return err
+		}
+		renewed[k] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// A handler that returned since may have its result written, and its
+	// message gone: it is not cancelled.
+	c.mu.Lock()
+	for _, h := range held {
+		k := holdKey{h[0], h[1]}
+		if j := c.held[k]; j != nil && !j.returned && !renewed[k] {
+			j.cancel(errNotHeld)
+		}
+	}
+	c.mu.Unlock()
 	// With each worker busy, a renewal is what says that the database
 	// works again. A result that cannot be written still is given up on
 	// by finish, which counts its own failures.

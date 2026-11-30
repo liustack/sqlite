@@ -138,8 +138,9 @@ func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 // it fails: it works on up to 1,000 IDs at a time.
 //
 // Delete also deletes a dead message that a Consume with Dead holds for its
-// handler: what that handler returns then finds no message, and is not
-// written. Requeue leaves such a message out until the hold ends.
+// handler: the context of that handler is cancelled at the next renewal of
+// the hold, and what it returns finds no message, and is not written.
+// Requeue leaves such a message out until the hold ends.
 func (q *Queue) Delete(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
 	return q.byIDs(ctx, ids, func(ctx context.Context, list string) (int64, error) {

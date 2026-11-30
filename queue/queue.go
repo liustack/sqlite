@@ -176,8 +176,10 @@ func Table(name string) Option { return func(c *config) { c.table = name } }
 // default subscription that are not handled yet go to each of them, the
 // dead ones too, so that what a process published before the one that
 // declares them started is not left behind. A message that a handler of
-// the default subscription holds goes once the hold ends: it may then be
-// handled twice, but not at once. From then on the default subscription
+// the default subscription holds goes once the hold ends, and the context
+// of the handler is cancelled before (Consume): the message may then be
+// handled twice, but not at once by a handler that stops when its context
+// is cancelled, as at MaxRun. From then on the default subscription
 // gets no message, and a Consume of it that runs takes none. New hands the
 // messages over a batch at a time, so that other writes go on in between,
 // and returns once it is done. A New that stops before, as when its ctx
@@ -522,12 +524,14 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 // each named subscription a row of each, with an ID of its own. One that
 // waits or is held waits, due when it would have been. One held comes due
 // as its hold ends, so that a subscription does not run it while a handler
-// of the default subscription may still run it: what that handler then
-// writes finds no row, and the subscriptions run it again. One dead stays
-// dead as it is: when it died, how many times it was taken, its error. drop
-// deletes them, unless the queue has no named subscription, which copy
-// then gave none of them to. left gives how many named subscriptions queue
-// ?1 has, and whether its default subscription has messages to hand over.
+// of the default subscription may still run it: the next renewal of that
+// handler's Consume, before the hold ends, finds the message gone and
+// cancels its context, what it then writes finds no row, and the
+// subscriptions run the message again. One dead stays dead as it is: when
+// it died, how many times it was taken, its error. drop deletes them,
+// unless the queue has no named subscription, which copy then gave none of
+// them to. left gives how many named subscriptions queue ?1 has, and
+// whether its default subscription has messages to hand over.
 type handOverSQL struct{ left, copy, drop string }
 
 func (q *Queue) handOverSQL() handOverSQL {
@@ -632,9 +636,10 @@ var handOverHook atomic.Pointer[func()]
 // hours (Dedup). A message published from then on does not go to the
 // subscription. A Consume of it fails, and one that runs returns an error
 // that says so the next time it looks for messages, also when the
-// subscription is declared again by then. What its handlers that run then
-// write finds no message. Once a queue has no named subscription left, its
-// messages go to the default subscription again.
+// subscription is declared again by then. The contexts of its handlers
+// that run are cancelled at the next renewal of their holds, and what they
+// write then finds no message. Once a queue has no named subscription
+// left, its messages go to the default subscription again.
 //
 // The messages are removed a batch at a time while the subscription is
 // still declared, so that other writes go on in between, and the last of
