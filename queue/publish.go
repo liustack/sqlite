@@ -93,19 +93,44 @@ func runAt(now, at time.Time) int64 {
 	return at.Add(time.Millisecond - 1).UnixMilli()
 }
 
+// inTx is what Publish says when it waited for the database: in a
+// transaction, it would wait for that transaction.
+const inTx = "inside a transaction, use PublishTx with it: Publish runs outside the transaction and waits for it to end"
+
 // Publish adds a message to the queue: one for each of its subscriptions,
 // or for the default subscription when it has none. When Publish returns
 // nil, the message is committed, as durable as any write of the database.
 //
 // Publish writes outside any transaction, so that the driver can commit it
 // with the writes of other goroutines. Inside a transaction of the program
-// use PublishTx.
+// use PublishTx: Publish would wait for that transaction to end. It waits
+// for a connection and the write lock up to the busy timeout of the
+// database (5 seconds unless the DSN sets busy_timeout), and fails then.
 func (q *Queue) Publish(ctx context.Context, body []byte, opts ...PublishOption) error {
 	query, args, err := q.statement(body, opts)
 	if err != nil {
 		return err
 	}
-	return q.exec(ctx, query, args...)
+	wctx := ctx
+	if q.wait > 0 {
+		var cancel context.CancelFunc
+		wctx, cancel = context.WithTimeout(ctx, q.wait)
+		defer cancel()
+	}
+	err = q.exec(wctx, query, args...)
+	var e interface{ Code() int }
+	switch {
+	case err == nil:
+		return nil
+	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+		return fmt.Errorf("queue: Publish stopped waiting for a connection and the write lock (%s): %w", inTx, err)
+	case wctx.Err() != nil && errors.Is(err, wctx.Err()):
+		// The wait of Publish, not the caller's context, ended.
+		return fmt.Errorf("queue: Publish waited %v for a connection and the write lock (%s)", q.wait, inTx)
+	case errors.As(err, &e) && e.Code() == 5: // SQLITE_BUSY
+		return fmt.Errorf("queue: Publish waited for the write lock (%s): %w", inTx, err)
+	}
+	return err
 }
 
 // PublishTx adds a message to the queue as Publish does, in tx, a

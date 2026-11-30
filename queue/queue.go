@@ -56,6 +56,9 @@ type Queue struct {
 	// on a connection would be found first.
 	table, subs string
 	sig         *queuehook.Signal
+	// wait is the busy timeout of the database: how long Publish waits for
+	// a connection and the write lock, the two together.
+	wait time.Duration
 
 	// The statements of Publish, with the names of the tables in them:
 	// without a key and with one.
@@ -124,6 +127,11 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	if err := q.setUp(ctx, c.table); err != nil {
 		return nil, err
 	}
+	var ms int64
+	if err := db.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&ms); err != nil {
+		return nil, err
+	}
+	q.wait = time.Duration(ms) * time.Millisecond
 	if len(c.subs) > 0 {
 		if err := q.declare(ctx, c.subs); err != nil {
 			return nil, err
