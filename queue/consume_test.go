@@ -618,7 +618,10 @@ func TestHoldEnded(t *testing.T) {
 		t.Fatalf("first handled: %+v, want message %d at attempt 2", c.m, ended)
 	}
 	c = recv(t, calls, "a second message is handled")
-	if c.m.ID != held || c.m.Attempt != 2 || c.at.Before(now.Add(300*time.Millisecond)) || c.at.After(now.Add(600*time.Millisecond)) {
+	// The hold ends at the run_at the row has, in milliseconds: up to 1 ms
+	// before now+300ms, as the millisecond is rounded down.
+	ends := time.UnixMilli(ms(now.Add(300 * time.Millisecond)))
+	if c.m.ID != held || c.m.Attempt != 2 || c.at.Before(ends) || c.at.After(now.Add(600*time.Millisecond)) {
 		t.Fatalf("then handled: %+v %v after, want message %d at attempt 2 300ms after", c.m, c.at.Sub(now), held)
 	}
 	r := rowOf(t, db, last)
