@@ -211,7 +211,11 @@ func Open(name string, flags int, vfs string) (*Conn, error) {
 	}
 	if r != OK {
 		err := c.err(int(r))
-		if c.db != 0 {
+		switch {
+		case st.broken.Load():
+			// No C runs on a broken stack.
+			st.closeFiles()
+		case c.db != 0:
 			sqlite3_close(c.sp, c.db)
 		}
 		st.free()
@@ -321,6 +325,7 @@ func (c *Conn) Close() error {
 	}
 	if err := c.brokenErr(); err != nil {
 		c.db = 0
+		c.st.closeFiles()
 		c.st.free()
 		return err
 	}
