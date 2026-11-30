@@ -136,6 +136,10 @@ func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 // more, as a message handled does (Dedup). An ID that is not a dead message
 // of the queue is left out. It says how many messages it deleted, also when
 // it fails: it works on up to 1,000 IDs at a time.
+//
+// Delete also deletes a dead message that a Consume with Dead holds for its
+// handler: what that handler returns then finds no message, and is not
+// written. Requeue leaves such a message out until the hold ends.
 func (q *Queue) Delete(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
 	return q.byIDs(ctx, ids, func(ctx context.Context, list string) (int64, error) {

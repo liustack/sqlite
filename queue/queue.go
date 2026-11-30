@@ -678,7 +678,12 @@ func (q *Queue) subscriptions(ctx context.Context) ([]string, error) {
 type Message struct {
 	// ID is the same each time the message is handed out to its
 	// subscription, and no other row of the table ever has it. Each
-	// subscription has a copy of a message with an ID of its own.
+	// subscription has a copy of a message with an ID of its own. When a
+	// queue gets its first named subscriptions, the messages of the default
+	// subscription that wait or are held go to each of them with new IDs:
+	// one that a handler of the default subscription ran may come again
+	// under another ID. A message of queue v0.2 moved to the default
+	// subscription keeps the ID v0.2 gave it.
 	ID   int64
 	Body []byte
 	// Attempt is how many times the message was taken for its
