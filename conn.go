@@ -102,7 +102,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 // spaces and comments. It returns the statement's own text.
 func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, string, error) {
 	if c.retired() {
-		return nil, "", driver.ErrBadConn
+		return nil, "", c.refusal()
 	}
 	s, tail, err := c.prepare(ctx, query)
 	if err != nil {
@@ -242,7 +242,7 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		return nil, err
 	}
 	if c.retired() {
-		return nil, driver.ErrBadConn
+		return nil, c.refusal()
 	}
 	t := &tx{c: c, readOnly: opts.ReadOnly}
 	begin := c.begin
@@ -310,7 +310,7 @@ func (t *tx) end(sql string) error {
 		// neither: the transaction is rolled back, here or as the
 		// connection is closed.
 		t.end("ROLLBACK")
-		return driver.ErrBadConn
+		return c.refusal()
 	}
 	if c.c.AutoCommit() {
 		// SQLite ended the transaction before: an error rolled it back, or
@@ -379,7 +379,7 @@ var errExecCut = errors.New("sqlite: the connection can no longer be used: the s
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	defer c.unmark()
 	if c.retired() {
-		return nil, driver.ErrBadConn
+		return nil, c.refusal()
 	}
 	var res result
 	for first := true; ; first = false {
@@ -403,7 +403,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		r, err := st.exec(ctx, part)
 		st.Close() // st.s, which prepareAgain may have replaced
 		if err != nil {
-			if !first && errors.Is(err, driver.ErrBadConn) {
+			if !first && (errors.Is(err, driver.ErrBadConn) || errors.Is(err, errRowsOpen)) {
 				// database/sql would run the whole Exec again on another
 				// connection, and the statements before this one ran.
 				err = errExecCut
@@ -436,7 +436,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 
 func (c *conn) Ping(ctx context.Context) error {
 	if !c.usable() {
-		return driver.ErrBadConn
+		return c.refusal()
 	}
 	return nil
 }
@@ -470,9 +470,9 @@ func (c *conn) usable() bool {
 // retired says c starts nothing more: it is closed, broken or bad, or SQLite
 // ran out of memory, failed an I/O or found the disk full on it
 // (csqlite.Conn.Spent) and it is out of its transaction. database/sql drops such a connection
-// (IsValid), and what reaches it anyway is refused before it runs, so
-// database/sql runs it on another connection, or closes the sql.Conn or
-// sql.Tx it came by.
+// (IsValid), and what reaches it anyway is refused before it runs
+// (refusal), so database/sql runs it on another connection, or closes the
+// sql.Conn or sql.Tx it came by.
 //
 // A bad connection may hold a transaction that only its Close rolls back
 // (abandon): a write run in it would succeed, and then be rolled back. Its
@@ -484,6 +484,29 @@ func (c *conn) usable() bool {
 // keeps answering that it ended (txEnded) until database/sql is done with it.
 func (c *conn) retired() bool {
 	return c.closed || c.bad || c.c.Broken() || c.c.Spent() && c.tx == nil && c.c.AutoCommit()
+}
+
+// errRowsOpen is the error of a call a connection refuses (retired) while
+// rows of it are open.
+var errRowsOpen = errors.New("sqlite: the connection can no longer be used, and ran nothing: close its rows, and then the sql.Conn")
+
+// refusal is the error of a call c refuses, which ran nothing: it is
+// retired. It is driver.ErrBadConn, on which database/sql runs the call on
+// another connection, or closes the sql.Conn or sql.Tx it came by, unless
+// rows of c are open. Those can only be the rows of a sql.Conn, and
+// database/sql closes that sql.Conn before the call returns, which waits
+// for its rows, while the program closes them only once the call returned:
+// the call would never return. So with rows open the error is one that
+// database/sql hands to the program as it is, and the sql.Conn stays open
+// until the program closes it. A bad connection keeps the write lock until
+// then: every writer of the file waits for that close.
+func (c *conn) refusal() error {
+	for s := c.live; s != nil; s = s.next {
+		if s.rows != nil {
+			return errRowsOpen
+		}
+	}
+	return driver.ErrBadConn
 }
 
 // stopped says a failed sync stopped the WAL or the rollback journal of a

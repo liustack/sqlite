@@ -539,17 +539,17 @@ func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, er
 				// The batch c led would not roll back (conn.abandon). req
 				// never ran and must not run in that transaction: c keeps
 				// the lock until it is closed, and database/sql runs req on
-				// another connection.
+				// another connection (refusal).
 				c.writing = true
-				return nil, driver.ErrBadConn
+				return nil, c.refusal()
 			}
 			if c.retired() {
 				// The batch c led left c spent, and req never ran: it
 				// gives the lock back, and database/sql runs req on
-				// another connection.
+				// another connection (refusal).
 				c.writing = true
 				c.endWrite()
-				return nil, driver.ErrBadConn
+				return nil, c.refusal()
 			}
 			return c.runHeld(ctx, s, req.args)
 		}

@@ -128,7 +128,7 @@ func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (*result, err
 		return nil, errStmtClosed
 	}
 	if c.retired() {
-		return nil, driver.ErrBadConn
+		return nil, c.refusal()
 	}
 	if err := c.txEnded(); err != nil {
 		return nil, err
@@ -241,7 +241,7 @@ func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (*rows, erro
 		return nil, errStmtClosed
 	}
 	if c.retired() {
-		return nil, driver.ErrBadConn
+		return nil, c.refusal()
 	}
 	if err := c.txEnded(); err != nil {
 		return nil, err

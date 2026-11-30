@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: a6d0727f0f54
+translatedFrom: 276386fa339b
 ---
 
 # 合并提交的规则
@@ -72,7 +72,7 @@ translatedFrom: a6d0727f0f54
 | 语句留下没解决的延迟外键 | 用 `ROLLBACK TO` 撤销它，记下单独提交时会拿到的外键错误。最终结果看这一批的结局 |
 | 虚表写索引失败，事务还在 | 撤销这条语句，记下它的错误。最终结果看这一批的结局 |
 | 一条语句或驱动自己的 `SAVEPOINT`、`ROLLBACK TO`、`RELEASE`、写索引让整个事务结束了（被中断、IO 错误、磁盘满、内存不够、`OR ROLLBACK`、`RAISE(ROLLBACK)`、排序规则 panic 等） | 当时在执行的请求拿到结束事务的那个错误。它之前执行过的请求，不管当时成功还是单条失败，全部改拿 `SQLITE_ABORT_ROLLBACK`（516），`Unwrap()` 指向结束事务的那个错误。它之后还没执行的请求放回队列，保留原来的序号 |
-| 驱动的 `ROLLBACK` 也失败，事务还在 | 按上一行给结果。这个连接标为作废，事务还开着，它就一直拿着写锁。`database/sql` 丢弃它时关闭它，关闭会回滚事务并交还写锁。在那之前，落到这个连接上的语句、prepare、`BeginTx` 或 `Commit`（程序自己留着的 `sql.Conn` 会这样）什么都不执行，拿到 `driver.ErrBadConn`，`database/sql` 随后关掉这个 `sql.Conn`。要是在那个事务里执行，写入会先报成功，关闭时又被回滚。领这一批、自己没执行的那个拿到锁的请求得到 `driver.ErrBadConn`，由 `database/sql` 换个连接执行 |
+| 驱动的 `ROLLBACK` 也失败，事务还在 | 按上一行给结果。这个连接标为作废，事务还开着，它就一直拿着写锁。`database/sql` 丢弃它时关闭它，关闭会回滚事务并交还写锁。在那之前，落到这个连接上的语句、prepare、`BeginTx` 或 `Commit`（程序自己留着的 `sql.Conn` 会这样）什么都不执行，拿到 `driver.ErrBadConn`，`database/sql` 随后关掉这个 `sql.Conn`。要是在那个事务里执行，写入会先报成功，关闭时又被回滚。这个 `sql.Conn` 还有没关的 rows 时，调用拿到的是另一个错误，说明 rows 还开着：`database/sql` 关掉 `sql.Conn` 时要先等这些 rows 关上，调用就永远返回不了。这时 `sql.Conn` 一直开着、拿着写锁，这个文件的所有写入都要等，直到程序关掉它的 rows 和这个 `sql.Conn`。领这一批、自己没执行的那个拿到锁的请求得到 `driver.ErrBadConn`，由 `database/sql` 换个连接执行 |
 | 语句返回 `SQLITE_NOMEM`、`SQLITE_IOERR` 或 `SQLITE_FULL` | 按上面各行给结果，看事务是结束了还是继续。这个连接把这一批跑完，之后不再领别的批。领这一批、自己没执行的那个拿到锁的请求得到 `driver.ErrBadConn`，由 `database/sql` 换个连接执行 |
 | 第 10 条切批 | 已执行的部分照常提交，没执行的放回队列 |
 | `COMMIT` 成功 | 每个执行过的请求拿到它自己记下的结果：成功的拿到 `RowsAffected` 和 `LastInsertId`，单条失败的拿到自己的错误 |
@@ -110,7 +110,7 @@ if errors.As(err, &e) && e.ExtendedCode() == sqlite.ABORT_ROLLBACK {
 }
 ```
 
-驱动不把这类错误包成 `driver.ErrBadConn`，否则 `database/sql` 会自动重试，又成了重跑。唯一给 `driver.ErrBadConn` 的，是连接作废或不再使用、自己又什么都没做的请求（见第四节）。这个请求如果是一次 `Exec` 里第一条之后的语句，拿到的是驱动自己的错误，否则 `database/sql` 会把前面的语句重跑一遍。
+驱动不把这类错误包成 `driver.ErrBadConn`，否则 `database/sql` 会自动重试，又成了重跑。唯一给 `driver.ErrBadConn` 的，是连接作废或不再使用、自己又什么都没做的请求（见第四节）。这个请求如果是一次 `Exec` 里第一条之后的语句，或者它的连接上还有没关的 rows，拿到的是驱动自己的错误：不然 `database/sql` 会把前面的语句重跑一遍，或者一直等那些 rows（见第四节）。
 
 ## 七、改这部分代码时必须守住的
 
