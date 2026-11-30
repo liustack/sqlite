@@ -618,7 +618,10 @@ func TestHoldEnded(t *testing.T) {
 		t.Fatalf("first handled: %+v, want message %d at attempt 2", c.m, ended)
 	}
 	c = recv(t, calls, "a second message is handled")
-	if c.m.ID != held || c.m.Attempt != 2 || c.at.Before(now.Add(300*time.Millisecond)) || c.at.After(now.Add(600*time.Millisecond)) {
+	// The hold ends at the run_at the row has, in milliseconds: up to 1 ms
+	// before now+300ms, as the millisecond is rounded down.
+	ends := time.UnixMilli(ms(now.Add(300 * time.Millisecond)))
+	if c.m.ID != held || c.m.Attempt != 2 || c.at.Before(ends) || c.at.After(now.Add(600*time.Millisecond)) {
 		t.Fatalf("then handled: %+v %v after, want message %d at attempt 2 300ms after", c.m, c.at.Sub(now), held)
 	}
 	r := rowOf(t, db, last)
@@ -702,6 +705,152 @@ func TestRenew(t *testing.T) {
 	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
 	if calls.Load() != 3 {
 		t.Fatalf("%d calls, want 3", calls.Load())
+	}
+}
+
+// blocking is a handler that runs until its context ends, 3 seconds at
+// most. It says when it starts, whether it runs, and the cause of the end
+// of its context, nil when it did not end.
+type blocking struct {
+	started chan struct{}
+	cause   chan error
+	running atomic.Bool
+}
+
+func newBlocking() *blocking {
+	return &blocking{started: make(chan struct{}, 1), cause: make(chan error, 1)}
+}
+
+func (b *blocking) h(ctx context.Context, m *Message) error {
+	b.running.Store(true)
+	b.started <- struct{}{}
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+	}
+	b.running.Store(false)
+	b.cause <- context.Cause(ctx)
+	return ctx.Err()
+}
+
+// shortHold has holds of 300ms, renewed each 100ms.
+var shortHold = timed(func(t *timing) { t.lease, t.renew = 300*time.Millisecond, 100*time.Millisecond })
+
+// A handler whose message the queue's first subscriptions get while it
+// runs has its context cancelled at the next renewal, with a cause that
+// says so, before they take the message: a handler that stops then does
+// not run it at once with theirs. So has a handler of dead messages.
+func TestHandOverCancels(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		t.Run(fmt.Sprint("dead=", dead), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "orders")
+			opts := []ConsumeOption{shortHold}
+			if dead {
+				insertDead(t, db, "orders", "", time.Now(), "m", "")
+				opts = append(opts, Dead())
+			} else {
+				publish(t, q, "m")
+			}
+			b := newBlocking()
+			consume(t, q, b.h, append(opts, Workers(1))...)
+			recv(t, b.started, "the handler of the default subscription runs")
+			time.Sleep(500 * time.Millisecond) // past its first hold
+			a := newQueue(t, db, "orders", Subscriptions("a"))
+			overlap := make(chan bool, 1)
+			consume(t, a, func(ctx context.Context, m *Message) error {
+				select {
+				case overlap <- b.running.Load():
+				default:
+				}
+				return nil
+			}, append(opts, Sub("a"))...)
+			if err := recv(t, b.cause, "the handler of the default subscription ends"); !errors.Is(err, errNotHeld) {
+				t.Fatalf("the context of the handler ended with %v, want %v", err, errNotHeld)
+			}
+			if recv(t, overlap, "a runs the message") {
+				t.Fatal("a ran the message while the handler of the default subscription ran it")
+			}
+		})
+	}
+}
+
+// Unsubscribe removes the messages that handlers of the subscription run:
+// their contexts are cancelled, with a cause that says so.
+func TestUnsubscribeCancels(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a"))
+	publish(t, q, "m")
+	b := newBlocking()
+	r := consume(t, q, b.h, Sub("a"), shortHold)
+	recv(t, b.started, "the handler runs")
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := recv(t, b.cause, "the handler ends"); !errors.Is(err, errNotHeld) {
+		t.Fatalf("the context of the handler ended with %v, want %v", err, errNotHeld)
+	}
+	if err := r.wait(t, 5*time.Second); !errors.Is(err, errRemoved) {
+		t.Fatalf("Consume returned %v, want %v", err, errRemoved)
+	}
+}
+
+// Delete deletes a dead message that a handler of dead messages runs, with
+// a key or not: the context of the handler is cancelled, with a cause that
+// says so.
+func TestDeleteCancels(t *testing.T) {
+	for _, key := range []string{"", "k"} {
+		t.Run("key="+key, func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "orders")
+			id := insertDead(t, db, "orders", "", time.Now(), "m", key)
+			b := newBlocking()
+			consume(t, q, b.h, Dead(), shortHold)
+			recv(t, b.started, "the handler runs")
+			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
+				t.Fatalf("deleted %d: %v, want 1", n, err)
+			}
+			if err := recv(t, b.cause, "the handler ends"); !errors.Is(err, errNotHeld) {
+				t.Fatalf("the context of the handler ended with %v, want %v", err, errNotHeld)
+			}
+		})
+	}
+}
+
+// The result of a handler whose message is no longer held for it is not
+// written, and its record says so: not that the message comes again, and
+// also when the handler handled it.
+func TestNotHeldRecord(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint("fail=", fail), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "orders")
+			id := insertDead(t, db, "orders", "", time.Now(), "m", "")
+			b := newBlocking()
+			rs := &records{}
+			r := consume(t, q, func(ctx context.Context, m *Message) error {
+				if err := b.h(ctx, m); fail {
+					return err
+				}
+				return nil
+			}, Dead(), shortHold, Logger(slog.New(rs)))
+			recv(t, b.started, "the handler runs")
+			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
+				t.Fatalf("deleted %d: %v, want 1", n, err)
+			}
+			recv(t, b.cause, "the handler ends")
+			if err := r.stop(t, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			e := ""
+			if fail {
+				e = context.Canceled.Error()
+			}
+			want := []string{fmt.Sprintf(`WARN queue: result not written: the message is no longer held for this handler queue=orders sub= id=%d attempt=1 error=%q`, id, e)}
+			if got := rs.lines(); !slices.Equal(got, want) {
+				t.Fatalf("the records:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+		})
 	}
 }
 

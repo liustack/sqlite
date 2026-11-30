@@ -6,6 +6,7 @@
 package queue
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -78,7 +79,7 @@ func TestConsumePlans(t *testing.T) {
 		}
 		held := []any{1, 2, 3, "error"}
 		noScans(t, q, []stmt{
-			{"next", s.next, []any{"jobs", ""}},
+			{"next", s.next, []any{"jobs", "a", 1}},
 			{"take", s.take, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
 			{"fetch", s.fetch, []any{"jobs", "", 1}},
 			{"release", s.release, []any{"jobs", "", 1}},
@@ -90,6 +91,26 @@ func TestConsumePlans(t *testing.T) {
 			{"again", s.again, held[:3]},
 			{"dead", s.dead, errs([]any{1, 2, "error"})},
 		})
+	}
+}
+
+// The statements that hand the messages of the default subscription over
+// to the named ones read a batch of them by the index of the queue, and
+// look for one only there.
+func TestHandOverPlans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	s := q.handOverSQL()
+	stmts := []stmt{
+		{"left", s.left, []any{"jobs"}},
+		{"copy", s.copy, []any{"jobs", 0, 10}},
+		{"drop", s.drop, []any{"jobs", 0, 10}},
+	}
+	noScans(t, q, stmts)
+	for _, c := range stmts {
+		if p := strings.Join(plan(t, q, c.query, c.args...), "\n"); !strings.Contains(p, "INDEX "+defaultTable+"_due (queue=? AND sub=? AND state=?)") {
+			t.Errorf("%s does not read the messages by %s_due:\n%s", c.name, defaultTable, p)
+		}
 	}
 }
 
@@ -178,6 +199,120 @@ func TestCleanPlans(t *testing.T) {
 	}
 	if strings.Contains(s.over, "count(") {
 		t.Error("over counts the dead messages")
+	}
+}
+
+// The move from the table of v0.2 reads its messages in the index of v0.2
+// on (queue, state, run_at), in order, and looks each key up in the index
+// of keys of the queue: a batch reads about a batch of rows, however many
+// the tables have.
+func TestMigratePlans(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	for _, subs := range [][]string{nil, {"a", "b"}} {
+		var opts []Option
+		if subs != nil {
+			opts = append(opts, Subscriptions(subs...))
+		}
+		q := newQueue(t, db, "jobs", opts...)
+		s := q.migrateSQL()
+		args := []any{"jobs", 1, 2, 10, 3, "error"}
+		stmts := []stmt{
+			{"move", s.move, args},
+			{"drop", s.drop, args[:4]},
+		}
+		noScans(t, q, stmts)
+		for _, c := range stmts {
+			p := strings.Join(plan(t, q, c.query, c.args...), "\n")
+			// The picked messages are sorted with their copies, at most a
+			// batch of rows: the picking itself reads the index in order.
+			if !strings.Contains(p, "INDEX "+oldTable+"_due (queue=? AND state=? AND run_at<?)") {
+				t.Errorf("%s does not read %s_due:\n%s", c.name, oldTable, p)
+			}
+			if c.name == "drop" && strings.Contains(p, "TEMP B-TREE") {
+				t.Errorf("drop sorts the messages:\n%s", p)
+			}
+			if c.name == "move" && !strings.Contains(p, defaultTable+"_key") {
+				t.Errorf("move does not look the key up in %s_key:\n%s", defaultTable, p)
+			}
+		}
+	}
+}
+
+// The statements of the triggers on the table of v0.2 find a key in the
+// index of keys of the default table, and those on the marks of a queue
+// read them in the index of the queue: none reads a whole table. markHeld
+// reads the rows that v0.2 holds by the index of v0.2, not those it does
+// not hold.
+func TestMarkPlans(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	q := newQueue(t, db, "jobs")
+	m := q.markSQL()
+	// The statements of a trigger, on a row of v0.2 given as parameters,
+	// with the tables named with their database, as the trigger finds them.
+	row := strings.NewReplacer("NEW.queue", "?1", "OLD.queue", "?1", "NEW.dedup_key", "?2", "OLD.dedup_key", "?2", "NEW.created_at", "?3",
+		"NEW.state", "?4", "NEW.run_at", "?5", " "+defaultTable+" ", " main."+defaultTable+" ")
+	triggers := []stmt{
+		{"taken", `SELECT ` + row.Replace(m.taken), []any{"jobs", "k"}},
+		{"mark", row.Replace(m.mark), []any{"jobs", "k", 1}},
+		{"unmark", row.Replace(m.unmark), []any{"jobs", "k"}},
+	}
+	// stateTrigger, on a row confirmed and on one taken.
+	for _, state := range []int{2, 1} {
+		triggers = append(triggers,
+			stmt{fmt.Sprint("keep in state ", state), row.Replace(m.keep), []any{"jobs", "k", nil, state, 5}},
+			stmt{fmt.Sprint("remark in state ", state), row.Replace(m.remark), []any{"jobs", "k", 1, state, 5}})
+	}
+	for _, c := range triggers {
+		if strings.Contains(c.query, "NEW.") || strings.Contains(c.query, "OLD.") || strings.Contains(c.query, " "+defaultTable+" ") {
+			t.Fatalf("%s is not all given: %s", c.name, c.query)
+		}
+	}
+	// Each trigger runs those statements.
+	for i, bodies := range [][]string{{m.taken}, {m.mark}, {m.keep, m.remark}, {m.unmark}} {
+		for _, body := range bodies {
+			if !strings.Contains(m.triggers[i], body) {
+				t.Errorf("trigger %d does not run %s", i, body)
+			}
+		}
+	}
+	if !strings.Contains(m.triggers[2], stateTrigger+" AFTER UPDATE OF state ON") {
+		t.Errorf("trigger 2 is not the one of a change of state: %s", m.triggers[2])
+	}
+	noScans(t, q, triggers)
+	for _, c := range triggers {
+		p := plan(t, q, c.query, c.args...)
+		for _, step := range p {
+			if strings.HasPrefix(step, "SEARCH main."+defaultTable+" ") && !strings.Contains(step, "INDEX "+defaultTable+"_key (queue=? AND dedup_key=?)") {
+				t.Errorf("%s does not find the key by %s_key: %s", c.name, defaultTable, step)
+			}
+		}
+	}
+	noScans(t, q, []stmt{
+		{"unmarkStale", m.unmarkStale, []any{10}},
+		{"markHeld", m.markHeld, []any{"jobs", 10}},
+		{"sweep", m.sweep, []any{"jobs", 10}},
+	})
+	// state reads the schema, which has a row for each table, index and
+	// trigger.
+	for _, step := range plan(t, q, m.state, oldTable, "jobs") {
+		if strings.HasPrefix(step, "SCAN main.") && step != "SCAN main.sqlite_schema" {
+			t.Errorf("state: %s", step)
+		}
+	}
+	for _, c := range []stmt{{"state", m.state, []any{oldTable, "jobs"}}, {"unmarkStale", m.unmarkStale, []any{10}}, {"sweep", m.sweep, []any{"jobs", 10}}} {
+		if p := strings.Join(plan(t, q, c.query, c.args...), "\n"); !strings.Contains(p, "INDEX "+defaultTable+"_due (queue=? AND sub=? AND state=? AND run_at=?)") {
+			t.Errorf("%s does not read the marks by %s_due:\n%s", c.name, defaultTable, p)
+		}
+	}
+	if p := strings.Join(plan(t, q, m.unmarkStale, 10), "\n"); !strings.Contains(p, "INDEX "+oldTable+"_key (queue=? AND dedup_key=?)") {
+		t.Errorf("unmarkStale does not look the key up in %s_key:\n%s", oldTable, p)
+	}
+	p := strings.Join(plan(t, q, m.markHeld, "jobs", 10), "\n")
+	t.Logf("markHeld:\n%s", p)
+	if !strings.Contains(p, "INDEX "+oldTable+"_due (queue=? AND state=?)") || !strings.Contains(p, "INDEX "+defaultTable+"_key (queue=? AND dedup_key=?)") {
+		t.Errorf("markHeld does not read the rows v0.2 holds by %s_due, and look their keys up in %s_key:\n%s", oldTable, defaultTable, p)
 	}
 }
 

@@ -481,28 +481,39 @@ func TestUnsubscribeLeft(t *testing.T) {
 }
 
 // holdLock holds the write lock of the database for d from now, as a long
-// transaction of the program does.
-func holdLock(t *testing.T, db *sql.DB, d time.Duration) {
+// transaction of the program does. The func it returns waits until the
+// lock is let go and gives the time read just before: no write that waited
+// for the lock runs before it.
+func holdLock(t *testing.T, db *sql.DB, d time.Duration) (released func() time.Time) {
 	t.Helper()
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
+	var at time.Time
 	done := make(chan struct{})
 	time.AfterFunc(d, func() {
+		at = time.Now()
 		tx.Commit()
 		close(done)
 	})
 	t.Cleanup(func() { <-done })
+	return func() time.Time {
+		<-done
+		return at
+	}
 }
 
 // The time a key is kept counts from when the write that frees its message
 // runs, not from when the write began to wait for the write lock: so that
-// publishing the key right after does nothing.
+// publishing the key right after does nothing. The write runs once the
+// lock is let go, so the key is kept until then and keep more at least.
+// How soon a publish would come after the write depends on the machine,
+// so the test reads the row rather than publishing.
 func TestKeyKeptFromWrite(t *testing.T) {
 	const keep, wait = 200 * time.Millisecond, 400 * time.Millisecond
 	short := limited(func(l *limits) { l.keepKey = keep })
-	handled := func(t *testing.T, db *sql.DB, q *Queue, opts ...ConsumeOption) {
+	handled := func(t *testing.T, db *sql.DB, q *Queue, opts ...ConsumeOption) func() time.Time {
 		started, end := make(chan struct{}), make(chan struct{})
 		consume(t, q, func(context.Context, *Message) error {
 			close(started)
@@ -510,45 +521,51 @@ func TestKeyKeptFromWrite(t *testing.T) {
 			return nil
 		}, opts...)
 		recv(t, started, "the handler runs")
-		holdLock(t, db, wait)
+		released := holdLock(t, db, wait)
 		close(end)
 		eventually(t, 5*time.Second, "the message is handled", func() bool {
 			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) == 1
 		})
+		return released
 	}
 	for _, c := range []struct {
 		name string
-		free func(t *testing.T, db *sql.DB, q *Queue)
+		free func(t *testing.T, db *sql.DB, q *Queue) (released func() time.Time)
 	}{
-		{"Delete", func(t *testing.T, db *sql.DB, q *Queue) {
+		{"Delete", func(t *testing.T, db *sql.DB, q *Queue) func() time.Time {
 			id := insertDead(t, db, "jobs", "", time.Now(), "x", "k")
-			holdLock(t, db, wait)
+			released := holdLock(t, db, wait)
 			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
 				t.Fatalf("changed %d, want 1: %v", n, err)
 			}
+			return released
 		}},
-		{"cleanup", func(t *testing.T, db *sql.DB, q *Queue) {
+		{"cleanup", func(t *testing.T, db *sql.DB, q *Queue) func() time.Time {
 			insertDead(t, db, "jobs", "", time.Now().Add(-31*24*time.Hour), "x", "k")
-			holdLock(t, db, wait)
+			released := holdLock(t, db, wait)
 			clean(t, q)
+			return released
 		}},
-		{"Consume", func(t *testing.T, db *sql.DB, q *Queue) {
+		{"Consume", func(t *testing.T, db *sql.DB, q *Queue) func() time.Time {
 			publish(t, q, "x", Dedup("k"))
-			handled(t, db, q)
+			return handled(t, db, q)
 		}},
-		{"Consume with Dead", func(t *testing.T, db *sql.DB, q *Queue) {
+		{"Consume with Dead", func(t *testing.T, db *sql.DB, q *Queue) func() time.Time {
 			insertDead(t, db, "jobs", "", time.Now(), "x", "k")
-			handled(t, db, q, Dead())
+			return handled(t, db, q, Dead())
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db := openDB(t)
 			q := newQueue(t, db, "jobs", short)
 			q.cl.wait()
-			c.free(t, db, q)
-			publish(t, q, "again", Dedup("k"))
-			if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0`); n != 0 {
-				t.Fatal("the key was free right after the write that kept it")
+			released := c.free(t, db, q)()
+			rs := rowsOf(t, db, defaultTable, "dedup_key = 'k'")
+			if len(rs) != 1 || rs[0].state != stateDone {
+				t.Fatalf("rows with the key: %+v, want the one kept for it", rs)
+			}
+			if want := released.Add(keep).UnixMilli(); rs[0].runAt < want {
+				t.Fatalf("the key is kept until %d, %d ms before the lock was let go and keep more", rs[0].runAt, want-rs[0].runAt)
 			}
 		})
 	}
