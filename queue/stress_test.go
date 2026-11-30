@@ -579,7 +579,7 @@ func TestKeysSteady(t *testing.T) {
 	// from its result), and the message must not be let in.
 	var mustDrop []string
 	tries := 0
-	waitPoints(t, &mu, &points, keep+2*every, run, func() {
+	publishAgain := func() {
 		mu.Lock()
 		var d done
 		for i := len(recent) - 1; i >= 0; i-- {
@@ -600,16 +600,23 @@ func TestKeysSteady(t *testing.T) {
 		if time.Since(d.at) < keep {
 			mustDrop = append(mustDrop, body)
 		}
-	})
+	}
+	waitPoints(t, &mu, &points, keep+2*every, run, publishAgain)
+	// Where a commit is slow, a Publish waits behind the other writes, and
+	// fewer of them return within keep: it goes on until 10 did.
+	for deadline := time.Now().Add(time.Minute); len(mustDrop) < 10; {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d keys published again in time", len(mustDrop), tries)
+		}
+		publishAgain()
+		time.Sleep(20 * time.Millisecond)
+	}
 	stopPub()
 	stopSample()
 	r.alive(t)
 	// A key goes once keepKey passed and then a round of cleanup, which
 	// starts each every and may wait a little for the write lock.
 	steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50)
-	if len(mustDrop) < 10 {
-		t.Fatalf("%d of %d keys published again in time", len(mustDrop), tries)
-	}
 	for _, b := range mustDrop {
 		mu.Lock()
 		got := again[b]
