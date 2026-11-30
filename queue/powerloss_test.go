@@ -95,20 +95,21 @@ func TestPowerLoss(t *testing.T) {
 					add(plEvent{published: body})
 					continue
 				}
-				tx, err := db.Begin()
+				err := func() error {
+					tx, err := db.Begin()
+					if err != nil {
+						return err
+					}
+					defer tx.Rollback() // when it fails
+					if _, err := tx.Exec(`INSERT INTO orders (body) VALUES (?)`, body); err != nil {
+						return err
+					}
+					if err := q.PublishTx(t.Context(), tx, []byte(body)); err != nil {
+						return err
+					}
+					return tx.Commit()
+				}()
 				if err != nil {
-					t.Error(err)
-					return
-				}
-				if _, err := tx.Exec(`INSERT INTO orders (body) VALUES (?)`, body); err != nil {
-					t.Error(err)
-					return
-				}
-				if err := q.PublishTx(t.Context(), tx, []byte(body)); err != nil {
-					t.Error(err)
-					return
-				}
-				if err := tx.Commit(); err != nil {
 					t.Error(err)
 					return
 				}
@@ -180,7 +181,7 @@ func TestPowerLoss(t *testing.T) {
 // plCheck opens the database a power loss left at path and says what is
 // wrong with it: it must pass integrity_check, and hold each message
 // published, unless a handler got it, each with the row of the program
-// written with it.
+// written with it, and the message of each row of the program there.
 func plCheck(path string, published, got map[string]bool) error {
 	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
 	if err != nil {
@@ -207,6 +208,14 @@ func plCheck(path string, published, got map[string]bool) error {
 		fmt.Sscanf(b, "%d-%d", &g, &i)
 		if i%2 == 1 && !orders[b] {
 			return fmt.Errorf("message %s was published in a transaction whose row is gone", b)
+		}
+	}
+	// The log has a message once its Publish returned, after the commit:
+	// the row of the program is there from the commit on, and so must its
+	// message be.
+	for b := range orders {
+		if !got[b] && !there[b] {
+			return fmt.Errorf("the row of orders of %s is there, and its message is gone, and no handler got it", b)
 		}
 	}
 	return nil

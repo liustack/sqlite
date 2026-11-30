@@ -568,6 +568,17 @@ func TestKillKeepsPublished(t *testing.T) {
 				t.FailNow()
 			}
 		}
+		// A message published in a transaction is said once the commit
+		// returned, and a kill can come between: its row of the program
+		// is there from the commit on, and so must its message be.
+		for b := range orders {
+			if _, ok := there[b]; !ok && !handled[b] {
+				t.Errorf("round %d: the row of orders of %s is there, and its message is gone, never handled", round, b)
+				if lost++; lost > 10 {
+					t.FailNow()
+				}
+			}
+		}
 		t.Logf("round %d: %d published, %d handled, %d in the table", round, len(published), len(handled), len(there))
 	}
 }
