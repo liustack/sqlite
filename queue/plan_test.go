@@ -155,8 +155,14 @@ func TestCleanPlans(t *testing.T) {
 			t.Errorf("%s does not read %s_dead:\n%s", name, defaultTable, p)
 		}
 	}
-	if p := strings.Join(plan(t, q, s.over, "jobs", "", 1, 5, 10), "\n"); strings.Contains(p, "TEMP B-TREE") {
+	p := strings.Join(plan(t, q, s.over, "jobs", "", 1, 5, 10), "\n")
+	if strings.Contains(p, "TEMP B-TREE") {
 		t.Errorf("over sorts the dead messages:\n%s", p)
+	}
+	// Each batch would read all the dead messages of the subscription: a
+	// round that drops many would take time that grows as their square.
+	if strings.Contains(p, "SCALAR SUBQUERY") {
+		t.Errorf("over counts the dead messages:\n%s", p)
 	}
 }
 
