@@ -195,6 +195,9 @@ var (
 	errClosed   = errors.New("queue: the database is closed")
 )
 
+// errRemoved is what Consume returns once its subscription is removed.
+var errRemoved = errors.New("queue: Consume ended")
+
 // leaseEnded is the error of a message that was taken and whose hold ended
 // before its handler had a result.
 const leaseEnded = "queue: taken and not handled before the hold ended: the process stopped or died, or the handler ran past MaxRun"
@@ -229,7 +232,9 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // subscription is not declared, and when the database is closed. When the
 // database fails, Consume tries again, and returns its error once it failed
 // for a minute with no success. It also returns an error when each worker
-// is held by a handler that ran past MaxRun and does not return.
+// is held by a handler that ran past MaxRun and does not return, and once
+// Unsubscribe removed its subscription: then the handlers that run have
+// their time, as when ctx ends.
 func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
 	cfg := consumeConfig{workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming()}
 	for _, o := range opts {
@@ -368,9 +373,11 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	byToken := ` WHERE id = ?1 AND token = ?2 AND state = ` + held
 	last := attempt + ` >= ?6`
 	return consumeSQL{
-		// When the first waiting message comes due, and when the first
-		// hold ends.
-		next: `SELECT (SELECT min(run_at)` + in + waiting + `), (SELECT min(run_at)` + in + held + `)`,
+		// When the first waiting message comes due, when the first hold
+		// ends, and whether the subscription is still there: the default
+		// one, or one declared.
+		next: `SELECT (SELECT min(run_at)` + in + waiting + `), (SELECT min(run_at)` + in + held + `),
+			?2 = '' OR EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2)`,
 		// Holds for ?4 ms from when it runs, for token ?3, up to ?5
 		// messages that came due or whose hold ended, the oldest first. A
 		// message taken ?6 times is gone instead. ?7 is the error of a hold
@@ -570,6 +577,11 @@ func (c *consumer) run(ctx context.Context) error {
 		switch {
 		case closedDB(err):
 			return c.stop(err, errClosed)
+		case errors.Is(err, errRemoved):
+			// As when ctx ends: the handlers that run have their time. What
+			// they write finds no row, as the messages went with the
+			// subscription.
+			return c.shutdown(err)
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
 		case err != nil:
@@ -618,13 +630,17 @@ func (c *consumer) slots() (free int, stuck time.Time) {
 
 // next says when to look for messages again: zero when one may be taken
 // now, else when the next comes due or the next hold ends, at the latest
-// after poll.
+// after poll. It fails with errRemoved once the subscription is removed.
 func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
 	var waiting, held *int64
-	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub).Scan(&waiting, &held); err != nil {
+	var there bool
+	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub).Scan(&waiting, &held, &there); err != nil {
 		return time.Time{}, err
+	}
+	if !there {
+		return time.Time{}, fmt.Errorf("%w: subscription %q of queue %q was removed (Unsubscribe), and gets no message", errRemoved, c.cfg.sub, c.q.name)
 	}
 	now := time.Now()
 	until := now.Add(c.cfg.t.poll)

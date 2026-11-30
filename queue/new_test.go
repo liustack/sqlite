@@ -198,6 +198,49 @@ func TestUnsubscribe(t *testing.T) {
 	}
 }
 
+// A Consume of a subscription that runs as Unsubscribe removes it ends,
+// with Dead too, and says why: the subscription has nothing to hand out,
+// and gets nothing. A Consume of another subscription goes on.
+func TestUnsubscribeEndsConsume(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	fast := timed(func(t *timing) { t.poll = 10 * time.Millisecond })
+	got := make(chan string, 10)
+	h := func(sub string) func(context.Context, *Message) error {
+		return func(_ context.Context, m *Message) error {
+			got <- sub + " " + string(m.Body)
+			return nil
+		}
+	}
+	// Each runs once it handled a message.
+	publish(t, q, "first")
+	put(t, db, "orders", "a", stateDead, time.Now(), "")
+	live := consume(t, q, h("a"), Sub("a"), fast)
+	dead := consume(t, q, h("dead a"), Sub("a"), Dead(), fast)
+	other := consume(t, q, h("b"), Sub("b"), fast)
+	want := map[string]bool{"a first": true, "dead a *": true, "b first": true}
+	for range want {
+		if s := recv(t, got, "a message"); !want[s] {
+			t.Fatalf("handled %q", s)
+		}
+	}
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	for name, r := range map[string]*running{"Consume": live, "Consume with Dead": dead} {
+		if err := r.wait(t, 5*time.Second); err == nil || !strings.Contains(err.Error(), `subscription "a"`) || !strings.Contains(err.Error(), "removed") {
+			t.Errorf("%s of a subscription removed: %v, want why", name, err)
+		}
+	}
+	publish(t, q, "second")
+	if s := recv(t, got, "a message"); s != "b second" {
+		t.Fatalf("handled %q, want b second", s)
+	}
+	if err := other.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // An Unsubscribe that stops before its end leaves the subscription
 // declared, with the messages it did not remove, so that its key is kept
 // and Consume goes on with them. Unsubscribe again ends the work.

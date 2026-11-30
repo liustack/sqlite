@@ -532,7 +532,9 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 // Unsubscribe removes the named subscription name of the queue, and its
 // messages at once, those dead too. A message with a key keeps it for 24
 // hours (Dedup). A message published from then on does not go to the
-// subscription, and Consume of it fails. Once a queue has no named
+// subscription. A Consume of it fails, and one that runs returns an error
+// that says so the next time it looks for messages. What its handlers
+// that run then write finds no message. Once a queue has no named
 // subscription left, its messages go to the default subscription again.
 //
 // The messages are removed a batch at a time while the subscription is
