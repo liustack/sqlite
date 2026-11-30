@@ -78,7 +78,7 @@ func TestConsumePlans(t *testing.T) {
 		}
 		held := []any{1, 2, 3, "error"}
 		noScans(t, q, []stmt{
-			{"next", s.next, []any{"jobs", ""}},
+			{"next", s.next, []any{"jobs", "a", 1}},
 			{"take", s.take, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
 			{"fetch", s.fetch, []any{"jobs", "", 1}},
 			{"release", s.release, []any{"jobs", "", 1}},

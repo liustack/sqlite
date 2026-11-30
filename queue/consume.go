@@ -15,6 +15,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -233,8 +234,8 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // database fails, Consume tries again, and returns its error once it failed
 // for a minute with no success. It also returns an error when each worker
 // is held by a handler that ran past MaxRun and does not return, and once
-// Unsubscribe removed its subscription: then the handlers that run have
-// their time, as when ctx ends.
+// Unsubscribe removed its subscription, also when it was declared again
+// since: then the handlers that run have their time, as when ctx ends.
 func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
 	cfg := consumeConfig{workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming()}
 	for _, o := range opts {
@@ -252,7 +253,7 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	case cfg.named && cfg.sub == "":
 		return errors.New("queue: Sub with no name")
 	}
-	subs, err := q.readSubs(ctx, cfg.t)
+	subs, declared, err := q.readSubs(ctx, cfg.t)
 	if err != nil || ctx.Err() != nil {
 		return err
 	}
@@ -262,6 +263,9 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	c := &consumer{
 		q: q, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
 		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}),
+	}
+	if cfg.named {
+		c.declared = declared[slices.Index(subs, cfg.sub)]
 	}
 	renewed := make(chan struct{})
 	go func() {
@@ -303,31 +307,51 @@ func (c *consumer) cleanLoop(ctx context.Context) {
 	}
 }
 
-// readSubs reads the subscriptions of the queue as Consume starts. While the
-// database fails, it tries again as run does, and gives the error once the
-// database failed for giveUp. It gives nothing when ctx ends first.
-func (q *Queue) readSubs(ctx context.Context, t timing) ([]string, error) {
+// readSubs reads the named subscriptions of the queue as Consume starts,
+// and when each was declared. While the database fails, it tries again as
+// run does, and gives the error once the database failed for giveUp. It
+// gives nothing when ctx ends first.
+func (q *Queue) readSubs(ctx context.Context, t timing) (subs []string, declared []int64, err error) {
 	wait := t.retryWait[0]
 	var failing time.Time
 	for {
 		sctx, cancel := context.WithTimeout(ctx, q.wait)
-		subs, err := q.subscriptions(sctx)
+		subs, declared, err = q.declarations(sctx)
 		cancel()
 		switch {
 		case err == nil:
-			return subs, nil
+			return subs, declared, nil
 		case ctx.Err() != nil:
-			return nil, nil
+			return nil, nil, nil
 		case closedDB(err):
-			return nil, err
+			return nil, nil, err
 		case failing.IsZero():
 			failing = time.Now()
 		case time.Since(failing) >= t.giveUp:
-			return nil, fmt.Errorf("queue: the database failed for %v: %w", t.giveUp, err)
+			return nil, nil, fmt.Errorf("queue: the database failed for %v: %w", t.giveUp, err)
 		}
 		sleep(wait, ctx.Done(), nil, nil)
 		wait = min(2*wait, t.retryWait[1])
 	}
+}
+
+// declarations gives the named subscriptions of the queue, by name, and
+// when each was declared.
+func (q *Queue) declarations(ctx context.Context) (subs []string, declared []int64, err error) {
+	rows, err := q.db.QueryContext(ctx, `SELECT sub, declared_at FROM `+q.subs+` WHERE queue = ?1 ORDER BY sub`, q.name)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var s string
+		var at int64
+		if err := rows.Scan(&s, &at); err != nil {
+			return nil, nil, err
+		}
+		subs, declared = append(subs, s), append(declared, at)
+	}
+	return subs, declared, rows.Err()
 }
 
 // nowMS is the time a statement runs at, in milliseconds since 1970.
@@ -375,9 +399,9 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	return consumeSQL{
 		// When the first waiting message comes due, when the first hold
 		// ends, and whether the subscription is still there: the default
-		// one, or one declared.
+		// one, or one declared at ?3.
 		next: `SELECT (SELECT min(run_at)` + in + waiting + `), (SELECT min(run_at)` + in + held + `),
-			?2 = '' OR EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2)`,
+			?2 = '' OR EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3)`,
 		// Holds for ?4 ms from when it runs, for token ?3, up to ?5
 		// messages that came due or whose hold ended, the oldest first. A
 		// message taken ?6 times is gone instead. ?7 is the error of a hold
@@ -421,6 +445,9 @@ type consumer struct {
 	h   func(context.Context, *Message) error
 	cfg consumeConfig
 	sql consumeSQL
+	// declared is when the named subscription was declared, as Consume
+	// started: one removed and declared again is another.
+	declared int64
 	// bg is the caller's context without its end: the parent of the
 	// contexts of the handlers, and of the writes, which must land after
 	// ctx ended.
@@ -630,13 +657,14 @@ func (c *consumer) slots() (free int, stuck time.Time) {
 
 // next says when to look for messages again: zero when one may be taken
 // now, else when the next comes due or the next hold ends, at the latest
-// after poll. It fails with errRemoved once the subscription is removed.
+// after poll. It fails with errRemoved once the subscription is removed,
+// also when it was declared again since.
 func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
 	var waiting, held *int64
 	var there bool
-	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub).Scan(&waiting, &held, &there); err != nil {
+	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub, c.declared).Scan(&waiting, &held, &there); err != nil {
 		return time.Time{}, err
 	}
 	if !there {

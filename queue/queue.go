@@ -516,9 +516,10 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 // messages at once, those dead too. A message with a key keeps it for 24
 // hours (Dedup). A message published from then on does not go to the
 // subscription. A Consume of it fails, and one that runs returns an error
-// that says so the next time it looks for messages. What its handlers
-// that run then write finds no message. Once a queue has no named
-// subscription left, its messages go to the default subscription again.
+// that says so the next time it looks for messages, also when the
+// subscription is declared again by then. What its handlers that run then
+// write finds no message. Once a queue has no named subscription left, its
+// messages go to the default subscription again.
 //
 // The messages are removed a batch at a time while the subscription is
 // still declared, so that other writes go on in between, and the last of

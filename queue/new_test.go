@@ -241,6 +241,47 @@ func TestUnsubscribeEndsConsume(t *testing.T) {
 	}
 }
 
+// A subscription removed and declared again while a Consume of it runs is
+// another one: the Consume ends as for one removed, and hands out none of
+// its messages, also when it was busy as it happened.
+func TestRedeclareEndsConsume(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a"))
+	fast := timed(func(t *timing) { t.poll = 10 * time.Millisecond })
+	got := make(chan string, 10)
+	running, release := make(chan struct{}), make(chan struct{})
+	r := consume(t, q, func(_ context.Context, m *Message) error {
+		got <- string(m.Body)
+		if string(m.Body) == "first" {
+			close(running)
+			<-release
+		}
+		return nil
+	}, Sub("a"), Workers(1), fast)
+	publish(t, q, "first")
+	<-running
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	q = newQueue(t, db, "orders", Subscriptions("a"))
+	publish(t, q, "second")
+	close(release)
+	if err := r.wait(t, 5*time.Second); err == nil || !strings.Contains(err.Error(), `subscription "a"`) || !strings.Contains(err.Error(), "removed") {
+		t.Fatalf("Consume of a subscription removed and declared again: %v, want why", err)
+	}
+	if s := recv(t, got, "the first message"); s != "first" {
+		t.Fatalf("handled %q, want first", s)
+	}
+	select {
+	case s := <-got:
+		t.Fatalf("the Consume of the subscription removed handled %q", s)
+	default:
+	}
+	if rs := rowsOf(t, db, defaultTable, "sub = 'a' AND state = 0"); len(rs) != 1 || string(rs[0].body) != "second" {
+		t.Fatalf("rows %+v, want second waiting", rs)
+	}
+}
+
 // An Unsubscribe that stops before its end leaves the subscription
 // declared, with the messages it did not remove, so that its key is kept
 // and Consume goes on with them. Unsubscribe again ends the work.
