@@ -573,9 +573,9 @@ func TestKillKeepsPublished(t *testing.T) {
 }
 
 // column gives the first column of the rows of a query, as text.
-func column(t *testing.T, db *sql.DB, query string) []string {
+func column(t *testing.T, db *sql.DB, query string, args ...any) []string {
 	t.Helper()
-	rows, err := db.Query(query)
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -34,6 +36,13 @@ import (
 // subscription it went to: handled, dead, or removed by a rule the docs
 // name (Unsubscribe, Delete, a handler of dead messages). A message that
 // Dedup left out or whose transaction was rolled back must never come.
+//
+// An end counts only for what it really did: a handler that returned nil
+// only once Consume wrote its result, Delete only for the IDs it says it
+// deleted, Unsubscribe only for the messages the subscription had as it
+// ran. And a Consume may end only as the test made it: stopped, its
+// subscription removed, the database closed, or its workers held past
+// MaxRun.
 //
 // The seed is in the log of a failure. QUEUE_SEED runs that seed again,
 // and QUEUE_STRESS runs 3,000 operations instead of 250. The order in
@@ -60,9 +69,13 @@ func TestRandom(t *testing.T) {
 		newOpts: []Option{limited(func(l *limits) { l.every = 100 * time.Millisecond })},
 		msgs:    map[string]*sent{}, ghosts: map[string]string{}, keys: map[string]bool{},
 		orders: map[string]bool{}, unsubs: map[string][]int{},
-		handled: map[pair]bool{}, deadHandled: map[pair]bool{}, deleted: map[pair]bool{}, seen: map[string]bool{},
+		notWritten: map[take]bool{}, deleted: map[pair]bool{}, removed: map[pair]bool{}, seen: map[string]bool{},
 	}
-	r.open()
+	r.db = openPath(t, r.path)
+	r.newQueue()
+	// Registered after the database: it runs before the database closes,
+	// also after a Fatal.
+	t.Cleanup(r.stopAll)
 	if _, err := r.db.Exec(`CREATE TABLE orders (body TEXT PRIMARY KEY) STRICT`); err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +139,24 @@ type runner struct {
 	cancel context.CancelFunc
 	ended  chan struct{}
 	err    error
+	// What the test did to it: stopped it, or closed the database under it.
+	stopped, closed bool
+	// running is how many of its handlers run.
+	running atomic.Int64
+}
+
+// take is a message handed to a handler: by a Consume, its ID and attempt.
+type take struct {
+	rn      *runner
+	id      int64
+	attempt int
+}
+
+// success is a handler that returned nil.
+type success struct {
+	p    pair
+	dead bool
+	t    take
 }
 
 type randomRun struct {
@@ -149,16 +180,19 @@ type randomRun struct {
 	unsubs map[string][]int  // the operations that removed each subscription
 	firsts []declared
 
-	// What the handlers did.
-	mu          sync.Mutex
-	handled     map[pair]bool // a handler returned nil
-	deadHandled map[pair]bool // a handler of dead messages returned nil
-	deleted     map[pair]bool // Delete was given its ID while it was dead
-	seen        map[string]bool
+	// What the handlers and the operations did.
+	mu        sync.Mutex
+	successes []success
+	// notWritten is the takes whose results Consume did not write: it
+	// logged that the message was no longer held for the handler, or it
+	// returned first.
+	notWritten map[take]bool
+	deleted    map[pair]bool // Delete said it deleted its ID
+	removed    map[pair]bool // it was in its subscription as Unsubscribe removed it
+	seen       map[string]bool
 }
 
-func (r *randomRun) open() {
-	r.db = openPath(r.t, r.path)
+func (r *randomRun) newQueue() {
 	q, err := New(r.t.Context(), r.db, "jobs", r.newOpts...)
 	if err != nil {
 		r.t.Fatal(err)
@@ -218,6 +252,7 @@ func (r *randomRun) publishTx() {
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	defer tx.Rollback() // on a Fatal
 	commit := r.rng.IntN(10) < 7
 	keys := map[string]bool{}
 	type one struct {
@@ -277,10 +312,18 @@ func (r *randomRun) timing() ConsumeOption {
 	})
 }
 
+// succeeded takes note of a handler of rn that returns nil for m.
+func (r *randomRun) succeeded(m *Message, sub string, rn *runner) error {
+	r.mu.Lock()
+	r.successes = append(r.successes, success{p: pair{string(m.Body), sub}, dead: rn.dead, t: take{rn, m.ID, m.Attempt}})
+	r.mu.Unlock()
+	return nil
+}
+
 // handler is the handler of a Consume of sub: what it does with a message
 // the seed says, by its body and attempt.
-func (r *randomRun) handler(sub string, dead bool) func(context.Context, *Message) error {
-	return func(ctx context.Context, m *Message) error {
+func (r *randomRun) handler(sub string, dead bool) func(context.Context, *Message, *runner) error {
+	return func(ctx context.Context, m *Message, rn *runner) error {
 		body := string(m.Body)
 		r.mu.Lock()
 		r.seen[body] = true
@@ -288,21 +331,15 @@ func (r *randomRun) handler(sub string, dead bool) func(context.Context, *Messag
 		h := fnv.New64a()
 		fmt.Fprint(h, sub, "/", body, "/", m.Attempt, "/", dead)
 		c := rand.New(rand.NewPCG(r.seed, h.Sum64()))
-		done := func(set map[pair]bool) error {
-			r.mu.Lock()
-			set[pair{body, sub}] = true
-			r.mu.Unlock()
-			return nil
-		}
 		if dead {
 			if c.IntN(2) == 0 {
-				return done(r.deadHandled)
+				return r.succeeded(m, sub, rn)
 			}
 			return errors.New("the handler of dead messages fails")
 		}
 		switch k := c.IntN(100); {
 		case k < 45:
-			return done(r.handled)
+			return r.succeeded(m, sub, rn)
 		case k < 60:
 			return errors.New("fails")
 		case k < 67:
@@ -320,14 +357,46 @@ func (r *randomRun) handler(sub string, dead bool) func(context.Context, *Messag
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(time.Duration(c.IntN(20)) * time.Millisecond):
-				return done(r.handled)
+				return r.succeeded(m, sub, rn)
 			}
 		}
 	}
 }
 
+// resultLog is the log of a Consume of the test. It keeps the takes whose
+// results Consume did not write, as the message was no longer held for the
+// handler.
+type resultLog struct {
+	r  *randomRun
+	rn *runner
+}
+
+func (l resultLog) Enabled(context.Context, slog.Level) bool { return true }
+func (l resultLog) WithAttrs([]slog.Attr) slog.Handler       { return l }
+func (l resultLog) WithGroup(string) slog.Handler            { return l }
+
+func (l resultLog) Handle(_ context.Context, rec slog.Record) error {
+	if !strings.HasPrefix(rec.Message, "queue: result not written") {
+		return nil
+	}
+	t := take{rn: l.rn}
+	rec.Attrs(func(a slog.Attr) bool {
+		switch a.Key {
+		case "id":
+			t.id = a.Value.Int64()
+		case "attempt":
+			t.attempt = int(a.Value.Int64())
+		}
+		return true
+	})
+	l.r.mu.Lock()
+	l.r.notWritten[t] = true
+	l.r.mu.Unlock()
+	return nil
+}
+
 // start starts a Consume of sub with the handler h.
-func (r *randomRun) start(sub string, dead bool, h func(context.Context, *Message) error, opts ...ConsumeOption) *runner {
+func (r *randomRun) start(sub string, dead bool, h func(context.Context, *Message, *runner) error, opts ...ConsumeOption) *runner {
 	if sub != "" {
 		opts = append(opts, Sub(sub))
 	}
@@ -336,10 +405,15 @@ func (r *randomRun) start(sub string, dead bool, h func(context.Context, *Messag
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	rn := &runner{sub: sub, dead: dead, op: r.op, cancel: cancel, ended: make(chan struct{})}
+	opts = append(opts, Logger(slog.New(resultLog{r, rn})))
 	q := r.q
 	go func() {
 		defer close(rn.ended)
-		rn.err = q.Consume(ctx, h, opts...)
+		rn.err = q.Consume(ctx, func(ctx context.Context, m *Message) error {
+			rn.running.Add(1)
+			defer rn.running.Add(-1)
+			return h(ctx, m, rn)
+		}, opts...)
 	}()
 	r.running = append(r.running, rn)
 	return rn
@@ -359,6 +433,7 @@ func (r *randomRun) startConsume() {
 
 // stop stops a Consume and checks what it returned.
 func (r *randomRun) stop(rn *runner) {
+	rn.stopped = true
 	rn.cancel()
 	select {
 	case <-rn.ended:
@@ -366,11 +441,30 @@ func (r *randomRun) stop(rn *runner) {
 		r.t.Fatalf("op %d: a Consume of %q did not return 15s after its context ended", r.op, rn.sub)
 	}
 	r.ended(rn)
+	r.settle(rn)
 }
 
-// ended checks the error of a Consume that returned: one the docs give.
+// stopAll stops the Consumes that run, once the test ends, also after a
+// Fatal, so that none uses the database as it closes.
+func (r *randomRun) stopAll() {
+	for _, rn := range r.running {
+		rn.cancel()
+	}
+	for _, rn := range r.running {
+		select {
+		case <-rn.ended:
+		case <-time.After(15 * time.Second):
+			r.t.Errorf("a Consume of %q did not return 15s after the test ended", rn.sub)
+		}
+	}
+	r.running = nil
+}
+
+// ended checks the error of a Consume that returned: one the docs give,
+// for what the test did.
 func (r *randomRun) ended(rn *runner) {
 	r.running = slices.DeleteFunc(r.running, func(x *runner) bool { return x == rn })
+	rn.cancel()
 	// Consume reads the subscriptions as it starts, in its goroutine: the
 	// operations after the one that started it may have changed them.
 	changed := func(ops []int) bool { return slices.ContainsFunc(ops, func(op int) bool { return op >= rn.op }) }
@@ -378,15 +472,57 @@ func (r *randomRun) ended(rn *runner) {
 	for _, d := range r.firsts {
 		firsts = append(firsts, d.op)
 	}
+	removed := rn.sub != "" && changed(r.unsubs[rn.sub]) || rn.sub == "" && changed(firsts)
 	switch err := rn.err; {
-	case err == nil,
-		errors.Is(err, errRemoved),
-		strings.Contains(err.Error(), "database is closed"),
-		strings.Contains(err.Error(), "ran past MaxRun (100ms) and does not return"),
-		rn.sub != "" && strings.Contains(err.Error(), "has no subscription") && changed(r.unsubs[rn.sub]),
-		rn.sub == "" && strings.Contains(err.Error(), "has named subscriptions") && changed(firsts):
+	case err == nil:
+		if !rn.stopped {
+			r.t.Errorf("op %d: a Consume of %q returned nil, and its context did not end", r.op, rn.sub)
+		}
+	case errors.Is(err, errRemoved):
+		if !removed {
+			r.t.Errorf("op %d: a Consume of %q returned %v, and its subscription was not removed", r.op, rn.sub, err)
+		}
+	case strings.Contains(err.Error(), "database is closed"):
+		if !rn.closed {
+			r.t.Errorf("op %d: a Consume of %q returned %v, and the database was not closed", r.op, rn.sub, err)
+		}
+	case strings.Contains(err.Error(), "ran past MaxRun (100ms) and does not return"),
+		rn.sub != "" && strings.Contains(err.Error(), "has no subscription") && removed,
+		rn.sub == "" && strings.Contains(err.Error(), "has named subscriptions") && removed:
 	default:
 		r.t.Errorf("op %d: a Consume of %q returned %v", r.op, rn.sub, err)
+	}
+}
+
+// settle waits for the handlers of rn, which returned, to return, and
+// takes note of the results it did not write as it returned first: those
+// whose message is still held for the take.
+func (r *randomRun) settle(rn *runner) {
+	end := time.Now().Add(15 * time.Second)
+	for rn.running.Load() > 0 {
+		if time.Now().After(end) {
+			r.t.Fatalf("op %d: a handler of a Consume of %q still runs 15s after it returned", r.op, rn.sub)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	held, attempt := stateTaken, "attempt"
+	if rn.dead {
+		held, attempt = stateDeadHeld, "dead_attempt"
+	}
+	r.mu.Lock()
+	var takes []take
+	for _, s := range r.successes {
+		if s.t.rn == rn && !r.notWritten[s.t] {
+			takes = append(takes, s.t)
+		}
+	}
+	r.mu.Unlock()
+	for _, tk := range takes {
+		if count(r.t, r.db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ? AND state = ? AND `+attempt+` = ?`, tk.id, held, tk.attempt) > 0 {
+			r.mu.Lock()
+			r.notWritten[tk] = true
+			r.mu.Unlock()
+		}
 	}
 }
 
@@ -402,6 +538,7 @@ func (r *randomRun) reap() {
 		select {
 		case <-rn.ended:
 			r.ended(rn)
+			r.settle(rn)
 		default:
 		}
 	}
@@ -429,14 +566,27 @@ func (r *randomRun) declare() {
 	slices.Sort(r.subs)
 }
 
+// unsubscribe removes a subscription. What it removes are the messages
+// the subscription has as it runs: only the goroutine of the test publishes
+// and hands messages over.
 func (r *randomRun) unsubscribe() {
 	if len(r.subs) == 0 {
 		return
 	}
 	name := r.subs[r.rng.IntN(len(r.subs))]
+	notKept := `FROM ` + defaultTable + ` WHERE queue = 'jobs' AND sub = ? AND state <> ` + strconv.Itoa(stateDone)
+	had := column(r.t, r.db, `SELECT CAST(body AS TEXT) `+notKept, name)
 	if err := r.q.Unsubscribe(r.t.Context(), name); err != nil {
 		r.t.Fatalf("op %d: Unsubscribe(%q): %v", r.op, name, err)
 	}
+	if n := count(r.t, r.db, `SELECT count(*) `+notKept, name); n > 0 {
+		r.t.Errorf("op %d: Unsubscribe(%q) left %d messages of it", r.op, name, n)
+	}
+	r.mu.Lock()
+	for _, b := range had {
+		r.removed[pair{b, name}] = true
+	}
+	r.mu.Unlock()
 	r.subs = slices.DeleteFunc(r.subs, func(s string) bool { return s == name })
 	r.unsubs[name] = append(r.unsubs[name], r.op)
 }
@@ -477,27 +627,34 @@ func (r *randomRun) requeue() {
 	}
 }
 
+// delete deletes some dead messages, each with a Delete of its own, which
+// says whether it deleted it: a handler of dead messages may have taken it
+// since.
 func (r *randomRun) delete() {
 	sub, dead := r.someDead()
-	if len(dead) == 0 {
-		return
-	}
-	if _, err := r.q.Delete(r.t.Context(), ids(dead)...); err != nil {
-		r.t.Fatalf("op %d: Delete: %v", r.op, err)
-	}
-	r.mu.Lock()
 	for _, d := range dead {
-		r.deleted[pair{string(d.Body), sub}] = true
+		n, err := r.q.Delete(r.t.Context(), d.ID)
+		if err != nil {
+			r.t.Fatalf("op %d: Delete: %v", r.op, err)
+		}
+		if n == 1 {
+			r.mu.Lock()
+			r.deleted[pair{string(d.Body), sub}] = true
+			r.mu.Unlock()
+		}
 	}
-	r.mu.Unlock()
 }
 
 // reopen closes the database under the Consumes, and opens it again.
 func (r *randomRun) reopen() {
+	closed := slices.Clone(r.running)
+	for _, rn := range closed {
+		rn.closed = true
+	}
 	if err := r.db.Close(); err != nil {
 		r.t.Fatal(err)
 	}
-	for _, rn := range slices.Clone(r.running) {
+	for _, rn := range closed {
 		select {
 		case <-rn.ended:
 		case <-time.After(15 * time.Second):
@@ -505,7 +662,12 @@ func (r *randomRun) reopen() {
 		}
 		r.ended(rn)
 	}
-	r.open()
+	r.db = openPath(r.t, r.path)
+	// Before New, which may write.
+	for _, rn := range closed {
+		r.settle(rn)
+	}
+	r.newQueue()
 }
 
 // drain stops the Consumes, and handles what is left with handlers that
@@ -515,12 +677,11 @@ func (r *randomRun) drain() {
 		r.stop(rn)
 	}
 	for _, sub := range r.current() {
-		r.start(sub, false, func(ctx context.Context, m *Message) error {
+		r.start(sub, false, func(ctx context.Context, m *Message, rn *runner) error {
 			r.mu.Lock()
 			r.seen[string(m.Body)] = true
-			r.handled[pair{string(m.Body), sub}] = true
 			r.mu.Unlock()
-			return nil
+			return r.succeeded(m, sub, rn)
 		}, Workers(8), r.timing())
 	}
 	// Also the messages of the default subscription that cleanup is still
@@ -576,25 +737,30 @@ func (r *randomRun) check() {
 			t.Errorf("%s of %q was deleted and is dead", p.body, p.sub)
 		}
 	}
-	// unsubscribed says whether sub was removed after operation op.
-	unsubscribed := func(sub string, op int) bool {
-		for _, at := range r.unsubs[sub] {
-			if at > op {
-				return true
-			}
+	// A handler that returned nil counts once its result was written.
+	handled, deadHandled := map[pair]bool{}, map[pair]bool{}
+	written := 0
+	for _, s := range r.successes {
+		if r.notWritten[s.t] {
+			continue
 		}
-		return false
+		written++
+		if s.dead {
+			deadHandled[s.p] = true
+		} else {
+			handled[s.p] = true
+		}
 	}
-	// ended says whether the message has an end in sub, which it got at
-	// operation op: handled, dead, or removed.
-	ended := func(body, sub string, op int) bool {
+	// ended says whether the message has an end in sub: handled, dead, or
+	// removed.
+	ended := func(body, sub string) bool {
 		p := pair{body, sub}
-		return r.handled[p] || dead[p] > 0 || r.deadHandled[p] || r.deleted[p] || sub != "" && unsubscribed(sub, op)
+		return handled[p] || dead[p] > 0 || deadHandled[p] || r.deleted[p] || r.removed[p]
 	}
 	for body, m := range r.msgs {
 		for _, sub := range m.subs {
 			if sub != "" {
-				if !ended(body, sub, m.op) {
+				if !ended(body, sub) {
 					t.Errorf("%s, published at op %d to %q, is gone: not handled, dead or removed", body, m.op, sub)
 				}
 				continue
@@ -602,7 +768,7 @@ func (r *randomRun) check() {
 			// A message of the default subscription not handled by the next
 			// New that gave the queue named subscriptions went to each of
 			// those.
-			if ended(body, "", m.op) {
+			if ended(body, "") {
 				continue
 			}
 			i := slices.IndexFunc(r.firsts, func(d declared) bool { return d.op > m.op })
@@ -612,7 +778,7 @@ func (r *randomRun) check() {
 			}
 			d := r.firsts[i]
 			for _, s := range d.subs {
-				if !ended(body, s, d.op) {
+				if !ended(body, s) {
 					t.Errorf("%s, published at op %d to the default subscription and handed to %q at op %d, is gone", body, m.op, s, d.op)
 				}
 			}
@@ -641,6 +807,6 @@ func (r *randomRun) check() {
 	for _, ops := range r.unsubs {
 		removed += len(ops)
 	}
-	t.Logf("%d operations: %d messages, %d left out, %d handled, %d dead, %d dead handled, %d deleted, %d subscriptions removed, %d first declarations",
-		r.op-1, len(r.msgs), len(r.ghosts), len(r.handled), len(dead), len(r.deadHandled), len(r.deleted), removed, len(r.firsts))
+	t.Logf("%d operations: %d messages, %d left out, %d handled (%d results not written), %d dead, %d dead handled, %d deleted, %d subscriptions removed with %d messages, %d first declarations",
+		r.op-1, len(r.msgs), len(r.ghosts), len(handled), len(r.successes)-written, len(dead), len(deadHandled), len(r.deleted), removed, len(r.removed), len(r.firsts))
 }
