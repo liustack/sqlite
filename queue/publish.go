@@ -106,17 +106,15 @@ const inTx = "inside a transaction, use PublishTx with it: Publish runs outside 
 // use PublishTx: Publish would wait for that transaction to end. It waits
 // for a connection and the write lock up to the busy timeout of the
 // database (5 seconds unless the DSN sets busy_timeout), and fails then.
+// With a busy timeout of 0 it does not wait for the write lock, and waits
+// up to 5 seconds for a connection.
 func (q *Queue) Publish(ctx context.Context, body []byte, opts ...PublishOption) error {
 	query, args, err := q.statement(body, opts)
 	if err != nil {
 		return err
 	}
-	wctx := ctx
-	if q.wait > 0 {
-		var cancel context.CancelFunc
-		wctx, cancel = context.WithTimeout(ctx, q.wait)
-		defer cancel()
-	}
+	wctx, cancel := context.WithTimeout(ctx, q.wait)
+	defer cancel()
 	err = q.exec(wctx, query, args...)
 	var e interface{ Code() int }
 	switch {

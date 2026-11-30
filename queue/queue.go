@@ -38,6 +38,11 @@ const defaultTable = "_liustack_queue"
 // maxSubscriptions is the most named subscriptions a queue has.
 const maxSubscriptions = 64
 
+// noBusyWait is how long Publish waits for a connection when the busy
+// timeout of the database is 0: as long as with the busy timeout the driver
+// sets when the DSN sets none.
+const noBusyWait = 5 * time.Second
+
 // The states of a row of the table of messages, as the column state has
 // them. A row is a message for one subscription.
 const (
@@ -56,8 +61,8 @@ type Queue struct {
 	// on a connection would be found first.
 	table, subs string
 	sig         *queuehook.Signal
-	// wait is the busy timeout of the database: how long Publish waits for
-	// a connection and the write lock, the two together.
+	// wait is how long Publish waits for a connection and the write lock,
+	// the two together: the busy timeout of the database, or noBusyWait.
 	wait time.Duration
 
 	// The statements of Publish, with the names of the tables in them:
@@ -132,6 +137,11 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		return nil, err
 	}
 	q.wait = time.Duration(ms) * time.Millisecond
+	if q.wait <= 0 {
+		// SQLite then gives up on a lock at once, and the pool would wait
+		// for a connection for ever.
+		q.wait = noBusyWait
+	}
 	if len(c.subs) > 0 {
 		if err := q.declare(ctx, c.subs); err != nil {
 			return nil, err
