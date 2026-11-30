@@ -259,7 +259,15 @@ func TestConsumerMemory(t *testing.T) {
 // make a Publish wait well past the 100ms the bound leaves for the disk.
 func TestCleanupKeepsUp(t *testing.T) {
 	n := sized(300_000, 1_000_000)
-	db := openDB(t)
+	// The driver checkpoints while it holds the write lock, each time the
+	// WAL grew by 1000 pages, and a Publish that comes then waits for it.
+	// Cleanup changes pages all over the table, so a checkpoint while it
+	// runs copies up to a thousand pages to the database file: tens of
+	// milliseconds on a fast disk, seconds on one that writes a few hundred
+	// pages a second. That wait is the driver's, the same for any write of
+	// as many pages. The test measures what the queue holds the lock for,
+	// so the WAL is not checkpointed while it runs.
+	db := openDB(t, "_pragma=wal_autocheckpoint(0)", "_wal_limit=0")
 	q := newQueue(t, db, "jobs")
 	now := ms(time.Now())
 	for left := n; left > 0; left -= 10_000 {
