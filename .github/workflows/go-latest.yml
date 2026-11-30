@@ -58,20 +58,16 @@ jobs:
       GOARCH: ${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@v4
+      # Temporary files and Go caches off C: (see the action).
+      - uses: ./.github/actions/windows-disk
+        if: runner.os == 'Windows'
       - uses: actions/setup-go@v5
         with:
           go-version: stable
           check-latest: true
       - run: go version
       - run: go vet -asmdecl=false -tags sqlite_anygo ./...
-      # As in test.yml: on the system disk of the Windows runners a flush
-      # has waited seconds, so the tests keep their files on the disk of the
-      # workspace and the packages run one at a time.
-      - name: temporary files on Windows
-        if: runner.os == 'Windows'
-        run: |
-          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      # As in test.yml, the packages run one at a time on Windows.
       - run: go test -count=1 ${{ runner.os == 'Windows' && '-p 1' || '' }} -tags sqlite_anygo ./...
 
   # The Go releases the module lets build: the go line of go.mod and the
@@ -103,19 +99,17 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      # Temporary files and Go caches off C: (see the action).
+      - uses: ./.github/actions/windows-disk
+        if: runner.os == 'Windows'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: GO_VERSIONS_LIST=1 scripts/go-versions.sh
-      # As in test.yml: on the system disk of the Windows runners a flush
-      # has waited seconds, so the tests keep their files on the disk of the
-      # workspace and the packages run one at a time.
-      - name: temporary files on Windows
+      # As in test.yml, the packages run one at a time on Windows.
+      - name: one package at a time on Windows
         if: runner.os == 'Windows'
-        run: |
-          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "GO_VERSIONS_TESTFLAGS=-p 1" >> "$GITHUB_ENV"
+        run: echo "GO_VERSIONS_TESTFLAGS=-p 1" >> "$GITHUB_ENV"
       - name: Tests with each release
         run: scripts/go-versions.sh
       - name: Keep the logs
