@@ -45,6 +45,11 @@ func (q *Queue) migrateSQL() migrateSQL {
 	// The messages of v0.2 in state ?2 due by ?3: the first ?4 by when they
 	// came due, read in the index of v0.2 on (queue, state, run_at).
 	pick := `SELECT id FROM ` + o + ` WHERE queue = ?1 AND state = ?2 AND run_at <= ?3 ORDER BY run_at, id LIMIT ?4`
+	// A message copied to the default subscription keeps its ID, unless the
+	// table has it, as when the table of v0.2 was made again: a program may
+	// key the work of a message by its ID. A copy for a named subscription
+	// gets a new ID, as the first declaration of one gives.
+	keepID := `s.sub = '' AND NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE id = o.id)`
 	return migrateSQL{
 		// Copies them into the table of the queue, at ?5, one for each of
 		// its subscriptions (subsSQL), as Publish does:
@@ -62,8 +67,11 @@ func (q *Queue) migrateSQL() migrateSQL {
 		// version published meanwhile, is not copied, unless it is dead: the
 		// queue lets in one message with a key, and that one is handled. A
 		// dead one was not, and is kept to be seen, or requeued.
-		move: `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, attempt, body, dedup_key, error, published_at, dead_at)
-			SELECT o.queue, s.sub,
+		//
+		// The copies with IDs they keep are written first: SQLite gives a
+		// new ID past the largest the table has, so it is none of those.
+		move: `INSERT INTO ` + q.table + ` (id, queue, sub, state, run_at, attempt, body, dedup_key, error, published_at, dead_at)
+			SELECT CASE WHEN ` + keepID + ` THEN o.id END, o.queue, s.sub,
 				CASE o.state WHEN 2 THEN 2 WHEN 3 THEN 3 ELSE 0 END,
 				CASE o.state WHEN 3 THEN ?5 ELSE o.run_at END,
 				CASE o.state WHEN 2 THEN 0 ELSE o.attempt END,
@@ -76,7 +84,7 @@ func (q *Queue) migrateSQL() migrateSQL {
 				AND (o.state <> 2 OR o.run_at > ?5)
 				AND (o.state = 3 OR o.dedup_key IS NULL OR NOT EXISTS (SELECT 1 FROM ` + q.table + `
 					WHERE queue = ?1 AND dedup_key = o.dedup_key AND NOT (state = 2 AND run_at <= ?5)))
-			ORDER BY o.run_at, o.id, s.sub`,
+			ORDER BY NOT (` + keepID + `), o.run_at, o.id, s.sub`,
 		// Deletes them from the table of v0.2.
 		drop: `DELETE FROM ` + o + ` WHERE id IN (` + pick + `)`,
 	}

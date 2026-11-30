@@ -262,20 +262,20 @@ func TestMigrate(t *testing.T) {
 			t.Fatalf("%s: %+v, want one row", name, rs)
 		}
 		r := rs[0]
-		if r.queue != "jobs" || r.sub != "" || r.state != want.state || r.attempt != want.attempt || r.runAt != want.runAt ||
+		if r.id != want.from || r.queue != "jobs" || r.sub != "" || r.state != want.state || r.attempt != want.attempt || r.runAt != want.runAt ||
 			r.err.String != want.err || r.err.Valid != (want.err != "") || r.key.String != want.key || r.publishedAt != created[want.from] ||
 			r.deadAt.Valid || r.deadAttempt != 0 {
 			t.Errorf("%s: %+v, want %+v", name, r, want)
 		}
 	}
-	if rs := rows["key k1"]; len(rs) != 1 || rs[0].state != stateDone || rs[0].runAt != ms(ackedAt.Add(v02Keep)) || len(rs[0].body) != 0 || rs[0].deadAt.Valid {
+	if rs := rows["key k1"]; len(rs) != 1 || rs[0].id != acked || rs[0].state != stateDone || rs[0].runAt != ms(ackedAt.Add(v02Keep)) || len(rs[0].body) != 0 || rs[0].deadAt.Valid {
 		t.Errorf("confirmed with a key: %+v, want it kept for the key until 7 days after it was confirmed", rs)
 	}
 	rs := rows["dead"]
 	if len(rs) != 1 {
 		t.Fatalf("dead: %+v, want one row", rs)
 	}
-	if r := rs[0]; r.state != stateDead || r.attempt != 1 || r.err.String != "bad" || r.key.String != "k3" || r.publishedAt != created[dead] ||
+	if r := rs[0]; r.id != dead || r.state != stateDead || r.attempt != 1 || r.err.String != "bad" || r.key.String != "k3" || r.publishedAt != created[dead] ||
 		!r.deadAt.Valid || r.deadAt.Int64 < ms(start) || r.deadAt.Int64 > ms(end) || r.runAt != r.deadAt.Int64 || r.deadAttempt != 0 {
 		t.Errorf("dead: %+v, want dead from the move on", r)
 	}
@@ -579,6 +579,45 @@ func TestMigrateIDs(t *testing.T) {
 	publish(t, fresh, "of v0.3")
 	if rs := rowsOf(t, fresh.db, defaultTable, "1"); len(rs) != 1 || rs[0].id != 1 {
 		t.Fatalf("rows with no table of v0.2 %+v, want ID 1", rs)
+	}
+}
+
+// A message moved to the default subscription keeps the ID v0.2 gave it, so
+// that a handler that keys its work by the ID sees the message it ran. One
+// whose ID the table has, as when the table of v0.2 was made again, gets a
+// new one.
+func TestMigrateKeepsIDs(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "of v0.3 1")
+	publish(t, q, "of v0.3 2")
+	makeV02(t, db)
+	var ids []int64
+	for i := range 3 {
+		ids = append(ids, push(t, db, "jobs", fmt.Sprint("of v0.2 ", i+1), time.Now(), ""))
+	}
+	if fmt.Sprint(ids) != "[1 2 3]" {
+		t.Fatalf("v0.2 gave IDs %v", ids)
+	}
+	clean(t, q)
+	got := map[string]int64{}
+	for _, r := range rowsOf(t, db, defaultTable, "1") {
+		got[string(r.body)] = r.id
+	}
+	if len(got) != 5 || got["of v0.3 1"] != 1 || got["of v0.3 2"] != 2 || got["of v0.2 3"] != 3 || got["of v0.2 1"] <= 3 || got["of v0.2 2"] <= 3 {
+		t.Fatalf("IDs %v, want those of v0.3 and of v0.2 3 kept, and new ones for the others", got)
+	}
+	if left := v02Left(t, db); len(left) != 0 {
+		t.Fatalf("left in the table of v0.2: %v", left)
+	}
+
+	// Made beside the table of v0.2, the table has none of its IDs.
+	db = openDB(t)
+	makeV02(t, db)
+	id := push(t, db, "jobs", "x", time.Now(), "")
+	newQueue(t, db, "jobs")
+	if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 1 || rs[0].id != id {
+		t.Fatalf("rows %+v, want ID %d", rs, id)
 	}
 }
 
