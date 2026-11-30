@@ -170,6 +170,22 @@ func TestRequeueHeld(t *testing.T) {
 	})
 }
 
+// A dead message whose hold ended, as when the process of its handler died,
+// is no longer held: Requeue gives it back.
+func TestRequeueHoldEnded(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	id := insertDead(t, db, "jobs", "", time.Now(), "dead", "")
+	holdDead(t, db, id, 1, time.Now().Add(-time.Second))
+	before := time.Now()
+	if n, err := q.Requeue(t.Context(), id); err != nil || n != 1 {
+		t.Fatalf("changed %d, want 1: %v", n, err)
+	}
+	if r := deadRowOf(t, db, id); r.state != stateWaiting || r.deadAttempt != 0 || r.deadAt.Valid || r.runAt < ms(before) {
+		t.Fatalf("requeued: %+v, want it waiting from now", r)
+	}
+}
+
 // Delete deletes dead messages. One with a key keeps it for 24 hours, as a
 // message handled does, so that publishing it again does nothing.
 func TestDelete(t *testing.T) {
