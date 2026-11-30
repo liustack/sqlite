@@ -552,6 +552,23 @@ func TestMigrateDeadKeyTaken(t *testing.T) {
 	}
 }
 
+// Only a queue on the default table gets the messages of the table of v0.2
+// when it was given no Table: a queue of the same name on another table is
+// another queue.
+func TestMigrateOtherTable(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	id := push(t, db, "jobs", "x", time.Now(), "")
+	q := newQueue(t, db, "jobs", Table("billing"))
+	clean(t, q)
+	if left := v02Left(t, db); fmt.Sprint(left) != fmt.Sprint([]int64{id}) {
+		t.Fatalf("left in the table of v0.2: %v, want %d", left, id)
+	}
+	if n := count(t, db, `SELECT count(*) FROM billing`); n != 0 {
+		t.Fatalf("billing has %d rows", n)
+	}
+}
+
 // A queue given a table of v0.2 with Table fails with why: this version
 // keeps its messages in a table of another name, and only those of the
 // table of v0.2 when it was given no Table move by themselves. The table

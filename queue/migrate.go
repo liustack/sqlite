@@ -79,11 +79,12 @@ func (q *Queue) migrateSQL() migrateSQL {
 }
 
 // migrate moves the messages of the queue from the table of v0.2, if the
-// database has it: those that wait, those whose hold ended, those confirmed
-// and kept for their key, and those dead. A message that a process of v0.2
-// holds stays until it is confirmed or its hold ends, so that its Ack finds
-// it: a later run moves what is left then. New and each round of cleanup
-// run it, so what processes of v0.2 push meanwhile moves too.
+// database has it and the queue is on the default table: those that wait,
+// those whose hold ended, those confirmed and kept for their key, and those
+// dead. A message that a process of v0.2 holds stays until it is confirmed
+// or its hold ends, so that its Ack finds it: a later run moves what is
+// left then. New and each round of cleanup run it, so what processes of
+// v0.2 push meanwhile moves too.
 //
 // The messages move a batch at a time, each batch copied and deleted in
 // one transaction: so each moves once, also when processes of this version
@@ -91,6 +92,11 @@ func (q *Queue) migrateSQL() migrateSQL {
 // is left in place, with its schema: a process of v0.2 that runs still
 // writes to it.
 func (q *Queue) migrate(ctx context.Context) error {
+	if !q.fromV02 {
+		// The messages of the default table of v0.2 go to the default table
+		// only: a queue of the same name on another table is another queue.
+		return nil
+	}
 	rctx, cancel := context.WithTimeout(ctx, q.wait)
 	var old bool
 	err := q.db.QueryRowContext(rctx, isOldSQL, oldTable).Scan(&old)

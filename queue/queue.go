@@ -34,10 +34,11 @@
 // round stops, but may still end the statement it runs after Close
 // returned. A round that fails stops, and the next one tries again.
 //
-// Queue v0.2 kept the messages in the table liustack_queue. New moves the
-// messages of its queue from there, and each round of cleanup moves those
-// that processes of v0.2 left since: a message that waits, or whose hold
-// ended, waits here, with when it is due, its key and its takes. One that
+// Queue v0.2 kept the messages in the table liustack_queue, unless given a
+// Table. New of a queue given no Table moves the messages of the queue from
+// there, and each round of cleanup moves those that processes of v0.2 left
+// since: a message that waits, or whose hold ended, waits here, with when
+// it is due, its key and its takes. One that
 // was confirmed keeps its key as long as v0.2 would have. One that is dead
 // is dead from the move on. A message that a process of v0.2 holds moves
 // once it is confirmed or its hold ends, so that processes of both versions
@@ -96,6 +97,9 @@ type Queue struct {
 	// on a connection would be found first.
 	table, subs string
 	sig         *queuehook.Signal
+	// fromV02 says the queue is on the default table, the one the messages
+	// of the table of v0.2 (oldTable) move to.
+	fromV02 bool
 	// wait is how long Publish waits for a connection and the write lock,
 	// the two together: the busy timeout of the database, or noBusyWait.
 	wait time.Duration
@@ -200,7 +204,10 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 			return nil, fmt.Errorf("queue: subscription %q is given twice", s)
 		}
 	}
-	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs", lim: c.lim}
+	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs", lim: c.lim,
+		// SQLite does not tell apart names of tables in other cases of ASCII
+		// letters.
+		fromV02: strings.EqualFold(c.table, defaultTable)}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
 	}
