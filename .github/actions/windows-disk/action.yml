@@ -18,7 +18,7 @@
 # Drive (a ReFS disk in a file on C:) made its tests slower: the test step
 # took 409 to 529 s on it against 320 to 553 s, 360 s most often, on C:.
 name: Windows work disk
-description: Puts TEMP, TMP, GOTMPDIR, GOCACHE and GOMODCACHE on D: when the runner has one.
+description: "Puts TEMP, TMP, GOTMPDIR, GOCACHE and GOMODCACHE on D: when the runner has one."
 runs:
   using: composite
   steps:
