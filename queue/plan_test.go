@@ -58,28 +58,31 @@ func TestPublishPlans(t *testing.T) {
 	}
 }
 
-// No statement of Consume reads a whole table either: each finds its rows
-// by the index of the subscription, state and run_at, or by id. Those that
-// look for the rows of one take read the rows of the subscription in that
-// state: those held, or those dead after a take made some dead.
+// No statement of Consume reads a whole table either, also with Dead: each
+// finds its rows by the index of the subscription, state and run_at, or by
+// id. Those that look for the rows of one take read the rows of the
+// subscription in that state: those held, or those dead after a take made
+// some dead or gave some up.
 func TestConsumePlans(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	s := q.consumeSQL()
-	held := []any{1, 2, 3, "error"}
-	noScans(t, q, []stmt{
-		{"next", s.next, []any{"jobs", ""}},
-		{"take", s.take, []any{"jobs", "", 1, 2, 10, 20, "error"}},
-		{"fetch", s.fetch, []any{"jobs", "", 1}},
-		{"release", s.release, []any{"jobs", "", 1}},
-		{"died", s.died, []any{"jobs", "", 1}},
-		{"renew", s.renew, []any{1, "[[1,2],[3,4]]"}},
-		{"done", s.done, held[:2]},
-		{"keep", s.keep, held[:3]},
-		{"retry", s.retry, held},
-		{"again", s.again, held[:3]},
-		{"dead", s.dead, held},
-	})
+	for _, dead := range []bool{false, true} {
+		s := q.consumeSQL(dead)
+		held := []any{1, 2, 3, "error"}
+		noScans(t, q, []stmt{
+			{"next", s.next, []any{"jobs", ""}},
+			{"take", s.take, []any{"jobs", "", 1, 2, 10, 20, "error"}},
+			{"fetch", s.fetch, []any{"jobs", "", 1}},
+			{"release", s.release, []any{"jobs", "", 1}},
+			{"died", s.died, []any{"jobs", "", 1}},
+			{"renew", s.renew, []any{1, "[[1,2],[3,4]]"}},
+			{"done", s.done, held[:2]},
+			{"keep", s.keep, held[:3]},
+			{"retry", s.retry, held},
+			{"again", s.again, held[:3]},
+			{"dead", s.dead, []any{1, 2, "error"}},
+		})
+	}
 }
 
 // The statements on dead messages read the dead ones of a subscription by

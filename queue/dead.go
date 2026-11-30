@@ -65,7 +65,7 @@ func (q *Queue) deadSQL() deadSQL {
 		list: `SELECT id, body, attempt, coalesce(error, ''), published_at, dead_at FROM ` + t + `
 			WHERE queue = ?1 AND sub = ?2 AND dead_at IS NOT NULL AND id > ?3 ORDER BY id LIMIT ?4`,
 		// Due at ?3, as if just published.
-		requeue: `UPDATE ` + t + ` SET state = 0, run_at = ?3, attempt = 0, dead_at = NULL, token = 0` + dead,
+		requeue: `UPDATE ` + t + ` SET state = 0, run_at = ?3, attempt = 0, dead_attempt = 0, dead_at = NULL, token = 0` + dead,
 		remove:  `DELETE FROM ` + t + dead + ` AND dedup_key IS NULL`,
 		keep:    `UPDATE ` + t + ` SET ` + keepRow + dead + ` AND dedup_key IS NOT NULL`,
 	}

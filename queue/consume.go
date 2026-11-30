@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -91,6 +92,7 @@ func backoff(n int, r float64) time.Duration {
 type consumeConfig struct {
 	sub         string
 	named       bool
+	dead        bool
 	workers     int
 	maxAttempts int
 	maxRun      time.Duration
@@ -114,6 +116,17 @@ func (o SubOption) consumeOption(c *consumeConfig) { c.sub, c.named = o.name, tr
 // Without it, Consume handles the default subscription, that of a queue with
 // no named subscription.
 func Sub(name string) SubOption { return SubOption{name} }
+
+// Dead has Consume hand h the dead messages of the subscription instead of
+// the live ones: to handle them with a program, say one that reports them
+// or keeps them elsewhere. When h returns nil, the dead message is deleted,
+// and one with a key is kept for it as a message handled. When h fails,
+// the message comes again as a live one does, its takes counted from 0
+// again. A dead message taken MaxAttempts times and not handled, or whose
+// handler returns NoRetry, is given up: it stays dead with its last error,
+// and listed by Dead, and no Consume hands it out again. Requeue makes it
+// live, and Delete or the limits on dead messages delete it.
+func Dead() ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.dead = true }) }
 
 // Workers is how many messages Consume handles at once, each in a goroutine
 // of its own: 10 if not given. Consume takes a message only for a worker
@@ -236,7 +249,7 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 		return err
 	}
 	c := &consumer{
-		q: q, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(),
+		q: q, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
 		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}),
 	}
 	renewed := make(chan struct{})
@@ -314,57 +327,72 @@ type consumeSQL struct {
 	next, take, fetch, release, died, renew, done, keep, retry, again, dead string
 }
 
-func (q *Queue) consumeSQL() consumeSQL {
+// consumeSQL gives the statements of a Consume of the live messages, or of
+// the dead ones when dead is set. Both go the same way, with these:
+//
+//   - waiting is the state of a message to hand out from run_at on, and
+//     held that of one handed out, until run_at.
+//   - attempt is the column that counts the takes.
+//   - goneRunAt and goneDeadAt are the run_at and dead_at of a message
+//     taken as many times as it may be, or whose handler returned NoRetry:
+//     a live one is dead now, and a dead one is given up.
+//   - keep makes a message handled what is kept for its key.
+func (q *Queue) consumeSQL(dead bool) consumeSQL {
+	waiting, held, attempt := "0", "1", "attempt"
+	goneRunAt, goneDeadAt := nowMS, nowMS
+	keep := `state = 2, run_at = ?3, body = x'', error = NULL`
+	if dead {
+		waiting, held, attempt = "3", "4", "dead_attempt"
+		goneRunAt, goneDeadAt = strconv.FormatInt(never, 10), "dead_at"
+		keep = keepRow
+	}
 	t := q.table
+	in := ` FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = `
 	// A message of subscription ?2 of queue ?1 taken is held for the take
-	// with state 1 until run_at. Each take has a token, chosen at random,
-	// so that a result is written only while the message is held for the
-	// take that handed it out.
-	held := ` WHERE id = ?1 AND token = ?2 AND state = 1`
+	// until run_at. Each take has a token, chosen at random, so that a
+	// result is written only while the message is held for the take that
+	// handed it out.
+	byToken := ` WHERE id = ?1 AND token = ?2 AND state = ` + held
+	last := attempt + ` >= ?6`
 	return consumeSQL{
 		// When the first waiting message comes due, and when the first
 		// hold ends.
-		next: `SELECT (SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = 0),
-			(SELECT min(run_at) FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = 1)`,
+		next: `SELECT (SELECT min(run_at)` + in + waiting + `), (SELECT min(run_at)` + in + held + `)`,
 		// Holds for ?4 ms from when it runs, for token ?3, up to ?5
 		// messages that came due or whose hold ended, the oldest first. A
-		// message taken ?6 times is dead instead. ?7 is the error of a hold
+		// message taken ?6 times is gone instead. ?7 is the error of a hold
 		// that ended. The hold is counted from when the statement runs, not
 		// from when it began to wait for the write lock.
 		take: `UPDATE ` + t + ` SET
-				state = CASE WHEN attempt >= ?6 THEN 3 ELSE 1 END,
-				attempt = CASE WHEN attempt >= ?6 THEN attempt ELSE attempt + 1 END,
+				state = CASE WHEN ` + last + ` THEN 3 ELSE ` + held + ` END,
+				` + attempt + ` = CASE WHEN ` + last + ` THEN ` + attempt + ` ELSE ` + attempt + ` + 1 END,
 				token = ?3,
-				run_at = ` + nowMS + ` + CASE WHEN attempt >= ?6 THEN 0 ELSE ?4 END,
-				dead_at = CASE WHEN attempt >= ?6 THEN ` + nowMS + ` END,
-				error = CASE WHEN state = 1 THEN ?7 ELSE error END
+				run_at = CASE WHEN ` + last + ` THEN ` + goneRunAt + ` ELSE ` + nowMS + ` + ?4 END,
+				dead_at = CASE WHEN ` + last + ` THEN ` + goneDeadAt + ` ELSE dead_at END,
+				error = CASE WHEN state = ` + held + ` THEN ?7 ELSE error END
 			WHERE id IN (SELECT id FROM (
-				SELECT id, run_at FROM (SELECT id, run_at FROM ` + t + `
-					WHERE queue = ?1 AND sub = ?2 AND state = 0 AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
+				SELECT id, run_at FROM (SELECT id, run_at` + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
 				UNION ALL
-				SELECT id, run_at FROM (SELECT id, run_at FROM ` + t + `
-					WHERE queue = ?1 AND sub = ?2 AND state = 1 AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
+				SELECT id, run_at FROM (SELECT id, run_at` + in + held + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
 				) ORDER BY run_at, id LIMIT ?5)`,
 		// The messages still held for token ?3. A take holds all of its
 		// messages until the same time, so they come in the order of id.
-		fetch: `SELECT id, body, attempt, published_at, dedup_key IS NOT NULL FROM ` + t + `
-			WHERE queue = ?1 AND sub = ?2 AND state = 1 AND token = ?3 ORDER BY run_at, id`,
+		fetch: `SELECT id, body, ` + attempt + `, published_at, dedup_key IS NOT NULL` + in + held + ` AND token = ?3 ORDER BY run_at, id`,
 		// Gives back the messages still held for token ?3, as if they were
 		// not taken.
-		release: `UPDATE ` + t + ` SET state = 0, run_at = ` + nowMS + `, attempt = attempt - 1
-			WHERE queue = ?1 AND sub = ?2 AND state = 1 AND token = ?3`,
-		// The messages the take with token ?3 made dead.
-		died: `SELECT id, attempt, error FROM ` + t + `
-			WHERE queue = ?1 AND sub = ?2 AND state = 3 AND token = ?3 ORDER BY run_at, id`,
+		release: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
+			WHERE queue = ?1 AND sub = ?2 AND state = ` + held + ` AND token = ?3`,
+		// The messages the take with token ?3 made gone.
+		died: `SELECT id, ` + attempt + `, error` + in + `3 AND token = ?3 ORDER BY run_at, id`,
 		// Holds for ?1 ms from when it runs the messages of ?2, a JSON
 		// array of [id, token].
 		renew: `UPDATE ` + t + ` SET run_at = ` + nowMS + ` + ?1
-			WHERE state = 1 AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))`,
-		done:  `DELETE FROM ` + t + held,
-		keep:  `UPDATE ` + t + ` SET state = 2, run_at = ?3, body = x'', error = NULL` + held,
-		retry: `UPDATE ` + t + ` SET state = 0, run_at = ?3, error = ?4` + held,
-		again: `UPDATE ` + t + ` SET state = 0, run_at = ?3, attempt = attempt - 1` + held,
-		dead:  `UPDATE ` + t + ` SET state = 3, run_at = ?3, dead_at = ?3, error = ?4` + held,
+			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))`,
+		done:  `DELETE FROM ` + t + byToken,
+		keep:  `UPDATE ` + t + ` SET ` + keep + byToken,
+		retry: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3, error = ?4` + byToken,
+		again: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3, ` + attempt + ` = ` + attempt + ` - 1` + byToken,
+		dead:  `UPDATE ` + t + ` SET state = 3, run_at = ` + goneRunAt + `, dead_at = ` + goneDeadAt + `, error = ?3` + byToken,
 	}
 }
 
@@ -627,8 +655,8 @@ func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 		c.release(token)
 		return taken, err
 	}
-	if int(taken) > len(jobs) && c.cfg.logger != nil {
-		c.logDied(token)
+	if int(taken) > len(jobs) {
+		c.gone(token)
 	}
 	if ctx.Err() != nil {
 		// ctx ended as they were taken: they are not handled.
@@ -678,8 +706,16 @@ func (c *consumer) release(token int64) error {
 	return err
 }
 
-// logDied logs the messages the take for token made dead.
-func (c *consumer) logDied(token int64) {
+// gone tells of the messages that the take for token made dead, or gave
+// up: it wakes the Consumes of the dead messages that wait, and logs them.
+func (c *consumer) gone(token int64) {
+	if !c.cfg.dead {
+		// The take committed: they read the messages that died.
+		c.q.sig.Fire()
+	}
+	if c.cfg.logger == nil {
+		return
+	}
 	sctx, cancel := c.stmtCtx()
 	defer cancel()
 	rows, err := c.q.db.QueryContext(sctx, c.sql.died, c.q.name, c.cfg.sub, token)
@@ -692,9 +728,18 @@ func (c *consumer) logDied(token int64) {
 		var attempt int
 		var text string
 		if rows.Scan(&id, &attempt, &text) == nil {
-			c.log(slog.LevelError, "queue: message is dead", id, attempt, text)
+			c.log(slog.LevelError, c.goneMsg(), id, attempt, text)
 		}
 	}
+}
+
+// goneMsg is the record of a message taken as many times as it may be, or
+// whose handler returned NoRetry.
+func (c *consumer) goneMsg() string {
+	if c.cfg.dead {
+		return "queue: dead message given up"
+	}
+	return "queue: message is dead"
 }
 
 // start runs the handler of j in a goroutine of its own.
@@ -884,7 +929,8 @@ func (c *consumer) write(j *job, r result) error {
 	case retry:
 		_, err = q.exec(sctx, c.sql.retry, j.m.ID, j.token, runAt(now, r.at), r.err, queuehook.Wake{})
 	case dead:
-		_, err = q.exec(sctx, c.sql.dead, j.m.ID, j.token, now.UnixMilli(), r.err)
+		// A Consume of the dead messages waits for one that died.
+		_, err = q.exec(sctx, c.sql.dead, j.m.ID, j.token, r.err, queuehook.Wake{})
 	default: // again
 		_, err = q.exec(sctx, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
 	}
@@ -898,7 +944,7 @@ func (c *consumer) logResult(j *job, r result) {
 	}
 	switch {
 	case r.kind == dead:
-		c.log(slog.LevelError, "queue: message is dead", j.m.ID, j.m.Attempt, r.err)
+		c.log(slog.LevelError, c.goneMsg(), j.m.ID, j.m.Attempt, r.err)
 	case r.kind == retry && r.panicked:
 		c.log(slog.LevelError, "queue: handler panicked", j.m.ID, j.m.Attempt, r.err, slog.Duration("retry_in", time.Until(r.at)))
 	case r.kind == retry:

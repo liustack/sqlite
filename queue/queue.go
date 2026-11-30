@@ -36,6 +36,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -56,13 +57,20 @@ const maxSubscriptions = 64
 const noBusyWait = 5 * time.Second
 
 // The states of a row of the table of messages, as the column state has
-// them. A row is a message for one subscription.
+// them. A row is a message for one subscription. A dead message is handed
+// out to a Consume with Dead as a live one is to the others, and is given
+// up with run_at never.
 const (
-	stateWaiting = 0 // to be handed out from run_at on
-	stateTaken   = 1 // handed out, until run_at
-	stateDone    = 2 // handled, kept with no body for its key until run_at
-	stateDead    = 3 // handed out as many times as it may be, or given up
+	stateWaiting  = 0 // to be handed out from run_at on
+	stateTaken    = 1 // handed out, until run_at
+	stateDone     = 2 // handled, kept with no body for its key until run_at
+	stateDead     = 3 // dead: handed out as many times as it may be, or NoRetry
+	stateDeadHeld = 4 // dead, handed out to a Consume with Dead until run_at
 )
+
+// never is the run_at of a dead message given up: no Consume hands it out
+// again.
+const never = math.MaxInt64
 
 // Queue is one queue of a database. It is safe for use by many goroutines.
 type Queue struct {
@@ -250,7 +258,7 @@ func (q *Queue) signal(ctx context.Context) error {
 // The columns of the tables, for New to tell the tables of a queue from
 // others of the same names.
 var (
-	messageColumns = []string{"id", "queue", "sub", "state", "run_at", "attempt", "token", "body", "dedup_key", "error", "published_at", "dead_at"}
+	messageColumns = []string{"id", "queue", "sub", "state", "run_at", "attempt", "token", "body", "dedup_key", "error", "published_at", "dead_at", "dead_attempt"}
 	subColumns     = []string{"queue", "sub", "declared_at"}
 )
 
@@ -297,7 +305,8 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 				dedup_key    TEXT,
 				error        TEXT,
 				published_at INTEGER NOT NULL,
-				dead_at      INTEGER
+				dead_at      INTEGER,
+				dead_attempt INTEGER NOT NULL DEFAULT 0
 			) STRICT`,
 			`CREATE INDEX IF NOT EXISTS main.` + table + `_due ON ` + table + `(queue, sub, state, run_at)`,
 			`CREATE INDEX IF NOT EXISTS main.` + table + `_key ON ` + table + `(queue, dedup_key) WHERE dedup_key IS NOT NULL`,
@@ -494,7 +503,8 @@ type Message struct {
 	Body []byte
 	// Attempt is how many times the message was taken for its
 	// subscription, this time with them: 1 the first time. A take that
-	// RetryIn or a shutdown gave back does not count.
+	// RetryIn or a shutdown gave back does not count. For a Consume with
+	// Dead, it is how many times the message was taken since it died.
 	Attempt int
 	// PublishedAt is when the message was published, to the millisecond.
 	PublishedAt time.Time
