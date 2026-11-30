@@ -217,6 +217,9 @@ func Open(name string, flags int, vfs string) (*Conn, error) {
 			st.closeFiles()
 		case c.db != 0:
 			sqlite3_close(c.sp, c.db)
+			if st.broken.Load() {
+				st.closeFiles()
+			}
 		}
 		st.free()
 		return nil, err
@@ -333,6 +336,11 @@ func (c *Conn) Close() error {
 		return c.err(int(r))
 	}
 	c.db = 0
+	// A host callback that panicked as SQLite closed the files leaves the
+	// rest of them open: SQLite returns OK all the same.
+	if c.st.broken.Load() {
+		c.st.closeFiles()
+	}
 	return c.st.free()
 }
 

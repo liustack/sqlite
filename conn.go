@@ -204,12 +204,16 @@ func (c *conn) Close() error {
 	held := false
 	if c.writing {
 		c.writing = false
-		if !c.c.AutoCommit() && (controlFault == nil || controlFault(c, "ROLLBACK") == nil) {
+		// A broken connection runs no C, and what SQLite holds for it is let
+		// go as its files close. A panic out of the C may have left SQLite
+		// holding the file's lock in autocommit.
+		broken := c.c.Broken()
+		if !broken && !c.c.AutoCommit() && (controlFault == nil || controlFault(c, "ROLLBACK") == nil) {
 			// A transaction that would not roll back made c bad. Try once
 			// more before the lock goes on.
 			c.c.Exec("ROLLBACK")
 		}
-		if c.c.AutoCommit() {
+		if !broken && c.c.AutoCommit() {
 			c.wl.release(c)
 		} else {
 			// It will not roll back: closing c ends it, and the lock goes
