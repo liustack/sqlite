@@ -13,13 +13,38 @@ import (
 	"time"
 
 	_ "github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/queuehook"
 )
 
 // openDB opens a new database file. params are more parameters of the DSN,
 // such as "_pragma=busy_timeout(200)".
+//
+// The file has no cleaners, as in a new process: on Linux a file made once
+// another is deleted may get its inode, and the driver tells files apart by
+// it, so the file would have the Signal, and the cleaners, of a test that
+// ran before.
 func openDB(t *testing.T, params ...string) *sql.DB {
 	t.Helper()
-	return openPath(t, filepath.Join(t.TempDir(), "q.db"), params...)
+	db := openPath(t, filepath.Join(t.TempDir(), "q.db"), params...)
+	c, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var sig *queuehook.Signal
+	if err := c.Raw(func(dc any) (err error) {
+		sig, err = queuehook.Of(dc)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cleaners.Range(func(k, _ any) bool {
+		if k.(cleanerKey).sig == sig {
+			cleaners.Delete(k)
+		}
+		return true
+	})
+	return db
 }
 
 func openPath(t *testing.T, path string, params ...string) *sql.DB {
