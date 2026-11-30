@@ -40,6 +40,8 @@ func TestOpenBesideWriters(t *testing.T) {
 			var wg sync.WaitGroup
 			defer wg.Wait()
 			defer stop.Store(true)
+			var mu sync.Mutex
+			var wrote []time.Time // when each write of the writers returned
 			for range 8 {
 				wg.Go(func() {
 					for !stop.Load() {
@@ -47,6 +49,9 @@ func TestOpenBesideWriters(t *testing.T) {
 							t.Errorf("a writer: %v", err)
 							return
 						}
+						mu.Lock()
+						wrote = append(wrote, time.Now())
+						mu.Unlock()
 					}
 				})
 			}
@@ -61,10 +66,32 @@ func TestOpenBesideWriters(t *testing.T) {
 				if err != nil {
 					t.Fatalf("connection %d after %v: %v", i, time.Since(start), err)
 				}
-				if d := time.Since(start); d > 2*time.Second {
-					t.Fatalf("connection %d took %v to open and write", i, d)
+				if end := time.Now(); end.Sub(start) > 2*time.Second {
+					// Writers that went on writing passed the connection
+					// over. Writers that stopped too were held up by
+					// something else: a stretch with no write as long as
+					// the wait.
+					mu.Lock()
+					n, stretch := wroteBetween(wrote, start, end)
+					mu.Unlock()
+					t.Fatalf("connection %d took %v to open and write: %d writes of the writers returned meanwhile, and the longest stretch with none was %v", i, end.Sub(start), n, stretch)
 				}
 			}
 		})
 	}
+}
+
+// wroteBetween counts the times in wrote, which are in order, from start to
+// end, and gives the longest stretch of that span with none of them.
+func wroteBetween(wrote []time.Time, start, end time.Time) (n int, stretch time.Duration) {
+	last := start
+	for _, w := range wrote {
+		if w.Before(start) || w.After(end) {
+			continue
+		}
+		stretch = max(stretch, w.Sub(last))
+		last = w
+		n++
+	}
+	return n, max(stretch, end.Sub(last))
 }
