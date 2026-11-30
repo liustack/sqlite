@@ -959,6 +959,32 @@ func TestV02TableDropped(t *testing.T) {
 	}
 }
 
+// Putting the triggers on a table of v0.2 made again deletes, in the same
+// transaction, the marks that the table dropped before left: those of keys
+// the new table does not have. A row that v0.2 deletes before has no
+// trigger to delete its mark, and one it deletes after has.
+func TestAddTriggersUnmarksStale(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	q := newQueue(t, db, "jobs")
+	v02Held(t, db, "jobs", "gone")
+	v02Held(t, db, "jobs", "kept")
+	if _, err := db.Exec(`DROP TABLE ` + v02); err != nil {
+		t.Fatal(err)
+	}
+	makeV02(t, db)
+	v02Held(t, db, "jobs", "kept")
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[gone kept]" {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want [gone kept]", m)
+	}
+	if err := q.addTriggers(t.Context(), q.markSQL()); err != nil {
+		t.Fatal(err)
+	}
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[kept]" {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want [kept]", m)
+	}
+}
+
 // Putting the triggers on writes nothing else, however many rows with keys
 // the table of v0.2 has. The move of a queue then marks the rows of the
 // queue that v0.2 holds, a batch at a time, and takes the others, which

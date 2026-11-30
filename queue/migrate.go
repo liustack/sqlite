@@ -64,7 +64,8 @@ const isOld = `(SELECT coalesce(sum(name IN ('created_at', 'ended_at')), 0) = 2 
 //     was confirmed and its key kept no more, or moved here.
 //
 // The transaction that puts the triggers on writes nothing else, however
-// many rows the table of v0.2 has (addTriggers). Before each move, New and
+// many rows the table of v0.2 has, but for deleting the marks that a table
+// of v0.2 dropped before left (addTriggers). Before each move, New and
 // each round mark the rows of the queue that v0.2 holds and that have no
 // mark, a batch at a time (markHeld): rows that v0.2 took before the
 // triggers were there, and never confirmed, stay held. The other rows of
@@ -126,9 +127,9 @@ type markSQL struct {
 	// state gives whether the database has a table of v0.2 (?1), how many
 	// of the triggers it has, and whether queue ?2 has marks.
 	state string
-	// unmarkStale deletes up to ?1 marks of keys that no row of the table
-	// of v0.2 has, of every queue, each queue found in the index after the
-	// one before it.
+	// unmarkStale deletes up to ?1 marks (all with -1) of keys that no row
+	// of the table of v0.2 has, of every queue, each queue found in the
+	// index after the one before it.
 	unmarkStale string
 	// markHeld marks up to ?2 keys of the rows of queue ?1 that v0.2
 	// holds, unless they are marked. It reads those rows only, by the index
@@ -291,11 +292,6 @@ func (q *Queue) migrate(ctx context.Context) error {
 	case !old:
 		return nil
 	case triggers < len(m.triggers):
-		// A table of v0.2 that was dropped ran no trigger, and left the
-		// marks of its keys: they go first, a batch at a time.
-		if err := q.batches(ctx, m.unmarkStale, q.lim.batch); err != nil {
-			return err
-		}
 		if err := q.addTriggers(ctx, m); err != nil {
 			return err
 		}
@@ -331,12 +327,19 @@ func (q *Queue) migrate(ctx context.Context) error {
 	return nil
 }
 
-// addTriggers puts the triggers on the table of v0.2 in one transaction,
-// which writes nothing else, so that it is short however large that table
-// is: from then on each key that v0.2 pushes or takes is marked as it does.
-// The keys it held before are marked by migrate next. When the table of
-// v0.2 was dropped since migrate looked, it fails, as the move would, and
-// the next round deletes the marks of the queue.
+// addTriggers puts the triggers on the table of v0.2 in one transaction:
+// from then on each key that v0.2 pushes or takes is marked as it does, and
+// each mark goes with its row. The keys v0.2 held before are marked by
+// migrate next. A table of v0.2 that was dropped ran no trigger, and left
+// the marks of its keys. Once the triggers are on, a mark of a key that no
+// row of v0.2 has is one of those, and the same transaction deletes them
+// all. Deleted before the triggers are on, the mark of a row that v0.2
+// deletes in between would stay for good. Deleted after, in writes of
+// their own, those left when the writes stop would stay for good too: the
+// next round finds the triggers on and does not look. The transaction
+// writes nothing else, so that it is short however large the table of v0.2
+// is. When that table was dropped since migrate looked, it fails, as the
+// move would, and the next round deletes the marks of the queue.
 func (q *Queue) addTriggers(ctx context.Context, m markSQL) error {
 	wctx, cancel := context.WithTimeout(ctx, q.wait)
 	defer cancel()
@@ -349,6 +352,9 @@ func (q *Queue) addTriggers(ctx context.Context, m markSQL) error {
 		if _, err := tx.ExecContext(wctx, s); err != nil {
 			return fmt.Errorf("queue: the triggers on %s: %w", oldTable, err)
 		}
+	}
+	if _, err := tx.ExecContext(wctx, m.unmarkStale, -1); err != nil {
+		return fmt.Errorf("queue: the triggers on %s: %w", oldTable, err)
 	}
 	if err := tx.Commit(); err != nil {
 		if errors.Is(err, sql.ErrTxDone) && wctx.Err() != nil {
