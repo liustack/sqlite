@@ -1178,10 +1178,10 @@ func TestConsumeSub(t *testing.T) {
 }
 
 // What a handler returns once its context was cancelled decides its message
-// as at any other time, but for the cause. At shutdown, an error or RetryIn
-// gives the message back with the take not counted. Past MaxRun, they are
-// a failure. Either way nil handles it, NoRetry makes it dead, and a panic
-// is a failure.
+// as at any other time, but for the cause. At shutdown, an error gives the
+// message back at once and RetryIn after its wait, with the take not
+// counted. Past MaxRun, they are a failure. Either way nil handles it,
+// NoRetry makes it dead, and a panic is a failure.
 func TestCancelledResults(t *testing.T) {
 	results := map[string]func() error{
 		"nil":      func() error { return nil },
@@ -1194,6 +1194,7 @@ func TestCancelledResults(t *testing.T) {
 	type want struct {
 		state, attempt int
 		err            string // how the error starts
+		later          bool   // it comes again in an hour, not at once
 	}
 	for _, c := range []struct {
 		name   string
@@ -1201,18 +1202,18 @@ func TestCancelledResults(t *testing.T) {
 		want   map[string]want
 	}{
 		{"shutdown", false, map[string]want{
-			"nil":      {gone, 0, ""},
-			"error":    {stateWaiting, 0, ""},
-			"no retry": {stateDead, 1, "bad"},
-			"retry in": {stateWaiting, 0, ""},
-			"panic":    {stateWaiting, 1, "panic: boom\n\n"},
+			"nil":      {gone, 0, "", false},
+			"error":    {stateWaiting, 0, "", false},
+			"no retry": {stateDead, 1, "bad", false},
+			"retry in": {stateWaiting, 0, "", true},
+			"panic":    {stateWaiting, 1, "panic: boom\n\n", true},
 		}},
 		{"MaxRun", true, map[string]want{
-			"nil":      {gone, 0, ""},
-			"error":    {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): stopped"},
-			"no retry": {stateDead, 1, "bad"},
-			"retry in": {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): queue: retry in 1h0m0s"},
-			"panic":    {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): panic: boom\n\n"},
+			"nil":      {gone, 0, "", false},
+			"error":    {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): stopped", true},
+			"no retry": {stateDead, 1, "bad", false},
+			"retry in": {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): queue: retry in 1h0m0s", true},
+			"panic":    {stateWaiting, 1, "queue: the handler ran past MaxRun (100ms): panic: boom\n\n", true},
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1252,6 +1253,8 @@ func TestCancelledResults(t *testing.T) {
 				case w.state == gone:
 				case len(rs) != 1 || rs[0].state != w.state || rs[0].attempt != w.attempt || !strings.HasPrefix(rs[0].err.String, w.err):
 					t.Errorf("%s: %+v, want state %d, attempt %d and an error that starts %q", n, rs, w.state, w.attempt, w.err)
+				case w.state == stateWaiting && (rs[0].runAt > ms(time.Now().Add(30*time.Minute))) != w.later:
+					t.Errorf("%s: comes again at %v, in an hour %v", n, time.UnixMilli(rs[0].runAt), w.later)
 				}
 			}
 		})

@@ -201,9 +201,9 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // The context h gets ends at MaxRun, and at shutdown.
 //
 // When ctx ends, Consume takes no new message and gives the handlers up to
-// 8 seconds to return. Then it cancels their contexts, gives back at once
-// the messages of those that return an error or RetryIn, as if they were
-// not taken, and returns nil. NoRetry and a panic count as at any other
+// 8 seconds to return. Then it cancels their contexts, gives back the
+// messages of those that return an error, at once, or RetryIn, after its
+// wait, as if they were not taken, and returns nil. NoRetry and a panic count as at any other
 // time. The message of a handler that does not return
 // stays held for it for up to 30 seconds more, so that two handlers do not
 // run it at once, and its goroutine stays. Once Consume returned, it writes
@@ -765,6 +765,10 @@ func (c *consumer) outcome(j *job, err, cause error) result {
 	case errors.As(err, &nr):
 		return result{kind: dead, err: cut(err.Error())}
 	case errors.Is(cause, errShutdown) && !isPanic:
+		// Given back, not counted: at once, or after the wait of RetryIn.
+		if errors.As(err, &ri) {
+			return result{kind: again, at: now.Add(ri.d)}
+		}
 		return result{kind: again, at: now}
 	case errors.Is(cause, errMaxRun):
 		err = fmt.Errorf("queue: the handler ran past MaxRun (%v): %w", c.cfg.maxRun, err)
