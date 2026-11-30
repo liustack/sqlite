@@ -203,6 +203,8 @@ When ctx ends, `Consume` takes no new message and gives the handlers that run up
 
 Then `Consume` returns nil. Once it returned, it writes nothing to the database: what a late handler returns is not written, and its message comes again, the take counted. So the program may close the database as soon as `Consume` returned.
 
+`Consume` does not cut short a statement of its own that runs as ctx ends: the driver may commit it together with the writes of other goroutines, and those would be rolled back with it. A take that waits for the write lock as ctx ends goes on waiting, up to the busy timeout, and what it takes goes back at once, the take not counted. So while a transaction of the program holds the write lock, `Consume` can return up to the busy timeout later. And a Go function of the program that a statement of the queue calls (SQLite's clock, when the program replaced it with `sqlite.WithFunction`), or a trigger of the program on the table of the queue, keeps `Consume` waiting for as long as it runs.
+
 ## Dead messages
 
 A message is dead when it was taken `MaxAttempts` times and not handled, when its handler returned `NoRetry`, or when it was due for 7 days and no `Consume` took it. A dead message is not handed out again. It is kept with why it died, for 30 days, or until you requeue or delete it.

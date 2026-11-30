@@ -531,23 +531,16 @@ type job struct {
 
 func (j *job) key() holdKey { return holdKey{j.m.ID, j.token} }
 
-// stmtCtx is the context of a statement of Consume that writes, which
-// waits for a connection and the write lock as Publish does: a wait that
-// ends is a failure of the database. It does not end with the caller's
-// context, so that results are written after it ended, and so that the
-// end of that context does not interrupt a write that runs. The driver
-// may run a write in one transaction with those of other callers (group
-// commit), and an interrupt rolls back the whole transaction: the others
-// would fail with SQLITE_ABORT_ROLLBACK. Each write of Consume is one
-// short statement, so it holds the write lock no longer for that.
-func (c *consumer) stmtCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(c.bg, c.q.wait)
-}
+// The statements of Consume that write run with q.write, or q.onConn: a
+// wait for a connection or the write lock that ends is a failure of the
+// database, and once a statement runs, nothing ends it. The results are
+// written after the caller's context ended, and the take that runs as it
+// ends runs to its end.
 
 // lookCtx is the context of a statement that looks for messages: a read,
-// which no other caller's write waits on. It waits as stmtCtx does, and
-// ends with the caller's context ctx, so that Consume does not wait for a
-// connection once ctx ended.
+// which no other caller's write waits on. It waits for a connection up to
+// q.wait, and ends with the caller's context ctx, so that Consume does not
+// wait for a connection once ctx ended.
 func (c *consumer) lookCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, c.q.wait)
 }
@@ -753,13 +746,11 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 // says how many messages the statement took or made dead.
 func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
-	// A write: the end of ctx does not interrupt it (stmtCtx). It may then
-	// still wait for the write lock and run.
-	sctx, cancel := c.stmtCtx()
-	defer cancel()
 	// The hold counts from when the statement runs, after this.
 	holdEnds := time.Now().Add(c.cfg.t.lease)
-	res, err := c.q.exec(sctx, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
+	// Once it has a connection, the end of ctx does not interrupt it
+	// (q.write): it may then still wait for the write lock and run.
+	res, err := c.q.write(ctx, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
 	if err != nil {
 		// The take committed nothing, so there is nothing to give back.
 		return 0, err
@@ -830,9 +821,7 @@ func (c *consumer) fetch(ctx context.Context, token int64) ([]*job, error) {
 // not taken. If it fails, they come again once the hold ends, with the take
 // counted.
 func (c *consumer) release(token int64) error {
-	sctx, cancel := c.stmtCtx()
-	defer cancel()
-	_, err := c.q.exec(sctx, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{})
+	_, err := c.q.write(c.bg, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{})
 	return err
 }
 
@@ -846,24 +835,25 @@ func (c *consumer) gone(token int64) {
 	if c.cfg.logger == nil {
 		return
 	}
-	sctx, cancel := c.stmtCtx()
-	defer cancel()
-	rows, err := c.q.db.QueryContext(sctx, c.sql.died, c.q.name, c.cfg.sub, token)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var attempt int
-		var text string
-		if rows.Scan(&id, &attempt, &text) == nil {
-			if c.cfg.dead {
-				text = deadTakenOut // the row keeps why it died
-			}
-			c.log(slog.LevelError, c.goneMsg(), id, attempt, text)
+	c.q.onConn(c.bg, func(ctx context.Context, conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, c.sql.died, c.q.name, c.cfg.sub, token)
+		if err != nil {
+			return err
 		}
-	}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var attempt int
+			var text string
+			if rows.Scan(&id, &attempt, &text) == nil {
+				if c.cfg.dead {
+					text = deadTakenOut // the row keeps why it died
+				}
+				c.log(slog.LevelError, c.goneMsg(), id, attempt, text)
+			}
+		}
+		return rows.Err()
+	})
 }
 
 // deadTakenOut is what the record of a dead message given up as it is
@@ -1098,22 +1088,20 @@ func (c *consumer) writeResult(j *job, r result) (int64, bool) {
 // it changes no row once the message is no longer held for j.
 func (c *consumer) write(j *job, r result) (sql.Result, error) {
 	q := c.q
-	sctx, cancel := c.stmtCtx()
-	defer cancel()
 	now := time.Now()
 	switch r.kind {
 	case done:
 		if j.keyed {
-			return q.exec(sctx, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds())
+			return q.write(c.bg, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds())
 		}
-		return q.exec(sctx, c.sql.done, j.m.ID, j.token)
+		return q.write(c.bg, c.sql.done, j.m.ID, j.token)
 	case retry:
-		return q.exec(sctx, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{})...)
+		return q.write(c.bg, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{})...)
 	case dead:
 		// A Consume of the dead messages waits for one that died.
-		return q.exec(sctx, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{})...)
+		return q.write(c.bg, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{})...)
 	default: // again
-		return q.exec(sctx, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
+		return q.write(c.bg, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
 	}
 }
 
@@ -1209,26 +1197,29 @@ func (c *consumer) renew() error {
 			return err
 		}
 	}
-	sctx, cancel := c.stmtCtx()
-	defer cancel()
-	// The hold counts from when the statement runs, after this.
-	holdEnds := time.Now().Add(c.cfg.t.lease)
-	// Read to the end: the renewal commits as its rows are done. A query
-	// is in no batch of group commit, so no other caller can end it.
-	rows, err := c.q.db.QueryContext(sctx, c.sql.renew, c.leaseMS(), string(list))
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
+	var holdEnds time.Time
 	renewed := make(map[holdKey]bool, len(held))
-	for rows.Next() {
-		var k holdKey
-		if err := rows.Scan(&k.id, &k.token); err != nil {
+	err = c.q.onConn(c.bg, func(ctx context.Context, conn *sql.Conn) error {
+		// The hold counts from when the statement runs, after this.
+		holdEnds = time.Now().Add(c.cfg.t.lease)
+		// Read to the end: the renewal commits as its rows are done. A
+		// query is in no batch of group commit, so no other caller can end
+		// it.
+		rows, err := conn.QueryContext(ctx, c.sql.renew, c.leaseMS(), string(list))
+		if err != nil {
 			return err
 		}
-		renewed[k] = true
-	}
-	if err := rows.Err(); err != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var k holdKey
+			if err := rows.Scan(&k.id, &k.token); err != nil {
+				return err
+			}
+			renewed[k] = true
+		}
+		return rows.Err()
+	})
+	if err != nil {
 		return err
 	}
 	// A handler that returned since may have its result written, and its

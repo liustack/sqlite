@@ -1709,6 +1709,37 @@ func TestConsumeEndsTaking(t *testing.T) {
 	}
 }
 
+// With every connection of the pool taken, a write of Consume waits for
+// one up to the busy timeout and fails then, as when the database fails:
+// Consume gives up once that lasted giveUp, and returns the error. It does
+// not wait for ever, although nothing interrupts a statement of the queue
+// once it runs.
+func TestWriteWaitsForConnection(t *testing.T) {
+	db := openDB(t, "_pragma=busy_timeout(200)")
+	q := newQueue(t, db, "jobs")
+	db.SetMaxOpenConns(2)
+	publish(t, q, "x")
+	started, ret := make(chan struct{}), make(chan struct{})
+	r := consume(t, q, func(context.Context, *Message) error {
+		close(started)
+		<-ret
+		return nil
+	}, Workers(1), timed(func(t *timing) { t.giveUp = time.Second }))
+	recv(t, started, "the handler runs")
+	for range 2 {
+		c, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+	}
+	close(ret) // its result waits for a connection
+	err := r.wait(t, 10*time.Second)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Consume returned %v, want the error of a wait for a connection that ended", err)
+	}
+}
+
 // Once ctx ended, Consume does not wait for a connection to look for
 // messages either.
 func TestConsumeEndsLooking(t *testing.T) {

@@ -8,6 +8,7 @@ package queue
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"time"
@@ -153,23 +154,92 @@ func (q *Queue) PublishTx(ctx context.Context, tx *sql.Tx, body []byte, opts ...
 // with ExtendedCode.
 const abortRollback = 4 | 2<<8
 
+// An execer runs statements: the database, or a connection of its pool.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+}
+
 // exec runs a statement of the queue's own on the database, not in a
-// transaction of the caller. Group commit may run it in a batch with the
-// writes of other callers, and when one of those ends the batch (its caller
-// left as it ran, say), every write of the batch is rolled back and the
-// others are answered SQLITE_ABORT_ROLLBACK: whether to run them again is
-// theirs to say. A statement of the queue does the same whenever it runs, so
-// it runs again, this time in a transaction of its own: a transaction is in
+// transaction of the caller, with the caller's context: the one of Publish.
+func (q *Queue) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return q.execOn(ctx, q.db, query, args...)
+}
+
+// execOn runs a statement of the queue's own on ex, not in a transaction of
+// the caller. Group commit may run it in a batch with the writes of other
+// callers, and when one of those ends the batch (its caller left as it ran,
+// say), every write of the batch is rolled back and the others are
+// answered SQLITE_ABORT_ROLLBACK: whether to run them again is theirs to
+// say. A statement of the queue does the same whenever it runs, so it runs
+// again, once, this time in a transaction of its own: a transaction is in
 // no batch, so no other caller can end it, and a program whose writes are
 // cut short again and again cannot keep the queue from its turn. Nothing
-// else gives that code to a statement that is not in a transaction.
-func (q *Queue) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	res, err := q.db.ExecContext(ctx, query, args...)
+// else gives that code to a statement that is not in a transaction. The
+// result is that of the run again: its RowsAffected and LastInsertId.
+//
+// Running it again does nothing twice. The driver answers
+// SQLITE_ABORT_ROLLBACK only to the statements that ran in the batch
+// before the one that ended it, and all they did is rolled back. A
+// statement of the queue calls no Go function but those of the program,
+// such as SQLite's clock replaced with sqlite.WithFunction, or called from
+// a trigger of the program on the table. One not marked Innocuous may
+// have side effects: the batch commits right after the statement that
+// calls it, which then never gets SQLITE_ABORT_ROLLBACK. One marked
+// Innocuous has none. That rule of the driver is held by its tests
+// TestMergeSideEffectsRunOnce and TestMergeSideEffectsFromAnywhere.
+func (q *Queue) execOn(ctx context.Context, ex execer, query string, args ...any) (sql.Result, error) {
+	res, err := ex.ExecContext(ctx, query, args...)
 	var e interface{ ExtendedCode() int }
 	if err == nil || !errors.As(err, &e) || e.ExtendedCode() != abortRollback {
 		return res, err
 	}
-	return q.rerun(ctx, query, args...)
+	return q.rerun(ctx, ex, query, args...)
+}
+
+// write runs a statement of the queue's own that writes, as exec does, on
+// a connection that it waits for up to q.wait, or until ctx ends. Once it
+// has one, nothing ends the statement: not ctx, not a deadline. The driver
+// may run it in one transaction with the writes of other callers (group
+// commit), and an interrupt of it would roll back the whole transaction,
+// the others failing with SQLITE_ABORT_ROLLBACK. The wait for the write
+// lock is the driver's, up to the busy timeout, and it fails before the
+// statement starts. A statement of the queue is short. But once it starts
+// nothing stops it: a Go function of the program it calls (SQLite's clock
+// replaced with sqlite.WithFunction) or a trigger of the program on the
+// table that does not return keeps it waiting, and Consume, which waits
+// for its writes as it stops, with it.
+func (q *Queue) write(ctx context.Context, query string, args ...any) (res sql.Result, err error) {
+	err = q.onConn(ctx, func(ctx context.Context, c *sql.Conn) error {
+		res, err = q.execOn(ctx, c, query, args...)
+		return err
+	})
+	return res, err
+}
+
+// maxBadConn is how many connections onConn tries, as database/sql does.
+const maxBadConn = 3
+
+// onConn calls f with a connection of the pool and a context that never
+// ends, as write runs a statement. It waits for the connection up to
+// q.wait, or until ctx ends. When f fails with driver.ErrBadConn, which
+// the driver gives only for a statement that did not run, f runs again on
+// another connection, up to maxBadConn in all: what database/sql does for
+// a statement on the database, and not for one on a connection.
+func (q *Queue) onConn(ctx context.Context, f func(context.Context, *sql.Conn) error) error {
+	for try := 1; ; try++ {
+		wctx, cancel := context.WithTimeout(ctx, q.wait)
+		c, err := q.db.Conn(wctx)
+		cancel()
+		if err != nil {
+			return err
+		}
+		err = f(context.WithoutCancel(ctx), c)
+		c.Close()
+		if !errors.Is(err, driver.ErrBadConn) || try == maxBadConn {
+			return err
+		}
+	}
 }
 
 // rerunHook, when set by a test, is called with the transaction of a
@@ -177,8 +247,8 @@ func (q *Queue) exec(ctx context.Context, query string, args ...any) (sql.Result
 var rerunHook func(*sql.Tx)
 
 // rerun runs a statement of the queue again, in a transaction of its own.
-func (q *Queue) rerun(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	tx, err := q.db.BeginTx(ctx, nil)
+func (q *Queue) rerun(ctx context.Context, ex execer, query string, args ...any) (sql.Result, error) {
+	tx, err := ex.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
