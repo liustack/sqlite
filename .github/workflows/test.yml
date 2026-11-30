@@ -111,12 +111,47 @@ jobs:
           echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "the tests write in $RUNNER_TEMP"
+      # A process beside the tests writes 4 KiB where they write and
+      # flushes it, ten times a second, and notes how long each flush took.
+      # When the tests fail, the step after them prints the slowest flushes,
+      # so that a "database is locked" shows whether the disk stalled then.
+      - name: flush probe start
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $script = @'
+          $f = Join-Path $env:TEMP 'flushprobe.bin'
+          $log = Join-Path $env:RUNNER_TEMP 'flushprobe.log'
+          $fs = [System.IO.File]::Open($f, 'Create', 'ReadWrite', 'ReadWrite')
+          $buf = New-Object byte[] 4096
+          $sw = [System.Diagnostics.Stopwatch]::new()
+          while ($true) {
+            $fs.Position = 0
+            $fs.Write($buf, 0, 4096)
+            $sw.Restart()
+            $fs.Flush($true)
+            $ms = $sw.ElapsedMilliseconds
+            "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff')) $ms" | Out-File -Append -Encoding ascii $log
+            Start-Sleep -Milliseconds 100
+          }
+          '@
+          Set-Content -Path "$env:RUNNER_TEMP\flushprobe.ps1" -Value $script
+          Start-Process pwsh -ArgumentList '-NoProfile','-File',"$env:RUNNER_TEMP\flushprobe.ps1" -WindowStyle Hidden
+          "probe writes in $env:TEMP"
       # Several packages that run their tests at once have made flushes wait
       # there too. So the packages run one at a time.
       - run: go test -count=1 ${{ runner.os == 'Windows' && '-p 1' || '' }} ./...
         env:
           FUZZDATA: ${{ github.workspace }}/.build/fuzzdata
           FUZZDATA_REQUIRED: "1"
+      - name: flush probe results
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $l = Get-Content "$env:RUNNER_TEMP\flushprobe.log" | ForEach-Object { $p = $_ -split ' '; [pscustomobject]@{ t = $p[0]; ms = [int]$p[1] } }
+          "samples $($l.Count) from $($l[0].t) to $($l[-1].t) UTC"
+          "100 ms or more: $(($l | Where-Object ms -ge 100).Count), 1 s or more: $(($l | Where-Object ms -ge 1000).Count), 5 s or more: $(($l | Where-Object ms -ge 5000).Count)"
+          $l | Sort-Object ms -Descending | Select-Object -First 20 | Format-Table -AutoSize | Out-String
       # A crash in TestFuzzData does not name its case: this file does.
       - name: fuzz case running
         if: failure()
