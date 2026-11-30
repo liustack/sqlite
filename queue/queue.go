@@ -33,6 +33,17 @@
 // and do not wait for it: when the program closes the database, such a
 // round stops, but may still end the statement it runs after Close
 // returned. A round that fails stops, and the next one tries again.
+//
+// Queue v0.2 kept the messages in the table liustack_queue. New moves the
+// messages of its queue from there, and each round of cleanup moves those
+// that processes of v0.2 left since: a message that waits, or whose hold
+// ended, waits here, with when it is due, its key and its takes. One that
+// was confirmed keeps its key as long as v0.2 would have. One that is dead
+// is dead from the move on. A message that a process of v0.2 holds moves
+// once it is confirmed or its hold ends, so that processes of both versions
+// can run at once while the program is deployed. The table of v0.2 is left
+// in place: once no process of v0.2 runs and it has no rows, the program
+// may drop it.
 package queue
 
 import (
@@ -139,7 +150,8 @@ type Option func(*config)
 // Table names the table the queue keeps its messages in: letters, digits
 // and underscores. Its subscriptions are kept in the table of that name
 // with "_subs" after it. The queues of one table share it. If not given,
-// the tables are _liustack_queue and _liustack_queue_subs.
+// the tables are _liustack_queue and _liustack_queue_subs. A table of queue
+// v0.2 cannot be given: New fails and says so.
 func Table(name string) Option { return func(c *config) { c.table = name } }
 
 // Subscriptions declares named subscriptions of the queue: each message
@@ -161,7 +173,8 @@ func Subscriptions(names ...string) Option {
 
 // New gives the queue name of the database db, which must be a database
 // file opened with github.com/liustack/sqlite. It makes the tables on first
-// use and declares the subscriptions given.
+// use, moves the messages of the queue from the table of queue v0.2 if the
+// database has it, and declares the subscriptions given.
 //
 // A Queue has nothing to close. A round of cleanup that Publish started
 // stops once the program closes the database, and the one a Consume started
@@ -203,6 +216,11 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		// SQLite then gives up on a lock at once, and the pool would wait
 		// for a connection for ever.
 		q.wait = noBusyWait
+	}
+	// Before the subscriptions are declared: the first of them get the
+	// messages moved, as they get those of the default subscription.
+	if err := q.migrate(ctx); err != nil {
+		return nil, err
 	}
 	if len(c.subs) > 0 {
 		if err := q.declare(ctx, c.subs); err != nil {
@@ -294,6 +312,13 @@ var (
 //     died: to count them, list them, and delete the oldest. A row is dead
 //     when dead_at is set.
 func (q *Queue) setUp(ctx context.Context, table string) error {
+	var old bool
+	if err := q.db.QueryRowContext(ctx, isOldSQL, table).Scan(&old); err != nil {
+		return err
+	}
+	if old {
+		return fmt.Errorf("queue: %s is a table of queue v0.2: give Table another name, or none, since this version keeps its messages in a table of its own, and moves there by itself only those of %s, the table of v0.2 when it was given no Table", table, oldTable)
+	}
 	subs := table + "_subs"
 	var have int
 	err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema

@@ -181,6 +181,43 @@ func TestCleanPlans(t *testing.T) {
 	}
 }
 
+// The move from the table of v0.2 reads its messages in the index of v0.2
+// on (queue, state, run_at), in order, and looks each key up in the index
+// of keys of the queue: a batch reads about a batch of rows, however many
+// the tables have.
+func TestMigratePlans(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	for _, subs := range [][]string{nil, {"a", "b"}} {
+		var opts []Option
+		if subs != nil {
+			opts = append(opts, Subscriptions(subs...))
+		}
+		q := newQueue(t, db, "jobs", opts...)
+		s := q.migrateSQL()
+		args := []any{"jobs", 1, 2, 10, 3, "error"}
+		stmts := []stmt{
+			{"move", s.move, args},
+			{"drop", s.drop, args[:4]},
+		}
+		noScans(t, q, stmts)
+		for _, c := range stmts {
+			p := strings.Join(plan(t, q, c.query, c.args...), "\n")
+			// The picked messages are sorted with their copies, at most a
+			// batch of rows: the picking itself reads the index in order.
+			if !strings.Contains(p, "INDEX "+oldTable+"_due (queue=? AND state=? AND run_at<?)") {
+				t.Errorf("%s does not read %s_due:\n%s", c.name, oldTable, p)
+			}
+			if c.name == "drop" && strings.Contains(p, "TEMP B-TREE") {
+				t.Errorf("drop sorts the messages:\n%s", p)
+			}
+			if c.name == "move" && !strings.Contains(p, defaultTable+"_key") {
+				t.Errorf("move does not look the key up in %s_key:\n%s", defaultTable, p)
+			}
+		}
+	}
+}
+
 // The rule of noScans sees a statement that reads a whole table.
 func TestNoScansSeesScans(t *testing.T) {
 	db := openDB(t)

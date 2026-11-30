@@ -1,0 +1,156 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package queue
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/liustack/sqlite/internal/queuehook"
+)
+
+// oldTable is the table of queue v0.2 when New was given no Table. The
+// messages a queue has there move to its table (migrate).
+//
+// A row of it is a message in state 0 (waiting from run_at on), 1 (taken
+// by a Pop until run_at), 2 (confirmed, kept for its key until run_at) or
+// 3 (dead). The columns: id, queue, body, state, run_at, attempt (the takes
+// not confirmed), token, dedup_key, error, created_at (when it was pushed)
+// and ended_at.
+const oldTable = "liustack_queue"
+
+// migrateSQL is the statements that move the messages of queue ?1 from the
+// table of v0.2.
+type migrateSQL struct {
+	move, drop string
+}
+
+// isOldSQL says whether the table ?1 is a table of queue v0.2: it has the
+// columns of v0.2 and not those of this version. It reads the schema only.
+const isOldSQL = `SELECT coalesce(sum(name IN ('created_at', 'ended_at')), 0) = 2 AND coalesce(sum(name = 'sub'), 0) = 0
+	FROM pragma_table_info(?1, 'main')`
+
+func (q *Queue) migrateSQL() migrateSQL {
+	o := "main." + oldTable
+	// The messages of v0.2 in state ?2 due by ?3: the first ?4 by when they
+	// came due, read in the index of v0.2 on (queue, state, run_at).
+	pick := `SELECT id FROM ` + o + ` WHERE queue = ?1 AND state = ?2 AND run_at <= ?3 ORDER BY run_at, id LIMIT ?4`
+	return migrateSQL{
+		// Copies them into the table of the queue, at ?5, one for each of
+		// its subscriptions (subsSQL), as Publish does:
+		//
+		//   - waiting (0), or held by a Pop whose hold ended (1): waiting
+		//     from when they came due, their takes counted. The error is
+		//     the one of the attempt before: of a Retry, or ?6 for a hold
+		//     that ended.
+		//   - confirmed (2): kept for the key until v0.2 would have let it
+		//     go, 7 days from the Ack. None once that passed.
+		//   - dead (3): dead at ?5, with their error, and for a Consume with
+		//     Dead from then on.
+		//
+		// A message with a key the queue has, as one that a process of this
+		// version published meanwhile, is not copied, unless it is dead: the
+		// queue lets in one message with a key, and that one is handled. A
+		// dead one was not, and is kept to be seen, or requeued.
+		move: `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, attempt, body, dedup_key, error, published_at, dead_at)
+			SELECT o.queue, s.sub,
+				CASE o.state WHEN 2 THEN 2 WHEN 3 THEN 3 ELSE 0 END,
+				CASE o.state WHEN 3 THEN ?5 ELSE o.run_at END,
+				CASE o.state WHEN 2 THEN 0 ELSE o.attempt END,
+				o.body, o.dedup_key,
+				CASE o.state WHEN 1 THEN ?6 WHEN 2 THEN NULL ELSE o.error END,
+				o.created_at,
+				CASE o.state WHEN 3 THEN ?5 END
+			FROM ` + o + ` AS o, (` + q.subsSQL() + `) AS s
+			WHERE o.id IN (` + pick + `)
+				AND (o.state <> 2 OR o.run_at > ?5)
+				AND (o.state = 3 OR o.dedup_key IS NULL OR NOT EXISTS (SELECT 1 FROM ` + q.table + `
+					WHERE queue = ?1 AND dedup_key = o.dedup_key AND NOT (state = 2 AND run_at <= ?5)))
+			ORDER BY o.run_at, o.id, s.sub`,
+		// Deletes them from the table of v0.2.
+		drop: `DELETE FROM ` + o + ` WHERE id IN (` + pick + `)`,
+	}
+}
+
+// migrate moves the messages of the queue from the table of v0.2, if the
+// database has it: those that wait, those whose hold ended, those confirmed
+// and kept for their key, and those dead. A message that a process of v0.2
+// holds stays until it is confirmed or its hold ends, so that its Ack finds
+// it: a later run moves what is left then. New and each round of cleanup
+// run it, so what processes of v0.2 push meanwhile moves too.
+//
+// The messages move a batch at a time, each batch copied and deleted in
+// one transaction: so each moves once, also when processes of this version
+// move them at once, and other writes go on in between. The table of v0.2
+// is left in place, with its schema: a process of v0.2 that runs still
+// writes to it.
+func (q *Queue) migrate(ctx context.Context) error {
+	rctx, cancel := context.WithTimeout(ctx, q.wait)
+	var old bool
+	err := q.db.QueryRowContext(rctx, isOldSQL, oldTable).Scan(&old)
+	cancel()
+	if err != nil || !old {
+		return err
+	}
+	// A batch copies a message for each subscription: so that it writes
+	// about a batch of rows, it moves fewer messages when there are more.
+	subs, err := q.subscriptions(ctx)
+	if err != nil {
+		return err
+	}
+	n := max(1, q.lim.batch/max(1, len(subs)))
+	s := q.migrateSQL()
+	for _, state := range []int{0, 1, 2, 3} {
+		for {
+			moved, err := q.moveBatch(ctx, s, state, n)
+			if err != nil {
+				return err
+			}
+			if moved < int64(n) {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// moveBatch moves up to n messages of the queue in state state of v0.2,
+// in one transaction, and says how many it took from the table of v0.2.
+func (q *Queue) moveBatch(ctx context.Context, s migrateSQL, state, n int) (int64, error) {
+	wctx, cancel := context.WithTimeout(ctx, q.wait)
+	defer cancel()
+	tx, err := q.db.BeginTx(wctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	// One time for both statements, so that they pick the same messages.
+	// It is read before they run, so a hold it sees as ended has ended.
+	now := time.Now().UnixMilli()
+	due := int64(never)
+	if state == 1 {
+		due = now // a hold that ended
+	}
+	if _, err := tx.ExecContext(wctx, s.move, q.name, state, due, n, now, leaseEnded, queuehook.Wake{}); err != nil {
+		return 0, fmt.Errorf("queue: moving the messages of %s: %w", oldTable, err)
+	}
+	moved, err := changed(tx.ExecContext(wctx, s.drop, q.name, state, due, n))
+	if err != nil {
+		return 0, fmt.Errorf("queue: moving the messages of %s: %w", oldTable, err)
+	}
+	if err := tx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) && wctx.Err() != nil {
+			// database/sql rolled the transaction back as wctx ended, and
+			// says only that it is done.
+			return 0, fmt.Errorf("%w: %w", wctx.Err(), err)
+		}
+		return 0, err
+	}
+	return moved, nil
+}
