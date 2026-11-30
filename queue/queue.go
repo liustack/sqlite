@@ -44,9 +44,10 @@
 // process of v0.2 holds moves once it is confirmed or its hold ends, so
 // that processes of both versions can run at once while the program is
 // deployed. A message with a key leaves a row in its place, which keeps
-// v0.2 from publishing the key while the queue has it. The table of v0.2 is
-// left in place: once no process of v0.2 runs and the messages they held
-// moved, the program may drop it.
+// v0.2 from publishing the key while the queue has it, and a Publish with
+// a key looks in the table of v0.2 too while it is there. The table of
+// v0.2 is left in place: once no process of v0.2 runs and the messages
+// they held moved, the program may drop it.
 package queue
 
 import (
@@ -56,7 +57,9 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/liustack/sqlite/internal/queuehook"
@@ -107,8 +110,11 @@ type Queue struct {
 	wait time.Duration
 
 	// The statements of Publish, with the names of the tables in them:
-	// without a key and with one.
-	publish, publishKey string
+	// without a key and with one, and with one that looks in the table of
+	// v0.2 too, as long as lookV02 is set: from New, when the queue is on
+	// the default table and the table of v0.2 is there, until it is gone.
+	publish, publishKey, publishKeyV02 string
+	lookV02                            atomic.Bool
 
 	lim limits
 	cl  *cleaner
@@ -247,6 +253,20 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	q.publishKey = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at, dedup_key)
 		SELECT ?1, sub, 0, ?2, ?3, ?4, ?5 FROM (` + subs + `)
 		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND NOT (state = 2 AND run_at <= ` + nowMS + `))`
+	if q.fromV02 {
+		// While processes of v0.2 run, a message of theirs with the key
+		// takes it as well: one that waits, is held or is dead, or one
+		// confirmed until run_at. A mark does not: the queue has the key
+		// or not.
+		q.publishKeyV02 = q.publishKey + `
+			AND NOT EXISTS (SELECT 1 FROM main.` + oldTable + ` WHERE queue = ?1 AND dedup_key = ?5
+				AND NOT (state = 2 AND (run_at <= ` + nowMS + ` OR run_at = ` + strconv.FormatInt(markAt, 10) + `)))`
+		var old bool
+		if err := db.QueryRowContext(ctx, isOldSQL, oldTable).Scan(&old); err != nil {
+			return nil, err
+		}
+		q.lookV02.Store(old)
+	}
 	// SQLite does not tell apart names of tables in other cases of ASCII
 	// letters, and the name has no other letters (validTable).
 	q.cl = cleanerOf(db, strings.ToLower(c.table), name, c.lim.every)

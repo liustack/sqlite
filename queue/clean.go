@@ -245,6 +245,7 @@ func (q *Queue) batches(ctx context.Context, query string, args ...any) error {
 // querier is a *sql.DB or a *sql.Tx.
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // values gives the first column of the rows of a query, run on the database

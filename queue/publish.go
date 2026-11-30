@@ -76,6 +76,9 @@ func (q *Queue) statement(body []byte, opts []PublishOption) (query string, args
 	query = q.publish
 	if c.keyed {
 		query = q.publishKey
+		if q.lookV02.Load() {
+			query = q.publishKeyV02
+		}
 		args = append(args, c.key)
 	}
 	return query, append(args, queuehook.Wake{}), nil
@@ -117,6 +120,9 @@ func (q *Queue) Publish(ctx context.Context, body []byte, opts ...PublishOption)
 	wctx, cancel := context.WithTimeout(ctx, q.wait)
 	defer cancel()
 	_, err = q.exec(wctx, query, args...)
+	if err != nil && q.v02Gone(wctx, q.db, query, err) {
+		_, err = q.exec(wctx, q.publishKey, args...)
+	}
 	var e interface{ Code() int }
 	switch {
 	case err == nil:
@@ -145,7 +151,29 @@ func (q *Queue) PublishTx(ctx context.Context, tx *sql.Tx, body []byte, opts ...
 		return err
 	}
 	_, err = tx.ExecContext(ctx, query, args...)
+	if err != nil && q.v02Gone(ctx, tx, query, err) {
+		// The statement could not be prepared, so it left tx as it was.
+		_, err = tx.ExecContext(ctx, q.publishKey, args...)
+	}
 	return err
+}
+
+// v02Gone says that query, a statement of Publish, failed with err as it
+// looks in the table of v0.2 and that table is gone, as a program drops it
+// once no process of v0.2 runs: then Publish looks in it no more, and the
+// caller runs the statement that does not. db is what query ran on.
+func (q *Queue) v02Gone(ctx context.Context, db querier, query string, err error) bool {
+	var e interface{ Code() int }
+	if query != q.publishKeyV02 || !errors.As(err, &e) || e.Code() != 1 { // SQLITE_ERROR
+		return false
+	}
+	var old bool
+	if db.QueryRowContext(ctx, isOldSQL, oldTable).Scan(&old) != nil || old {
+		// Not that, or not known: err is what Publish says.
+		return false
+	}
+	q.lookV02.Store(false)
+	return true
 }
 
 // abortRollback is SQLITE_ABORT_ROLLBACK, as the driver's error gives it

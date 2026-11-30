@@ -58,6 +58,23 @@ func TestPublishPlans(t *testing.T) {
 	}
 }
 
+// While the table of v0.2 is there, Publish with a key looks the key up in
+// its index of keys too.
+func TestPublishKeyV02Plan(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	q := newQueue(t, db, "jobs")
+	if !q.lookV02.Load() {
+		t.Fatal("Publish does not look in the table of v0.2")
+	}
+	args := []any{"jobs", 1, []byte("x"), 1, "k"}
+	noScans(t, q, []stmt{{"publish with a key", q.publishKeyV02, args}})
+	p := strings.Join(plan(t, q, q.publishKeyV02, args...), "\n")
+	if !strings.Contains(p, "INDEX "+oldTable+"_key (queue=? AND dedup_key=?)") || !strings.Contains(p, defaultTable+"_key") {
+		t.Errorf("publish with a key does not look the key up in %s_key and %s_key:\n%s", oldTable, defaultTable, p)
+	}
+}
+
 // No statement of Consume reads a whole table either, also with Dead: each
 // finds its rows by the index of the subscription, state and run_at, or by
 // id. Those that look for the rows of one take read the rows of the
