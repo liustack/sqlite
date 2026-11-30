@@ -748,18 +748,38 @@ func TestStoppedSubscription(t *testing.T) {
 	})
 	warmUp := stale + deadFor + 2*every
 	waitPoints(t, &mu, &points, warmUp, run, func() {})
+	// Where a commit is slow, fewer messages come in the run: enough of
+	// them for the check of their states.
+	eventually(t, time.Minute, "40 messages published", func() bool { return published.Load() >= 40 })
 	stopPub()
+	mu.Lock()
+	inRun := len(points) // the points of the run, for the checks of rows and pages
+	mu.Unlock()
+	// Each message of the subscription goes in the end: the sampler goes
+	// on until it saw each go. A message dies and goes at a round of
+	// cleanup after stale and deadFor. Where a commit is slow, a round
+	// waits for the write lock behind the other writes, statement by
+	// statement, and a message can go half a second late or more.
+	eventually(t, time.Minute, "each message of the stopped subscription gone", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, tr := range traces {
+			if tr.states[len(tr.states)-1] != gone {
+				return false
+			}
+		}
+		return true
+	})
 	stopSample()
 	r.alive(t)
+	points, sizes = points[:inRun], sizes[:inRun]
 	warm := points[0].at.Add(warmUp)
 	steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50)
-	// The messages first seen after the first point, and long enough
-	// before the last that they had time to go.
-	last := points[len(points)-1].at
+	// The messages first seen after the first point: seen from their start.
 	rank := map[int]int{stateWaiting: 0, stateDead: 1, gone: 2}
 	var eligible, whole int
 	for b, tr := range traces {
-		if !tr.first.After(points[0].at) || tr.first.After(last.Add(-(stale + deadFor + 6*every))) {
+		if !tr.first.After(points[0].at) {
 			continue
 		}
 		eligible++
