@@ -338,6 +338,37 @@ func TestCleanDeadLimit(t *testing.T) {
 	in(t, db, stateDead, other)
 }
 
+// Each batch drops the oldest of the dead messages past the limit first, by
+// when they died and then by ID: a round cut short leaves the newest.
+func TestCleanDeadLimitOldest(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	now := time.Now()
+	var ids []int64
+	for i := range 5 {
+		ids = append(ids, put(t, db, "jobs", "", stateDead, now.Add(time.Duration(min(i, 3)-10)*time.Minute), ""))
+	}
+	over := func(limit int) {
+		t.Helper()
+		if _, err := q.exec(t.Context(), q.cleanSQL().over, q.name, "", int64(1), limit, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	over(2)
+	in(t, db, stateDone, ids[0])
+	in(t, db, stateDead, ids[1:]...)
+	over(2)
+	over(2)
+	in(t, db, stateDone, ids[:3]...)
+	in(t, db, stateDead, ids[3:]...)
+	over(2)
+	in(t, db, stateDead, ids[3:]...)
+	// The last two died at the same time: the one with the lower ID goes.
+	over(1)
+	in(t, db, stateDone, ids[3])
+	in(t, db, stateDead, ids[4])
+}
+
 // A message that came due and is not taken for 7 days is dead, with why in
 // its error: also one held whose hold ended.
 func TestCleanStale(t *testing.T) {

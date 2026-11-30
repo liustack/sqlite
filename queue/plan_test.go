@@ -163,14 +163,21 @@ func TestCleanPlans(t *testing.T) {
 			t.Errorf("%s does not read %s_dead:\n%s", name, defaultTable, p)
 		}
 	}
-	p := strings.Join(plan(t, q, s.over, "jobs", "", 1, 5, 10), "\n")
-	if strings.Contains(p, "TEMP B-TREE") {
-		t.Errorf("over sorts the dead messages:\n%s", p)
+	// Over finds the newest it keeps, and then the oldest it drops, in the
+	// order of the index. Sorted, or counted, each batch would read all the
+	// dead messages of the subscription: a round that drops many would take
+	// time that grows as their square.
+	p := plan(t, q, s.over, "jobs", "", 1, 5, 10)
+	if j := strings.Join(p, "\n"); strings.Contains(j, "TEMP B-TREE") {
+		t.Errorf("over sorts the dead messages:\n%s", j)
 	}
-	// Each batch would read all the dead messages of the subscription: a
-	// round that drops many would take time that grows as their square.
-	if strings.Contains(p, "SCALAR SUBQUERY") {
-		t.Errorf("over counts the dead messages:\n%s", p)
+	for _, step := range p {
+		if strings.HasPrefix(step, "SEARCH main."+defaultTable+" ") && !strings.Contains(step, "INTEGER PRIMARY KEY") && !strings.Contains(step, "COVERING INDEX "+defaultTable+"_dead ") {
+			t.Errorf("over reads the dead messages by more than their index: %s", step)
+		}
+	}
+	if strings.Contains(s.over, "count(") {
+		t.Error("over counts the dead messages")
 	}
 }
 

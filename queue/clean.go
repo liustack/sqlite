@@ -45,12 +45,16 @@ func (q *Queue) cleanSQL() cleanSQL {
 		// Drops the dead messages that died by ?4. Up to ?5.
 		expired: `UPDATE ` + t + ` SET ` + dropRow + `
 			WHERE id IN (SELECT id` + in + ` AND dead_at <= ?4 LIMIT ?5)`,
-		// Drops the dead messages past the newest ?4 of them. Up to ?5:
-		// those that come after the newest ?4, so that a run reads up to ?4
-		// and ?5 entries of the index, however many dead messages there
-		// are, and keeps the newest ?4 that are there as it runs.
+		// Drops the dead messages past the newest ?4 of them, the oldest
+		// first, by when they died and then by ID. Up to ?5. The ?4th
+		// newest is found first, and those older than it are dropped: a run
+		// reads up to ?4 and ?5 entries of the index, however many dead
+		// messages there are, and keeps the newest ?4 that are there as it
+		// runs.
 		over: `UPDATE ` + t + ` SET ` + dropRow + `
-			WHERE id IN (SELECT id` + in + ` AND dead_at IS NOT NULL ORDER BY dead_at DESC, id DESC LIMIT ?5 OFFSET ?4)`,
+			WHERE id IN (SELECT id` + in + ` AND dead_at IS NOT NULL
+				AND (dead_at, id) < (SELECT dead_at, id` + in + ` AND dead_at IS NOT NULL ORDER BY dead_at DESC, id DESC LIMIT 1 OFFSET ?4 - 1)
+				ORDER BY dead_at, id LIMIT ?5)`,
 		// Drops the messages of the subscription, for Unsubscribe, while
 		// its declaration is the one made at ?5 (NULL: while it has none).
 		// Up to ?4.
