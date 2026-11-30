@@ -340,7 +340,7 @@ type consumeSQL struct {
 func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	waiting, held, attempt := "0", "1", "attempt"
 	goneRunAt, goneDeadAt := nowMS, nowMS
-	keep := `state = 2, run_at = ?3, body = x'', error = NULL`
+	keep := `state = 2, run_at = ` + nowMS + ` + ?3, body = x'', error = NULL`
 	if dead {
 		waiting, held, attempt = "3", "4", "dead_attempt"
 		goneRunAt, goneDeadAt = strconv.FormatInt(never, 10), "dead_at"
@@ -922,7 +922,7 @@ func (c *consumer) write(j *job, r result) error {
 	switch r.kind {
 	case done:
 		if j.keyed {
-			_, err = q.exec(sctx, c.sql.keep, j.m.ID, j.token, now.Add(q.lim.keepKey).UnixMilli())
+			_, err = q.exec(sctx, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds())
 		} else {
 			_, err = q.exec(sctx, c.sql.done, j.m.ID, j.token)
 		}

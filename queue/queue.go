@@ -451,7 +451,7 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 	}
 	s := q.cleanSQL()
 	now := time.Now()
-	if err := q.batches(ctx, s.undeclared, q.name, name, now.Add(q.lim.keepKey).UnixMilli(), q.lim.batch); err != nil {
+	if err := q.batches(ctx, s.undeclared, q.name, name, q.lim.keepKey.Milliseconds(), q.lim.batch); err != nil {
 		return err
 	}
 	return q.batches(ctx, s.sweep, q.name, name, now.UnixMilli(), q.lim.batch)

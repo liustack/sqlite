@@ -46,8 +46,9 @@ func (o afterOption) deadOption(c *deadConfig) { c.after = int64(o) }
 func After(id int64) DeadOption { return afterOption(id) }
 
 // keepRow, set by an UPDATE, makes a row what is left of a message no
-// subscription has to handle any more: no body, kept for its key until ?3.
-const keepRow = `state = 2, body = x'', error = NULL, dead_at = NULL, token = 0, run_at = ?3`
+// subscription has to handle any more: no body, kept for its key for ?3 ms
+// from when the statement runs.
+const keepRow = `state = 2, body = x'', error = NULL, dead_at = NULL, token = 0, run_at = ` + nowMS + ` + ?3`
 
 // deadSQL is the statements on dead messages. Those on IDs take them in
 // ?2, a JSON array, and change only the dead messages of queue ?1.
@@ -128,7 +129,7 @@ func (q *Queue) Requeue(ctx context.Context, ids ...int64) error {
 func (q *Queue) Delete(ctx context.Context, ids ...int64) error {
 	s := q.deadSQL()
 	return q.byIDs(ctx, ids, func(ctx context.Context, list string) error {
-		if _, err := q.exec(ctx, s.keep, q.name, list, time.Now().Add(q.lim.keepKey).UnixMilli()); err != nil {
+		if _, err := q.exec(ctx, s.keep, q.name, list, q.lim.keepKey.Milliseconds()); err != nil {
 			return err
 		}
 		_, err := q.exec(ctx, s.remove, q.name, list)

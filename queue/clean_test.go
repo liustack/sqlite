@@ -325,3 +325,77 @@ func TestCleanUndeclared(t *testing.T) {
 	in(t, db, stateWaiting, a, other)
 	in(t, db, stateDead, def)
 }
+
+// holdLock holds the write lock of the database for d from now, as a long
+// transaction of the program does.
+func holdLock(t *testing.T, db *sql.DB, d time.Duration) {
+	t.Helper()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	time.AfterFunc(d, func() {
+		tx.Commit()
+		close(done)
+	})
+	t.Cleanup(func() { <-done })
+}
+
+// The time a key is kept counts from when the write that frees its message
+// runs, not from when the write began to wait for the write lock: so that
+// publishing the key right after does nothing.
+func TestKeyKeptFromWrite(t *testing.T) {
+	const keep, wait = 200 * time.Millisecond, 400 * time.Millisecond
+	short := limited(func(l *limits) { l.keepKey = keep })
+	handled := func(t *testing.T, db *sql.DB, q *Queue, opts ...ConsumeOption) {
+		started, end := make(chan struct{}), make(chan struct{})
+		consume(t, q, func(context.Context, *Message) error {
+			close(started)
+			<-end
+			return nil
+		}, opts...)
+		recv(t, started, "the handler runs")
+		holdLock(t, db, wait)
+		close(end)
+		eventually(t, 5*time.Second, "the message is handled", func() bool {
+			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) == 1
+		})
+	}
+	for _, c := range []struct {
+		name string
+		free func(t *testing.T, db *sql.DB, q *Queue)
+	}{
+		{"Delete", func(t *testing.T, db *sql.DB, q *Queue) {
+			id := insertDead(t, db, "jobs", "", time.Now(), "x", "k")
+			holdLock(t, db, wait)
+			if err := q.Delete(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"cleanup", func(t *testing.T, db *sql.DB, q *Queue) {
+			insertDead(t, db, "jobs", "", time.Now().Add(-31*24*time.Hour), "x", "k")
+			holdLock(t, db, wait)
+			clean(t, q)
+		}},
+		{"Consume", func(t *testing.T, db *sql.DB, q *Queue) {
+			publish(t, q, "x", Dedup("k"))
+			handled(t, db, q)
+		}},
+		{"Consume with Dead", func(t *testing.T, db *sql.DB, q *Queue) {
+			insertDead(t, db, "jobs", "", time.Now(), "x", "k")
+			handled(t, db, q, Dead())
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "jobs", short)
+			q.cl.wait()
+			c.free(t, db, q)
+			publish(t, q, "again", Dedup("k"))
+			if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0`); n != 0 {
+				t.Fatal("the key was free right after the write that kept it")
+			}
+		})
+	}
+}

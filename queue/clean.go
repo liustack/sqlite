@@ -17,10 +17,10 @@ import (
 )
 
 // dropRow, set by an UPDATE, makes a row what is left of a message no
-// subscription has to handle any more: with a key, kept for it until ?3,
-// and else deleted by the next sweep.
+// subscription has to handle any more: with a key, kept for it for ?3 ms
+// from when the statement runs, and else deleted by the next sweep.
 const dropRow = `state = 2, body = x'', error = NULL, dead_at = NULL, token = 0,
-	run_at = CASE WHEN dedup_key IS NULL THEN 0 ELSE ?3 END`
+	run_at = CASE WHEN dedup_key IS NULL THEN 0 ELSE ` + nowMS + ` + ?3 END`
 
 // cleanSQL is the statements of cleanup, on subscription ?2 of queue ?1.
 // Those that change rows change up to a batch of them.
@@ -166,7 +166,7 @@ func (q *Queue) clean(ctx context.Context) error {
 		return err
 	}
 	now := time.Now()
-	keep, batch := now.Add(q.lim.keepKey).UnixMilli(), q.lim.batch
+	keep, batch := q.lim.keepKey.Milliseconds(), q.lim.batch
 	for _, sub := range have {
 		if sub != "" && !slices.Contains(declared, sub) {
 			if err := q.batches(ctx, s.undeclared, q.name, sub, keep, batch); err != nil {
