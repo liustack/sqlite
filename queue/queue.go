@@ -155,9 +155,11 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	subs := `SELECT sub FROM ` + q.subs + ` WHERE queue = ?1 UNION ALL SELECT '' WHERE NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`
 	q.publish = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at)
 		SELECT ?1, sub, 0, ?2, ?3, ?4 FROM (` + subs + `)`
+	// A row with the key takes it, but for a message handled whose key is
+	// kept no more (state 2 until run_at), which cleanup deletes later.
 	q.publishKey = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at, dedup_key)
 		SELECT ?1, sub, 0, ?2, ?3, ?4, ?5 FROM (` + subs + `)
-		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5)`
+		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND NOT (state = 2 AND run_at <= ?4))`
 	return q, nil
 }
 

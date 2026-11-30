@@ -220,15 +220,26 @@ func TestDedup(t *testing.T) {
 	if err := q.Publish(t.Context(), []byte("empty key"), Dedup("")); err == nil {
 		t.Fatal("Dedup with an empty key: no error")
 	}
-	// Taken, done and dead: the key is still taken.
+	// Taken, done and kept for its key, and dead: the key is still taken.
 	for _, state := range []int{stateTaken, stateDone, stateDead} {
-		if _, err := db.Exec(`UPDATE `+defaultTable+` SET state = ? WHERE dedup_key = 'k' AND queue = 'jobs'`, state); err != nil {
+		if _, err := db.Exec(`UPDATE `+defaultTable+` SET state = ?, run_at = ? WHERE dedup_key = 'k' AND queue = 'jobs'`,
+			state, ms(time.Now().Add(time.Hour))); err != nil {
 			t.Fatal(err)
 		}
 		publish(t, q, fmt.Sprint("state ", state), Dedup("k"))
 		if rs := keyed("k"); len(rs) != 1 {
 			t.Fatalf("with the row in state %d: %d rows with the key", state, len(rs))
 		}
+	}
+	// A message handled keeps its key until run_at, also when no cleanup
+	// deleted its row yet.
+	if _, err := db.Exec(`UPDATE `+defaultTable+` SET state = ?, run_at = ? WHERE dedup_key = 'k' AND queue = 'jobs'`,
+		stateDone, ms(time.Now().Add(-time.Millisecond))); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "after the key was kept", Dedup("k"))
+	if rs := rowsOf(t, db, defaultTable, "queue = 'jobs' AND dedup_key = 'k' AND state = ?", stateWaiting); len(rs) != 1 {
+		t.Fatalf("once the key is no longer kept: %+v, want the message waiting", rs)
 	}
 	if _, err := db.Exec(`DELETE FROM ` + defaultTable + ` WHERE dedup_key = 'k' AND queue = 'jobs'`); err != nil {
 		t.Fatal(err)
