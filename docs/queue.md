@@ -73,8 +73,9 @@ When ctx ends, `Consume` takes no new message, gives the handlers time to finish
 - **The database failed for a minute.** A full disk, say: every statement failed for a minute with no success. Shorter failures it waits out, trying again.
 - **The database was closed** before ctx ended.
 - **Every worker is stuck.** Each one is held by a handler that ran past `MaxRun` and did not return within 30 seconds after its context was cancelled.
+- **Its subscription was removed** with `Unsubscribe`, also when it was declared again since. `Consume` then stops as it does when ctx ends.
 
-Then stop the program, and let what runs it (systemd, Docker, Kubernetes) start it again. A stuck handler's goroutine ends only with the process.
+After one of the first three, stop the program, and let what runs it (systemd, Docker, Kubernetes) start it again. A stuck handler's goroutine ends only with the process.
 
 ## Publish with your own write
 
@@ -138,7 +139,7 @@ A body is at most 1 MiB, and `Publish` fails at once on a larger one. Keep large
 
 **Each take counts**, also when the process dies before the handler returns: a message that crashes the process each time it is handled stops coming after 20 takes. `m.Attempt` is the number of this take, 1 the first time. A take given back by `RetryIn` or at shutdown does not count. `m.Error` is the error of the take before, `""` the first time.
 
-**A message may be handled more than once.** What the handler writes and the queue's record that the message is handled are not one transaction. When the process dies after the handler did its work and before the queue wrote it down, the message comes again. It also comes again when the queue could not write the result for a minute, and when a handler that ran past `MaxRun` kept on running. Write the handler so that a second run does no harm: `m.ID` is the same each time the message comes, so use it as the key of what the handler writes, or as the idempotency key of the service it calls.
+**A message may be handled more than once.** What the handler writes and the queue's record that the message is handled are not one transaction. When the process dies after the handler did its work and before the queue wrote it down, the message comes again. It also comes again when the queue could not write the result for a minute, and when a handler went on after its context ended (below). Write the handler so that a second run does no harm: `m.ID` is the same each time the message comes to its subscription, so use it as the key of what the handler writes, or as the idempotency key of the service it calls. Only one thing gives a message a new ID: a queue that gets its first named subscriptions ([Subscriptions](#subscriptions)).
 
 A handler that gives each of these results:
 
@@ -171,7 +172,7 @@ func notify(ctx context.Context, m *queue.Message) error {
 }
 ```
 
-Give the handler's context to everything it calls, so that it stops at `MaxRun` and when the program stops.
+**The handler's context** ends at `MaxRun`, when the program stops, and within 10 seconds once its message is no longer held for it: the message went to the subscriptions the queue got, its subscription was removed with `Unsubscribe`, or it was deleted with `Delete`. What a handler returns once its message is no longer held for it is not written, and the `Logger` gets a record that says so. Another handler takes the message only once the hold ends, which comes 20 seconds after the context ended as long as the database works. So as long as handlers stop when their context ends, no message is run by two handlers at once: give the handler's context to everything it calls.
 
 ## Options of Consume
 
@@ -180,7 +181,7 @@ Give the handler's context to everything it calls, so that it stops at `MaxRun` 
 | `queue.Workers(n)` | How many messages are handled at once, each in a goroutine of its own. `Consume` takes a message only when a worker is free, so it holds at most `n`. | 10 |
 | `queue.MaxAttempts(n)` | How many times a message may be taken before it is dead. | 20 |
 | `queue.MaxRun(d)` | How long a handler may run before its context is cancelled. | 30 minutes |
-| `queue.Logger(l)` | A `*slog.Logger` that gets a record for each failure of a handler, each panic and each message that dies. | no records: the last error of a message is kept in the table |
+| `queue.Logger(l)` | A `*slog.Logger` that gets a record for each failure of a handler, each panic, each message that dies, and each result not written because its message was no longer held for the handler. | no records: the last error of a message is kept in the table |
 | `queue.Sub(name)` | The [subscription](#subscriptions) to handle. | the default one |
 | `queue.Dead()` | Hands out the [dead messages](#dead-messages) instead of the live ones. | |
 
@@ -228,8 +229,8 @@ func requeueAll(ctx context.Context, q *queue.Queue) (int, error) {
 | Call | What it does |
 | --- | --- |
 | `q.Dead(ctx, n, opts...)` | Lists up to `n` dead messages by ID, each with its `Body`, `Attempt` (how many times it was taken before it died), `Error` (why it died), `PublishedAt` and `DeadAt`. `queue.After(id)` lists the page after a message, and `queue.Sub(name)` the dead messages of a named subscription. |
-| `q.Requeue(ctx, ids...)` | Gives dead messages back, to be handled now as if just published: their takes count from 0 again and their error is cleared. It skips an ID that is not a dead message of the queue, and a dead message that a `Consume` with `Dead()` holds. |
-| `q.Delete(ctx, ids...)` | Deletes dead messages. One with a key keeps it for 24 hours more. It skips an ID that is not a dead message of the queue. |
+| `q.Requeue(ctx, ids...)` | Gives dead messages back, to be handled now as if just published: their takes count from 0 again and their error is cleared. It skips an ID that is not a dead message of the queue, and a dead message that a `Consume` with `Dead()` holds, until the hold ends. |
+| `q.Delete(ctx, ids...)` | Deletes dead messages. One with a key keeps it for 24 hours more. It skips an ID that is not a dead message of the queue. It also deletes a dead message that a `Consume` with `Dead()` holds: the context of that handler ends, and what it returns is not written. |
 
 `Requeue` and `Delete` take the IDs of any subscription of the queue, 1,000 at a time with one write each, and return how many messages they changed, also when one of the writes fails.
 
@@ -270,14 +271,14 @@ err = q.Publish(ctx, order)
 ```
 
 - Subscriptions are declared in `New`, and kept in the database until `Unsubscribe`. A process that only publishes need not declare them. A queue has at most 64.
-- A message goes to the subscriptions the queue has when it is published. A subscription declared later gets only what is published after it: declare all the subscriptions of a queue in one `New`.
+- A message goes to the subscriptions the queue has when it is published. A subscription declared later gets only what is published after it, and what the first declaration has not handed over yet: declare all the subscriptions of a queue in one `New`.
 - Each subscription has its own copy of a message, with an ID of its own, its own takes, its own retries and its own death. Each copy keeps the body, so each subscription adds the space of the messages again.
 - `Consume` and `Dead` need `queue.Sub(name)` once the queue has named subscriptions, and fail without it with the list of them. `Stats` gives each subscription.
 - A `Dedup` key counts for the whole queue: it is kept until no subscription has the message to handle.
 
-**The first declaration.** A queue starts with one default subscription, the one `Consume` handles without `Sub`. The first time a queue gets named subscriptions, the messages of the default subscription that are not handled yet go to each of them, the dead ones too. So what a process published before the one that declares the subscriptions started is not left behind. A message that a handler of the default subscription holds goes once its hold ends: it may then be handled twice, but never by two handlers at once. From then on the default subscription gets no message.
+**The first declaration.** A queue starts with one default subscription, the one `Consume` handles without `Sub`. The first time a queue gets named subscriptions, the messages of the default subscription that are not handled yet go to each of them, the dead ones too, each copy with a new ID. So what a process published before the one that declares the subscriptions started is not left behind. `New` hands them over a batch at a time, so that other writes go on in between, and returns once it is done. A `New` that stops before, as when its ctx ends, leaves the rest to the next `New` or round of cleanup. From then on the default subscription gets no message, and a `Consume` of it that runs takes none. A message that a handler of the default subscription holds goes once its hold ends, and the context of that handler ends before: the message may be handled twice, under two IDs, but not by two handlers at once as long as handlers stop when their context ends.
 
-**Unsubscribe.** `q.Unsubscribe(ctx, name)` removes a subscription and its messages, the dead ones too. A message with a key keeps it for 24 hours. A message published from then on does not go to the subscription, and a `Consume` of it started from then on fails. Once a queue has no named subscription left, its messages go to the default subscription again.
+**Unsubscribe.** `q.Unsubscribe(ctx, name)` removes a subscription and its messages, the dead ones too. A message with a key keeps it for 24 hours. A message published from then on does not go to the subscription. A `Consume` of it that runs returns an error the next time it looks for messages, also when the subscription was declared again by then, and one started from then on fails. The contexts of its handlers end within 10 seconds, and what they return is not written. Once a queue has no named subscription left, its messages go to the default subscription again.
 
 - It removes the messages a batch at a time, so that other writes go on in between. When it stops before the end, as when ctx ends, the subscription is still there with the messages not removed yet: run `Unsubscribe` again to finish.
 - While messages are published faster than it removes them, it goes on until ctx ends.
@@ -415,6 +416,17 @@ The API of v0.2 is gone, so a program that used it does not compile with v0.3. W
 | `queue.DefaultTable` (`liustack_queue`) | The tables are now `_liustack_queue` and `_liustack_queue_subs`. |
 | SQL on the table for dead messages | `q.Dead`, `q.Requeue`, `q.Delete` and `q.Stats`. Dead messages are now deleted after 30 days. |
 
-**The messages move by themselves.** `New`, and the cleanup each minute, move the messages of a queue from the v0.2 table `liustack_queue` into the new tables. A message keeps when it is due, its takes and its key, the key of a message handled is kept as a key, and a dead message stays dead, its 30 days counted from the move. A message that a v0.2 process holds stays where it is until that process confirms it or its time limit passes, so a v0.2 process that still runs during a deploy can confirm what it took.
+**The messages move by themselves.** v0.2 kept its messages in `liustack_queue` when it was given no `Table`. `New` of a queue given no `Table` moves the messages of the queue from there, and each round of cleanup moves those that v0.2 processes left since:
 
-v0.2 and v0.3 processes can run side by side for the minutes of a deploy: what v0.2 publishes then moves too. A message published with the same key by both versions in those minutes may be handled once by each. Once every process runs v0.3, `liustack_queue` stays empty: drop it when you like (`DROP TABLE liustack_queue`).
+- A message that waits, or whose time limit passed, waits here, with when it is due, its key and its takes.
+- A message confirmed keeps its key as long as v0.2 would have: 7 days from its `Ack`.
+- A dead message stays dead, its 30 days counted from the move.
+- A message that a v0.2 process holds moves once that process confirms it or its time limit passes, so that its `Ack` still finds it.
+
+A message moved to the default subscription keeps the ID v0.2 gave it, so work keyed by `m.ID` is not done again under a new ID. The IDs of the new table start 2³² past the last one v0.2 gave, so no ID of v0.3 is one that v0.2 gave. A queue with named subscriptions gives each of them a copy with an ID of its own, its takes counted from 0, as the first declaration does.
+
+**During the deploy,** v0.2 and v0.3 processes can run at once. What v0.2 pushes then moves too. A key still lets one message into the queue, whichever version pushes or publishes it: `New` puts triggers on `liustack_queue`, which check each key that v0.2 writes against the new table.
+
+**After it.** `liustack_queue` is left in place. Once no v0.2 process runs and it has no rows, drop it (`DROP TABLE liustack_queue`), and its triggers go with it. While they are there, do not drop `_liustack_queue`: the triggers write to it, so each write of v0.2 that adds or deletes a message would fail. Going back to v0.2 once its table was dropped, or on a database that v0.3 made, is not supported: v0.2 would start from nothing, giving IDs from 1 again and knowing none of the keys the queue has.
+
+**A program that gave v0.2 a `Table`.** The messages of that table do not move: let v0.2 handle them before the upgrade. `New` fails when `Table` names a table of v0.2: give another name, or none.
