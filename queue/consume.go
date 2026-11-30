@@ -472,12 +472,18 @@ func (c *consumer) run(ctx context.Context) error {
 		if err := c.givenUp(); err != nil {
 			return c.shutdown(err)
 		}
-		free, stuck := c.slots()
+		free, _ := c.slots()
 		if free == 0 {
 			// With nothing to take, Consume still sees the database closed,
 			// also when no hold is renewed.
 			if err := c.ping(ctx); closedDB(err) {
 				return c.stop(err, errClosed)
+			}
+			// Read again: a handler may have returned while the ping
+			// waited for a connection.
+			var stuck time.Time
+			if free, stuck = c.slots(); free > 0 {
+				continue
 			}
 			if !stuck.IsZero() && !time.Now().Before(stuck) {
 				return c.stop(fmt.Errorf("queue: each of the %d workers is held by a handler that ran past MaxRun (%v) and does not return", c.cfg.workers, c.cfg.maxRun), nil)

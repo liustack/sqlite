@@ -1323,6 +1323,48 @@ func TestConsumeEndsLooking(t *testing.T) {
 	}
 }
 
+// A handler that returns while Consume waits for a connection to see
+// whether the database was closed does not count as stuck, also when its
+// MaxRun has passed meanwhile.
+func TestStuckAfterPing(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	db.SetMaxOpenConns(1)
+	publish(t, q, "x")
+	held, ret, free := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		conn, err := db.Conn(context.Background()) // the one connection
+		if err != nil {
+			return err
+		}
+		go func() {
+			<-free
+			conn.Close()
+		}()
+		close(held)
+		<-ret
+		return nil
+	}, Workers(1), MaxRun(180*time.Millisecond), timed(func(t *timing) {
+		t.stuck, t.poll, t.renew = 20*time.Millisecond, 300*time.Millisecond, time.Hour
+	}))
+	recv(t, held, "the handler holds the connection")
+	eventually(t, time.Second, "Consume waits for the connection", func() bool { return db.Stats().WaitCount > 0 })
+	close(ret)
+	time.Sleep(240 * time.Millisecond) // past MaxRun and stuck
+	close(free)
+	eventually(t, 5*time.Second, "the message is handled, or Consume returns", func() bool {
+		select {
+		case <-r.ended:
+			return true
+		default:
+			return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		}
+	})
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatalf("Consume returned %v with its handler returned", err)
+	}
+}
+
 // When the database is closed while each worker is busy, Consume returns
 // within a poll and cancels the handlers: also when each handler ran past
 // MaxRun, so that there is no hold to renew.
