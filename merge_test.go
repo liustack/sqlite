@@ -81,6 +81,33 @@ func waiting() int {
 	return n
 }
 
+// holdWrites takes the write lock with a transaction of db, so that what
+// starts after it queues behind it. release waits until n callers wait for
+// the lock, and then commits, so that their statements are in the queue
+// together whatever the number of CPUs. db needs a connection more than the
+// n callers use.
+func holdWrites(t *testing.T, db *sql.DB) (release func(n int)) {
+	t.Helper()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for waiting() < n {
+			if time.Now().After(deadline) {
+				t.Errorf("%d of %d callers wait for the lock", waiting(), n)
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // behind runs f while holder holds the write lock in a transaction (which
 // wrote a row of h), and commits once f waits for the lock. It returns f's
 // error.
@@ -1375,8 +1402,8 @@ func TestBusyTimeoutSetByPrepare(t *testing.T) {
 // deleted the writers go on.
 func TestMergeDiskFull(t *testing.T) {
 	db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=max_page_count(400)")
-	db.SetMaxOpenConns(32)
-	db.SetMaxIdleConns(32)
+	db.SetMaxOpenConns(33)
+	db.SetMaxIdleConns(33)
 	mExec(t, db, `CREATE TABLE t(k TEXT PRIMARY KEY, v BLOB)`)
 	sc, err := db.Conn(t.Context())
 	if err != nil {
@@ -1388,6 +1415,7 @@ func TestMergeDiskFull(t *testing.T) {
 	merged0 := wl.stats.merged.Load()
 
 	const goroutines, each = 32, 100
+	release := holdWrites(t, db)
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex
@@ -1411,6 +1439,7 @@ func TestMergeDiskFull(t *testing.T) {
 			}
 		})
 	}
+	release(goroutines)
 	wg.Wait()
 	if full == 0 {
 		t.Fatal("the database never filled up")

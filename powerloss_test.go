@@ -375,9 +375,10 @@ func TestPowerLossGroupCommit(t *testing.T) {
 			start := plStart(t, dir)
 			r := plRecord(t, dir)
 			db = mOpen(t, dsn)
-			db.SetMaxOpenConns(goroutines)
-			db.SetMaxIdleConns(goroutines)
+			db.SetMaxOpenConns(goroutines + 1)
+			db.SetMaxIdleConns(goroutines + 1)
 			l := walLock(t, db)
+			release := holdWrites(t, db)
 			var wg sync.WaitGroup
 			for g := range goroutines {
 				wg.Go(func() {
@@ -391,6 +392,7 @@ func TestPowerLossGroupCommit(t *testing.T) {
 					}
 				})
 			}
+			release(goroutines)
 			wg.Wait()
 			merged := l.stats.merged.Load()
 			db.Close()
