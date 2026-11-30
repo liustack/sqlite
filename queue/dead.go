@@ -7,6 +7,7 @@ package queue
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -116,45 +117,58 @@ func (q *Queue) Dead(ctx context.Context, n int, opts ...DeadOption) ([]DeadMess
 // Requeue gives dead messages back to their subscriptions, to be taken now
 // with their attempts counted from 0 again. An ID that is not a dead
 // message of the queue is left out, and so is a dead message that a
-// Consume with Dead holds for its handler.
-func (q *Queue) Requeue(ctx context.Context, ids ...int64) error {
+// Consume with Dead holds for its handler. It says how many messages it
+// gave back, also when it fails: it works on up to 1,000 IDs at a time.
+func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
-	return q.byIDs(ctx, ids, func(ctx context.Context, list string) error {
-		_, err := q.exec(ctx, s.requeue, q.name, list, time.Now().UnixMilli(), queuehook.Wake{})
-		return err
+	return q.byIDs(ctx, ids, func(ctx context.Context, list string) (int64, error) {
+		return changed(q.exec(ctx, s.requeue, q.name, list, time.Now().UnixMilli(), queuehook.Wake{}))
 	})
 }
 
 // Delete deletes dead messages. A message with a key keeps it for 24 hours
 // more, as a message handled does (Dedup). An ID that is not a dead message
-// of the queue is left out.
-func (q *Queue) Delete(ctx context.Context, ids ...int64) error {
+// of the queue is left out. It says how many messages it deleted, also when
+// it fails: it works on up to 1,000 IDs at a time.
+func (q *Queue) Delete(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
-	return q.byIDs(ctx, ids, func(ctx context.Context, list string) error {
-		if _, err := q.exec(ctx, s.keep, q.name, list, q.lim.keepKey.Milliseconds()); err != nil {
-			return err
+	return q.byIDs(ctx, ids, func(ctx context.Context, list string) (int64, error) {
+		kept, err := changed(q.exec(ctx, s.keep, q.name, list, q.lim.keepKey.Milliseconds()))
+		if err != nil {
+			return 0, err
 		}
-		_, err := q.exec(ctx, s.remove, q.name, list)
-		return err
+		removed, err := changed(q.exec(ctx, s.remove, q.name, list))
+		return kept + removed, err
 	})
 }
 
+// changed gives how many rows a statement changed.
+func changed(res sql.Result, err error) (int64, error) {
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // byIDs runs f on ids, given as JSON arrays of up to batch IDs, each run
-// waiting for a connection and the write lock as Publish does.
-func (q *Queue) byIDs(ctx context.Context, ids []int64, f func(ctx context.Context, list string) error) error {
+// waiting for a connection and the write lock as Publish does. It adds up
+// the rows that f says each run changed.
+func (q *Queue) byIDs(ctx context.Context, ids []int64, f func(ctx context.Context, list string) (int64, error)) (int, error) {
+	var n int64
 	for len(ids) > 0 {
 		chunk := ids[:min(len(ids), q.lim.batch)]
 		ids = ids[len(chunk):]
 		list, err := json.Marshal(chunk)
 		if err != nil {
-			return err
+			return int(n), err
 		}
 		wctx, cancel := context.WithTimeout(ctx, q.wait)
-		err = f(wctx, string(list))
+		c, err := f(wctx, string(list))
 		cancel()
+		n += c
 		if err != nil {
-			return err
+			return int(n), err
 		}
 	}
-	return nil
+	return int(n), nil
 }

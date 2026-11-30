@@ -123,8 +123,8 @@ func TestRequeue(t *testing.T) {
 	}, timed(func(t *timing) { t.poll = time.Hour }))
 	time.Sleep(50 * time.Millisecond) // Consume waits
 	start := time.Now()
-	if err := q.Requeue(t.Context(), a, other, 1<<40); err != nil {
-		t.Fatal(err)
+	if n, err := q.Requeue(t.Context(), a, other, 1<<40); err != nil || n != 1 {
+		t.Fatalf("changed %d, want 1: %v", n, err)
 	}
 	m := recv(t, got, "the message requeued is handled")
 	if m.ID != a || m.Attempt != 1 || string(m.Body) != "a" {
@@ -138,8 +138,8 @@ func TestRequeue(t *testing.T) {
 			t.Errorf("message %d in state %d, want %d", id, r.state, state)
 		}
 	}
-	if err := q.Requeue(t.Context()); err != nil {
-		t.Fatal(err)
+	if n, err := q.Requeue(t.Context()); err != nil || n != 0 {
+		t.Fatalf("changed %d, want 0: %v", n, err)
 	}
 }
 
@@ -158,8 +158,8 @@ func TestRequeueHeld(t *testing.T) {
 	}, Dead())
 	t.Cleanup(free) // before Consume is stopped
 	recv(t, started, "the handler of dead messages runs")
-	if err := q.Requeue(t.Context(), id); err != nil {
-		t.Fatal(err)
+	if n, err := q.Requeue(t.Context(), id); err != nil || n != 0 {
+		t.Fatalf("changed %d, want 0: %v", n, err)
 	}
 	if r := rowOf(t, db, id); r.state != stateDeadHeld {
 		t.Fatalf("the message held for the handler of dead messages: %+v, want it still held", r)
@@ -181,8 +181,8 @@ func TestDelete(t *testing.T) {
 	other := insertDead(t, db, "other", "", now, "of another queue", "")
 	waiting := insert(t, db, "jobs", stateWaiting, 0, now, "waiting")
 	start := time.Now()
-	if err := q.Delete(t.Context(), plain, keyed, other, waiting); err != nil {
-		t.Fatal(err)
+	if n, err := q.Delete(t.Context(), plain, keyed, other, waiting); err != nil || n != 2 {
+		t.Fatalf("changed %d, want 2: %v", n, err)
 	}
 	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, plain); n != 0 {
 		t.Fatal("the message with no key is still there")

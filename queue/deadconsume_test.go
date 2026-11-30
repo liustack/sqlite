@@ -150,8 +150,8 @@ func TestConsumeDeadRetry(t *testing.T) {
 		t.Fatalf("the records:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 
-	if err := q.Requeue(t.Context(), failing); err != nil {
-		t.Fatal(err)
+	if n, err := q.Requeue(t.Context(), failing); err != nil || n != 1 {
+		t.Fatalf("changed %d, want 1: %v", n, err)
 	}
 	if r := deadRowOf(t, db, failing); r.state != stateWaiting || r.attempt != 0 || r.deadAttempt != 0 || r.deadAt.Valid {
 		t.Fatalf("requeued: %+v, want it waiting with no takes", r)
