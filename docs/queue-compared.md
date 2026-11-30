@@ -90,22 +90,17 @@ What the rows say:
 
 Two things make RabbitMQ faster than the table above shows, and each has a price.
 
-**Consumers that hold many messages.** With a prefetch of 100 the broker sends a consumer up to 100 messages ahead of its confirmations. RabbitMQ's documentation [recommends 100 to 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput).
+**Consumers that hold many messages.** With a prefetch of 100 the broker sends a consumer up to 100 messages ahead of its confirmations. RabbitMQ's documentation [recommends 100 to 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput). This queue does the same with `PopN` and `AckAll` ([Many messages at once](queue.md#many-messages-at-once)), still on level 1: `AckAll` returns once its confirmations are on the disk.
 
-| Quorum queue, 1 / 16 / 64 consumers | Prefetch 1 | Prefetch 100 |
+| Messages a second, 1 / 16 / 64 consumers | One at a time | 100 at a time |
 | --- | ---: | ---: |
-| Take and confirm | 714 / 5,993 / 19,173 | 28,409 / 88,829 / 97,164 |
-| Both at once | 414 / 5,311 / 12,881 | 403 / 5,438 / 12,644 |
+| Take and confirm, this queue (`Pop` and `Ack`, then `PopN` and `AckAll`) | 903 / 7,037 / 19,778 | 40,997 / 98,504 / 110,181 |
+| Take and confirm, RabbitMQ quorum queue (prefetch 1, then 100) | 714 / 5,993 / 19,173 | 28,409 / 88,829 / 97,164 |
+| Both at once, RabbitMQ quorum queue | 414 / 5,311 / 12,881 | 403 / 5,438 / 12,644 |
 
-As in the first table, a consumer sends its confirmations and does not wait for an answer to each. With 64 consumers a backlog empties five times as fast as with a prefetch of 1, and one consumer alone does 40 times as much. A steady flow gains nothing: there pushing is the limit. The price is that up to 100 messages sit in the memory of a consumer. They are not lost when it dies, the broker hands them out again, but they wait behind a slow handler while other consumers are idle, and more of them are handled twice.
+With 64 consumers a backlog empties five times as fast as one message at a time, in both, and one consumer alone does 40 to 45 times as much. As in the first table, a RabbitMQ consumer sends its confirmations and does not wait for an answer to each. For RabbitMQ a steady flow gains nothing: there pushing is the limit. The price is the same in both: up to 100 messages sit with a consumer. They are not lost when it dies, they are handed out again, but they wait behind a slow handler while other consumers are idle, and more of them are handled twice.
 
-This queue does the same with `PopN` and `AckAll`, at the same price ([Many messages at once](queue.md#many-messages-at-once)). On level 1, where `AckAll` returns once its confirmations are on the disk:
-
-| This queue, 1 / 16 / 64 goroutines | `Pop` and `Ack` | `PopN` and `AckAll`, 100 at a time |
-| --- | ---: | ---: |
-| Take and confirm | 903 / 7,037 / 19,778 | 40,997 / 98,504 / 110,181 |
-
-Both columns are from a second run of this queue's benchmarks (`linux-amd64-liustack-batch.txt`), which is why `Pop` and `Ack` differs a little from the first table. Pushing and taking at once was not measured with batches.
+This queue's two numbers are from a second run of its benchmarks (`linux-amd64-liustack-batch.txt`), which is why `Pop` and `Ack` differs a little from the first table. Its pushing and taking at once was not measured with batches.
 
 **Classic queues.** RabbitMQ's documentation says [classic queues](https://www.rabbitmq.com/docs/classic-queues) are for uses where data safety is not a priority. One producer got 3,409 confirms a second on a disk where a sync takes at least 0.37 ms, which is 2,700 syncs a second at most. So these confirms did not each wait for a sync of the disk, and the numbers are not on level 1:
 
