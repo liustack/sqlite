@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,10 +69,23 @@ func backlog(t *testing.T, db *sql.DB, queue, sub string, n, size int) {
 
 // checkpoint copies the WAL into the database and starts it over, so that
 // the checkpoint of a large write does not fall into what a test times.
+// A reader or a writer can block it, and it says so in its first column:
+// then it tries again, for up to 10 seconds.
 func checkpoint(t *testing.T, db *sql.DB) {
 	t.Helper()
-	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		t.Fatal(err)
+	end := time.Now().Add(10 * time.Second)
+	for {
+		var busy, frames, copied int
+		if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &copied); err != nil {
+			t.Fatal(err)
+		}
+		if busy == 0 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the checkpoint was blocked for 10s: %d of %d frames copied", copied, frames)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -112,13 +126,15 @@ func (d timings) at(p float64) time.Duration {
 }
 
 // timePublish publishes n messages one after the other, and gives how long
-// each took.
+// each took. Message i is body with i written over its first bytes.
 func timePublish(t *testing.T, q *Queue, n int, body []byte, opts ...PublishOption) timings {
 	t.Helper()
 	d := make(timings, 0, n)
-	for range n {
+	for i := range n {
+		b := slices.Clone(body)
+		copy(b, strconv.Itoa(i))
 		start := time.Now()
-		if err := q.Publish(t.Context(), body, opts...); err != nil {
+		if err := q.Publish(t.Context(), b, opts...); err != nil {
 			t.Fatal(err)
 		}
 		d = append(d, time.Since(start))
@@ -175,9 +191,11 @@ func TestBacklog(t *testing.T) {
 	}
 }
 
-// Consume holds at most Workers messages, so a backlog of the largest
-// messages takes no more memory than Workers of them: 100 messages of
-// 1 MiB wait, 2,000 with QUEUE_STRESS.
+// Consume runs at most Workers handlers at once and holds at most Workers
+// messages, so a backlog of the largest messages takes no more memory than
+// Workers of them: 100 messages of 1 MiB wait, 2,000 with QUEUE_STRESS.
+// The handlers count themselves, so that one more for a moment is seen,
+// and a sampler reads the rows held and the Go heap.
 func TestConsumerMemory(t *testing.T) {
 	n := sized(100, 2000)
 	const workers = 4
@@ -187,26 +205,21 @@ func TestConsumerMemory(t *testing.T) {
 	base := liveHeap()
 
 	var peak, held atomic.Int64
-	stop, sampled := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(sampled)
-		for {
-			if h := liveHeap() - base; h > peak.Load() {
-				peak.Store(h)
-			}
-			if h := int64(look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`)); h > held.Load() {
-				held.Store(h)
-			}
-			select {
-			case <-stop:
-				return
-			case <-time.After(10 * time.Millisecond):
-			}
+	stopSample := sample(t, 10*time.Millisecond, func() {
+		if h := liveHeap() - base; h > peak.Load() {
+			peak.Store(h)
 		}
-	}()
-	var handled atomic.Int64
+		if h := int64(look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`)); h > held.Load() {
+			held.Store(h)
+		}
+	})
+	var handled, running, most atomic.Int64
 	done := make(chan struct{})
 	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		now := running.Add(1)
+		defer running.Add(-1)
+		for old := most.Load(); now > old && !most.CompareAndSwap(old, now); old = most.Load() {
+		}
 		if len(m.Body) != maxBody {
 			return NoRetry(fmt.Errorf("a body of %d bytes", len(m.Body)))
 		}
@@ -221,12 +234,15 @@ func TestConsumerMemory(t *testing.T) {
 	case <-time.After(5 * time.Minute):
 		t.Fatalf("%d of %d handled", handled.Load(), n)
 	}
-	close(stop)
-	<-sampled
+	stopSample()
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("%d messages of 1 MiB: at most %d held, the Go heap at most %d KiB over before", n, held.Load(), peak.Load()>>10)
+	t.Logf("%d messages of 1 MiB: at most %d handlers at once and %d messages held, the Go heap at most %d KiB over before",
+		n, most.Load(), held.Load(), peak.Load()>>10)
+	if most.Load() > workers {
+		t.Errorf("%d handlers ran at once, want at most Workers (%d)", most.Load(), workers)
+	}
 	if held.Load() > workers {
 		t.Errorf("%d messages held at once, want at most Workers (%d)", held.Load(), workers)
 	}
@@ -235,11 +251,14 @@ func TestConsumerMemory(t *testing.T) {
 	}
 }
 
-// Cleanup keeps up with the messages handled with a key: 100,000 rows
+// Cleanup keeps up with the messages handled with a key: 300,000 rows
 // whose keys are no longer kept (a million with QUEUE_STRESS) are deleted
-// a batch at a time, while Publish waits no longer than for a batch.
+// a batch at a time, while Publish waits no longer than for a batch. Each
+// Publish, before and during the round, has a key of its own and writes a
+// row. The round is long enough that one statement over much of it would
+// make a Publish wait well past the 100ms the bound leaves for the disk.
 func TestCleanupKeepsUp(t *testing.T) {
-	n := sized(100_000, 1_000_000)
+	n := sized(300_000, 1_000_000)
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	now := ms(time.Now())
@@ -253,7 +272,17 @@ func TestCleanupKeepsUp(t *testing.T) {
 	}
 	checkpoint(t, db)
 	body := make([]byte, 100)
-	before := timePublish(t, q, 300, body, Dedup("before"))
+	timeKeyed := func(key string) time.Duration {
+		start := time.Now()
+		if err := q.Publish(t.Context(), body, Dedup(key)); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(start)
+	}
+	var before timings
+	for i := range 300 {
+		before = append(before, timeKeyed(fmt.Sprint("before", i)))
+	}
 
 	q.cl.wait()
 	cleaned := make(chan error, 1)
@@ -261,27 +290,32 @@ func TestCleanupKeepsUp(t *testing.T) {
 	go func() { cleaned <- q.clean(context.Background()) }()
 	var during timings
 	var took time.Duration
+	t.Cleanup(func() {
+		if took == 0 {
+			<-cleaned // before the database closes
+		}
+	})
 	for took == 0 {
+		during = append(during, timeKeyed(fmt.Sprint("during", len(during))))
 		select {
 		case err := <-cleaned:
+			took = time.Since(start)
 			if err != nil {
 				t.Fatal(err)
 			}
-			took = time.Since(start)
 		default:
-			p := time.Now()
-			if err := q.Publish(t.Context(), body, Dedup(fmt.Sprint("during", len(during)))); err != nil {
-				t.Fatal(err)
-			}
-			during = append(during, time.Since(p))
 		}
 	}
 	if left := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`); left != 0 {
 		t.Fatalf("%d rows kept for keys left after a round", left)
 	}
+	if got, want := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0`), len(before)+len(during); got != want {
+		t.Fatalf("%d messages waiting, want the %d published", got, want)
+	}
 	rate := float64(n) / took.Seconds()
-	t.Logf("%d rows deleted in %v, %.0f a second. Publish before: %v median, %v at 99%%. During: %d, %v, %v, %v at most",
-		n, took, rate, before.at(0.5), before.at(0.99), len(during), during.at(0.5), during.at(0.99), during.at(1))
+	batch := took / time.Duration((n+q.lim.batch-1)/q.lim.batch)
+	t.Logf("%d rows deleted in %v, %.0f a second, %v a batch. Publish before: %v median, %v at 99%%, %v at most. During: %d, %v, %v, %v",
+		n, took, rate, batch, before.at(0.5), before.at(0.99), before.at(1), len(during), during.at(0.5), during.at(0.99), during.at(1))
 	// A queue that handles messages as fast as Consume can makes a few
 	// tens of thousands of rows a second at most: cleanup goes faster.
 	if rate < 10_000 {
@@ -290,33 +324,44 @@ func TestCleanupKeepsUp(t *testing.T) {
 	if during.at(0.99) > before.at(0.99)+100*time.Millisecond {
 		t.Errorf("Publish took %v at 99%% while cleanup ran, %v before", during.at(0.99), before.at(0.99))
 	}
+	// No Publish waits for more than a few batches: one statement of
+	// cleanup, and the commits on either side of it.
+	if limit := before.at(1) + 4*batch + 100*time.Millisecond; during.at(1) > limit {
+		t.Errorf("a Publish took %v while cleanup ran, want at most %v: %v before, and %v a batch", during.at(1), limit, before.at(1), batch)
+	}
 }
 
 // The file does not shrink when messages are deleted, and the pages they
 // leave are used again: after a burst of 10,000 messages is handled (a
-// million with QUEUE_STRESS), the next burst leaves the file as large as
-// the first one did.
+// million with QUEUE_STRESS), the file is as large as with the burst in
+// it, and the next burst makes it no larger.
 func TestFileStopsGrowing(t *testing.T) {
 	t.Parallel()
 	n := sized(10_000, 1_000_000)
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	body := make([]byte, 100)
-	burst := func() int {
+	// burst gives the pages with the burst waiting, and once it is handled.
+	burst := func() (peak, after int) {
 		for left := n; left > 0; left -= 1000 {
-			tx, err := db.Begin()
-			if err != nil {
-				t.Fatal(err)
-			}
-			for range min(left, 1000) {
-				if err := q.PublishTx(t.Context(), tx, body); err != nil {
+			func() {
+				tx, err := db.Begin()
+				if err != nil {
 					t.Fatal(err)
 				}
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
+				defer tx.Rollback() // when it fails
+				for range min(left, 1000) {
+					if err := q.PublishTx(t.Context(), tx, body); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}()
 		}
+		checkpoint(t, db)
+		peak = pages(t, db)
 		var handled atomic.Int64
 		done := make(chan struct{})
 		r := consume(t, q, func(context.Context, *Message) error {
@@ -337,19 +382,26 @@ func TestFileStopsGrowing(t *testing.T) {
 			t.Fatalf("%d rows left", left)
 		}
 		checkpoint(t, db)
-		return pages(t, db)
+		return peak, pages(t, db)
 	}
-	first := burst()
-	second := burst()
-	third := burst()
-	t.Logf("pages after each burst of %d: %d, %d, %d", n, first, second, third)
-	if second > first+first/50+8 || third > first+first/50+8 {
-		t.Errorf("the file grew from %d pages to %d and %d, want the pages used again", first, second, third)
+	var peaks, afters [3]int
+	for i := range 3 {
+		peaks[i], afters[i] = burst()
+	}
+	t.Logf("pages with each burst of %d waiting: %v, once handled: %v", n, peaks, afters)
+	for i := range 3 {
+		if afters[i] < peaks[i] {
+			t.Errorf("burst %d: the file shrank from %d pages to %d once handled, want it kept for the next", i+1, peaks[i], afters[i])
+		}
+	}
+	if limit := peaks[0] + peaks[0]/50 + 8; peaks[1] > limit || peaks[2] > limit || afters[2] > limit {
+		t.Errorf("the file grew from %d pages to %d and %d, want the pages used again", peaks[0], peaks[1], peaks[2])
 	}
 }
 
-// sample runs f every 20ms until the test stops it.
-func sample(f func()) (stop func()) {
+// sample runs f each every until stop is called or the test ends, also when
+// it ends with Fatal. stop may be called more than once.
+func sample(t *testing.T, every time.Duration, f func()) (stop func()) {
 	quit, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
@@ -358,14 +410,17 @@ func sample(f func()) (stop func()) {
 			select {
 			case <-quit:
 				return
-			case <-time.After(20 * time.Millisecond):
+			case <-time.After(every):
 			}
 		}
 	}()
-	return func() {
-		close(quit)
+	var once sync.Once
+	stop = func() {
+		once.Do(func() { close(quit) })
 		<-done
 	}
+	t.Cleanup(stop)
+	return stop
 }
 
 // point is what a test of a steady state saw at a time: how many messages
@@ -408,8 +463,46 @@ func steady(t *testing.T, what string, points []point, warm time.Time, window ti
 	t.Logf("%d came in %v, %d %s at the end", last.came, last.at.Sub(points[0].at), last.rows, what)
 }
 
+// waitPoints waits at least run, and until the sampler took 20 points from
+// warmUp after its first, calling each meanwhile, every 20ms: a slow
+// machine takes longer, not fewer points.
+func waitPoints(t *testing.T, mu *sync.Mutex, points *[]point, warmUp, run time.Duration, each func()) {
+	t.Helper()
+	start := time.Now()
+	for {
+		each()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		warm := 0
+		if len(*points) > 0 {
+			from := (*points)[0].at.Add(warmUp)
+			for _, p := range *points {
+				if !p.at.Before(from) {
+					warm++
+				}
+			}
+		}
+		mu.Unlock()
+		if took := time.Since(start); took >= run && warm >= 20 {
+			return
+		} else if took > run+time.Minute {
+			t.Fatalf("%d points after the warm up in %v", warm, took)
+		}
+	}
+}
+
+// alive fails the test if the Consume of r returned.
+func (r *running) alive(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.ended:
+		t.Fatalf("Consume returned: %v", r.err)
+	default:
+	}
+}
+
 // publishFor publishes from one goroutine, a message each every, until the
-// test stops it, giving the count so far.
+// test stops it or ends, giving the count so far. Message i has body i.
 func publishFor(t *testing.T, q *Queue, every time.Duration, opts func(i int64) []PublishOption) (published *atomic.Int64, stop func()) {
 	published = new(atomic.Int64)
 	quit, done := make(chan struct{}), make(chan struct{})
@@ -423,45 +516,109 @@ func publishFor(t *testing.T, q *Queue, every time.Duration, opts func(i int64) 
 				return
 			case <-tick.C:
 			}
-			if err := q.Publish(context.Background(), []byte("m"), opts(i)...); err != nil {
+			if err := q.Publish(context.Background(), fmt.Append(nil, i), opts(i)...); err != nil {
 				t.Error(err)
 				return
 			}
 			published.Add(1)
 		}
 	}()
-	return published, func() {
-		close(quit)
+	var once sync.Once
+	stop = func() {
+		once.Do(func() { close(quit) })
 		<-done
 	}
+	t.Cleanup(stop)
+	return published, stop
 }
 
 // The rows kept for the keys of messages handled stay at about what
 // keepKey brings: 24 hours of messages, here made 150 milliseconds. Each
-// message has a key of its own and is handled at once.
+// message has a key of its own and is handled at once. And a key is kept
+// for that time: a message published again with the key of one handled
+// less than keepKey before is not let in.
 func TestKeysSteady(t *testing.T) {
 	t.Parallel()
 	run := time.Duration(sized(1000, 20_000)) * time.Millisecond
 	keep, every := 150*time.Millisecond, 25*time.Millisecond
 	db := openDB(t)
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.keepKey, l.every = keep, every }))
-	consume(t, q, func(context.Context, *Message) error { return nil }, Workers(4))
-	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(i int64) []PublishOption { return []PublishOption{Dedup(fmt.Sprint(i))} })
+	type done struct {
+		key string
+		at  time.Time // before the handler returned, so before its result
+	}
 	var mu sync.Mutex
+	var recent []done
+	again := map[string]bool{} // the bodies of messages published again that a handler got
+	r := consume(t, q, func(_ context.Context, m *Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		b := string(m.Body)
+		if strings.HasPrefix(b, "again") {
+			again[b] = true
+			return nil
+		}
+		recent = append(recent, done{b, time.Now()})
+		if len(recent) > 1000 {
+			recent = slices.Delete(recent, 0, 500)
+		}
+		return nil
+	}, Workers(4))
+	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(i int64) []PublishOption { return []PublishOption{Dedup(fmt.Sprint(i))} })
 	var points []point
-	stopSample := sample(func() {
+	stopSample := sample(t, 20*time.Millisecond, func() {
 		p := point{at: time.Now(), came: published.Load()}
 		p.rows = look(t, db, `SELECT count(*) FROM `+defaultTable)
 		mu.Lock()
 		points = append(points, p)
 		mu.Unlock()
 	})
-	time.Sleep(run)
+	// Each 20ms, the key of a message handled 10ms or more before is
+	// published again. When Publish returned less than keep after the
+	// handler of the first, the key was kept when it ran (kept for keep
+	// from its result), and the message must not be let in.
+	var mustDrop []string
+	tries := 0
+	waitPoints(t, &mu, &points, keep+2*every, run, func() {
+		mu.Lock()
+		var d done
+		for i := len(recent) - 1; i >= 0; i-- {
+			if time.Since(recent[i].at) >= 10*time.Millisecond {
+				d = recent[i]
+				break
+			}
+		}
+		mu.Unlock()
+		if d.key == "" {
+			return
+		}
+		tries++
+		body := fmt.Sprint("again", tries)
+		if err := q.Publish(t.Context(), []byte(body), Dedup(d.key)); err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(d.at) < keep {
+			mustDrop = append(mustDrop, body)
+		}
+	})
 	stopPub()
 	stopSample()
+	r.alive(t)
 	// A key goes once keepKey passed and then a round of cleanup, which
 	// starts each every and may wait a little for the write lock.
 	steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50)
+	if len(mustDrop) < 10 {
+		t.Fatalf("%d of %d keys published again in time", len(mustDrop), tries)
+	}
+	for _, b := range mustDrop {
+		mu.Lock()
+		got := again[b]
+		mu.Unlock()
+		if got || count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE CAST(body AS TEXT) = ?`, b) != 0 {
+			t.Fatalf("%s, published with the key of a message handled less than %v before, was let in", b, keep)
+		}
+	}
+	t.Logf("%d keys published again in time, none let in", len(mustDrop))
 }
 
 // A queue of 64 subscriptions keeps a copy of each message for each: the
@@ -487,8 +644,32 @@ func TestManySubscriptions(t *testing.T) {
 	p2 := pages(t, db)
 	t.Logf("%d messages of 1 KiB. One subscription: Publish %v median, %v at 99%%, %d pages. 64: %v, %v, %d pages",
 		n, oneTook.at(0.5), oneTook.at(0.99), p1-p0, manyTook.at(0.5), manyTook.at(0.99), p2-p1)
-	if rows := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE queue = 'many' AND length(body) = 1024`); rows != 64*n {
-		t.Fatalf("%d rows of the messages, want 64 for each of %d", rows, n)
+	// Each subscription has a copy of each message.
+	rows, err := db.Query(`SELECT sub, count(*), count(DISTINCT body) FROM ` + defaultTable + `
+		WHERE queue = 'many' AND length(body) = 1024 GROUP BY sub ORDER BY sub`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subs []string
+	for rows.Next() {
+		var sub string
+		var all, distinct int
+		if err := rows.Scan(&sub, &all, &distinct); err != nil {
+			t.Fatal(err)
+		}
+		if all != n || distinct != n {
+			t.Errorf("subscription %s has %d rows of %d messages, want one of each of the %d", sub, all, distinct, n)
+		}
+		subs = append(subs, sub)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(subs, names) {
+		t.Errorf("the messages are in subscriptions %v, want %v", subs, names)
+	}
+	if got := count(t, db, `SELECT count(DISTINCT body) FROM `+defaultTable+` WHERE queue = 'many'`); got != n {
+		t.Errorf("%d messages in the queue, want %d", got, n)
 	}
 	if grew := float64(p2-p1) / float64(p1-p0); grew < 40 || grew > 80 {
 		t.Errorf("64 subscriptions took %.1f times the pages of one, want about 64", grew)
@@ -503,7 +684,8 @@ func TestManySubscriptions(t *testing.T) {
 // after deadFor. Here 7 days are 100 milliseconds and 30 days 300, and
 // the test runs for 1.5 seconds, 105 of those days (20 seconds with
 // QUEUE_STRESS). The rows of the subscription stay at what stale and
-// deadFor bring, and the file stops growing.
+// deadFor bring, and the file stops growing. Each message of the
+// subscription is seen waiting, then dead, then gone, in that order.
 func TestStoppedSubscription(t *testing.T) {
 	t.Parallel()
 	run := time.Duration(sized(1500, 20_000)) * time.Millisecond
@@ -512,25 +694,89 @@ func TestStoppedSubscription(t *testing.T) {
 	q := newQueue(t, db, "jobs", Subscriptions("live", "stopped"), limited(func(l *limits) {
 		l.stale, l.deadFor, l.every = stale, deadFor, every
 	}))
-	consume(t, q, func(context.Context, *Message) error { return nil }, Sub("live"))
+	r := consume(t, q, func(context.Context, *Message) error { return nil }, Sub("live"))
 	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(int64) []PublishOption { return nil })
+	const gone = -1
+	type trace struct {
+		first  time.Time
+		states []int // as seen, each once: 0 waiting, 3 dead, gone
+	}
 	var mu sync.Mutex
 	var points []point
 	var sizes []int
-	stopSample := sample(func() {
+	traces := map[string]*trace{}
+	stopSample := sample(t, 20*time.Millisecond, func() {
 		p := point{at: time.Now(), came: published.Load()}
+		now := map[string]int{}
+		rows, err := db.Query(`SELECT CAST(body AS TEXT), state FROM ` + defaultTable + ` WHERE sub = 'stopped' AND body <> x''`)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		for rows.Next() {
+			var b string
+			var s int
+			if err := rows.Scan(&b, &s); err != nil {
+				t.Error(err)
+			}
+			now[b] = s
+		}
+		if err := rows.Close(); err != nil {
+			t.Error(err)
+		}
 		p.rows = look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'stopped'`)
 		size := look(t, db, `PRAGMA page_count`)
 		mu.Lock()
+		defer mu.Unlock()
 		points = append(points, p)
 		sizes = append(sizes, size)
-		mu.Unlock()
+		for b, s := range now {
+			tr := traces[b]
+			if tr == nil {
+				tr = &trace{first: p.at}
+				traces[b] = tr
+			}
+			if n := len(tr.states); n == 0 || tr.states[n-1] != s {
+				tr.states = append(tr.states, s)
+			}
+		}
+		for b, tr := range traces {
+			if _, ok := now[b]; !ok && tr.states[len(tr.states)-1] != gone {
+				tr.states = append(tr.states, gone)
+			}
+		}
 	})
-	time.Sleep(run)
+	warmUp := stale + deadFor + 2*every
+	waitPoints(t, &mu, &points, warmUp, run, func() {})
 	stopPub()
 	stopSample()
-	warm := points[0].at.Add(stale + deadFor + 2*every)
+	r.alive(t)
+	warm := points[0].at.Add(warmUp)
 	steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50)
+	// The messages first seen after the first point, and long enough
+	// before the last that they had time to go.
+	last := points[len(points)-1].at
+	rank := map[int]int{stateWaiting: 0, stateDead: 1, gone: 2}
+	var eligible, whole int
+	for b, tr := range traces {
+		if !tr.first.After(points[0].at) || tr.first.After(last.Add(-(stale + deadFor + 6*every))) {
+			continue
+		}
+		eligible++
+		for i, s := range tr.states {
+			r, ok := rank[s]
+			if !ok || i > 0 && r <= rank[tr.states[i-1]] || i == len(tr.states)-1 && s != gone {
+				t.Fatalf("message %s of the stopped subscription was seen in states %v, want waiting (0), then dead (3), then gone (%d)", b, tr.states, gone)
+			}
+		}
+		if len(tr.states) == 3 {
+			whole++
+		}
+	}
+	t.Logf("%d messages seen from their start to their end, %d of them waiting, then dead, then gone", eligible, whole)
+	if eligible < 20 || whole < eligible/2 {
+		t.Fatalf("%d messages seen from their start to their end, %d of them waiting, then dead, then gone: want 20 or more, and half of them", eligible, whole)
+	}
 	// The pages at the end of the warm up, and the most after.
 	var atWarm, most int
 	for i, p := range points {
@@ -565,32 +811,47 @@ func TestDeadCapped(t *testing.T) {
 	dead := func() int { return look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dead_at IS NOT NULL`) }
 	var mu sync.Mutex
 	var points []point
-	var published atomic.Int64
 	// Each message dies: those that died by now are those published and
-	// no longer waiting or held. The count of these is read first, so
-	// that a message published in between is not taken for dead.
-	stopSample := sample(func() {
-		at := time.Now()
-		alive := look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state IN (0, 1)`)
-		p := point{at: at, came: published.Load() - int64(alive), rows: dead()}
+	// no longer waiting or held. pubMu keeps a commit, and its count, from
+	// falling between the count of those published and the read of the
+	// table, and the one read sees the messages alive and the dead at the
+	// same time.
+	var pubMu sync.Mutex
+	published := 0
+	stopSample := sample(t, 20*time.Millisecond, func() {
+		p := point{at: time.Now()}
+		var alive int
+		pubMu.Lock()
+		err := db.QueryRow(`SELECT count(*) FILTER (WHERE state IN (0, 1)), count(*) FILTER (WHERE dead_at IS NOT NULL) FROM `+defaultTable).Scan(&alive, &p.rows)
+		p.came = int64(published - alive)
+		pubMu.Unlock()
+		if err != nil {
+			t.Error(err)
+			return
+		}
 		mu.Lock()
 		points = append(points, p)
 		mu.Unlock()
 	})
 	for range n / 10 {
-		tx, err := db.Begin()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for range 10 {
-			if err := q.PublishTx(t.Context(), tx, []byte("m")); err != nil {
+		func() {
+			pubMu.Lock()
+			defer pubMu.Unlock()
+			tx, err := db.Begin()
+			if err != nil {
 				t.Fatal(err)
 			}
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
-		}
-		published.Add(10)
+			defer tx.Rollback() // when it fails
+			for range 10 {
+				if err := q.PublishTx(t.Context(), tx, []byte("m")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			published += 10
+		}()
 		time.Sleep(pause)
 	}
 	eventually(t, time.Minute, "every message is dead or dropped", func() bool {
@@ -607,8 +868,8 @@ func TestDeadCapped(t *testing.T) {
 }
 
 // When the disk is full, Consume tries again and returns the error once it
-// failed for giveUp. A Consume started once there is room again handles
-// the messages.
+// failed for giveUp: it tries several times, from 10ms apart to 50ms here.
+// A Consume started once there is room again handles the messages.
 func TestConsumeDiskFull(t *testing.T) {
 	// The VFS knows a file by the name it was opened with, links followed.
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -620,9 +881,11 @@ func TestConsumeDiskFull(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "x")
 	var full atomic.Bool
+	var failed atomic.Int64 // writes that found the disk full
 	full.Store(true)
 	vfs.SetFault(func(p string, op vfs.Op) int {
 		if full.Load() && op == vfs.OpWrite && strings.HasPrefix(p, path) {
+			failed.Add(1)
 			return vfs.Full
 		}
 		return vfs.OK
@@ -641,6 +904,12 @@ func TestConsumeDiskFull(t *testing.T) {
 	err = consume(t, q, h, short).wait(t, 5*time.Second)
 	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "full") || took < 500*time.Millisecond || took > 2*time.Second {
 		t.Fatalf("Consume with the disk full: %v after %v, want the error after 500ms", err, took)
+	}
+	// About 12 tries in 500ms, which make about 20 writes that fail: 3 is
+	// far from what a slow machine makes.
+	t.Logf("%d writes found the disk full", failed.Load())
+	if n := failed.Load(); n < 3 {
+		t.Fatalf("%d writes found the disk full before Consume gave up, want it to try again", n)
 	}
 	select {
 	case b := <-handled:
