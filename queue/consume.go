@@ -256,10 +256,12 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // subscription is not declared, and when the database is closed. When the
 // database fails, Consume tries again, and returns its error once it failed
 // for a minute with no success. It also returns an error when each worker
-// is held by a handler that ran past MaxRun and does not return, and once
+// is held by a handler that ran past MaxRun and does not return, once
 // Unsubscribe removed its subscription, also when it was declared again
-// since: then it ends as when ctx ends, and the contexts of the handlers
-// that run end as their messages are no longer held for them.
+// since, and once the queue of the default subscription got named ones,
+// with the error a Consume started then gets. Then it ends as when ctx
+// ends, and the contexts of the handlers that run end as their messages
+// are no longer held for them.
 func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
 	cfg := consumeConfig{workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming()}
 	for _, o := range opts {
@@ -645,9 +647,10 @@ func (c *consumer) run(ctx context.Context) error {
 		case closedDB(err):
 			return c.stop(err, errClosed)
 		case errors.Is(err, errRemoved):
-			// As when ctx ends, but the messages went with the subscription:
-			// the next renewal cancels the contexts of the handlers that
-			// run, and what they write finds no row.
+			// As when ctx ends, but the messages went with the subscription,
+			// or to the named subscriptions the queue got: the next renewal
+			// cancels the contexts of the handlers that run, and what they
+			// write finds no row.
 			return c.shutdown(err)
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
@@ -698,7 +701,8 @@ func (c *consumer) slots() (free int, stuck time.Time) {
 // next says when to look for messages again: zero when one may be taken
 // now, else when the next comes due or the next hold ends, at the latest
 // after poll. It fails with errRemoved once the subscription is removed,
-// also when it was declared again since.
+// also when it was declared again since, and once the queue of the default
+// subscription has named ones.
 func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
@@ -713,9 +717,16 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	now := time.Now()
 	until := now.Add(c.cfg.t.poll)
 	if !open {
-		// The default subscription of a queue that has named ones: it gets
-		// messages again once they are all removed.
-		return until, nil
+		// The default subscription of a queue that got named ones: it ends
+		// with the error of a Consume of it started now.
+		subs, err := c.q.subscriptions(sctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if err := c.q.checkSub(subs, false, ""); err != nil {
+			return time.Time{}, fmt.Errorf("%w: %w", errRemoved, err)
+		}
+		return until, nil // they were all removed since
 	}
 	for _, at := range []*int64{waiting, held} {
 		if at == nil {

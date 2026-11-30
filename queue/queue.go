@@ -180,7 +180,8 @@ func Table(name string) Option { return func(c *config) { c.table = name } }
 // of the handler is cancelled before (Consume): the message may then be
 // handled twice, but not at once by a handler that stops when its context
 // is cancelled, as at MaxRun. From then on the default subscription
-// gets no message, and a Consume of it that runs takes none. New hands the
+// gets no message, and a Consume of it that runs takes none and returns
+// the error a Consume of it started then gets (Consume). New hands the
 // messages over a batch at a time, so that other writes go on in between,
 // and returns once it is done. A New that stops before, as when its ctx
 // ends, leaves the rest to the next New or round of cleanup of the queue.
