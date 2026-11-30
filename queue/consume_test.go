@@ -1032,6 +1032,7 @@ func TestTakeWaits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	short := timed(func(t *timing) { t.lease, t.renew = 300*time.Millisecond, 100*time.Millisecond })
 	handled := make(chan struct{}, 2)
 	h := func(ctx context.Context, m *Message) error {
@@ -1072,6 +1073,7 @@ func TestRenewWaits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	runAt := func() int64 {
 		return int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`))
 	}

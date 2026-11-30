@@ -874,16 +874,19 @@ func TestPublishKeyTakenByV02(t *testing.T) {
 			if err := q.Publish(t.Context(), []byte("of v0.3"), Dedup(k)); err != nil {
 				t.Fatal(err)
 			}
-			tx, err := db.Begin()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := q.PublishTx(t.Context(), tx, []byte("of v0.3"), Dedup(k)); err != nil {
-				t.Fatal(err)
-			}
-			if err := tx.Commit(); err != nil {
-				t.Fatal(err)
-			}
+			func() {
+				tx, err := db.Begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				if err := q.PublishTx(t.Context(), tx, []byte("of v0.3"), Dedup(k)); err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}()
 		}
 		if n := published(t, db, "of v0.3"); n != 0 {
 			t.Fatalf("published %d messages with keys v0.2 has", n)
@@ -1265,6 +1268,7 @@ func TestPublishTxDropV02(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	if _, err := tx.Exec(`DROP TABLE ` + v02); err != nil {
 		t.Fatal(err)
 	}

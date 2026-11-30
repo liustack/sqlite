@@ -68,6 +68,7 @@ func TestPublishTx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	if err := q.PublishTx(ctx, tx, []byte("rolled back")); err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +82,7 @@ func TestPublishTx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	if err := q.PublishTx(ctx, tx, []byte("committed")); err != nil {
 		t.Fatal(err)
 	}
@@ -258,6 +260,7 @@ func TestDedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	for _, body := range []string{"in tx", "in tx again"} {
 		if err := q.PublishTx(t.Context(), tx, []byte(body), Dedup("t")); err != nil {
 			t.Fatal(err)
@@ -273,6 +276,7 @@ func TestDedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	if err := q.PublishTx(t.Context(), tx, []byte("rolled back"), Dedup("r")); err != nil {
 		t.Fatal(err)
 	}
@@ -443,6 +447,7 @@ func TestTempTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	if err := q.PublishTx(t.Context(), tx, []byte("x"), Dedup("k")); err != nil {
 		t.Fatal(err)
 	}

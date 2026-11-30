@@ -103,6 +103,7 @@ func TestCleanStarts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	if err := q.PublishTx(t.Context(), tx, []byte("nor here")); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +125,7 @@ func TestCleanStarts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	start := time.Now()
 	if err := q.PublishTx(t.Context(), tx, []byte("y")); err != nil {
 		t.Fatal(err)
