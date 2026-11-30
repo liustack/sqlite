@@ -27,10 +27,11 @@
 // left of a message kept for its key is deleted once the key is no longer
 // kept. A process cleans up each queue it uses at most once a minute, in a
 // round that runs in a goroutine of its own. Consume starts one as it
-// starts and then each minute, and waits for it before it returns. New,
-// Publish and PublishTx start one once the process has used the queue for
-// a minute, and do not wait for it: when the program closes the database,
-// such a round stops, but may still end the statement it runs after Close
+// starts, unless one started in the last minute, and one each minute
+// after, and waits for its round before it returns. New, Publish and
+// PublishTx start one once the process has used the queue for a minute,
+// and do not wait for it: when the program closes the database, such a
+// round stops, but may still end the statement it runs after Close
 // returned. A round that fails stops, and the next one tries again.
 package queue
 

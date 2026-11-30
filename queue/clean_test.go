@@ -50,6 +50,14 @@ func clean(t *testing.T, q *Queue) {
 	}
 }
 
+// due lets a round of c start now, as if every passed.
+func (c *cleaner) due() {
+	c.mu.Lock()
+	c.last = 0
+	c.mu.Unlock()
+	c.next.Store(0)
+}
+
 // expired adds a row kept for a key that is no longer kept, which a round
 // of cleanup deletes.
 func expired(t *testing.T, db *sql.DB, key string) int64 {
@@ -81,8 +89,6 @@ func TestCleanStarts(t *testing.T) {
 	if q2 := newQueue(t, db, "jobs", hour); q2.cl != q.cl {
 		t.Fatal("two Queues of one queue clean up on their own")
 	}
-	// due lets a round start now, as if every passed.
-	due := func() { q.cl.next.Store(0) }
 	deleted := func(what string, id int64) {
 		t.Helper()
 		eventually(t, 5*time.Second, what, func() bool {
@@ -105,13 +111,13 @@ func TestCleanStarts(t *testing.T) {
 		t.Fatal("a round runs within every of the first use")
 	}
 	in(t, db, stateDone, a)
-	due()
+	q.cl.due()
 	publish(t, q, "x")
 	deleted("Publish starts a round", a)
 
 	b := expired(t, db, "b")
 	q.cl.wait()
-	due()
+	q.cl.due()
 	tx, err = db.Begin() // holds the write lock, which the round waits for
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +135,7 @@ func TestCleanStarts(t *testing.T) {
 	deleted("PublishTx starts a round", b)
 
 	q.cl.wait()
-	due()
+	q.cl.due()
 	often := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 50 * time.Millisecond }))
 	q.cl.wait()
 	r := consume(t, often, func(context.Context, *Message) error { return nil })
@@ -170,6 +176,30 @@ func TestCleanConsumeStarts(t *testing.T) {
 	}
 }
 
+// The round a Consume starts as it starts is one of those of the process:
+// none starts within every of the one before.
+func TestCleanConsumeOnce(t *testing.T) {
+	db := openDB(t)
+	newQueue(t, db, "other") // the tables
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = time.Hour }))
+	h := func(context.Context, *Message) error { return nil }
+	a := expired(t, db, "a")
+	r := consume(t, q, h)
+	eventually(t, 5*time.Second, "the round of the first Consume runs", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, a) == 0
+	})
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	b := expired(t, db, "b")
+	r = consume(t, q, h)
+	time.Sleep(200 * time.Millisecond)
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	in(t, db, stateDone, b)
+}
+
 // A round that Consume started ends before Consume returns, so that the
 // program may close the database then.
 func TestCleanEndsWithConsume(t *testing.T) {
@@ -177,7 +207,7 @@ func TestCleanEndsWithConsume(t *testing.T) {
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch, l.every = 1, time.Hour }))
 	q.cl.wait()
 	expiredMany(t, db, 20000)
-	q.cl.next.Store(0) // as if every passed
+	q.cl.due()
 	r := consume(t, q, func(context.Context, *Message) error { return nil })
 	eventually(t, 5*time.Second, "the round of Consume runs", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) < 20000
@@ -200,7 +230,7 @@ func TestCleanClosed(t *testing.T) {
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch, l.every = 1, time.Hour }))
 	q.cl.wait()
 	expiredMany(t, db, 20000)
-	q.cl.next.Store(0) // as if every passed
+	q.cl.due()
 	publish(t, q, "x") // starts a round
 	eventually(t, 5*time.Second, "the round runs", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) < 20000

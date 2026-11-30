@@ -67,10 +67,14 @@ func (q *Queue) cleanSQL() cleanSQL {
 // A cleaner starts the rounds of cleanup of a queue in this process: one at
 // a time, and at most one each every.
 type cleaner struct {
-	// next is when the next round may start, in Unix nanoseconds: read
-	// with no lock by each Publish.
+	// next is when the next round may start, in Unix nanoseconds, but for
+	// the first of a Consume: every after the last round started, and
+	// after the first use of the queue. Read with no lock by each Publish.
 	next atomic.Int64
 	mu   sync.Mutex
+	// last is when the last round started, in Unix nanoseconds, 0 before
+	// the first.
+	last int64
 	// done is closed when the round that runs ends, nil when none runs.
 	done chan struct{}
 }
@@ -98,19 +102,20 @@ func cleanerOf(k cleanerKey, every time.Duration) *cleaner {
 	return have.(*cleaner)
 }
 
-// claim says whether a round may start now: none runs and, unless early,
-// none started within every and the queue was first used before. Then it
-// gives the channel to give end as the round ends.
-func (c *cleaner) claim(every time.Duration, early bool) (chan struct{}, bool) {
+// claim says whether a round may start now: none runs, none started within
+// every and, unless it is the first of a Consume, the queue was first used
+// before. Then it gives the channel to give end as the round ends.
+func (c *cleaner) claim(every time.Duration, first bool) (chan struct{}, bool) {
 	now := time.Now().UnixNano()
-	if !early && now < c.next.Load() {
+	if !first && now < c.next.Load() {
 		return nil, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.done != nil || !early && now < c.next.Load() {
+	if c.done != nil || c.last != 0 && now < c.last+int64(every) || !first && now < c.next.Load() {
 		return nil, false
 	}
+	c.last = now
 	c.next.Store(now + int64(every))
 	c.done = make(chan struct{})
 	return c.done, true
