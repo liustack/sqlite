@@ -193,7 +193,7 @@ func (q *Queue) clean(ctx context.Context) error {
 	}
 	s := q.cleanSQL()
 	rctx, cancel := context.WithTimeout(ctx, q.wait)
-	have, err := q.strings(rctx, s.subs, q.name)
+	have, err := values[string](rctx, q.db, s.subs, q.name)
 	cancel()
 	if err != nil {
 		return err
@@ -242,20 +242,26 @@ func (q *Queue) batches(ctx context.Context, query string, args ...any) error {
 	}
 }
 
-// strings gives the first column of the rows of a query.
-func (q *Queue) strings(ctx context.Context, query string, args ...any) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, query, args...)
+// querier is a *sql.DB or a *sql.Tx.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// values gives the first column of the rows of a query, run on the database
+// or in a transaction.
+func values[T any](ctx context.Context, db querier, query string, args ...any) ([]T, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	var out []T
 	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
+		var v T
+		if err := rows.Scan(&v); err != nil {
 			return nil, err
 		}
-		out = append(out, s)
+		out = append(out, v)
 	}
 	return out, rows.Err()
 }
