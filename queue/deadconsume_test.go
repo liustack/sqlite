@@ -290,3 +290,68 @@ func TestConsumeDeadSub(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+// A handler gets the error of the attempt before, none the first time, and
+// a handler of dead messages gets why the message died, and when.
+// A message requeued starts again with no error.
+func TestMessageError(t *testing.T) {
+	type seen struct {
+		err    string
+		deadAt int64
+	}
+	// run handles the messages of q until n calls, failing those before
+	// the last of each message with "failed <attempt>".
+	run := func(t *testing.T, q *Queue, n int, opts ...ConsumeOption) []seen {
+		t.Helper()
+		calls := make(chan seen, n)
+		r := consume(t, q, func(ctx context.Context, m *Message) error {
+			s := seen{err: m.Error}
+			if !m.DeadAt.IsZero() {
+				s.deadAt = m.DeadAt.UnixMilli()
+			}
+			calls <- s
+			if m.Attempt < n {
+				return fmt.Errorf("failed %d", m.Attempt)
+			}
+			return nil
+		}, append(opts, timed(func(t *timing) { t.backoff = func(int) time.Duration { return 10 * time.Millisecond } }))...)
+		var out []seen
+		for range n {
+			out = append(out, recv(t, calls, "a call"))
+		}
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	check := func(t *testing.T, got []seen, want ...seen) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Fatalf("the handler saw %+v, want %+v", got, want)
+		}
+	}
+
+	t.Run("live", func(t *testing.T) {
+		db := openDB(t)
+		q := newQueue(t, db, "jobs")
+		publish(t, q, "x")
+		check(t, run(t, q, 3), seen{}, seen{err: "failed 1"}, seen{err: "failed 2"})
+	})
+	t.Run("dead", func(t *testing.T) {
+		db := openDB(t)
+		q := newQueue(t, db, "jobs")
+		deadAt := time.Now().Add(-time.Hour)
+		insertDead(t, db, "jobs", "", deadAt, "x", "")
+		at := ms(deadAt)
+		check(t, run(t, q, 2, Dead()), seen{"failed", at}, seen{"failed 1", at})
+	})
+	t.Run("requeued", func(t *testing.T) {
+		db := openDB(t)
+		q := newQueue(t, db, "jobs")
+		id := insertDead(t, db, "jobs", "", time.Now(), "x", "")
+		if n, err := q.Requeue(t.Context(), id); err != nil || n != 1 {
+			t.Fatalf("changed %d, want 1: %v", n, err)
+		}
+		check(t, run(t, q, 1), seen{})
+	})
+}

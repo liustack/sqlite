@@ -7,6 +7,7 @@ package queue
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -377,7 +378,7 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 				) ORDER BY run_at, id LIMIT ?5)`,
 		// The messages still held for token ?3. A take holds all of its
 		// messages until the same time, so they come in the order of id.
-		fetch: `SELECT id, body, ` + attempt + `, published_at, dedup_key IS NOT NULL` + in + held + ` AND token = ?3 ORDER BY run_at, id`,
+		fetch: `SELECT id, body, ` + attempt + `, published_at, dedup_key IS NOT NULL, coalesce(error, ''), dead_at` + in + held + ` AND token = ?3 ORDER BY run_at, id`,
 		// Gives back the messages still held for token ?3, as if they were
 		// not taken.
 		release: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
@@ -687,10 +688,14 @@ func (c *consumer) fetch(ctx context.Context, token int64) ([]*job, error) {
 	for rows.Next() {
 		j := &job{token: token}
 		var published int64
-		if err := rows.Scan(&j.m.ID, &j.m.Body, &j.m.Attempt, &published, &j.keyed); err != nil {
+		var died sql.NullInt64
+		if err := rows.Scan(&j.m.ID, &j.m.Body, &j.m.Attempt, &published, &j.keyed, &j.m.Error, &died); err != nil {
 			return nil, err
 		}
 		j.m.PublishedAt = time.UnixMilli(published)
+		if died.Valid {
+			j.m.DeadAt = time.UnixMilli(died.Int64)
+		}
 		jobs = append(jobs, j)
 	}
 	return jobs, rows.Err()

@@ -508,4 +508,11 @@ type Message struct {
 	Attempt int
 	// PublishedAt is when the message was published, to the millisecond.
 	PublishedAt time.Time
+	// Error is the error of the attempt before, "" the first time. For a
+	// Consume with Dead, it is why the message died, and then the error of
+	// the attempt before.
+	Error string
+	// DeadAt is when the message died, for a Consume with Dead, to the
+	// millisecond. It is the zero time for the others.
+	DeadAt time.Time
 }
