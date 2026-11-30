@@ -2015,3 +2015,165 @@ func TestReleaseDropsRequestOfCallerThatLeft(t *testing.T) {
 		t.Fatalf("held %v, %d in the queue: want the lock free", l.held, len(l.queue))
 	}
 }
+
+// heldBatch is a database whose Go function hold() blocks the first time it
+// is called, until goOn is called: a statement that calls it is running in
+// SQLite once started is closed.
+type heldBatch struct {
+	db      *sql.DB
+	started chan struct{}
+	goOn    func()
+}
+
+func newHeldBatch(t *testing.T) *heldBatch {
+	t.Helper()
+	started, held := make(chan struct{}), make(chan struct{})
+	start := sync.OnceFunc(func() { close(started) })
+	goOn := sync.OnceFunc(func() { close(held) })
+	t.Cleanup(goOn)
+	cn, err := NewConnector("file:"+mPath(t)+"?_pragma=journal_mode(WAL)", WithFunction("hold", 0, func([]driver.Value) (driver.Value, error) {
+		start()
+		<-held
+		return int64(1), nil
+	}, Innocuous))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(cn)
+	t.Cleanup(func() { db.Close() })
+	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(x); CREATE TABLE u(x)`)
+	return &heldBatch{db: db, started: started, goOn: goOn}
+}
+
+// heldInsert writes 100 rows into u, and stops in hold() at the first.
+const heldInsert = `INSERT INTO u SELECT hold() FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r LIMIT 100) SELECT x FROM r)`
+
+// waitFor waits until n callers wait for a write lock.
+func waitFor(t *testing.T, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); waiting() < n; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d statements wait", waiting(), n)
+		}
+	}
+}
+
+// execAnswer is what an Exec gave: its RowsAffected, or its error.
+type execAnswer struct {
+	n   int64
+	err error
+}
+
+func execAsync(ctx context.Context, db *sql.DB, q string) chan execAnswer {
+	ch := make(chan execAnswer, 1)
+	go func() {
+		r, err := db.ExecContext(ctx, q)
+		var n int64
+		if err == nil {
+			n, err = r.RowsAffected()
+		}
+		ch <- execAnswer{n, err}
+	}()
+	return ch
+}
+
+func await[T any](t *testing.T, ch chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s does not return", what)
+		panic("unreachable")
+	}
+}
+
+// heldBatchRun has a transaction begun by begin (one row in h) give the
+// lock back to a batch of two queued callers: the first inserts a row into
+// t, then the second runs heldInsert with ctx. stop is called while the
+// second statement runs in SQLite, in hold(), which goes on a little later,
+// for stop to reach SQLite.
+func heldBatchRun(t *testing.T, b *heldBatch, begin func() (*sql.Tx, error), ctx context.Context, stop func()) (first, second execAnswer) {
+	t.Helper()
+	tx, err := begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, tx, `INSERT INTO h VALUES (1)`)
+	firstCh := execAsync(context.Background(), b.db, `INSERT INTO t VALUES (1)`)
+	waitFor(t, 1)
+	secondCh := execAsync(ctx, b.db, heldInsert)
+	waitFor(t, 2)
+	committed := make(chan error, 1)
+	go func() { committed <- tx.Commit() }()
+	await(t, b.started, "the second statement of the batch")
+	stop()
+	time.Sleep(20 * time.Millisecond)
+	b.goOn()
+	if err := await(t, committed, "the holder's commit"); err != nil {
+		t.Fatal(err)
+	}
+	return await(t, firstCh, "the first caller"), await(t, secondCh, "the second caller")
+}
+
+// checkHeldBatch checks what the two callers of heldBatchRun got against
+// the database. The statement of the first caller ran and succeeded: the
+// call must succeed and its row must be there, whatever became of the
+// second. The second must be told what became of its rows.
+func checkHeldBatch(t *testing.T, b *heldBatch, first, second execAnswer, secondCtx context.Context) {
+	t.Helper()
+	if first.err != nil {
+		t.Errorf("the first caller of the batch got %v, want its own result", first.err)
+	}
+	if n := mCount(t, b.db, `SELECT count(*) FROM t`); n != 1 {
+		t.Errorf("t holds %d rows, want the 1 of the first caller", n)
+	}
+	n := mCount(t, b.db, `SELECT count(*) FROM u`)
+	switch {
+	case second.err == nil:
+		if second.n != 100 || n != 100 {
+			t.Errorf("the second caller succeeded with %d rows, and u holds %d: want 100 and 100", second.n, n)
+		}
+	case secondCtx.Err() != nil && errors.Is(second.err, secondCtx.Err()):
+		if n != 0 {
+			t.Errorf("the second caller got %v, and u holds %d of its rows", second.err, n)
+		}
+	default:
+		t.Errorf("the second caller got %v, not the error of its own context (u holds %d rows)", second.err, n)
+	}
+}
+
+// The context of one caller ends while its statement runs in a batch, after
+// the statement of another caller ran in the same transaction. The other
+// caller did nothing wrong and its statement succeeded: it must not lose
+// its write to that context, as it never would on a connection of its own.
+func TestMergeCancelKeepsEarlierWrites(t *testing.T) {
+	b := newHeldBatch(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first, second := heldBatchRun(t, b, func() (*sql.Tx, error) { return b.db.Begin() }, ctx, cancel)
+	checkHeldBatch(t, b, first, second, ctx)
+}
+
+// The connection that runs a batch has rows open that hold no transaction
+// (a query of no table) as it gives the lock back to the queue. The context
+// of those rows ends while a statement of the batch runs. It is the context
+// of none of the callers of the batch, so none of them may lose its write
+// to it.
+func TestMergeRowsCancelKeepsBatch(t *testing.T) {
+	b := newHeldBatch(t)
+	sc, err := b.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	rctx, rcancel := context.WithCancel(context.Background())
+	defer rcancel()
+	rows, err := sc.QueryContext(rctx, `SELECT 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	first, second := heldBatchRun(t, b, func() (*sql.Tx, error) { return sc.BeginTx(context.Background(), nil) }, context.Background(), rcancel)
+	checkHeldBatch(t, b, first, second, context.Background())
+}
