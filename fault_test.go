@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/vfs"
@@ -296,6 +297,177 @@ func TestLeadRollbackFails(t *testing.T) {
 	c.Close()
 	if n := countOf(t, other, `SELECT count(*) FROM t`); n != 0 {
 		t.Fatalf("%d rows", n)
+	}
+}
+
+// makeBad has c run a batch whose transaction would not roll back: c is
+// then bad, and its transaction stays open until c is closed.
+func makeBad(t *testing.T, c *conn) {
+	t.Helper()
+	a := batchReq(`INSERT INTO t VALUES (1)`)
+	a.key = c.key
+	wl := c.wl
+	wl.mu.Lock()
+	wl.held = true
+	wl.queue = append(wl.queue, a)
+	wl.mu.Unlock()
+	setControlFault(t, failRollback)
+	wl.release(c)
+	controlFault = nil
+	if !c.bad || c.c.AutoCommit() {
+		t.Fatalf("bad %v, autocommit %v: the test needs a batch that would not roll back", c.bad, c.c.AutoCommit())
+	}
+}
+
+// A connection whose batch would not roll back keeps the transaction of the
+// batch open until it is closed, which rolls it back. Nothing may run in it
+// meanwhile: a write there would succeed and then be rolled back, and a read
+// would see writes that are not there. Each way in gets driver.ErrBadConn
+// and runs nothing.
+func TestBadConnRunsNothing(t *testing.T) {
+	ctx := context.Background()
+	const write = `INSERT INTO t VALUES (9)`
+	for _, way := range []struct {
+		name string
+		call func(c *conn, prepared, returning *stmt) (driver.Rows, error)
+	}{
+		{"Exec", func(c *conn, _, _ *stmt) (driver.Rows, error) {
+			_, err := c.ExecContext(ctx, write, nil)
+			return nil, err
+		}},
+		{"Exec of a prepared statement", func(_ *conn, p, _ *stmt) (driver.Rows, error) { _, err := p.ExecContext(ctx, nil); return nil, err }},
+		{"Query", func(c *conn, _, _ *stmt) (driver.Rows, error) { return c.QueryContext(ctx, write+` RETURNING x`, nil) }},
+		{"Query kept", func(c *conn, _, _ *stmt) (driver.Rows, error) {
+			return c.QueryContext(ctx, `SELECT count(*) FROM t`, nil)
+		}},
+		{"Query of a prepared statement", func(_ *conn, _, r *stmt) (driver.Rows, error) { return r.QueryContext(ctx, nil) }},
+		{"Prepare", func(c *conn, _, _ *stmt) (driver.Rows, error) {
+			_, err := c.PrepareContext(ctx, write)
+			return nil, err
+		}},
+		{"BeginTx", func(c *conn, _, _ *stmt) (driver.Rows, error) {
+			_, err := c.BeginTx(ctx, driver.TxOptions{})
+			return nil, err
+		}},
+		{"Ping", func(c *conn, _, _ *stmt) (driver.Rows, error) { return nil, c.Ping(ctx) }},
+		{"ResetSession", func(c *conn, _, _ *stmt) (driver.Rows, error) { return nil, c.ResetSession(ctx) }},
+	} {
+		t.Run(way.name, func(t *testing.T) {
+			c, other := twoConns(t)
+			mustExec(t, c, `CREATE TABLE t(x)`)
+			p, err := c.PrepareContext(ctx, write)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := c.PrepareContext(ctx, write+` RETURNING x`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			queryOne(t, c, `SELECT count(*) FROM t`) // kept by the connection
+			makeBad(t, c)
+			rows, err := way.call(c, p.(*stmt), r.(*stmt))
+			if err == nil && rows != nil {
+				rows.Close()
+			}
+			if !errors.Is(err, driver.ErrBadConn) {
+				t.Errorf("got %v, want driver.ErrBadConn", err)
+			}
+			if n := batchCount(t, c, `SELECT count(*) FROM t WHERE x = 9`); n != 0 {
+				t.Errorf("the write ran in the transaction the close rolls back")
+			}
+			c.Close()
+			if n := countOf(t, other, `SELECT count(*) FROM t`); n != 0 {
+				t.Fatalf("%d rows after the close", n)
+			}
+		})
+	}
+}
+
+// A transaction of database/sql on a connection gone bad (a DETACH that
+// failed after an ATTACH in it, syncAttached) commits nothing: Commit rolls
+// it back and gives driver.ErrBadConn.
+func TestBadConnCommitsNothing(t *testing.T) {
+	ctx := context.Background()
+	c, other := twoConns(t)
+	mustExec(t, c, `CREATE TABLE t(x)`)
+	tx, err := c.BeginTx(ctx, driver.TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, c, `INSERT INTO t VALUES (9)`)
+	c.bad = true
+	if err := tx.Commit(); !errors.Is(err, driver.ErrBadConn) {
+		t.Errorf("Commit gave %v, want driver.ErrBadConn", err)
+	}
+	c.Close()
+	if n := countOf(t, other, `SELECT count(*) FROM t`); n != 0 {
+		t.Fatalf("%d rows: the transaction of a bad connection committed", n)
+	}
+}
+
+// How a program meets a bad connection: it keeps a sql.Conn whose write
+// gave the lock back to a batch, and the batch would not roll back. Its
+// next write must not succeed in that transaction only to be rolled back
+// when the connection closes. database/sql closes the sql.Conn on
+// driver.ErrBadConn, which rolls the batch back and hands the lock on.
+func TestBadSQLConnRefusesWrite(t *testing.T) {
+	ctx := context.Background()
+	cn, err := NewConnector("file:" + mPath(t) + "?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(cn)
+	t.Cleanup(func() { db.Close() })
+	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(x)`)
+	sc, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	var bad *conn
+	sc.Raw(func(dc any) error { bad = dc.(*conn); return nil })
+	tx, err := sc.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, tx, `INSERT INTO h VALUES (1)`)
+	queued := execAsync(ctx, db, `INSERT INTO t VALUES (1)`)
+	waitFor(t, 1)
+	setControlFault(t, func(c *conn, sql string) error {
+		if c == bad && (sql == "RELEASE merge" || sql == "ROLLBACK") {
+			return errNoMem
+		}
+		return nil
+	})
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if a := await(t, queued, "the queued write"); !errors.Is(a.err, errNoMem) {
+		t.Fatalf("the queued write got %v, want the error of its RELEASE", a.err)
+	}
+	controlFault = nil
+	if !bad.bad {
+		t.Fatal("the test needs a batch that would not roll back")
+	}
+	r, err := sc.ExecContext(ctx, `INSERT INTO t VALUES (9)`)
+	if err == nil {
+		n, _ := r.RowsAffected()
+		sc.Close()
+		t.Fatalf("a write on the bad connection succeeded with %d rows, and %d of them are there after the close", n, mCount(t, db, `SELECT count(*) FROM t WHERE x = 9`))
+	}
+	if !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("a write on the bad connection gave %v, want driver.ErrBadConn", err)
+	}
+	if err := sc.PingContext(ctx); !errors.Is(err, sql.ErrConnDone) {
+		t.Errorf("the sql.Conn after driver.ErrBadConn: %v, want sql.ErrConnDone", err)
+	}
+	after, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(after, `INSERT INTO t VALUES (2)`); err != nil {
+		t.Fatalf("a write once the bad connection closed: %v", err)
+	}
+	if n := mCount(t, db, `SELECT count(*) FROM t`); n != 1 {
+		t.Fatalf("%d rows, want the 1 written after", n)
 	}
 }
 
