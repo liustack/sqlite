@@ -109,6 +109,7 @@ const inTx = "inside a transaction, use PublishTx with it: Publish runs outside 
 // With a busy timeout of 0 it does not wait for the write lock, and waits
 // up to 5 seconds for a connection.
 func (q *Queue) Publish(ctx context.Context, body []byte, opts ...PublishOption) error {
+	q.startClean()
 	query, args, err := q.statement(body, opts)
 	if err != nil {
 		return err
@@ -138,6 +139,7 @@ func (q *Queue) PublishTx(ctx context.Context, tx *sql.Tx, body []byte, opts ...
 	if tx == nil {
 		return errors.New("queue: PublishTx with no transaction")
 	}
+	q.startClean()
 	query, args, err := q.statement(body, opts)
 	if err != nil {
 		return err

@@ -20,6 +20,15 @@
 //
 // A queue with named subscriptions, declared with Subscriptions, gives each
 // message to each of them.
+//
+// A queue cleans up after itself. A message that came due and is not taken
+// for 7 days is dead. A dead message is deleted 30 days after it died, or
+// once its subscription has 10,000 dead messages that died after it. What is
+// left of a message kept for its key is deleted once the key is no longer
+// kept. New, Publish, PublishTx and Consume start a round of cleanup in a
+// goroutine of its own, at most once a minute for each queue in a process,
+// and do not wait for it. A round that fails stops, and the next one tries
+// again.
 package queue
 
 import (
@@ -73,6 +82,7 @@ type Queue struct {
 	publish, publishKey string
 
 	lim limits
+	cl  *cleaner
 }
 
 // limits is how long the queue keeps what, and how it cleans up. Tests make
@@ -139,7 +149,9 @@ func Subscriptions(names ...string) Option {
 // file opened with github.com/liustack/sqlite. It makes the tables on first
 // use and declares the subscriptions given.
 //
-// A Queue has nothing to close.
+// A Queue has nothing to close. A round of cleanup that New or Publish
+// started stops once the program closes the database, and the one a Consume
+// started stops before Consume returns.
 func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, error) {
 	c := config{table: defaultTable, lim: defaultLimits()}
 	for _, o := range opts {
@@ -193,6 +205,8 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	q.publishKey = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at, dedup_key)
 		SELECT ?1, sub, 0, ?2, ?3, ?4, ?5 FROM (` + subs + `)
 		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND NOT (state = 2 AND run_at <= ?4))`
+	q.cl = cleanerOf(cleanerKey{q.sig, c.table, name})
+	q.startClean()
 	return q, nil
 }
 

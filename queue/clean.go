@@ -9,6 +9,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/liustack/sqlite/internal/queuehook"
@@ -60,6 +62,90 @@ func (q *Queue) cleanSQL() cleanSQL {
 	}
 }
 
+// A cleaner starts the rounds of cleanup of a queue in this process: one at
+// a time, and at most one each every.
+type cleaner struct {
+	// next is when the next round may start, in Unix nanoseconds: read
+	// with no lock by each Publish.
+	next atomic.Int64
+	mu   sync.Mutex
+	// done is closed when the round that runs ends, nil when none runs.
+	done chan struct{}
+}
+
+// cleanerKey is a queue of a database file.
+type cleanerKey struct {
+	sig          *queuehook.Signal
+	table, queue string
+}
+
+// cleaners has the cleaner of each queue this process used, by cleanerKey:
+// a database file has one Signal for as long as the process runs.
+var cleaners sync.Map
+
+func cleanerOf(k cleanerKey) *cleaner {
+	c, _ := cleaners.LoadOrStore(k, &cleaner{})
+	return c.(*cleaner)
+}
+
+// claim says whether a round may start now: none runs, and none started
+// within every. Then it gives the channel to give end as the round ends.
+func (c *cleaner) claim(every time.Duration) (chan struct{}, bool) {
+	now := time.Now().UnixNano()
+	if now < c.next.Load() {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done != nil || now < c.next.Load() {
+		return nil, false
+	}
+	c.next.Store(now + int64(every))
+	c.done = make(chan struct{})
+	return c.done, true
+}
+
+// end says that the round claim gave done to ended.
+func (c *cleaner) end(done chan struct{}) {
+	c.mu.Lock()
+	c.done = nil
+	c.mu.Unlock()
+	close(done)
+}
+
+// running says whether a round runs.
+func (c *cleaner) running() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.done != nil
+}
+
+// wait waits for the round that runs, if one does, to end.
+func (c *cleaner) wait() {
+	c.mu.Lock()
+	done := c.done
+	c.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// startClean starts a round of cleanup of the queue in a goroutine of its
+// own, unless one runs or one started within every in this process. It
+// does not wait for it, and the round writes outside any transaction of
+// the caller. A round that fails stops: the next one tries again. Once the
+// program closes the database, the round finds it closed and stops.
+func (q *Queue) startClean() {
+	done, ok := q.cl.claim(q.lim.every)
+	if !ok {
+		return
+	}
+	go func() {
+		defer q.cl.end(done)
+		q.clean(context.Background())
+	}()
+}
+
 // clean runs a round of cleanup of the queue, on each subscription with
 // rows: a message that came due and is not taken for a while is dead, a
 // dead message is dropped once it is old or its subscription has too many,
@@ -69,11 +155,13 @@ func (q *Queue) cleanSQL() cleanSQL {
 // a batch of rows, so that other writes go on in between.
 func (q *Queue) clean(ctx context.Context) error {
 	s := q.cleanSQL()
-	have, err := q.strings(ctx, s.subs, q.name)
-	if err != nil {
-		return err
+	rctx, cancel := context.WithTimeout(ctx, q.wait)
+	have, err := q.strings(rctx, s.subs, q.name)
+	var declared []string
+	if err == nil {
+		declared, err = q.subscriptions(rctx)
 	}
-	declared, err := q.subscriptions(ctx)
+	cancel()
 	if err != nil {
 		return err
 	}

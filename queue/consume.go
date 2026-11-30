@@ -244,9 +244,37 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 		defer close(renewed)
 		c.renewLoop()
 	}()
+	cctx, endClean := context.WithCancel(c.bg)
+	cleaned := make(chan struct{})
+	go func() {
+		defer close(cleaned)
+		c.cleanLoop(cctx)
+	}()
 	err = c.run(ctx)
+	endClean()
+	<-cleaned
 	<-renewed
 	return err
+}
+
+// cleanLoop starts a round of cleanup of the queue as Consume starts, and
+// then each every, unless one runs or one started within every in this
+// process. The round of Consume ends with ctx, which ends before Consume
+// returns: the round writes nothing after.
+func (c *consumer) cleanLoop(ctx context.Context) {
+	t := time.NewTicker(c.q.lim.every)
+	defer t.Stop()
+	for {
+		if done, ok := c.q.cl.claim(c.q.lim.every); ok {
+			c.q.clean(ctx)
+			c.q.cl.end(done)
+		}
+		select {
+		case <-c.quit:
+			return
+		case <-t.C:
+		}
+	}
 }
 
 // readSubs reads the subscriptions of the queue as Consume starts. While the

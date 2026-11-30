@@ -763,7 +763,10 @@ func TestTakeFindsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		waitRounds()
+		db.Close()
+	})
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "x")
 	r := consume(t, q, func(context.Context, *Message) error { return nil })

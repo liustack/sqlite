@@ -6,6 +6,7 @@
 package queue
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -40,12 +41,135 @@ func put(t *testing.T, db *sql.DB, queue, sub string, state int, runAt time.Time
 	return id
 }
 
-// clean runs a round of cleanup of q.
+// clean runs a round of cleanup of q, once the one New started ended.
 func clean(t *testing.T, q *Queue) {
 	t.Helper()
+	q.cl.wait()
 	if err := q.clean(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// expired adds a row kept for a key that is no longer kept, which a round
+// of cleanup deletes.
+func expired(t *testing.T, db *sql.DB, key string) int64 {
+	t.Helper()
+	return put(t, db, "jobs", "", stateDone, time.Now().Add(-time.Millisecond), key)
+}
+
+// expiredMany adds n rows kept for keys no longer kept, with one statement.
+func expiredMany(t *testing.T, db *sql.DB, n int) {
+	t.Helper()
+	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+		INSERT INTO `+defaultTable+` (queue, sub, state, attempt, run_at, token, body, published_at, dedup_key)
+		SELECT 'jobs', '', 2, 1, ?2, 7, x'', ?2, 'k' || i FROM n`, n, ms(time.Now().Add(-time.Millisecond))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// New, Publish and PublishTx start a round of cleanup at most once each
+// every, for each queue in a process, and do not wait for it. A Consume that
+// runs starts one each every too.
+func TestCleanStarts(t *testing.T) {
+	db := openDB(t)
+	hour := limited(func(l *limits) { l.every = time.Hour })
+	q := newQueue(t, db, "jobs", hour)
+	if q2 := newQueue(t, db, "jobs", hour); q2.cl != q.cl {
+		t.Fatal("two Queues of one queue clean up on their own")
+	}
+	q.cl.wait()
+	// due lets a round start now, as if every passed.
+	due := func() { q.cl.next.Store(0) }
+	deleted := func(what string, id int64) {
+		t.Helper()
+		eventually(t, 5*time.Second, what, func() bool {
+			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id) == 0
+		})
+	}
+
+	a := expired(t, db, "a")
+	publish(t, q, "within every: no round")
+	q.cl.wait()
+	in(t, db, stateDone, a)
+	due()
+	publish(t, q, "x")
+	deleted("Publish starts a round", a)
+
+	b := expired(t, db, "b")
+	due()
+	tx, err := db.Begin() // holds the write lock, which the round waits for
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := q.PublishTx(t.Context(), tx, []byte("y")); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("PublishTx took %v: it waited for the round", took)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	deleted("PublishTx starts a round", b)
+
+	q.cl.wait()
+	due()
+	often := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 50 * time.Millisecond }))
+	q.cl.wait()
+	r := consume(t, often, func(context.Context, *Message) error { return nil })
+	for i := range 3 {
+		deleted("a Consume that runs starts rounds", expired(t, db, fmt.Sprint("c", i)))
+	}
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A round that Consume started ends before Consume returns, so that the
+// program may close the database then.
+func TestCleanEndsWithConsume(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch, l.every = 1, time.Hour }))
+	q.cl.wait()
+	expiredMany(t, db, 20000)
+	q.cl.next.Store(0) // as if every passed
+	r := consume(t, q, func(context.Context, *Message) error { return nil })
+	eventually(t, 5*time.Second, "the round of Consume runs", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) < 20000
+	})
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if q.cl.running() {
+		t.Fatal("a round runs once Consume returned")
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`); n == 0 {
+		t.Fatal("the round ran to its end: it did not stop with Consume")
+	}
+}
+
+// A round ends with no error to anyone once the program closes the
+// database, and writes nothing more: the test then deletes the directory.
+func TestCleanClosed(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch, l.every = 1, time.Hour }))
+	q.cl.wait()
+	expiredMany(t, db, 20000)
+	q.cl.next.Store(0) // as if every passed
+	publish(t, q, "x") // starts a round
+	eventually(t, 5*time.Second, "the round runs", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) < 20000
+	})
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		q.cl.wait()
+		close(done)
+	}()
+	recv(t, done, "the round ends")
 }
 
 // gone fails the test unless the rows of ids are deleted.

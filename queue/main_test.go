@@ -32,8 +32,20 @@ func openPath(t *testing.T, path string, params ...string) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		waitRounds()
+		db.Close()
+	})
 	return db
+}
+
+// waitRounds waits for the rounds of cleanup that run to end, so that none
+// writes once the test closed its database and deletes its directory.
+func waitRounds() {
+	cleaners.Range(func(_, c any) bool {
+		c.(*cleaner).wait()
+		return true
+	})
 }
 
 func newQueue(t *testing.T, db *sql.DB, name string, opts ...Option) *Queue {
