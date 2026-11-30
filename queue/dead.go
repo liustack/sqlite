@@ -65,8 +65,9 @@ func (q *Queue) deadSQL() deadSQL {
 		// Up to ?4 dead messages of subscription ?2 after ID ?3.
 		list: `SELECT id, body, attempt, coalesce(error, ''), published_at, dead_at FROM ` + t + `
 			WHERE queue = ?1 AND sub = ?2 AND dead_at IS NOT NULL AND id > ?3 ORDER BY id LIMIT ?4`,
-		// Due at ?3, as if just published.
-		requeue: `UPDATE ` + t + ` SET state = 0, run_at = ?3, attempt = 0, dead_attempt = 0, dead_at = NULL, token = 0` + dead,
+		// Due at ?3, as if just published. Not one that a handler of dead
+		// messages holds (state 4): two handlers would run it at once.
+		requeue: `UPDATE ` + t + ` SET state = 0, run_at = ?3, attempt = 0, dead_attempt = 0, dead_at = NULL, token = 0` + dead + ` AND state = 3`,
 		remove:  `DELETE FROM ` + t + dead + ` AND dedup_key IS NULL`,
 		keep:    `UPDATE ` + t + ` SET ` + keepRow + dead + ` AND dedup_key IS NOT NULL`,
 	}
@@ -114,7 +115,8 @@ func (q *Queue) Dead(ctx context.Context, n int, opts ...DeadOption) ([]DeadMess
 
 // Requeue gives dead messages back to their subscriptions, to be taken now
 // with their attempts counted from 0 again. An ID that is not a dead
-// message of the queue is left out.
+// message of the queue is left out, and so is a dead message that a
+// Consume with Dead holds for its handler.
 func (q *Queue) Requeue(ctx context.Context, ids ...int64) error {
 	s := q.deadSQL()
 	return q.byIDs(ctx, ids, func(ctx context.Context, list string) error {

@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -140,6 +141,33 @@ func TestRequeue(t *testing.T) {
 	if err := q.Requeue(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Requeue leaves out a dead message that a handler of dead messages holds,
+// so that a handler of live messages does not run it at the same time.
+func TestRequeueHeld(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	id := insertDead(t, db, "jobs", "", time.Now(), "dead", "")
+	started, end := make(chan struct{}), make(chan struct{})
+	free := sync.OnceFunc(func() { close(end) })
+	consume(t, q, func(context.Context, *Message) error {
+		close(started)
+		<-end
+		return nil
+	}, Dead())
+	t.Cleanup(free) // before Consume is stopped
+	recv(t, started, "the handler of dead messages runs")
+	if err := q.Requeue(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	if r := rowOf(t, db, id); r.state != stateDeadHeld {
+		t.Fatalf("the message held for the handler of dead messages: %+v, want it still held", r)
+	}
+	free()
+	eventually(t, 5*time.Second, "the handler of dead messages handles it", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id) == 0
+	})
 }
 
 // Delete deletes dead messages. One with a key keeps it for 24 hours, as a
