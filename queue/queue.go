@@ -63,6 +63,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/liustack/sqlite/internal/queuehook"
@@ -177,8 +178,13 @@ func Table(name string) Option { return func(c *config) { c.table = name } }
 // declares them started is not left behind. A message that a handler of
 // the default subscription holds goes once the hold ends: it may then be
 // handled twice, but not at once. From then on the default subscription
-// gets no message. A subscription declared later gets only what is
-// published after it: declare all the subscriptions of a queue in one New.
+// gets no message, and a Consume of it that runs takes none. New hands the
+// messages over a batch at a time, so that other writes go on in between,
+// and returns once it is done. A New that stops before, as when its ctx
+// ends, leaves the rest to the next New or round of cleanup of the queue.
+// A subscription declared later gets only what is published after it, and
+// what is left to hand over then: declare all the subscriptions of a queue
+// in one New.
 func Subscriptions(names ...string) Option {
 	return func(c *config) { c.subs = append(c.subs, names...) }
 }
@@ -241,6 +247,11 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		if err := q.declare(ctx, c.subs); err != nil {
 			return nil, err
 		}
+	}
+	// Also when this New declared none: another may have stopped before it
+	// handed them all over.
+	if err := q.handOver(ctx); err != nil {
+		return nil, err
 	}
 	// The subscriptions of the queue when the message is published.
 	subs := q.subsSQL()
@@ -443,8 +454,8 @@ func (q *Queue) checkColumns(ctx context.Context, table string, want []string) e
 // declare declares the subscriptions names of the queue, in one
 // transaction: all of them, or none when the queue would have more than
 // maxSubscriptions. When they are the first of the queue, the messages of
-// the default subscription that are not handled yet, dead or not, go to
-// each of them in the same transaction.
+// the default subscription that its handlers hold go to each of them in the
+// same transaction, and handOver hands over the others after.
 func (q *Queue) declare(ctx context.Context, names []string) error {
 	have, err := q.subscriptions(ctx)
 	if err != nil {
@@ -489,14 +500,42 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 		return fmt.Errorf("queue: queue %q would have %d subscriptions, and a queue has at most %d", q.name, total, maxSubscriptions)
 	}
 	if added > 0 && added == total {
-		// The first: those waiting and those handed out go to each, as
-		// they were published, and come due when they would have. One
-		// handed out comes due as its hold ends, so that a subscription
-		// does not run it while a handler of the default subscription may
-		// still run it: what that handler then writes finds no row, and
-		// the subscriptions run it again. Those dead go too, as they are:
-		// when they died, how many times they were taken, their error.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO `+q.table+`
+		// The first: from now on a Consume of the default subscription
+		// takes no message, and those its handlers hold go now, so that
+		// what the handlers write then finds no row. Were one left to a
+		// later batch, its handler could confirm it before, and the
+		// subscriptions would never get it. They are as many as the
+		// handlers held, not the messages that wait.
+		s := q.handOverSQL()
+		for _, state := range []int{stateTaken, stateDeadHeld} {
+			if _, err := s.run(ctx, tx, q.name, state, -1); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// handOverSQL is the statements that hand the messages of the default
+// subscription of queue ?1 in state ?2 to its named subscriptions, up to ?3
+// of them (all with -1), in the order they would be handed out. copy gives
+// each named subscription a row of each, with an ID of its own. One that
+// waits or is held waits, due when it would have been. One held comes due
+// as its hold ends, so that a subscription does not run it while a handler
+// of the default subscription may still run it: what that handler then
+// writes finds no row, and the subscriptions run it again. One dead stays
+// dead as it is: when it died, how many times it was taken, its error. drop
+// deletes them, unless the queue has no named subscription, which copy
+// then gave none of them to. left gives how many named subscriptions queue
+// ?1 has, and whether its default subscription has messages to hand over.
+type handOverSQL struct{ left, copy, drop string }
+
+func (q *Queue) handOverSQL() handOverSQL {
+	pick := `SELECT id FROM ` + q.table + ` WHERE queue = ?1 AND sub = '' AND state = ?2 ORDER BY run_at, id LIMIT ?3`
+	return handOverSQL{
+		left: `SELECT (SELECT count(*) FROM ` + q.subs + ` WHERE queue = ?1),
+			EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND sub = '' AND state IN (0, 1, 3, 4))`,
+		copy: `INSERT INTO ` + q.table + `
 				(queue, sub, state, run_at, body, dedup_key, published_at, attempt, error, dead_at, dead_attempt)
 			SELECT m.queue, s.sub,
 				CASE WHEN m.state IN (0, 1) THEN 0 ELSE 3 END,
@@ -504,17 +543,89 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 				CASE WHEN m.state IN (0, 1) THEN 0 ELSE m.attempt END,
 				CASE WHEN m.state IN (0, 1) THEN NULL ELSE m.error END,
 				m.dead_at, m.dead_attempt
-			FROM `+q.table+` AS m JOIN `+q.subs+` AS s ON s.queue = m.queue
-			WHERE m.queue = ?1 AND m.sub = '' AND m.state IN (0, 1, 3, 4)
-			ORDER BY m.id, s.sub`, q.name, queuehook.Wake{}); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+q.table+` WHERE queue = ?1 AND sub = '' AND state IN (0, 1, 3, 4)`, q.name); err != nil {
-			return err
+			FROM ` + q.table + ` AS m JOIN ` + q.subs + ` AS s ON s.queue = m.queue
+			WHERE m.id IN (` + pick + `)
+			ORDER BY m.run_at, m.id, s.sub`,
+		drop: `DELETE FROM ` + q.table + ` WHERE id IN (` + pick + `) AND EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`,
+	}
+}
+
+// run hands over up to n messages of the default subscription of queue in
+// state, in tx, and says how many.
+func (s handOverSQL) run(ctx context.Context, tx *sql.Tx, queue string, state, n int) (int64, error) {
+	if _, err := tx.ExecContext(ctx, s.copy, queue, state, n, queuehook.Wake{}); err != nil {
+		return 0, err
+	}
+	return changed(tx.ExecContext(ctx, s.drop, queue, state, n))
+}
+
+// handOver hands the messages of the default subscription that are not
+// handled to the named subscriptions of the queue, when it has some: once
+// the queue got its first named subscriptions, New does it before it
+// returns, and a round of cleanup when a New stopped before it was done.
+// It hands over a batch at a time, each batch copied and deleted in one
+// transaction: so other writes go on in between, and each message is
+// handed over once, also when processes do it at once. The dead go first:
+// Requeue makes one of them wait.
+func (q *Queue) handOver(ctx context.Context) error {
+	s := q.handOverSQL()
+	rctx, cancel := context.WithTimeout(ctx, q.wait)
+	var subs int
+	var left bool
+	err := q.db.QueryRowContext(rctx, s.left, q.name).Scan(&subs, &left)
+	cancel()
+	if err != nil || subs == 0 || !left {
+		return err
+	}
+	// A batch copies a message for each subscription: so that it writes
+	// about a batch of rows, it hands over fewer messages when there are
+	// more.
+	n := max(1, q.lim.batch/subs)
+	for _, state := range []int{stateDead, stateDeadHeld, stateWaiting, stateTaken} {
+		for {
+			if h := handOverHook.Load(); h != nil {
+				(*h)()
+			}
+			moved, err := q.handBatch(ctx, s, state, n)
+			if err != nil {
+				return err
+			}
+			if moved < int64(n) {
+				break
+			}
 		}
 	}
-	return tx.Commit()
+	return nil
 }
+
+// handBatch hands over up to n messages of the default subscription in
+// state, in one transaction, and says how many.
+func (q *Queue) handBatch(ctx context.Context, s handOverSQL, state, n int) (int64, error) {
+	wctx, cancel := context.WithTimeout(ctx, q.wait)
+	defer cancel()
+	tx, err := q.db.BeginTx(wctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	moved, err := s.run(wctx, tx, q.name, state, n)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) && wctx.Err() != nil {
+			// database/sql rolled the transaction back as wctx ended, and
+			// says only that it is done.
+			return 0, fmt.Errorf("%w: %w", wctx.Err(), err)
+		}
+		return 0, err
+	}
+	return moved, nil
+}
+
+// handOverHook, when set by a test, is called before each batch of a
+// handover. A round of cleanup may call it in a goroutine of its own.
+var handOverHook atomic.Pointer[func()]
 
 // Unsubscribe removes the named subscription name of the queue, and its
 // messages at once, those dead too. A message with a key keeps it for 24

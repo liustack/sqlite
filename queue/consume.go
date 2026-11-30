@@ -396,17 +396,26 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	// handed it out.
 	byToken := ` WHERE id = ?1 AND token = ?2 AND state = ` + held
 	last := attempt + ` >= ?6`
+	// Whether subscription ?2 may take messages: a named one, or the
+	// default one of a queue with no named subscription. Once a queue has
+	// some, what is left of the default subscription is theirs, handed over
+	// a batch at a time: one that a Consume of the default subscription took
+	// and handled in between, they would never get.
+	open := `?2 <> '' OR NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`
 	return consumeSQL{
 		// When the first waiting message comes due, when the first hold
-		// ends, and whether the subscription is still there: the default
-		// one, or one declared at ?3.
+		// ends, whether the subscription is still there: the default one,
+		// or one declared at ?3, and whether it may take them.
 		next: `SELECT (SELECT min(run_at)` + in + waiting + `), (SELECT min(run_at)` + in + held + `),
-			?2 = '' OR EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3)`,
+			?2 = '' OR EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3),
+			` + open,
 		// Holds for ?4 ms from when it runs, for token ?3, up to ?5
 		// messages that came due or whose hold ended, the oldest first. A
 		// message taken ?6 times is gone instead. ?7 is the error of a hold
 		// that ended. The hold is counted from when the statement runs, not
-		// from when it began to wait for the write lock.
+		// from when it began to wait for the write lock. It takes none
+		// unless the subscription may take them, checked on the few it
+		// picked.
 		take: `UPDATE ` + t + ` SET
 				state = CASE WHEN ` + last + ` THEN 3 ELSE ` + held + ` END,
 				` + attempt + ` = CASE WHEN ` + last + ` THEN ` + attempt + ` ELSE ` + attempt + ` + 1 END,
@@ -417,7 +426,7 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 				SELECT id, run_at FROM (SELECT id, run_at` + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
 				UNION ALL
 				SELECT id, run_at FROM (SELECT id, run_at` + in + held + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
-				) ORDER BY run_at, id LIMIT ?5)`,
+				) WHERE ` + open + ` ORDER BY run_at, id LIMIT ?5)`,
 		// The messages still held for token ?3. A take holds all of its
 		// messages until the same time, so they come in the order of id.
 		fetch: `SELECT id, body, ` + attempt + `, published_at, dedup_key IS NOT NULL, coalesce(error, ''), dead_at` + in + held + ` AND token = ?3 ORDER BY run_at, id`,
@@ -663,8 +672,8 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
 	var waiting, held *int64
-	var there bool
-	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub, c.declared).Scan(&waiting, &held, &there); err != nil {
+	var there, open bool
+	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub, c.declared).Scan(&waiting, &held, &there, &open); err != nil {
 		return time.Time{}, err
 	}
 	if !there {
@@ -672,6 +681,11 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	}
 	now := time.Now()
 	until := now.Add(c.cfg.t.poll)
+	if !open {
+		// The default subscription of a queue that has named ones: it gets
+		// messages again once they are all removed.
+		return until, nil
+	}
 	for _, at := range []*int64{waiting, held} {
 		if at == nil {
 			continue

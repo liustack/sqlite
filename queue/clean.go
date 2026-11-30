@@ -191,6 +191,9 @@ func (q *Queue) clean(ctx context.Context) error {
 	if err := q.migrate(ctx); err != nil {
 		return err
 	}
+	if err := q.handOver(ctx); err != nil {
+		return err
+	}
 	s := q.cleanSQL()
 	rctx, cancel := context.WithTimeout(ctx, q.wait)
 	have, err := q.strings(rctx, s.subs, q.name)

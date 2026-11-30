@@ -8,6 +8,7 @@ package queue
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -576,13 +577,24 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 	if rs := rowsOf(t, db, defaultTable, "sub = ''"); len(rs) != 1 || rs[0].state != stateDone {
 		t.Fatalf("left in the default subscription: %+v, want the done", rs)
 	}
+	// The row of a subscription made from one of before, by its body: the
+	// rows are made in the order they are handed over, not by the IDs of
+	// before.
+	from := func(sub string, rs []row, b row) row {
+		t.Helper()
+		i := slices.IndexFunc(rs, func(r row) bool { return slices.Equal(r.body, b.body) })
+		if i < 0 {
+			t.Fatalf("%s has no row from %+v: %+v", sub, b, rs)
+		}
+		return rs[i]
+	}
 	for _, sub := range []string{"billing", "email"} {
 		rs := rowsOf(t, db, defaultTable, "sub = ? AND state = 0", sub)
 		if len(rs) != len(before) {
 			t.Fatalf("%s has %d rows waiting, want %d", sub, len(rs), len(before))
 		}
-		for i, r := range rs {
-			b := before[i]
+		for _, b := range before {
+			r := from(sub, rs, b)
 			if r.id <= b.id || r.queue != "orders" || r.state != stateWaiting || r.attempt != 0 || r.err.Valid ||
 				!slices.Equal(r.body, b.body) || r.key != b.key || r.publishedAt != b.publishedAt {
 				t.Fatalf("%s: %+v, from %+v", sub, r, b)
@@ -597,8 +609,8 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 		if len(rs) != len(dead) {
 			t.Fatalf("%s has %+v, want %d dead", sub, rs, len(dead))
 		}
-		for i, r := range rs {
-			b := dead[i]
+		for _, b := range dead {
+			r := from(sub, rs, b)
 			if r.id <= b.id || r.state != stateDead || r.attempt != b.attempt || r.err != b.err || !slices.Equal(r.body, b.body) || r.publishedAt != b.publishedAt {
 				t.Fatalf("%s: %+v, from %+v", sub, r, b)
 			}
@@ -661,6 +673,245 @@ func TestSubscriptionsTakeOverHeld(t *testing.T) {
 			case id := <-started:
 				t.Fatalf("a runs message %d while the default subscription runs it", id)
 			case <-time.After(200 * time.Millisecond):
+			}
+		})
+	}
+}
+
+// onHandOver has f called before each batch of the handovers of the
+// messages of a default subscription to the first named ones, until the
+// test ends.
+func onHandOver(t *testing.T, f func()) {
+	handOverHook.Store(&f)
+	t.Cleanup(func() { handOverHook.Store(nil) })
+}
+
+// leftToHandOver counts the messages of the default subscription of queue
+// orders that are not handled.
+func leftToHandOver(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE queue = 'orders' AND sub = '' AND state IN (0, 1, 3, 4)`)
+}
+
+// bodiesOf gives the bodies of the messages of a subscription of queue
+// orders, sorted.
+func bodiesOf(t *testing.T, db *sql.DB, sub string) []string {
+	t.Helper()
+	var out []string
+	for _, r := range rowsOf(t, db, defaultTable, "queue = 'orders' AND sub = ?", sub) {
+		out = append(out, string(r.body))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// The first subscriptions get the messages of the default subscription a
+// batch at a time, each batch a write of its own, after the declaration,
+// which hands over none of them when no handler holds one. They come in the
+// order they would have, the dead ones too.
+func TestSubscriptionsHandOverBatches(t *testing.T) {
+	db := openDB(t)
+	p := newQueue(t, db, "orders")
+	var live, dead []string
+	for i := range 3 {
+		b := fmt.Sprint("dead ", i)
+		insertDead(t, db, "orders", "", time.Now(), b, "")
+		dead = append(dead, b)
+	}
+	for i := range 9 {
+		b := fmt.Sprint("live ", i)
+		publish(t, p, b)
+		live = append(live, b)
+	}
+	named := func() int { return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub <> ''`) }
+	var writes []int
+	onHandOver(t, func() { writes = append(writes, named()) })
+	newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 4 }))
+	handOverHook.Store(nil)
+	writes = append(writes, named())
+	if writes[0] != 0 {
+		t.Fatalf("the declaration handed over %d rows, want none", writes[0])
+	}
+	for i := 1; i < len(writes); i++ {
+		if d := writes[i] - writes[i-1]; d > 4 {
+			t.Fatalf("a write handed over %d rows, more than a batch of 4: %v", d, writes)
+		}
+	}
+	if n, want := writes[len(writes)-1], 2*(len(live)+len(dead)); n != want {
+		t.Fatalf("handed over %d rows, want %d", n, want)
+	}
+	if n := leftToHandOver(t, db); n != 0 {
+		t.Fatalf("%d left in the default subscription", n)
+	}
+	for _, sub := range []string{"a", "b"} {
+		var gotLive, gotDead []string
+		for _, r := range rowsOf(t, db, defaultTable, "sub = ?", sub) {
+			if r.state == stateDead {
+				gotDead = append(gotDead, string(r.body))
+			} else {
+				gotLive = append(gotLive, string(r.body))
+			}
+		}
+		if !slices.Equal(gotLive, live) || !slices.Equal(gotDead, dead) {
+			t.Fatalf("%s has %q and dead %q, want %q and %q", sub, gotLive, gotDead, live, dead)
+		}
+	}
+}
+
+// A handover that stopped in the middle, as when the process died, is ended
+// by the next round of cleanup, and each message goes to each subscription
+// once. The default subscription cannot be consumed meanwhile.
+func TestSubscriptionsHandOverStopped(t *testing.T) {
+	db := openDB(t)
+	p := newQueue(t, db, "orders")
+	var want []string
+	for i := range 9 {
+		b := fmt.Sprint(i)
+		publish(t, p, b)
+		want = append(want, b)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	onHandOver(t, func() {
+		if count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub <> ''`) > 0 {
+			cancel()
+		}
+	})
+	if _, err := New(ctx, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 4 })); !errors.Is(err, context.Canceled) {
+		t.Fatalf("New: %v, want it stopped", err)
+	}
+	handOverHook.Store(nil)
+	if n := leftToHandOver(t, db); n == 0 || n == len(want) {
+		t.Fatalf("%d of %d messages left in the default subscription, want some", n, len(want))
+	}
+	cctx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	if err := p.Consume(cctx, func(context.Context, *Message) error { return nil }); err == nil || cctx.Err() != nil {
+		t.Fatalf("Consume of the default subscription: %v, want it refused", err)
+	}
+	publish(t, p, "after")
+	want = append(want, "after")
+	slices.Sort(want)
+	clean(t, p)
+	if n := leftToHandOver(t, db); n != 0 {
+		t.Fatalf("%d left in the default subscription after a round", n)
+	}
+	for _, sub := range []string{"a", "b"} {
+		if got := bodiesOf(t, db, sub); !slices.Equal(got, want) {
+			t.Fatalf("%s has %q, want %q", sub, got, want)
+		}
+	}
+}
+
+// What is published while the messages of the default subscription are
+// handed over goes to each subscription once, as each of those does.
+func TestSubscriptionsHandOverPublish(t *testing.T) {
+	db := openDB(t)
+	p := newQueue(t, db, "orders")
+	var want []string
+	for i := range 9 {
+		b := fmt.Sprint("before ", i)
+		publish(t, p, b)
+		want = append(want, b)
+	}
+	n := 0
+	onHandOver(t, func() {
+		b := fmt.Sprint("during ", n)
+		n++
+		publish(t, p, b)
+		want = append(want, b)
+	})
+	newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 4 }))
+	handOverHook.Store(nil)
+	if n < 3 {
+		t.Fatalf("published during %d batches, want more", n)
+	}
+	if n := leftToHandOver(t, db); n != 0 {
+		t.Fatalf("%d left in the default subscription", n)
+	}
+	slices.Sort(want)
+	for _, sub := range []string{"a", "b"} {
+		if got := bodiesOf(t, db, sub); !slices.Equal(got, want) {
+			t.Fatalf("%s has %q, want %q", sub, got, want)
+		}
+	}
+}
+
+// A Consume of the default subscription that runs as the queue gets its
+// first subscriptions takes no message from then on: the subscriptions
+// would not get one it took and handled. The one it runs then goes to them,
+// due as its hold ends, and what its handler writes finds no row.
+func TestSubscriptionsHandOverConsume(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders")
+	var want []string
+	for i := range 5 {
+		b := fmt.Sprint(i)
+		publish(t, q, b)
+		want = append(want, b)
+	}
+	ran, end := make(chan string, len(want)), make(chan struct{})
+	free := sync.OnceFunc(func() { close(end) })
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		ran <- string(m.Body)
+		<-end
+		return nil
+	}, Workers(1))
+	t.Cleanup(free) // before Consume is stopped
+	first := recv(t, ran, "the handler of the default subscription runs")
+	var once sync.Once
+	onHandOver(t, func() {
+		once.Do(func() {
+			// The handler returns, and its Consume looks for another
+			// message, as the handover begins.
+			free()
+			time.Sleep(300 * time.Millisecond)
+		})
+	})
+	newQueue(t, db, "orders", Subscriptions("a"))
+	select {
+	case b := <-ran:
+		t.Fatalf("the default subscription ran %q once the queue had subscriptions", b)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if n := leftToHandOver(t, db); n != 0 {
+		t.Fatalf("%d left in the default subscription", n)
+	}
+	if got := bodiesOf(t, db, "a"); !slices.Equal(got, want) {
+		t.Fatalf("a has %q, want %q", got, want)
+	}
+	if rs := rowsOf(t, db, defaultTable, "sub = 'a' AND body = CAST(? AS BLOB)", first); len(rs) != 1 || rs[0].runAt <= time.Now().UnixMilli() {
+		t.Fatalf("a has %+v from the message the default subscription ran, want it due as the hold ends", rs)
+	}
+}
+
+// Once the queue has named subscriptions, a Consume of the default
+// subscription that runs sees no message to take, and takes none, also
+// while messages of the default subscription are left to hand over.
+func TestDefaultTakesNothingWithSubscriptions(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		t.Run(fmt.Sprint("dead=", dead), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "orders")
+			if dead {
+				insertDead(t, db, "orders", "", time.Now().Add(-time.Second), "x", "")
+			} else {
+				publish(t, q, "x")
+			}
+			c := &consumer{q: q, cfg: consumeConfig{dead: dead, maxAttempts: defaultMaxAttempts, t: defaultTiming()}, sql: q.consumeSQL(dead)}
+			if until, err := c.next(t.Context()); err != nil || !until.IsZero() {
+				t.Fatalf("next: %v, %v, want a message due", until, err)
+			}
+			// Declared, as by a New that stopped before it handed the
+			// messages over.
+			if _, err := db.Exec(`INSERT INTO ` + defaultTable + `_subs (queue, sub, declared_at) VALUES ('orders', 'a', 1)`); err != nil {
+				t.Fatal(err)
+			}
+			if until, err := c.next(t.Context()); err != nil || until.IsZero() {
+				t.Fatalf("next: %v, %v, want nothing due", until, err)
+			}
+			if n, err := changed(db.Exec(c.sql.take, c.errArgs(leaseEnded, "orders", "", 1, 1000, 10, defaultMaxAttempts)...)); err != nil || n != 0 {
+				t.Fatalf("took %d: %v, want none", n, err)
 			}
 		})
 	}

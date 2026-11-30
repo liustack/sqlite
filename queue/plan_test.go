@@ -94,6 +94,26 @@ func TestConsumePlans(t *testing.T) {
 	}
 }
 
+// The statements that hand the messages of the default subscription over
+// to the named ones read a batch of them by the index of the queue, and
+// look for one only there.
+func TestHandOverPlans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	s := q.handOverSQL()
+	stmts := []stmt{
+		{"left", s.left, []any{"jobs"}},
+		{"copy", s.copy, []any{"jobs", 0, 10}},
+		{"drop", s.drop, []any{"jobs", 0, 10}},
+	}
+	noScans(t, q, stmts)
+	for _, c := range stmts {
+		if p := strings.Join(plan(t, q, c.query, c.args...), "\n"); !strings.Contains(p, "INDEX "+defaultTable+"_due (queue=? AND sub=? AND state=?)") {
+			t.Errorf("%s does not read the messages by %s_due:\n%s", c.name, defaultTable, p)
+		}
+	}
+}
+
 // The statements on dead messages read the dead ones of a subscription by
 // their index, or find messages by ID.
 func TestDeadPlans(t *testing.T) {
