@@ -1225,6 +1225,59 @@ func TestConsumeStartFails(t *testing.T) {
 	}
 }
 
+// Once ctx ended, Consume does not wait for the write lock to take messages:
+// it returns, and the take it gave up took nothing.
+func TestConsumeEndsTaking(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	tx, err := db.Begin() // holds the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	r := consume(t, q, func(context.Context, *Message) error { return nil })
+	time.Sleep(300 * time.Millisecond) // the take waits for the lock
+	start := time.Now()
+	if err := r.stop(t, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("Consume returned %v after its context ended", took)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 0`); n != 1 {
+		t.Fatalf("%d messages waiting and never taken, want 1", n)
+	}
+}
+
+// Once ctx ended, Consume does not wait for a connection to look for
+// messages either.
+func TestConsumeEndsLooking(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	db.SetMaxOpenConns(1)
+	r := consume(t, q, func(context.Context, *Message) error { return nil },
+		timed(func(t *timing) { t.poll = 50 * time.Millisecond }))
+	time.Sleep(100 * time.Millisecond) // Consume started and looks each poll
+	tx, err := db.Begin()              // holds the one connection
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	time.Sleep(200 * time.Millisecond) // Consume waits for the connection
+	start := time.Now()
+	if err := r.stop(t, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("Consume returned %v after its context ended", took)
+	}
+}
+
 // When the database is closed while each worker is busy, Consume returns
 // within a poll and cancels the handlers: also when each handler ran past
 // MaxRun, so that there is no hold to renew.

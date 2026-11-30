@@ -406,6 +406,14 @@ func (c *consumer) stmtCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(c.bg, c.q.wait)
 }
 
+// lookCtx is the context of a statement that looks for messages or takes
+// them. It waits as stmtCtx does, and ends with the caller's context ctx,
+// so that Consume does not wait for a connection or the write lock once
+// ctx ended.
+func (c *consumer) lookCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, c.q.wait)
+}
+
 // failed notes that the database failed with err, and worked that it
 // worked.
 func (c *consumer) failed(err error) {
@@ -484,13 +492,15 @@ func (c *consumer) run(ctx context.Context) error {
 		// The signal is read before the table, so that a commit after the
 		// read ends the sleep.
 		_, fired := c.q.sig.Wait()
-		until, err := c.next()
+		until, err := c.next(ctx)
 		if err == nil && until.IsZero() {
 			err = c.take(ctx, free)
 		}
 		switch {
 		case closedDB(err):
 			return c.stop(err, errClosed)
+		case err != nil && ctx.Err() != nil:
+			continue // the end of ctx, not a failure of the database
 		case err != nil:
 			c.failed(err)
 			sleep(wait, ctx.Done(), nil, nil)
@@ -538,8 +548,8 @@ func (c *consumer) slots() (free int, stuck time.Time) {
 // next says when to look for messages again: zero when one may be taken
 // now, else when the next comes due or the next hold ends, at the latest
 // after poll.
-func (c *consumer) next() (time.Time, error) {
-	sctx, cancel := c.stmtCtx()
+func (c *consumer) next(ctx context.Context) (time.Time, error) {
+	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
 	var waiting, held *int64
 	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub).Scan(&waiting, &held); err != nil {
@@ -566,17 +576,21 @@ func (c *consumer) next() (time.Time, error) {
 // handlers. A message taken MaxAttempts times is made dead instead.
 func (c *consumer) take(ctx context.Context, n int) error {
 	token := rand.Int64N(math.MaxInt64) + 1
-	sctx, cancel := c.stmtCtx()
+	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
 	res, err := c.q.exec(sctx, c.sql.take, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts, leaseEnded)
 	if err != nil {
+		// When it is that ctx ended, the take did nothing, so there is
+		// nothing to give back: the driver does not run a statement whose
+		// caller left, and a statement it interrupts leaves nothing. A give
+		// back would wait for the write lock that the take did not get.
 		return err
 	}
 	taken, err := res.RowsAffected()
 	if err != nil || taken == 0 {
 		return err
 	}
-	jobs, err := c.fetch(token)
+	jobs, err := c.fetch(ctx, token)
 	if err != nil {
 		c.release(token)
 		return err
@@ -601,8 +615,8 @@ func (c *consumer) leaseMS() int64 {
 
 // fetch reads the messages still held for token. A message whose hold
 // ended and that another Consume took is not.
-func (c *consumer) fetch(token int64) ([]*job, error) {
-	sctx, cancel := c.stmtCtx()
+func (c *consumer) fetch(ctx context.Context, token int64) ([]*job, error) {
+	sctx, cancel := c.lookCtx(ctx)
 	defer cancel()
 	rows, err := c.q.db.QueryContext(sctx, c.sql.fetch, c.q.name, c.cfg.sub, token)
 	if err != nil {
