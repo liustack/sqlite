@@ -14,6 +14,9 @@
 # Drive, a ReFS disk in a file (windows-11-arm, which has only C:). Use it
 # after actions/checkout and before actions/setup-go, so that setup-go
 # restores its cache there. The checkout stays where the runner puts it.
+#
+# The Dev Drive gets a drive letter of its own. Mounted in a folder of C:
+# instead (mount-path), it made filepath.EvalSymlinks fail under it.
 name: Windows work disk
 description: Puts TEMP, TMP, GOTMPDIR, GOCACHE and GOMODCACHE on D:, or on a Dev Drive when there is no D:.
 runs:
