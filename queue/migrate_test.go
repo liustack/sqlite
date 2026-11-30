@@ -51,9 +51,6 @@ const (
 		ended_at = CASE WHEN attempt >= ?1 THEN ?4 END WHERE id = ?5 AND token = ?6 AND state = 1`
 	v02Fail    = `UPDATE ` + v02 + ` SET state = 3, error = ?1, ended_at = ?2 WHERE id = ?3 AND token = ?4 AND state = 1`
 	v02Release = `UPDATE ` + v02 + ` SET state = 0, attempt = attempt - 1, run_at = ?1 WHERE id = ?2 AND token = ?3 AND state = 1`
-	v02Purge   = `DELETE FROM ` + v02 + ` WHERE id IN (SELECT id FROM ` + v02 + ` WHERE queue = ?1 AND state = 2 AND run_at <= ?2 LIMIT 100)`
-	v02ClaimN  = `UPDATE ` + v02 + ` SET state = 1, attempt = 1, token = ?1, run_at = ?2 WHERE id IN (
-		SELECT m.id FROM ` + v02 + ` AS m WHERE m.queue = ?3 AND m.state = 0 AND m.attempt = 0 AND m.run_at <= ?4 ORDER BY m.run_at, m.id LIMIT ?5)`
 )
 
 // v02Keep is how long v0.2 keeps a key once its message is confirmed.
@@ -138,38 +135,21 @@ func claim(t *testing.T, db *sql.DB, id, token int64, until time.Time) {
 	}
 }
 
-// isMark says that a row of the table of v0.2 is one the move left to hold
-// a key there: confirmed, and kept for its key until the largest time.
-const isMark = `state = 2 AND run_at = 9223372036854775807`
-
-// v02Left gives the IDs of the rows of the table of v0.2 but those that
-// hold a key for the move.
+// v02Left gives the IDs of the rows of the table of v0.2.
 func v02Left(t *testing.T, db *sql.DB) []int64 {
 	t.Helper()
-	return column[int64](t, db, `SELECT id FROM `+v02+` WHERE NOT (`+isMark+`) ORDER BY id`)
-}
-
-// marks gives the keys of the rows that hold a key for the move.
-func marks(t *testing.T, db *sql.DB) []string {
-	t.Helper()
-	return column[string](t, db, `SELECT dedup_key FROM `+v02+` WHERE `+isMark+` ORDER BY dedup_key`)
-}
-
-// column gives the first column of the rows of a query.
-func column[T any](t *testing.T, db *sql.DB, query string, args ...any) []T {
-	t.Helper()
-	rs, err := db.Query(query, args...)
+	rs, err := db.Query(`SELECT id FROM ` + v02 + ` ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rs.Close()
-	var out []T
+	var out []int64
 	for rs.Next() {
-		var v T
-		if err := rs.Scan(&v); err != nil {
+		var id int64
+		if err := rs.Scan(&id); err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, v)
+		out = append(out, id)
 	}
 	if err := rs.Err(); err != nil {
 		t.Fatal(err)
@@ -257,10 +237,6 @@ func TestMigrate(t *testing.T) {
 	end := time.Now()
 	if left := v02Left(t, db); fmt.Sprint(left) != fmt.Sprint([]int64{held, other}) {
 		t.Fatalf("left in the table of v0.2: %v, want %v (held, of another queue)", left, []int64{held, other})
-	}
-	// The keys moved are held there, and not k2, which v0.2 no longer kept.
-	if m := marks(t, db); fmt.Sprint(m) != "[k1 k3 k4]" {
-		t.Fatalf("keys held in the table of v0.2: %v, want k1, k3 and k4", m)
 	}
 	if s := v02Schemas(t, db); s != schema {
 		t.Fatalf("the table of v0.2 changed:\n%s\nwas\n%s", s, schema)
@@ -450,11 +426,7 @@ func TestMigrateConcurrent(t *testing.T) {
 	wg.Go(func() {
 		defer close(pushed)
 		for i := range n {
-			var key any
-			if i%3 == 0 {
-				key = fmt.Sprint("k", i)
-			}
-			if _, err := db.Exec(v02Push, "jobs", []byte(fmt.Sprint("m", i)), ms(time.Now()), key, ms(time.Now())); err != nil {
+			if _, err := db.Exec(v02Push, "jobs", []byte(fmt.Sprint("m", i)), ms(time.Now()), nil, ms(time.Now())); err != nil {
 				t.Error(err)
 				return
 			}
@@ -506,12 +478,7 @@ func TestMigrateConcurrent(t *testing.T) {
 					}
 					continue
 				}
-				if keyed {
-					now := time.Now()
-					res, err = db.Exec(v02AckKeep, ms(now.Add(v02Keep)), ms(now), id, token)
-				} else {
-					res, err = db.Exec(v02AckDelete, id, token)
-				}
+				res, err = db.Exec(v02AckDelete, id, token)
 				if err != nil {
 					t.Error(err)
 					return
@@ -547,18 +514,8 @@ func TestMigrateConcurrent(t *testing.T) {
 	cancel()
 	wg.Wait()
 	byV02 := len(handled)
-	for _, r := range rowsOf(t, db, defaultTable, "state <> 2") {
+	for _, r := range rowsOf(t, db, defaultTable, "1") {
 		handled = append(handled, string(r.body))
-	}
-	// Each key is held in the table of v0.2, once: by the message moved, or
-	// by the one v0.2 confirmed, which moved too.
-	var keys []string
-	for i := 0; i < n; i += 3 {
-		keys = append(keys, fmt.Sprint("k", i))
-	}
-	slices.Sort(keys)
-	if m := marks(t, db); !slices.Equal(m, keys) {
-		t.Errorf("%d keys held in the table of v0.2, want each of the %d once", len(m), len(keys))
 	}
 	t.Logf("%d handled by v0.2, %d moved", byV02, len(handled)-byV02)
 	if len(handled) == byV02 {
@@ -591,9 +548,6 @@ func TestMigrateKeyTaken(t *testing.T) {
 	if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 1 || string(rs[0].body) != "of v0.3" {
 		t.Fatalf("rows %+v, want the message of v0.3 only", rs)
 	}
-	if m := marks(t, db); fmt.Sprint(m) != "[k]" {
-		t.Fatalf("keys held in the table of v0.2: %v, want k", m)
-	}
 }
 
 // A dead message moves also when the queue has its key: it was not
@@ -616,98 +570,6 @@ func TestMigrateDeadKeyTaken(t *testing.T) {
 	rows := movedRows(t, db, "1")
 	if d := rows["dead of v0.2"]; len(rows) != 2 || len(rows["of v0.3"]) != 1 || len(d) != 1 || d[0].state != stateDead || d[0].err.String != "bad" {
 		t.Fatalf("rows %+v, want the message of v0.3 and the dead one of v0.2", rows)
-	}
-	if m := marks(t, db); fmt.Sprint(m) != "[k]" {
-		t.Fatalf("keys held in the table of v0.2: %v, want k", m)
-	}
-}
-
-// A message with a key leaves a row in the table of v0.2 as it moves, or as
-// it is dropped because the queue has its key: a row that holds the key
-// there, so that v0.2 does not let in a message with it while the queue has
-// it. No statement of v0.2 takes it, gives it back, confirms it or deletes
-// it. Once the queue no longer has the key, a round of cleanup deletes the
-// row, and v0.2 may publish the key again.
-func TestMigrateMarks(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.keepKey = time.Millisecond }))
-	publish(t, q, "of v0.3", Dedup("k2"))
-	makeV02(t, db)
-	now := time.Now()
-	push(t, db, "jobs", "of v0.2", now, "k1")
-	push(t, db, "jobs", "dropped", now, "k2")
-	push(t, db, "jobs", "no key", now, "")
-	clean(t, q)
-	if left := v02Left(t, db); len(left) != 0 {
-		t.Fatalf("left in the table of v0.2: %v", left)
-	}
-	if m := marks(t, db); fmt.Sprint(m) != "[k1 k2]" {
-		t.Fatalf("keys held in the table of v0.2: %v, want k1 and k2", m)
-	}
-	// Whatever time the clock of v0.2 reads.
-	later := ms(now.Add(100 * 365 * 24 * time.Hour))
-	for _, k := range []string{"k1", "k2"} {
-		if v02Do(t, db, v02Push, "jobs", []byte("again"), later, k, later) != 0 {
-			t.Errorf("v0.2 published %s while the queue has it", k)
-		}
-	}
-	if err := db.QueryRow(v02Probe, "jobs", later, 10).Scan(new(int64), new(int), new(int), new(int64)); err != sql.ErrNoRows {
-		t.Errorf("v0.2 found a message to take: %v", err)
-	}
-	if v02Do(t, db, v02ClaimN, 1, later, "jobs", later, 10) != 0 {
-		t.Error("PopN of v0.2 took a row")
-	}
-	if v02Do(t, db, v02Purge, "jobs", later) != 0 {
-		t.Error("v0.2 deleted a row that holds a key")
-	}
-	clean(t, q)
-	if m := marks(t, db); fmt.Sprint(m) != "[k1 k2]" {
-		t.Fatalf("keys held in the table of v0.2: %v, want k1 and k2 while the queue has them", m)
-	}
-
-	// Handled, the messages keep their keys for a millisecond.
-	handled := make(chan string, 2)
-	r := consume(t, q, func(_ context.Context, m *Message) error {
-		handled <- string(m.Body)
-		return nil
-	})
-	recv(t, handled, "a message")
-	recv(t, handled, "a message")
-	eventually(t, 5*time.Second, "the messages are handled", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state <> 2`) == 0
-	})
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(5 * time.Millisecond)
-	clean(t, q)
-	if m := marks(t, db); len(m) != 0 {
-		t.Fatalf("keys held in the table of v0.2: %v, want none once the queue let them go", m)
-	}
-	if v02Do(t, db, v02Push, "jobs", []byte("again"), ms(now), "k1", ms(now)) != 1 {
-		t.Error("v0.2 could not publish k1 once the queue let it go")
-	}
-}
-
-// A round deletes the rows that hold keys the queue let go a batch at a
-// time, up to all of them.
-func TestMigrateMarksBatches(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch = 2 }))
-	makeV02(t, db)
-	for i := range 5 {
-		push(t, db, "jobs", "x", time.Now(), fmt.Sprint("k", i))
-	}
-	clean(t, q)
-	if m := marks(t, db); len(m) != 5 {
-		t.Fatalf("keys held in the table of v0.2: %v, want 5", m)
-	}
-	if _, err := db.Exec(`UPDATE ` + defaultTable + ` SET state = 2, run_at = 0`); err != nil {
-		t.Fatal(err)
-	}
-	clean(t, q)
-	if m := marks(t, db); len(m) != 0 {
-		t.Fatalf("keys held in the table of v0.2: %v, want none", m)
 	}
 }
 

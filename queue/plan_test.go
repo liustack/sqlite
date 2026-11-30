@@ -184,8 +184,7 @@ func TestCleanPlans(t *testing.T) {
 // The move from the table of v0.2 reads its messages in the index of v0.2
 // on (queue, state, run_at), in order, and looks each key up in the index
 // of keys of the queue: a batch reads about a batch of rows, however many
-// the tables have. The marks are read in the same index of v0.2, by ID, and
-// the rows the move then changes are found by ID.
+// the tables have.
 func TestMigratePlans(t *testing.T) {
 	db := openDB(t)
 	makeV02(t, db)
@@ -196,39 +195,26 @@ func TestMigratePlans(t *testing.T) {
 		}
 		q := newQueue(t, db, "jobs", opts...)
 		s := q.migrateSQL()
-		pick := stmt{"pick", s.pick, []any{"jobs", 1, 2, 10}}
-		move := stmt{"move", s.move, []any{"jobs", 1, 2, 10, 3, "error"}}
-		byIDs := []any{"jobs", "[1,2]", 3}
-		noScans(t, q, []stmt{
-			pick, move,
-			{"drop", s.drop, byIDs},
-			{"mark", s.mark, byIDs},
-			{"marks", s.marks, []any{"jobs", 0, 10}},
-			{"unmark", s.unmark, byIDs[:2]},
-		})
-		for _, c := range []stmt{pick, move} {
+		args := []any{"jobs", 1, 2, 10, 3, "error"}
+		stmts := []stmt{
+			{"move", s.move, args},
+			{"drop", s.drop, args[:4]},
+		}
+		noScans(t, q, stmts)
+		for _, c := range stmts {
 			p := strings.Join(plan(t, q, c.query, c.args...), "\n")
 			// The picked messages are sorted with their copies, at most a
 			// batch of rows: the picking itself reads the index in order.
 			if !strings.Contains(p, "INDEX "+oldTable+"_due (queue=? AND state=? AND run_at<?)") {
 				t.Errorf("%s does not read %s_due:\n%s", c.name, oldTable, p)
 			}
-			if c.name == "pick" && strings.Contains(p, "TEMP B-TREE") {
-				t.Errorf("pick sorts the messages:\n%s", p)
+			if c.name == "drop" && strings.Contains(p, "TEMP B-TREE") {
+				t.Errorf("drop sorts the messages:\n%s", p)
 			}
 			if c.name == "move" && !strings.Contains(p, defaultTable+"_key") {
 				t.Errorf("move does not look the key up in %s_key:\n%s", defaultTable, p)
 			}
 		}
-		p := strings.Join(plan(t, q, s.marks, "jobs", 0, 10), "\n")
-		if !strings.Contains(p, "INDEX "+oldTable+"_due (queue=? AND state=? AND run_at=? AND rowid>?)") || strings.Contains(p, "TEMP B-TREE") ||
-			!strings.Contains(p, defaultTable+"_key") {
-			t.Errorf("marks does not read %s_due in order, or the keys in %s_key:\n%s", oldTable, defaultTable, p)
-		}
-		byID(t, q, []stmt{
-			{"drop", s.drop, byIDs},
-			{"mark", s.mark, byIDs},
-		})
 	}
 }
 

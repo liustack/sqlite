@@ -37,16 +37,14 @@
 // Queue v0.2 kept the messages in the table liustack_queue, unless given a
 // Table. New of a queue given no Table moves the messages of the queue from
 // there, and each round of cleanup moves those that processes of v0.2 left
-// since. A message that waits, or whose hold ended, waits here, with when
-// it is due and its key, and in the default subscription with its ID and
-// its takes too. One that was confirmed keeps its key as long as v0.2
-// would have. One that is dead is dead from the move on. A message that a
-// process of v0.2 holds moves once it is confirmed or its hold ends, so
-// that processes of both versions can run at once while the program is
-// deployed. A message with a key leaves a row in its place, which keeps
-// v0.2 from publishing the key while the queue has it. The table of v0.2 is
-// left in place: once no process of v0.2 runs and the messages they held
-// moved, the program may drop it.
+// since: a message that waits, or whose hold ended, waits here, with when
+// it is due, its key and its takes. One that
+// was confirmed keeps its key as long as v0.2 would have. One that is dead
+// is dead from the move on. A message that a process of v0.2 holds moves
+// once it is confirmed or its hold ends, so that processes of both versions
+// can run at once while the program is deployed. The table of v0.2 is left
+// in place: once no process of v0.2 runs and it has no rows, the program
+// may drop it.
 package queue
 
 import (
