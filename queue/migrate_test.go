@@ -800,7 +800,7 @@ func published(t *testing.T, db *sql.DB, body string) int {
 }
 
 // v02Triggers is what triggers gives once New put them on the table of v0.2.
-var v02Triggers = []string{"_liustack_queue_v02_mark", "_liustack_queue_v02_skip", "_liustack_queue_v02_unmark"}
+var v02Triggers = []string{"_liustack_queue_v02_mark", "_liustack_queue_v02_skip", "_liustack_queue_v02_take", "_liustack_queue_v02_unmark"}
 
 // While the queue has a key, as a message published with it, Push of v0.2
 // with the key pushes nothing and returns nil, as it does for a key the
@@ -954,6 +954,112 @@ func TestV02TableDropped(t *testing.T) {
 	}
 	if m := marks(t, db, "other"); len(m) != 0 {
 		t.Fatalf("the table of the queue holds keys %v of other for a table of v0.2 with none", m)
+	}
+}
+
+// Putting the triggers on writes the marks of the rows that v0.2 holds,
+// of every queue, and no others, however many rows with keys the table of
+// v0.2 has that wait, were confirmed and keep their keys, or are dead. The
+// move takes those, with their keys, so Publish with any of the keys
+// publishes nothing, and neither does Push of v0.2.
+func TestAddTriggersMarksHeld(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch = 4 }))
+	makeV02(t, db)
+	now := time.Now()
+	var keys []string
+	for i := range 5 {
+		w, a, d := fmt.Sprint("w", i), fmt.Sprint("a", i), fmt.Sprint("d", i)
+		push(t, db, "jobs", w, now, w)
+		acked := push(t, db, "jobs", a, now, a)
+		claim(t, db, acked, 1, now.Add(time.Minute))
+		dead := push(t, db, "jobs", d, now, d)
+		claim(t, db, dead, 1, now.Add(time.Minute))
+		if v02Do(t, db, v02AckKeep, ms(now.Add(v02Keep)), ms(now), acked, 1) != 1 || v02Do(t, db, v02Fail, "bad", ms(now), dead, 1) != 1 {
+			t.Fatal("v0.2 could not confirm or fail")
+		}
+		keys = append(keys, w, a, d)
+	}
+	held := []int64{v02Held(t, db, "jobs", "h0"), v02Held(t, db, "jobs", "h1"), v02Held(t, db, "other", "h0")}
+	if err := q.addTriggers(t.Context(), q.markSQL()); err != nil {
+		t.Fatal(err)
+	}
+	if tr := triggers(t, db); !slices.Equal(tr, v02Triggers) {
+		t.Fatalf("triggers %v, want %v", tr, v02Triggers)
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 3 {
+		t.Fatalf("putting the triggers on wrote %d rows, want the 3 marks of the rows v0.2 holds", n)
+	}
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[h0 h1]" {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want [h0 h1]", m)
+	}
+	if m := marks(t, db, "other"); fmt.Sprint(m) != "[h0]" {
+		t.Fatalf("the table of the queue holds keys %v of other for v0.2, want [h0]", m)
+	}
+	clean(t, q)
+	if left := v02Left(t, db); fmt.Sprint(left) != fmt.Sprint(held) {
+		t.Fatalf("left in the table of v0.2: %v, want those held %v", left, held)
+	}
+	for _, k := range append(keys, "h0", "h1") {
+		publish(t, q, "of v0.3", Dedup(k))
+	}
+	if n := published(t, db, "of v0.3"); n != 0 {
+		t.Fatalf("published %d messages with keys v0.2 has or had", n)
+	}
+	for _, k := range keys {
+		if v02PushKey(t, db, "jobs", "of v0.2", k) {
+			t.Errorf("v0.2 pushed key %s of a message moved", k)
+		}
+	}
+}
+
+// A message with a key that waits as the triggers are put on is not marked:
+// the move takes it before New returns. When v0.2 takes it first, between
+// two batches of the move, it is marked as it is taken, so that Publish
+// with its key publishes nothing while v0.2 holds it.
+func TestV02TakesDuringMove(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch = 1 }))
+	makeV02(t, db)
+	push(t, db, "jobs", "first", time.Now().Add(-time.Second), "")
+	id := push(t, db, "jobs", "of v0.2", time.Now(), "k")
+	// A Pop of v0.2 that takes it as the first batch moves the first
+	// message.
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER main.pop AFTER INSERT ON %s WHEN NEW.body = CAST('first' AS BLOB)
+		BEGIN UPDATE liustack_queue SET state = 1, token = 9, attempt = attempt + 1, run_at = %d WHERE id = %d; END`,
+		defaultTable, ms(time.Now().Add(time.Hour)), id)); err != nil {
+		t.Fatal(err)
+	}
+	clean(t, q)
+	if left := v02Left(t, db); fmt.Sprint(left) != fmt.Sprint([]int64{id}) {
+		t.Fatalf("left in the table of v0.2: %v, want %d, held", left, id)
+	}
+	if m := marks(t, db, "jobs"); fmt.Sprint(m) != "[k]" {
+		t.Fatalf("the table of the queue holds keys %v for v0.2, want [k]", m)
+	}
+	publish(t, q, "of v0.3", Dedup("k"))
+	if n := published(t, db, "of v0.3"); n != 0 {
+		t.Fatal("published the key of a message v0.2 holds")
+	}
+}
+
+// The New of one queue puts the triggers on, and moves the messages of
+// that queue only. A message with a key of another queue that waits, and
+// that v0.2 takes after, is marked as it is taken: the New of that queue
+// leaves it, held, and Publish with its key publishes nothing.
+func TestV02TakesOtherQueue(t *testing.T) {
+	db := openDB(t)
+	makeV02(t, db)
+	id := push(t, db, "jobs", "of v0.2", time.Now(), "k")
+	newQueue(t, db, "other")
+	claim(t, db, id, 9, time.Now().Add(time.Hour))
+	q := newQueue(t, db, "jobs")
+	if left := v02Left(t, db); fmt.Sprint(left) != fmt.Sprint([]int64{id}) {
+		t.Fatalf("left in the table of v0.2: %v, want %d, held", left, id)
+	}
+	publish(t, q, "of v0.3", Dedup("k"))
+	if n := published(t, db, "of v0.3"); n != 0 {
+		t.Fatal("published the key of a message v0.2 holds")
 	}
 }
 
