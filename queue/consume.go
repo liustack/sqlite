@@ -232,11 +232,8 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	case cfg.named && cfg.sub == "":
 		return errors.New("queue: Sub with no name")
 	}
-	bg := context.WithoutCancel(ctx)
-	sctx, cancel := context.WithTimeout(bg, q.wait)
-	subs, err := q.subscriptions(sctx)
-	cancel()
-	if err != nil {
+	subs, err := q.readSubs(ctx, cfg.t)
+	if err != nil || ctx.Err() != nil {
 		return err
 	}
 	switch {
@@ -250,7 +247,7 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 		return fmt.Errorf("queue: queue %q has named subscriptions, give one with Sub: %s", q.name, strings.Join(subs, ", "))
 	}
 	c := &consumer{
-		q: q, h: h, cfg: cfg, bg: bg, sql: q.consumeSQL(),
+		q: q, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(),
 		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}),
 	}
 	renewed := make(chan struct{})
@@ -261,6 +258,33 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	err = c.run(ctx)
 	<-renewed
 	return err
+}
+
+// readSubs reads the subscriptions of the queue as Consume starts. While the
+// database fails, it tries again as run does, and gives the error once the
+// database failed for giveUp. It gives nothing when ctx ends first.
+func (q *Queue) readSubs(ctx context.Context, t timing) ([]string, error) {
+	wait := t.retryWait[0]
+	var failing time.Time
+	for {
+		sctx, cancel := context.WithTimeout(ctx, q.wait)
+		subs, err := q.subscriptions(sctx)
+		cancel()
+		switch {
+		case err == nil:
+			return subs, nil
+		case ctx.Err() != nil:
+			return nil, nil
+		case closedDB(err):
+			return nil, err
+		case failing.IsZero():
+			failing = time.Now()
+		case time.Since(failing) >= t.giveUp:
+			return nil, fmt.Errorf("queue: the database failed for %v: %w", t.giveUp, err)
+		}
+		sleep(wait, ctx.Done(), nil, nil)
+		wait = min(2*wait, t.retryWait[1])
+	}
 }
 
 // consumeSQL is the statements of Consume.

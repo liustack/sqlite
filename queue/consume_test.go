@@ -1093,6 +1093,50 @@ func TestCancelledResults(t *testing.T) {
 	}
 }
 
+// When the subscriptions cannot be read as Consume starts, it tries again as
+// for any failure of the database: it goes on once the database works, and
+// returns the error once it failed for giveUp.
+func TestConsumeStartFails(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := db.Exec(`ALTER TABLE ` + from + ` RENAME TO ` + to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	short := timed(func(t *timing) {
+		t.giveUp = 500 * time.Millisecond
+		t.retryWait = [2]time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
+	})
+	handled := make(chan struct{}, 1)
+	h := func(ctx context.Context, m *Message) error {
+		handled <- struct{}{}
+		return nil
+	}
+	rename(defaultTable+"_subs", "hidden")
+	r := consume(t, q, h, short)
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-r.ended:
+		t.Fatalf("Consume returned %v as the database failed", r.err)
+	default:
+	}
+	rename("hidden", defaultTable+"_subs")
+	recv(t, handled, "the message is handled once the database works")
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	rename(defaultTable+"_subs", "hidden")
+	start := time.Now()
+	err := consume(t, q, h, short).wait(t, 5*time.Second)
+	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "no such table") || took < 500*time.Millisecond || took > 1500*time.Millisecond {
+		t.Fatalf("Consume with the database failing as it starts: %v after %v, want the error after 500ms", err, took)
+	}
+}
+
 // When the database is closed while each worker is busy, Consume returns
 // within a poll and cancels the handlers: also when each handler ran past
 // MaxRun, so that there is no hold to renew.
