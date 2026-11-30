@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"sync"
 	"unsafe"
 
@@ -380,7 +379,7 @@ func (c *Conn) Prepare(sql string) (s *Stmt, tail string, err error) {
 	if err := c.brokenErr(); err != nil {
 		return nil, "", err
 	}
-	if noStatement(sql) {
+	if NoStatement(sql) {
 		// What follows the last statement of an Exec. SQLite would copy it
 		// to find that out, and a copy that got no memory would fail the
 		// Exec after its statements committed.
@@ -452,36 +451,58 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 	return &Stmt{c: c, p: p, kind: kind, writes: writes}, tail, nil
 }
 
-// noStatement says that sql holds nothing but white space, semicolons and
-// whole comments, as SQLite's tokenizer reads them: SQLite would prepare no
-// statement from it. Anything it is not sure of is left to SQLite.
-func noStatement(sql string) bool {
-	for i := 0; i < len(sql); i++ {
-		switch sql[i] {
-		case ' ', '\t', '\n', '\f', '\r', ';':
+// NoStatement says that SQLite would prepare no statement from sql, and
+// give no error: up to its end or its first NUL, where SQLite stops reading,
+// it holds nothing but white space, semicolons and comments, as SQLite's
+// tokenizer reads them (sqlite3GetToken).
+func NoStatement(sql string) bool {
+	at := func(i int) byte {
+		if i < len(sql) {
+			return sql[i]
+		}
+		return 0
+	}
+	for i := 0; ; {
+		switch at(i) {
+		case 0:
+			return true
+		case ';':
+			i++
+		case ' ', '\t', '\n', '\f', '\r':
+			// A run of white space (sqlite3Isspace), in which a \v counts
+			// too, though it starts none.
+			for i++; at(i) == ' ' || '\t' <= at(i) && at(i) <= '\r'; i++ {
+			}
+		case 0xef: // the byte order mark of UTF-8
+			if at(i+1) != 0xbb || at(i+2) != 0xbf {
+				return false
+			}
+			i += 3
 		case '-':
-			if i+1 == len(sql) || sql[i+1] != '-' {
+			if at(i+1) != '-' {
 				return false
 			}
-			n := strings.IndexByte(sql[i:], '\n')
-			if n < 0 {
-				return true
+			for i += 2; at(i) != 0 && at(i) != '\n'; i++ {
 			}
-			i += n
 		case '/':
-			if i+1 == len(sql) || sql[i+1] != '*' {
+			if at(i+1) != '*' || at(i+2) == 0 {
 				return false
 			}
-			n := strings.Index(sql[i+2:], "*/")
-			if n < 0 {
-				return false
+			// To the end of the comment, or of what SQLite reads: c is the
+			// byte before i.
+			c := at(i + 2)
+			for i += 3; c != '*' || at(i) != '/'; i++ {
+				if c = at(i); c == 0 {
+					break
+				}
 			}
-			i += n + 3
+			if c != 0 {
+				i++
+			}
 		default:
 			return false
 		}
 	}
-	return true
 }
 
 // rollbacks is how many transactions SQLite has rolled back on the
