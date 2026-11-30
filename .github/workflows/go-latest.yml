@@ -39,9 +39,11 @@ jobs:
             os: ubuntu-24.04-arm
           - name: darwin/arm64
             os: macos-15
-          # amd64 binaries on the arm64 runner, which Rosetta runs
+          # A real Intel Mac. Rosetta on the arm64 runners now and then gets
+          # an integer or float result wrong, in plain Go with no driver in
+          # the process, so a failure there says nothing about the driver.
           - name: darwin/amd64
-            os: macos-15
+            os: macos-15-intel
             goarch: amd64
           - name: windows/amd64
             os: windows-2025
