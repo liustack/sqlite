@@ -604,6 +604,29 @@ func (c *Conn) Attached() bool {
 	return c.brokenErr() == nil && int32(go_attached(c.sp, c.db)) != 0
 }
 
+// QueryOnly says PRAGMA query_only is on. It reads a field and runs no
+// statement.
+func (c *Conn) QueryOnly() (bool, error) {
+	if err := c.brokenErr(); err != nil {
+		return false, err
+	}
+	return int32(go_query_only(c.sp, c.db, 2)) != 0, nil
+}
+
+// SetQueryOnly turns PRAGMA query_only on or off and says whether it was on.
+// Unlike the PRAGMA, it leaves the statements of the connection as they
+// were: SQLite does not prepare them again.
+func (c *Conn) SetQueryOnly(on bool) (was bool, err error) {
+	if err := c.brokenErr(); err != nil {
+		return false, err
+	}
+	var v uintptr
+	if on {
+		v = 1
+	}
+	return int32(go_query_only(c.sp, c.db, v)) != 0, nil
+}
+
 // Stmt is a prepared statement.
 type Stmt struct {
 	c    *Conn

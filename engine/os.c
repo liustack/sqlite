@@ -703,6 +703,34 @@ int go_wal_give(sqlite3 *db) {
 /* go_attached says db has a database attached: 0 is main and 1 is temp. */
 int go_attached(sqlite3 *db) { return db->nDb > 2; }
 
+/* go_query_only turns the query_only flag of db off (on 0) or on (on 1), as
+   PRAGMA query_only does, or only reads it (any other on), and gives what it
+   was. The PRAGMA also makes SQLite prepare every statement of db again, as
+   some flags change what a statement is prepared to. This one changes no
+   query: SQLite reads it as a statement starts to write (OP_Transaction), so
+   a read-only transaction that turns it on and back off keeps them. A PRAGMA
+   is different: it codes the value it reads as SQLite prepares it. So a
+   PRAGMA prepared and not yet run is prepared again, as after the PRAGMA.
+   SQLite marks every PRAGMA with an OP_Expire right after its OP_Init
+   (sqlite3VdbeRunOnlyOnce), where sqlite3VdbeReusable looks for it too. */
+int go_query_only(sqlite3 *db, int on) {
+  int was;
+  Vdbe *p;
+  sqlite3_mutex_enter(db->mutex);
+  was = (db->flags & SQLITE_QueryOnly) != 0;
+  if ((on == 0 || on == 1) && on != was) {
+    if (on) db->flags |= SQLITE_QueryOnly;
+    else db->flags &= ~(u64)SQLITE_QueryOnly;
+    for (p = db->pVdbe; p; p = p->pVNext) {
+      if (p->eVdbeState == VDBE_READY_STATE && p->nOp > 1 && p->aOp[1].opcode == OP_Expire && p->aOp[1].p1 == 1) {
+        p->expired = 1;
+      }
+    }
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return was;
+}
+
 /* go_busy_timeout is the busy timeout of db in milliseconds, 0 for none,
    as PRAGMA busy_timeout reads it. It reads a field: the host asks after a
    statement that may have set it and failed, and SQLite may refuse a
