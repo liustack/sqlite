@@ -42,7 +42,7 @@ type stmt struct {
 	kept   string
 	used   uint64
 	keptAt int
-	// size is what a kept write holds, its SQL counted (cache.go).
+	// size is what a kept query or write holds, its SQL counted (cache.go).
 	size int
 	// rows are the open rows of the statement, nil when it has none.
 	rows *rows

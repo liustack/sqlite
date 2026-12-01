@@ -562,3 +562,52 @@ func TestStmtExecWhileRowsOpen(t *testing.T) {
 		t.Errorf("rows %v", got)
 	}
 }
+
+// The queries a connection keeps hold at most maxKeptBytes, and one that
+// holds more than maxKeptBytes/8 is not kept.
+func TestQueryCacheBoundedBytes(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `CREATE TABLE t(x)`)
+	in := func(n int, literal bool) string {
+		var b strings.Builder
+		b.WriteString(`SELECT x FROM t WHERE x IN (`)
+		for i := range n {
+			if i > 0 {
+				b.WriteString(`,`)
+			}
+			if literal {
+				fmt.Fprintf(&b, `'v%d'`, i)
+			} else {
+				b.WriteString(`?`)
+			}
+		}
+		b.WriteString(`) ORDER BY x`)
+		return b.String()
+	}
+	big := in(5000, true)
+	queryOne(t, c, big)
+	if c.queries[big] != nil {
+		t.Error("a query of 5000 values is kept")
+	}
+	for n := 200; n < 200+maxQueries; n++ {
+		args := make([]any, n)
+		for i := range args {
+			args[i] = int64(i)
+		}
+		queryOne(t, c, in(n, false), args...)
+	}
+	sum := 0
+	for _, s := range c.queries {
+		if s.size > maxKeptBytes/8 {
+			t.Errorf("a query of %d bytes is kept", s.size)
+		}
+		sum += s.size
+	}
+	if sum != c.queryBytes || sum > maxKeptBytes || len(c.queries) == maxQueries {
+		t.Errorf("%d queries kept, %d bytes, counted %d", len(c.queries), sum, c.queryBytes)
+	}
+	mustExec(t, c, `PRAGMA case_sensitive_like = ON`)
+	if len(c.queries) != 0 || c.queryBytes != 0 {
+		t.Errorf("%d queries, %d bytes after a change", len(c.queries), c.queryBytes)
+	}
+}

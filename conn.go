@@ -48,6 +48,7 @@ type conn struct {
 	live        *stmt            // the first of its statements that are not finalized (stmt.next)
 	queries     map[string]*stmt // statements of QueryContext (cache.go)
 	queryTick   uint64           // counts the calls of queryStmt
+	queryBytes  int              // what the kept queries hold (stmt.size)
 	writes      map[string]*stmt // writes of ExecContext, while the connection never changed itself (cache.go)
 	writeTick   uint64           // counts the runs of kept writes
 	writeBytes  int              // what the kept writes hold (stmt.size)

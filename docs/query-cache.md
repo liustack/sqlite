@@ -32,7 +32,7 @@ The caller's own `*sql.Stmt` is not the driver's: the caller decides how long it
 1. **Only statements that read, and read only the main database.** `sqlite3_stmt_readonly` is true, `goClassify` did not mark it `GO_PRIVATE` (no temp database, no attached database, no Go table, no PRAGMA), and it is not an `EXPLAIN`. SQLite does not call the authorizer for the columns a `USING` or `NATURAL JOIN` compares, so `goClassify` does not see a table named only there. A Go table is reported by the `xBestIndex` of the Go module, so its reads are still not kept. The temp database and attached ones are missed there, and keeping such a read does no harm: the ATTACH or the temporary object it needs, and the DETACH or the drop that ends it, empty the cache (rule 6).
 2. **It is found by its whole SQL text.** Text that differs by one space is another statement.
 3. **While rows of a statement are open, it is not shared.** A second query of the same SQL prepares a statement of its own, which is let go once used and never kept.
-4. **When the cache is full, the statement used longest ago with no rows open is let go.** When all 64 have open rows, the new statement is not kept.
+4. **When the cache is full, the statement used longest ago with no rows open is let go.** It is full with 64 statements, or when they hold 512 KiB with their SQL. When that is not enough without one whose rows are open, the new statement is not kept. A statement that holds more than 64 KiB is not kept, as one with a long list of values in its SQL: preparing it costs little beside running it.
 5. **A kept statement lets its text and BLOB arguments go as its rows close** (it binds NULL to them), so the driver does not hold memory of the caller's. SQLite copies arguments as they are bound, so this is about memory only. Numbers stay: they take no memory, and a NULL in their place could make SQLite prepare the statement again (see the last part).
 
 ## 3. When statements are let go
@@ -58,7 +58,7 @@ The caller's own `*sql.Stmt` is not the driver's: the caller decides how long it
 ## 6. How a kept statement differs from one prepared each time
 
 17. **In what it gives, it does not.** SQLite prepares a kept statement again by itself after a change of the schema, and the names and declared types of its columns are read again after that (`stmt.columns`).
-18. **Memory:** each connection may hold up to 64 more query statements, 64 writes (512 KiB at most) and 64 batch statements. Once its rows close, a statement holds no read snapshot and no lock.
+18. **Memory:** each connection may hold up to 64 more query statements and 64 writes, 512 KiB at most each, and 64 batch statements. Once its rows close, a statement holds no read snapshot and no lock.
 
 ## 7. What a change to this code must keep
 

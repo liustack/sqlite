@@ -15,11 +15,19 @@ import (
 // maxQueries is the most statements a connection keeps for QueryContext.
 const maxQueries = 64
 
+// maxKeptBytes is the most bytes the statements of the query cache of a
+// connection hold, their SQL counted, and the most its write cache holds. A
+// statement of more than maxKeptBytes/8 is kept by neither, as one with a
+// long list of values in its SQL: preparing it costs little beside running
+// it.
+const maxKeptBytes = 512 << 10
+
 // queryStmt gives the statement of QueryContext for query: the one the
 // connection keeps for it when its rows are closed, or one prepared now. One
 // prepared now is kept when it only reads the main database (read-only, not
-// Private, not EXPLAIN) and the cache has room or a statement no rows use to
-// let go. Otherwise its rows finalize it.
+// Private, not EXPLAIN), holds no more than maxKeptBytes/8, and the cache
+// has room or statements no rows use to let go. Otherwise its rows finalize
+// it.
 //
 // Writes are not kept here: they have rules of their own (keepsWrite). A
 // PRAGMA is not kept either, as SQLite prepares one again each time it runs.
@@ -36,40 +44,42 @@ func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 		return nil, err
 	}
 	s := newStmt(c, p, sql, true)
-	if !p.ReadOnly() || p.Private() || p.IsExplain() || c.queries[query] != nil || !c.queryRoom() {
+	size := p.MemUsed() + len(query)
+	if !p.ReadOnly() || p.Private() || p.IsExplain() || c.queries[query] != nil || size > maxKeptBytes/8 || !c.queryRoom(size) {
 		return s, nil
 	}
 	if c.queries == nil {
 		c.queries = map[string]*stmt{}
 	}
-	s.once, s.kept, s.used, s.keptAt = false, query, c.queryTick, p.Reprepares()
+	s.once, s.kept, s.used, s.keptAt, s.size = false, query, c.queryTick, p.Reprepares(), size
 	c.queries[query] = s
+	c.queryBytes += size
 	return s, nil
 }
 
-// queryRoom makes room for one more statement in the cache, finalizing the
-// one used longest ago of those no rows use. It says false when every one is
-// in use.
-func (c *conn) queryRoom() bool {
-	if len(c.queries) < maxQueries {
-		return true
-	}
-	var old *stmt
-	for _, s := range c.queries {
-		if s.rows == nil && (old == nil || s.used < old.used) {
-			old = s
+// queryRoom makes room in the cache for one more statement that holds size
+// bytes, finalizing those used longest ago of the ones no rows use. It says
+// false when that is not enough.
+func (c *conn) queryRoom(size int) bool {
+	for len(c.queries) >= maxQueries || c.queryBytes+size > maxKeptBytes {
+		var old *stmt
+		for _, s := range c.queries {
+			if s.rows == nil && (old == nil || s.used < old.used) {
+				old = s
+			}
 		}
+		if old == nil {
+			return false
+		}
+		c.dropQuery(old)
 	}
-	if old == nil {
-		return false
-	}
-	c.dropQuery(old)
 	return true
 }
 
 // dropQuery takes s out of the cache and finalizes it.
 func (c *conn) dropQuery(s *stmt) {
 	delete(c.queries, s.kept)
+	c.queryBytes -= s.size
 	s.kept = ""
 	s.Close()
 }
@@ -113,6 +123,7 @@ func (c *conn) dropQueries() {
 	for _, s := range c.queries {
 		if s.rows != nil {
 			delete(c.queries, s.kept)
+			c.queryBytes -= s.size
 			s.kept, s.once = "", true
 			continue
 		}
@@ -120,14 +131,9 @@ func (c *conn) dropQueries() {
 	}
 }
 
-// maxWrites is the most writes a connection keeps for ExecContext, and
-// maxKeptBytes the most bytes they hold, their SQL counted. A write of more
-// than maxKeptBytes/8 is not kept, as one of many rows given in its SQL:
-// preparing it costs little beside running it.
-const (
-	maxWrites    = 64
-	maxKeptBytes = 512 << 10
-)
+// maxWrites is the most writes a connection keeps for ExecContext. They
+// hold maxKeptBytes at most.
+const maxWrites = 64
 
 // keepsWrite says s, run by an Exec of that one statement, may be kept for
 // its SQL: it writes the main database and touches nothing only its
