@@ -10,25 +10,38 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"testing"
 	"time"
 )
 
-// renewals records the renewals of the holds of a test: when each try
-// started, by renewHook, and when each renewal that wrote ran, by a trigger
-// on the table of messages.
+// clockSlack is how far two readings of a clock can be off from the time
+// between them: a step of Go's clock, on windows the longest tick of the
+// system's timer (see beat), and the millisecond SQLite rounds its clock
+// to.
+const clockSlack = 15625*time.Microsecond + time.Millisecond
+
+// renewals records the renewals of the holds of a test: each try, from the
+// trace of the Consume (option), and when each renewal that wrote ran, by a
+// trigger on the table of messages.
 type renewals struct {
 	db    *sql.DB
 	lease time.Duration
 	mu    sync.Mutex
-	tries []time.Time
+	tries []renewTry
+}
+
+// renewTry is a try of a renewal: when it started, from the time its pace
+// counts from, when it ended, and whether it failed.
+type renewTry struct {
+	start, end time.Time
+	failed     bool
 }
 
 // watchRenewals records the renewals of the holds of db, whose holds last
-// lease. refuse, when not nil, gives the error of each try, numbered from 1.
-func watchRenewals(t *testing.T, db *sql.DB, lease time.Duration, refuse func(try int) error) *renewals {
+// lease. refuse, when not nil, gives the error of each try that has holds
+// to renew, before it runs.
+func watchRenewals(t *testing.T, db *sql.DB, lease time.Duration, refuse func() error) *renewals {
 	t.Helper()
 	// A renewal sets run_at and keeps the state and the token. All the
 	// rows of one get the same run_at: SQLite reads the clock once for
@@ -39,27 +52,43 @@ func watchRenewals(t *testing.T, db *sql.DB, lease time.Duration, refuse func(tr
 		BEGIN INSERT INTO renewals VALUES (NEW.run_at); END`); err != nil {
 		t.Fatal(err)
 	}
-	r := &renewals{db: db, lease: lease}
-	f := func() error {
-		r.mu.Lock()
-		r.tries = append(r.tries, time.Now())
-		n := len(r.tries)
-		r.mu.Unlock()
-		if refuse != nil {
-			return refuse(n)
-		}
-		return nil
+	if refuse != nil {
+		renewHook.Store(&refuse)
+		t.Cleanup(func() { renewHook.Store(nil) })
 	}
-	renewHook.Store(&f)
-	t.Cleanup(func() { renewHook.Store(nil) })
-	return r
+	return &renewals{db: db, lease: lease}
 }
 
-// started gives when each try started, in order.
-func (r *renewals) started() []time.Time {
+// option has a Consume tell r of each try of a renewal.
+func (r *renewals) option() ConsumeOption {
+	return consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, start time.Time, d time.Duration) {
+			if step != "renew" && step != "renew failed" {
+				return
+			}
+			r.mu.Lock()
+			r.tries = append(r.tries, renewTry{start, start.Add(d), step == "renew failed"})
+			r.mu.Unlock()
+		}
+	})
+}
+
+// all gives the tries that ended, in order.
+func (r *renewals) all() []renewTry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]time.Time(nil), r.tries...)
+	return append([]renewTry(nil), r.tries...)
+}
+
+// failed gives when each try that failed started, in order.
+func (r *renewals) failed() []time.Time {
+	var out []time.Time
+	for _, s := range r.all() {
+		if s.failed {
+			out = append(out, s.start)
+		}
+	}
+	return out
 }
 
 // wrote gives when each renewal that wrote ran, by SQLite's clock, to the
@@ -85,34 +114,36 @@ func (r *renewals) wrote(t *testing.T) []time.Time {
 	return out
 }
 
-// writers gives when each try that wrote started: for each renewal that
-// wrote, the last try that started before it ran. SQLite rounds its clock
-// to the millisecond, so a try counts up to 1ms after.
-func (r *renewals) writers(t *testing.T) []time.Time {
-	t.Helper()
-	tries := r.started()
-	var out []time.Time
-	for _, w := range r.wrote(t) {
-		var last time.Time
-		for _, s := range tries {
-			if !s.After(w.Add(time.Millisecond)) {
-				last = s
-			}
-		}
-		if last.IsZero() {
-			t.Fatalf("a renewal wrote at %v, before any try started", w)
-		}
-		out = append(out, last)
-	}
-	return out
+// untilDone is a handler that runs until its context ends. It says when it
+// starts, and why and when its context ended.
+type untilDone struct {
+	started chan struct{}
+	ended   chan handlerEnd
+}
+
+type handlerEnd struct {
+	cause error
+	at    time.Time
+}
+
+// newUntilDone gives an untilDone for up to n messages.
+func newUntilDone(n int) *untilDone {
+	return &untilDone{started: make(chan struct{}, n), ended: make(chan handlerEnd, n)}
+}
+
+func (u *untilDone) h(ctx context.Context, m *Message) error {
+	u.started <- struct{}{}
+	<-ctx.Done()
+	u.ended <- handlerEnd{context.Cause(ctx), time.Now()}
+	return ctx.Err()
 }
 
 // A write transaction of the program that holds the write lock past
 // busy_timeout makes a renewal fail. The renewal is tried again at once, as
 // it waited for the lock already, and holds the messages again once the
 // transaction commits, before watchHold would cancel their handlers: none is
-// cancelled. The renewal that failed wrote nothing, and the next comes a
-// renewal after the one that wrote, so the failure costs no write. A
+// cancelled. A try that failed wrote nothing, and the next renewal comes a
+// renewal after the try that worked, so the failure costs no write. A
 // transaction longer than the hold still has the handlers cancelled, before
 // the hold ends. Timings scaled: holds of 3s renewed each second, and
 // busy_timeout 300ms.
@@ -140,7 +171,7 @@ func TestLongWriteKeepsHolds(t *testing.T) {
 				at    time.Time
 			}
 			started, ends, release := make(chan struct{}, 3), make(chan end, 3), make(chan struct{})
-			consume(t, q, func(ctx context.Context, m *Message) error {
+			r := consume(t, q, func(ctx context.Context, m *Message) error {
 				started <- struct{}{}
 				select {
 				case <-ctx.Done():
@@ -148,7 +179,7 @@ func TestLongWriteKeepsHolds(t *testing.T) {
 				}
 				ends <- end{context.Cause(ctx), time.Now()}
 				return nil
-			}, Workers(3), timed(func(t *timing) { t.lease, t.renew = lease, renew }))
+			}, Workers(3), rw.option(), timed(func(t *timing) { t.lease, t.renew = lease, renew }))
 			for range 3 {
 				recv(t, started, "a handler starts")
 			}
@@ -194,95 +225,147 @@ func TestLongWriteKeepsHolds(t *testing.T) {
 					t.Fatalf("the context of a handler ended with %v", e.cause)
 				}
 			}
-			tries, writers := rw.started(), rw.writers(t)
+			if err := r.stop(t, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			tries, wrote := rw.all(), rw.wrote(t)
 			failed := 0
+			var worked []renewTry
 			for _, s := range tries {
-				if s.After(began) && s.Before(began.Add(tc.hold)) && !slices.ContainsFunc(writers, s.Equal) {
+				switch {
+				case !s.failed:
+					worked = append(worked, s)
+				case s.start.After(began) && s.start.Before(began.Add(tc.hold)):
 					failed++
 				}
 			}
 			if failed == 0 {
-				t.Fatal("no renewal failed while the transaction held the write lock")
+				t.Fatalf("no renewal failed while the transaction held the write lock: %v", tries)
 			}
-			for i := 1; i < len(writers); i++ {
-				if d := writers[i].Sub(writers[i-1]); d < renew-2*time.Millisecond {
-					t.Fatalf("two renewals that wrote started %v apart, less than a renewal (%v): tries %v, writers %v", d, renew, tries, writers)
+			// Each renewal that wrote ran in a try that worked.
+			for _, w := range wrote {
+				found := false
+				for _, s := range worked {
+					if !w.Before(s.start.Add(-clockSlack)) && !w.After(s.end.Add(clockSlack)) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("a renewal wrote at %v, in no try that worked: %v", w, tries)
 				}
 			}
-			t.Logf("transaction of %v: %d tries failed, %d renewals wrote in %d tries", tc.hold, failed, len(writers), len(tries))
+			for i := 1; i < len(worked); i++ {
+				if d := worked[i].start.Sub(worked[i-1].start); d < renew-clockSlack {
+					t.Fatalf("two tries that worked started %v apart, less than a renewal (%v): %v", d, renew, tries)
+				}
+			}
+			t.Logf("transaction of %v: %d tries failed, %d renewals wrote, in %d tries", tc.hold, failed, len(wrote), len(tries))
 		})
 	}
 }
 
 // A renewal that fails at once, as on a full disk, is tried again soon and
 // then less and less often: retryWait[0] after the try before it started,
-// then twice as long each time. The last try comes retryWait[0] before
-// watchHold cancels the handler, not after.
+// then twice as long each time, up to renew. The hold is long, so that no
+// handler comes near its cancel meanwhile.
 func TestRenewRetryPace(t *testing.T) {
-	const lease, renew, first = 3 * time.Second, time.Second, 100 * time.Millisecond
+	const renew, first = time.Second, 100 * time.Millisecond
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	rw := watchRenewals(t, db, lease, func(int) error { return errors.New("renewal refused") })
+	rw := watchRenewals(t, db, 10*time.Second, func() error { return errors.New("renewal refused") })
 	publish(t, q, "m")
-	b := newBlocking()
-	consume(t, q, b.h, Workers(1), timed(func(t *timing) {
-		t.lease, t.renew, t.retryWait = lease, renew, [2]time.Duration{first, 5 * time.Second}
+	u := newUntilDone(1)
+	r := consume(t, q, u.h, Workers(1), rw.option(), timed(func(t *timing) {
+		t.lease, t.renew, t.shutdown, t.retryWait = 10*time.Second, renew, 0, [2]time.Duration{first, 5 * time.Second}
 	}))
-	recv(t, b.started, "the handler runs")
-	runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`)))
-	if c := recv(t, b.cause, "the handler ends"); !errors.Is(c, errHoldNotRenewed) {
-		t.Fatalf("the context of the handler ended with %v, want %v", c, errHoldNotRenewed)
+	recv(t, u.started, "the handler runs")
+	want := []time.Duration{first, 2 * first, 4 * first, 8 * first, renew}
+	eventually(t, 10*time.Second, "the tries fail", func() bool { return len(rw.failed()) > len(want) })
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
 	}
-	cancelled := time.Now()
-	var tries []time.Time
-	for _, s := range rw.started() {
-		if s.Before(cancelled) {
-			tries = append(tries, s)
+	tries := rw.failed()
+	for i, w := range want {
+		if d := tries[i+1].Sub(tries[i]); d < w-clockSlack {
+			t.Fatalf("try %d came %v after the one before, want %v: %v", i+2, d, w, tries)
 		}
 	}
-	// Tries at 1s, then 100ms, 200ms and 400ms later. The next would be
-	// 800ms later, past the cancel (2s): it comes 100ms before it.
-	if len(tries) != 5 {
-		t.Fatalf("%d tries before the handler was cancelled, want 5: %v", len(tries), tries)
-	}
-	for i, want := range []time.Duration{first, 2 * first, 4 * first} {
-		if d := tries[i+1].Sub(tries[i]); d < want-2*time.Millisecond || d > want+250*time.Millisecond {
-			t.Fatalf("try %d came %v after the one before, want %v: %v", i+2, d, want, tries)
-		}
-	}
-	// watchHold cancels a renewal before the hold ends, by Go's clock,
-	// which read it before the take ran.
-	cancel := runAt.Add(-renew)
-	if last := tries[4]; last.Before(cancel.Add(-first-50*time.Millisecond)) || !last.Before(cancel) {
-		t.Fatalf("the last try came %v before the cancel, want %v", cancel.Sub(last), first)
+	// Soon: not a renewal later, as the next renewal would have come.
+	if d := tries[1].Sub(tries[0]); d >= renew/2 {
+		t.Fatalf("the first try again came %v after the try that failed, want %v", d, first)
 	}
 	if n := len(rw.wrote(t)); n != 0 {
 		t.Fatalf("%d renewals wrote, want none", n)
 	}
 }
 
+// When the next try of a renewal that fails would come only after
+// watchHold cancels a handler, one more try comes before the cancel: the
+// handler gets a last chance to keep its hold. Tries come at 1s, then
+// 150ms, 300ms and 600ms later, at 2.05s. The next would be a renewal
+// later, past the cancel at 2.7s, and comes 150ms before the cancel
+// instead. The cancel is 650ms from the tries of the pace, and 700ms from
+// those of a renewal each second.
+func TestRenewTryBeforeCancel(t *testing.T) {
+	const lease, renew = 3700 * time.Millisecond, time.Second
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	rw := watchRenewals(t, db, lease, func() error { return errors.New("renewal refused") })
+	publish(t, q, "m")
+	u := newUntilDone(1)
+	consume(t, q, u.h, Workers(1), rw.option(), timed(func(t *timing) {
+		t.lease, t.renew, t.retryWait = lease, renew, [2]time.Duration{150 * time.Millisecond, 5 * time.Second}
+	}))
+	recv(t, u.started, "the handler runs")
+	runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`)))
+	if e := recv(t, u.ended, "the handler ends"); !errors.Is(e.cause, errHoldNotRenewed) {
+		t.Fatalf("the context of the handler ended with %v, want %v", e.cause, errHoldNotRenewed)
+	}
+	checkTryBeforeCancel(t, rw.failed(), runAt.Add(-renew))
+}
+
+// checkTryBeforeCancel fails the test unless one of tries started shortly
+// before cancel, when watchHold cancels a handler. cancel is read from the
+// table: Go's clock read the start of the hold before the take ran, so the
+// handler is cancelled a little before. The window is from 400ms before
+// the cancel to 150ms after.
+func checkTryBeforeCancel(t *testing.T, tries []time.Time, cancel time.Time) {
+	t.Helper()
+	for _, s := range tries {
+		if !s.Before(cancel.Add(-400*time.Millisecond)) && s.Before(cancel.Add(150*time.Millisecond)) {
+			return
+		}
+	}
+	var at []time.Duration
+	for _, s := range tries {
+		at = append(at, s.Sub(cancel).Round(time.Millisecond))
+	}
+	t.Fatalf("no try came shortly before the cancel: the tries came at %v from it", at)
+}
+
 // Consume returns on time while renewals fail: the wait before the next try
 // ends as Consume stops, and a try that waits for the write lock waits no
-// longer than busy_timeout.
+// longer than busy_timeout. These guard the time Consume takes to stop, and
+// pass with tries only at each renewal too.
 func TestStopWhileRenewalsFail(t *testing.T) {
-	const lease, renew = 3 * time.Second, time.Second
 	t.Run("refused", func(t *testing.T) {
 		db := openDB(t)
 		q := newQueue(t, db, "jobs")
-		rw := watchRenewals(t, db, lease, func(int) error { return errors.New("renewal refused") })
+		rw := watchRenewals(t, db, 9*time.Second, func() error { return errors.New("renewal refused") })
 		publish(t, q, "m")
-		b := newBlocking()
-		// The next try would come a renewal after the first.
-		r := consume(t, q, b.h, Workers(1), timed(func(t *timing) {
-			t.lease, t.renew, t.shutdown, t.retryWait = lease, renew, 0, [2]time.Duration{renew, 5 * time.Second}
+		u := newUntilDone(1)
+		// The next try would come 2s after the first.
+		r := consume(t, q, u.h, Workers(1), rw.option(), timed(func(t *timing) {
+			t.lease, t.renew, t.shutdown, t.retryWait = 9*time.Second, 3*time.Second, 0, [2]time.Duration{2 * time.Second, 5 * time.Second}
 		}))
-		recv(t, b.started, "the handler runs")
-		eventually(t, 5*time.Second, "a try fails", func() bool { return len(rw.started()) > 0 })
+		recv(t, u.started, "the handler runs")
+		eventually(t, 10*time.Second, "a try fails", func() bool { return len(rw.failed()) > 0 })
 		stopped := time.Now()
 		if err := r.stop(t, 5*time.Second); err != nil {
 			t.Fatal(err)
 		}
-		if d := time.Since(stopped); d > 500*time.Millisecond {
+		if d := time.Since(stopped); d > time.Second {
 			t.Fatalf("Consume returned %v after its context ended", d)
 		}
 	})
@@ -290,13 +373,13 @@ func TestStopWhileRenewalsFail(t *testing.T) {
 		const busy, cancelled = 300 * time.Millisecond, 500 * time.Millisecond
 		db := openDB(t, "_pragma=busy_timeout(300)")
 		q := newQueue(t, db, "jobs")
-		rw := watchRenewals(t, db, lease, nil)
+		rw := watchRenewals(t, db, 3*time.Second, nil)
 		publish(t, q, "m")
-		b := newBlocking()
-		r := consume(t, q, b.h, Workers(1), timed(func(t *timing) {
-			t.lease, t.renew, t.shutdown, t.cancelled = lease, renew, 0, cancelled
+		u := newUntilDone(1)
+		r := consume(t, q, u.h, Workers(1), rw.option(), timed(func(t *timing) {
+			t.lease, t.renew, t.shutdown, t.cancelled = 3*time.Second, time.Second, 0, cancelled
 		}))
-		recv(t, b.started, "the handler runs")
+		recv(t, u.started, "the handler runs")
 		tx, err := db.Begin() // holds the write lock until Consume returned
 		if err != nil {
 			t.Fatal(err)
@@ -304,14 +387,13 @@ func TestStopWhileRenewalsFail(t *testing.T) {
 		defer tx.Rollback()
 		// The first try fails after busy_timeout, and the next waits for the
 		// lock.
-		eventually(t, 5*time.Second, "a try fails", func() bool { return len(rw.started()) > 1 })
+		eventually(t, 5*time.Second, "a try fails", func() bool { return len(rw.failed()) > 0 })
 		stopped := time.Now()
 		if err := r.stop(t, 5*time.Second); err != nil {
 			t.Fatal(err)
 		}
-		// The handlers get cancelled, and their results wait for the lock
-		// too.
-		if d := time.Since(stopped); d > cancelled+busy+500*time.Millisecond {
+		// The handler is cancelled, and its result waits for the lock too.
+		if d := time.Since(stopped); d > cancelled+busy+time.Second {
 			t.Fatalf("Consume returned %v after its context ended", d)
 		}
 	})

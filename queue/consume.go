@@ -105,7 +105,9 @@ type consumeConfig struct {
 	// started and how long it ran ("take"), its wait for the write lock
 	// counted, and the same of each read of what it took ("fetch"), of
 	// each look for when the next message is due ("next"), and of each
-	// sleep before the next look ("sleep").
+	// sleep before the next look ("sleep"). It also gets each try of a
+	// renewal of the holds, from the time its pace counts from ("renew",
+	// or "renew failed").
 	trace func(step string, start time.Time, d time.Duration)
 }
 
@@ -1277,6 +1279,13 @@ func (c *consumer) renewLoop() {
 		}
 		start := time.Now()
 		err := c.renew()
+		if c.cfg.trace != nil {
+			step := "renew"
+			if err != nil {
+				step = "renew failed"
+			}
+			c.cfg.trace(step, start, time.Since(start))
+		}
 		switch {
 		case err == nil:
 			wait = c.cfg.t.retryWait[0]
