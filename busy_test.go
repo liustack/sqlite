@@ -21,7 +21,10 @@ func busyCall(c *conn, interrupted chan struct{}) chan bool {
 
 func busyCallLate(c *conn, late bool, interrupted chan struct{}) chan bool {
 	out := make(chan bool, 1)
-	go func() { out <- c.busyWait(time.Hour, late, interrupted) }()
+	go func() {
+		again, _ := c.busyWait(time.Hour, late, interrupted)
+		out <- again
+	}()
 	return out
 }
 
@@ -170,8 +173,9 @@ func TestBusyWaitOtherProcess(t *testing.T) {
 		{wl: &writeLock{held: true}, leading: true},
 	} {
 		start := time.Now()
-		if !c.busyWait(time.Hour, false, nil) {
-			t.Fatal("the wait gave up")
+		again, polled := c.busyWait(time.Hour, false, nil)
+		if !again || !polled {
+			t.Fatalf("again %v, polled %v, want both", again, polled)
 		}
 		if d := time.Since(start); d < pollOther || d > 5*time.Second {
 			t.Fatalf("writing %v, leading %v: the wait took %v, want %v", c.writing, c.leading, d, pollOther)
@@ -217,8 +221,8 @@ func TestBusyWaitEnds(t *testing.T) {
 
 			// The time SQLite's handler would sleep.
 			start := time.Now()
-			if !c.busyWait(20*time.Millisecond, false, nil) {
-				t.Fatal("the wait gave up")
+			if again, polled := c.busyWait(20*time.Millisecond, false, nil); !again || polled {
+				t.Fatalf("again %v, polled %v, want again only", again, polled)
 			}
 			if d := time.Since(start); d < 20*time.Millisecond || d > 5*time.Second {
 				t.Fatalf("the wait took %v, want 20ms", d)
@@ -231,8 +235,8 @@ func TestBusyWaitEnds(t *testing.T) {
 func TestBusyWaitWithoutFile(t *testing.T) {
 	c := &conn{}
 	start := time.Now()
-	if !c.busyWait(5*time.Millisecond, false, nil) {
-		t.Fatal("the wait gave up")
+	if again, polled := c.busyWait(5*time.Millisecond, false, nil); !again || polled {
+		t.Fatalf("again %v, polled %v, want again only", again, polled)
 	}
 	if d := time.Since(start); d < 5*time.Millisecond {
 		t.Fatalf("the wait took %v, want 5ms", d)

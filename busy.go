@@ -48,9 +48,10 @@ const pollOther = time.Millisecond
 // the lock again: beside one that commits a short transaction after the
 // other, or one that writes from many goroutines, the wait could run out.
 // So the connection looks again each millisecond (pollOther), and catches
-// the gaps between the other's commits and its checkpoints. The busy
-// timeout counts the time of each sleep, as before: the short sleeps do not
-// make it give up sooner, and only the tries in between are not counted.
+// the gaps between the other's commits and its checkpoints. Its busy
+// timeout counts the time on the clock, the tries between the sleeps too
+// (host_busy): it gives up when the timeout has passed, not later and not
+// sooner.
 // When the other process runs this driver, its writers that this process
 // keeps out do the same. A writer that gets in while the other process
 // checkpoints leaves frames the checkpoint did not copy, and that process
@@ -60,7 +61,7 @@ const pollOther = time.Millisecond
 //
 // The third is the context of the call, when it is done: the connection
 // gives up and gets SQLITE_BUSY, which ctxErr makes the error of the context.
-func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struct{}) bool {
+func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struct{}) (again, polled bool) {
 	var done, freed <-chan struct{}
 	if c.waitCtx != nil {
 		done = c.waitCtx.Done()
@@ -82,18 +83,19 @@ func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struc
 			default:
 			}
 			if l.shared.Load() <= c.shared {
-				return true
+				return true, false
 			}
 			freed = l.freed
 		case l.keepOut.Load() > 0:
 			// A writer of the process keeps it out.
 			if waited, ok := l.gapWait(sleep, late, interrupted, done); waited {
-				return ok
+				return ok, false
 			}
 		}
 	}
 	if freed == nil && (c.writing || c.leading) {
 		// Another process holds the lock.
+		polled = true
 		sleep = min(sleep, pollOther)
 		c.wl.otherWrote.Store(true)
 	}
@@ -109,9 +111,9 @@ func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struc
 		case <-interrupted:
 			// SQLite says whether the interrupt is of this statement.
 		case <-done:
-			return false
+			return false, polled
 		}
-		return true
+		return true, polled
 	}
 }
 

@@ -179,33 +179,44 @@ func TestOtherProcessBackToBack(t *testing.T) {
 }
 
 // A writer kept out by another process gives up once its busy timeout has
-// passed, as SQLite does, however often it looks: the times of its sleeps
-// are counted, and with sleeps of 1 ms that is most of the time that went.
+// passed on the clock, however often it looks: the time of its sleeps and
+// of its tries in between counts. With a rollback journal the other process
+// holds SQLite's PENDING lock here, and on windows each try for SHARED then
+// sleeps 2 ms. This test guards how the wait is counted, not the polls: a
+// writer that slept as SQLite does would also give up after 1 s (the
+// other tests of this file and TestBusyWaitOtherProcess guard the polls).
 func TestBusyTimeoutWithShortPolls(t *testing.T) {
-	path := mPath(t)
-	db := mOpen(t, "file:"+path+"?_pragma=busy_timeout(1000)")
-	mExec(t, db, `CREATE TABLE s(x INTEGER)`)
-	p := startPeer(t, "driver", path)
-	p.want(`BEGIN IMMEDIATE`, "")
-	start := time.Now()
-	_, err := db.Exec(`INSERT INTO s VALUES (1)`)
-	d := time.Since(start)
-	p.want(`ROLLBACK`, "")
-	var e *Error
-	if !errors.As(err, &e) || e.Code() != BUSY {
-		t.Fatalf("after %v: %v, want database is locked", d, err)
-	}
-	// How long a timer of 1 ms takes here: the sleeps of the wait above.
-	var ticks []time.Duration
-	for range 200 {
-		s := time.Now()
-		<-time.NewTimer(time.Millisecond).C
-		ticks = append(ticks, time.Since(s))
-	}
-	slices.Sort(ticks)
-	t.Logf("database is locked after %v with a busy timeout of 1 s. A timer of 1 ms took %v at the median, %v at the 90th percentile, %v at most",
-		d, ticks[len(ticks)/2], ticks[len(ticks)*9/10], ticks[len(ticks)-1])
-	if d < time.Second || d > 1100*time.Millisecond {
-		t.Errorf("database is locked after %v, want 1s to 1.1s", d)
+	for _, tc := range []struct{ name, journal, begin string }{
+		{"WAL", "WAL", "BEGIN IMMEDIATE"},
+		{"rollback journal", "delete", "BEGIN EXCLUSIVE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := mPath(t)
+			db := mOpen(t, "file:"+path+"?_pragma=busy_timeout(1000)&_pragma=journal_mode("+tc.journal+")")
+			mExec(t, db, `CREATE TABLE s(x INTEGER)`)
+			p := startPeer(t, "driver", path)
+			p.want(tc.begin, "")
+			start := time.Now()
+			_, err := db.Exec(`INSERT INTO s VALUES (1)`)
+			d := time.Since(start)
+			p.want(`ROLLBACK`, "")
+			var e *Error
+			if !errors.As(err, &e) || e.Code() != BUSY {
+				t.Fatalf("after %v: %v, want database is locked", d, err)
+			}
+			// How long a timer of 1 ms takes here: the sleeps of the wait above.
+			var ticks []time.Duration
+			for range 200 {
+				s := time.Now()
+				<-time.NewTimer(time.Millisecond).C
+				ticks = append(ticks, time.Since(s))
+			}
+			slices.Sort(ticks)
+			t.Logf("database is locked after %v with a busy timeout of 1 s. A timer of 1 ms took %v at the median, %v at the 90th percentile, %v at most",
+				d, ticks[len(ticks)/2], ticks[len(ticks)*9/10], ticks[len(ticks)-1])
+			if d < time.Second || d > 1100*time.Millisecond {
+				t.Errorf("database is locked after %v, want 1s to 1.1s", d)
+			}
+		})
 	}
 }
