@@ -503,24 +503,31 @@ type point struct {
 // steady checks, at each point after warm, that the rows are no more than
 // the messages that came within window before it, plus slack: the rows
 // stay at what that window brings, however long the test runs. It gives
-// the time of the first point that fails, or the zero time.
-func steady(t *testing.T, what string, points []point, warm time.Time, window time.Duration, slack int) time.Time {
+// the time of the first point that fails, or the zero time. The window of
+// a point is longer by the stalls of starved within it, times the process
+// got no CPU, in order, none overlapping (nil: none).
+func steady(t *testing.T, what string, points []point, warm time.Time, window time.Duration, slack int, starved []stallRec) time.Time {
 	t.Helper()
 	checked := 0
 	for i, p := range points {
 		if p.at.Before(warm) {
 			continue
 		}
+		start := windowStart(p.at, window, starved)
 		// The count at the start of the window: the one of the last point
 		// before it, at most the count then: what came in the window counts.
 		from := int64(0)
 		for _, e := range points[:i] {
-			if e.at.Before(p.at.Add(-window)) {
+			if e.at.Before(start) {
 				from = e.came
 			}
 		}
 		if limit := int(p.came-from) + slack; p.rows > limit {
-			t.Errorf("%v in: %d %s, want at most %d, what came in the last %v and %d", p.at.Sub(points[0].at), p.rows, what, limit, window, slack)
+			span := window.String()
+			if d := p.at.Sub(start); d > window {
+				span = fmt.Sprintf("%v (%v and %v the process got no CPU)", d, window, d-window)
+			}
+			t.Errorf("%v in: %d %s, want at most %d, what came in the last %s and %d", p.at.Sub(points[0].at), p.rows, what, limit, span, slack)
 			return p.at
 		}
 		checked++
@@ -531,6 +538,58 @@ func steady(t *testing.T, what string, points []point, warm time.Time, window ti
 	last := points[len(points)-1]
 	t.Logf("%d came in %v, %d %s at the end", last.came, last.at.Sub(points[0].at), last.rows, what)
 	return time.Time{}
+}
+
+// windowStart is when the window of window before at starts, once the
+// stalls of starved within it are left out: it holds window of the time
+// the process got CPU. With no stall in it, it is window before at.
+func windowStart(at time.Time, window time.Duration, starved []stallRec) time.Time {
+	need, cur := window, at
+	for i := len(starved) - 1; i >= 0; i-- {
+		s := starved[i]
+		if !s.from.Before(cur) {
+			continue
+		}
+		to := s.to
+		if to.After(cur) {
+			to = cur
+		}
+		ran := cur.Sub(to)
+		if ran >= need {
+			break
+		}
+		need -= ran
+		cur = s.from
+	}
+	return cur.Add(-need)
+}
+
+// The window of steady is longer by the stalls within it, and only by
+// them.
+func TestWindowStart(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1000, 0)
+	ms := func(n int) time.Time { return at.Add(time.Duration(n) * time.Millisecond) }
+	stall := func(from, to int) stallRec { return stallRec{from: ms(from), to: ms(to)} }
+	for _, c := range []struct {
+		name    string
+		starved []stallRec
+		want    int // ms from at
+	}{
+		{"no stall", nil, -150},
+		{"a stall before the window", []stallRec{stall(-400, -200)}, -150},
+		{"a stall after at", []stallRec{stall(10, 50)}, -150},
+		{"a stall within", []stallRec{stall(-100, -40)}, -210},
+		{"a stall across the start", []stallRec{stall(-170, -120)}, -200},
+		{"a stall up to at", []stallRec{stall(-180, 5)}, -330},
+		{"two stalls within", []stallRec{stall(-180, -160), stall(-100, -40)}, -230},
+		{"a stall that only the longer window reaches", []stallRec{stall(-240, -200), stall(-100, -40)}, -250},
+		{"a stall before the longer window", []stallRec{stall(-300, -250), stall(-100, -40)}, -210},
+	} {
+		if got := windowStart(at, 150*time.Millisecond, c.starved); !got.Equal(ms(c.want)) {
+			t.Errorf("%s: the window starts at %v, want %v", c.name, got.Sub(at), ms(c.want).Sub(at))
+		}
+	}
 }
 
 // waitPoints waits at least run, and until the sampler took 20 points from
@@ -686,7 +745,7 @@ func TestKeysSteady(t *testing.T) {
 	r.alive(t)
 	// A key goes once keepKey passed and then a round of cleanup, which
 	// starts each every and may wait a little for the write lock.
-	steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50)
+	steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50, nil)
 	for _, b := range mustDrop {
 		mu.Lock()
 		got := again[b]
@@ -851,7 +910,7 @@ func TestStoppedSubscription(t *testing.T) {
 	r.alive(t)
 	points, sizes = points[:inRun], sizes[:inRun]
 	warm := points[0].at.Add(warmUp)
-	steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50)
+	steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, nil)
 	// The messages first seen after the first point: seen from their start.
 	rank := map[int]int{stateWaiting: 0, stateDead: 1, gone: 2}
 	var eligible, whole int
@@ -987,7 +1046,21 @@ func TestDeadCapped(t *testing.T) {
 	for i := range points {
 		points[i].rows -= maxDead
 	}
-	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10); !at.IsZero() {
+	// Cleanup cannot run while the process gets no CPU, so the window is
+	// longer by each time that happened within it, and by nothing else:
+	// the heartbeat ran over 10ms late, and the process used less than a
+	// tenth of the CPU its threads could have used meanwhile. Each such
+	// time is measured as it happens, in this run: the window does not
+	// assume a slow machine. A stall while the process used the CPU, for
+	// a busy loop of its own say, does not count, and with no stall the
+	// window is as above.
+	starved := rt.starved()
+	var lost time.Duration
+	for _, s := range starved {
+		lost += s.to.Sub(s.from)
+	}
+	t.Logf("%d times the process got no CPU, %v in all", len(starved), lost)
+	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10, starved); !at.IsZero() {
 		rt.log(t, points, at)
 	}
 }
@@ -1024,11 +1097,32 @@ type tickRec struct {
 	started  bool
 }
 
-// A stallRec is a time the heartbeat did not run, from from to to, and the
-// CPU time the process used meanwhile (-1 when it could not be read).
+// A stallRec is a time the heartbeat did not run, from from to to, the CPU
+// time the process used meanwhile (-1 when it could not be read) and
+// GOMAXPROCS then.
 type stallRec struct {
 	from, to time.Time
 	cpu      time.Duration
+	procs    int
+}
+
+// noCPU says whether the process got no CPU in the stall: it used less
+// than a tenth of what its threads running Go code could have used.
+func (s stallRec) noCPU() bool {
+	return s.cpu >= 0 && 10*s.cpu < s.to.Sub(s.from)*time.Duration(s.procs)
+}
+
+// starved gives the stalls in which the process got no CPU, in order.
+func (rt *roundTrace) starved() []stallRec {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	var out []stallRec
+	for _, s := range rt.stalls {
+		if s.noCPU() {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // traceRounds has the cleanup of q told to a roundTrace, and runs its
@@ -1058,7 +1152,7 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 			}
 			now, used := time.Now(), cpu()
 			if now.Sub(last) > 10*time.Millisecond {
-				r := stallRec{from: last, to: now, cpu: -1}
+				r := stallRec{from: last, to: now, cpu: -1, procs: runtime.GOMAXPROCS(0)}
 				if used >= 0 && lastCPU >= 0 {
 					r.cpu = used - lastCPU
 				}
@@ -1148,9 +1242,14 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time) {
 	for _, s := range rt.stalls {
 		text := fmt.Sprintf("stall: the heartbeat, due each 1ms, did not run for %v (until %s), ", s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
 		if s.cpu < 0 {
-			text += "the CPU time of the process could not be read"
+			text += "the CPU time of the process could not be read: the window is not longer for it"
 		} else {
-			text += fmt.Sprintf("and the process used %v of CPU meanwhile (GOMAXPROCS %d)", s.cpu.Round(10*time.Microsecond), runtime.GOMAXPROCS(0))
+			text += fmt.Sprintf("and the process used %v of CPU meanwhile (GOMAXPROCS %d): ", s.cpu.Round(10*time.Microsecond), s.procs)
+			if s.noCPU() {
+				text += "no CPU, the window is longer for it"
+			} else {
+				text += "it had CPU, the window is not longer for it"
+			}
 		}
 		lines = append(lines, line{s.from, text})
 	}
