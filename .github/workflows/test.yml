@@ -3,31 +3,21 @@
 # Use of this source code is governed by the MIT license in LICENSE at the
 # root of this repository.
 
+# Measurement branch, never merged: how long each phase of an automatic
+# checkpoint takes on the disks of the runners, in TestCleanupKeepsUp with
+# the driver's checkpoints as they run by default.
+
 name: test
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  # No file larger than 1 MiB and no binary, but the amalgamation and the
-  # images of assets/ (scripts/check-files.sh).
-  files:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: scripts/check-files.sh
-      # Each doc for users has a Chinese version translated from the English
-      # as it is now (AGENTS.md).
-      - run: scripts/docs-list.sh --check > /dev/null
-
-  test:
-    name: test (${{ matrix.target.name }}, ${{ matrix.go }})
+  measure:
+    name: checkpoint phases (${{ matrix.target.name }})
     strategy:
       fail-fast: false
       matrix:
@@ -35,75 +25,21 @@ jobs:
           - { name: linux/amd64, os: ubuntu-24.04 }
           - { name: linux/arm64, os: ubuntu-24.04-arm }
           - { name: darwin/arm64, os: macos-15 }
-          # A real Intel Mac. Rosetta on the arm64 runners now and then gets
-          # an integer or float result wrong, in plain Go with no driver in
-          # the process, so a failure there says nothing about the driver.
           - { name: darwin/amd64, os: macos-15-intel, goarch: amd64 }
           - { name: windows/amd64, os: windows-2025 }
           - { name: windows/arm64, os: windows-11-arm }
-        # The lowest Go the module supports (the go line of go.mod) and the
-        # newest patch release of the newest minor version it supports.
-        go: [go.mod, "1.27"]
     runs-on: ${{ matrix.target.os }}
     env:
       CGO_ENABLED: "0"
-      # Empty: the runner's own architecture.
       GOARCH: ${{ matrix.target.goarch }}
     steps:
       - uses: actions/checkout@v4
-      # Temporary files and Go caches off C: (see the action).
       - uses: ./.github/actions/windows-disk
         if: runner.os == 'Windows'
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go != 'go.mod' && matrix.go || '' }}
-          go-version-file: ${{ matrix.go == 'go.mod' && 'go.mod' || '' }}
-          check-latest: ${{ matrix.go != 'go.mod' }}
+          go-version-file: go.mod
       - run: go version
-      # The sqlite3 shell, SQLite built from C, for TestInteropShell.
-      - name: sqlite3 shell
-        shell: bash
-        run: |
-          case "$RUNNER_OS" in
-          Linux)
-            command -v sqlite3 || { sudo apt-get update -q && sudo apt-get install -y -q sqlite3; }
-            echo "SQLITE3=$(command -v sqlite3)" >> "$GITHUB_ENV" ;;
-          macOS)
-            echo "SQLITE3=/usr/bin/sqlite3" >> "$GITHUB_ENV" ;;
-          Windows)
-            # choco exits 0 when its feed does not answer and nothing was
-            # installed, so the file is what says whether it worked.
-            exe='C:\ProgramData\chocolatey\bin\sqlite3.exe'
-            for try in 1 2 3 4; do
-              choco install sqlite -y --no-progress || true
-              if [ -f "$exe" ]; then break; fi
-              sleep 30
-            done
-            if [ ! -f "$exe" ]; then
-              echo "::error::choco did not install sqlite3.exe"
-              exit 1
-            fi
-            echo "SQLITE3=$exe" >> "$GITHUB_ENV" ;;
-          esac
-      - run: go vet -asmdecl=false ./...
-      # The cases of SQLite's fuzzcheck, for TestFuzzData.
-      - uses: actions/cache@v4
-        id: fuzzdata
-        with:
-          path: .build/fuzzdata
-          key: fuzzdata-${{ hashFiles('scripts/fuzzdata.go', 'engine/vendor.sh') }}
-      - run: go run scripts/fuzzdata.go
-        if: steps.fuzzdata.outputs.cache-hit != 'true'
-      # All the cases take five minutes or more on Windows, which makes and
-      # deletes a file slowly: a quarter of them, another one each run.
-      - name: fuzz cases on Windows
-        if: runner.os == 'Windows'
-        shell: bash
-        run: echo "FUZZDATA_SLICE=$((GITHUB_RUN_NUMBER % 4))/4" >> "$GITHUB_ENV"
-      # A process beside the tests writes 4 KiB where they write and
-      # flushes it, ten times a second, and notes how long each flush took.
-      # When the tests fail, the step after them prints the slowest flushes,
-      # so that a "database is locked" shows whether the disk stalled then.
       - name: flush probe start
         if: runner.os == 'Windows'
         shell: pwsh
@@ -127,89 +63,14 @@ jobs:
           Set-Content -Path "$env:RUNNER_TEMP\flushprobe.ps1" -Value $script
           Start-Process pwsh -ArgumentList '-NoProfile','-File',"$env:RUNNER_TEMP\flushprobe.ps1" -WindowStyle Hidden
           "probe writes in $env:TEMP"
-      # Several packages that run their tests at once have made flushes
-      # wait on Windows, also off C:. So there the packages run one at a
-      # time.
-      - run: go test -count=1 ${{ runner.os == 'Windows' && '-p 1' || '' }} ./...
-        env:
-          FUZZDATA: ${{ github.workspace }}/.build/fuzzdata
-          FUZZDATA_REQUIRED: "1"
+      - name: checkpoint phases
+        shell: bash
+        run: go test -count=3 -timeout 30m -run '^TestCleanupKeepsUp$' -v ./queue
       - name: flush probe results
-        if: failure() && runner.os == 'Windows'
+        if: always() && runner.os == 'Windows'
         shell: pwsh
         run: |
           $l = Get-Content "$env:RUNNER_TEMP\flushprobe.log" | ForEach-Object { $p = $_ -split ' '; [pscustomobject]@{ t = $p[0]; ms = [int]$p[1] } }
           "samples $($l.Count) from $($l[0].t) to $($l[-1].t) UTC"
           "100 ms or more: $(($l | Where-Object ms -ge 100).Count), 1 s or more: $(($l | Where-Object ms -ge 1000).Count), 5 s or more: $(($l | Where-Object ms -ge 5000).Count)"
           $l | Sort-Object ms -Descending | Select-Object -First 20 | Format-Table -AutoSize | Out-String
-      # A crash in TestFuzzData does not name its case: this file does.
-      - name: fuzz case running
-        if: failure()
-        shell: bash
-        run: cat .build/fuzzdata/running 2>/dev/null || true
-      # The race detector needs cgo on linux. It tests the driver, not the build,
-      # so the runner's own architecture is enough.
-      - run: go test -race -count=1 . ./internal/vfs ./internal/csqlite
-        if: runner.os != 'Windows' && matrix.target.goarch == ''
-        env:
-          CGO_ENABLED: "1"
-
-  # SQL Logic Test, SQLite's scripts with their results, on each of the two
-  # engines (amd64, arm64): TestSQLLogic. The clone is cached by the pin of
-  # scripts/slt.sh.
-  slt:
-    name: slt (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux/amd64, os: ubuntu-24.04 }
-          - { name: linux/arm64, os: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.os }}
-    env:
-      CGO_ENABLED: "0"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: sudo apt-get update -q && sudo apt-get install -y -q fossil
-      - uses: actions/cache@v4
-        with:
-          path: .build/slt/slt.fossil
-          key: slt-${{ hashFiles('scripts/slt.sh') }}
-      - run: scripts/slt.sh
-      # go test passes when -run matches no test: the grep fails the step
-      # unless TestSQLLogic ran and passed.
-      - run: |
-          go test -count=1 -v -run '^TestSQLLogic$' ./internal/csqlite > slt.log || { tail -n 200 slt.log; exit 1; }
-          grep '^--- PASS: TestSQLLogic ' slt.log
-        env:
-          SLT: ${{ github.workspace }}/.build/slt/src/test
-          SLT_REQUIRED: "1"
-
-  # The S3 client and the replicator against MinIO. MinIO no longer
-  # publishes binaries or images, so it is built from the source of the
-  # pinned release. Litestream restores the replica the tests write.
-  s3:
-    name: s3 (linux/amd64, MinIO)
-    runs-on: ubuntu-24.04
-    env:
-      CGO_ENABLED: "0"
-      S3_TEST_REQUIRED: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: MinIO
-        run: |
-          GOBIN="$RUNNER_TEMP/bin" go install github.com/minio/minio@RELEASE.2025-09-07T16-13-09Z
-          echo "MINIO=$RUNNER_TEMP/bin/minio" >> "$GITHUB_ENV"
-      - name: Litestream
-        run: |
-          GOBIN="$RUNNER_TEMP/bin" go install github.com/benbjohnson/litestream/cmd/litestream@v0.5.18
-          echo "LITESTREAM=$RUNNER_TEMP/bin/litestream" >> "$GITHUB_ENV"
-      - run: go test -count=1 -race ./replica/...
-        env:
-          CGO_ENABLED: "1"

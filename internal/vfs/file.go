@@ -44,6 +44,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -387,6 +388,7 @@ func (f *File) WriteAt(p []byte, off int64) int {
 	if rc := f.faultOf(OpWrite); rc != OK {
 		return rc
 	}
+	start := time.Now()
 	all, at := p, off
 	for len(p) > 0 {
 		n, err := unix.Pwrite(f.fd, p, off)
@@ -403,6 +405,7 @@ func (f *File) WriteAt(p []byte, off int64) int {
 		off += int64(n)
 	}
 	tell(ChangeWrite, f.path, at, all)
+	timed(f.path, OpWrite, start)
 	return OK
 }
 
@@ -425,9 +428,11 @@ func (f *File) Truncate(size int64) int {
 	if f.chunk > 0 {
 		size = (size + f.chunk - 1) / f.chunk * f.chunk
 	}
+	start := time.Now()
 	if err := retry(func() error { return unix.Ftruncate(f.fd, size) }); err != nil {
 		return IOErrTruncate
 	}
+	timed(f.path, OpTruncate, start)
 	if f.journal && size < f.dirty {
 		f.dirty = size
 	}
@@ -474,9 +479,11 @@ func (f *File) sync(flags int) int {
 		return rc
 	}
 	tell(ChangeSync, f.path, 0, nil)
+	start := time.Now()
 	if err := fullFsync(f.fd, flags&0x0F == SyncFull); err != nil {
 		return IOErrFsync
 	}
+	timed(f.path, OpSync, start)
 	if f.dirSync {
 		// As os_unix, a directory that cannot be opened or synced is
 		// not an error: some systems cannot sync a directory.

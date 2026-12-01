@@ -242,6 +242,7 @@ func (f *File) WriteAt(p []byte, off int64) int {
 	if rc := f.faultOf(OpWrite); rc != OK {
 		return rc
 	}
+	start := time.Now()
 	cnt := 0
 	all, at := p, off
 	for len(p) > 0 {
@@ -262,6 +263,7 @@ func (f *File) WriteAt(p []byte, off int64) int {
 		off += int64(f.n)
 	}
 	tell(ChangeWrite, f.path, at, all)
+	timed(f.path, OpWrite, start)
 	return OK
 }
 
@@ -274,6 +276,7 @@ func (f *File) Truncate(size int64) int {
 	if f.chunk > 0 {
 		size = (size + f.chunk - 1) / f.chunk * f.chunk
 	}
+	start := time.Now()
 	err := windows.Ftruncate(f.h, size)
 	// As os_win: another program (SQLite with mmap_size set) has the file
 	// mapped, and Windows does not shrink a mapped file. It stays longer,
@@ -283,6 +286,7 @@ func (f *File) Truncate(size int64) int {
 	}
 	if err == nil {
 		tell(ChangeTruncate, f.path, size, nil)
+		timed(f.path, OpTruncate, start)
 	}
 	return OK
 }
@@ -294,9 +298,11 @@ func (f *File) Sync(flags int) int {
 		return rc
 	}
 	tell(ChangeSync, f.path, 0, nil)
+	start := time.Now()
 	if err := windows.FlushFileBuffers(f.h); err != nil {
 		return IOErrFsync
 	}
+	timed(f.path, OpSync, start)
 	return OK
 }
 
