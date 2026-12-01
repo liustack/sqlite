@@ -76,14 +76,17 @@ func (c *conn) walDue(l *writeLock, frames int64, salt uint32) bool {
 // l and is out of any write transaction, on a WAL of frames frames. It is
 // called without l.mu. As SQLite's own, it copies what the readers let it
 // and waits for no one. One that could not run, as when c has a query open
-// or another checkpoint runs, does not count: the next commit tries again,
-// as SQLite does at each commit past wal_autocheckpoint.
+// or another checkpoint runs, does not move walAt: the next commit tries
+// again, as SQLite does at each commit past wal_autocheckpoint. Stats counts
+// it and its time all the same.
 func (c *conn) checkpoint(l *writeLock, frames int64) {
 	start := time.Now()
-	if _, _, err := c.c.Checkpoint(csqlite.CheckpointPassive); err != nil {
+	_, _, err := c.c.Checkpoint(csqlite.CheckpointPassive)
+	l.n.checkpoints.Add(1)
+	l.n.checkpointTime.Add(int64(time.Since(start)))
+	if err != nil {
 		return
 	}
-	l.n.checkpointTime.Add(int64(time.Since(start)))
 	l.walAt = frames
 	l.walCheckpoints.Add(1)
 }

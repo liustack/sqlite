@@ -104,6 +104,7 @@ func (c *conn) restartWAL(l *writeLock) {
 	}
 	start := time.Now()
 	_, _, err = c.c.Checkpoint(csqlite.CheckpointRestart)
+	l.n.checkpoints.Add(1)
 	l.n.checkpointTime.Add(int64(time.Since(start)))
 	c.c.BusyTimeout(was)
 	if err != nil {

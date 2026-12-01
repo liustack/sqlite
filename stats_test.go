@@ -671,3 +671,26 @@ func TestStatsTxCommitTime(t *testing.T) {
 		t.Errorf("commit time %v of a transaction", d)
 	}
 }
+
+// A checkpoint that fails is counted too, with its time: the writers waited
+// for it all the same.
+func TestStatsFailedCheckpoint(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=wal_autocheckpoint(10)")
+	mExec(t, db, `CREATE TABLE t (x)`)
+	l := walLock(t, db)
+	f0, ok0 := fileReport(t, path), l.walCheckpoints.Load()
+	// In WAL mode only a checkpoint writes the database file.
+	failed := failOp(t, ".db", vfs.OpWrite, 1, vfs.IOErrWrite)
+	for range 40 {
+		mExec(t, db, `INSERT INTO t VALUES (randomblob(3000))`)
+	}
+	vfs.SetFault(nil)
+	if failed.Load() != 1 {
+		t.Fatalf("%d checkpoints failed, want 1", failed.Load())
+	}
+	ran := l.walCheckpoints.Load() - ok0 + 1
+	if d := fileReport(t, path).WAL.Checkpoints - f0.WAL.Checkpoints; d != ran {
+		t.Errorf("%d checkpoints, the driver ran %d of which one failed", d, ran)
+	}
+}

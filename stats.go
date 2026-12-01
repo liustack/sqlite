@@ -225,9 +225,10 @@ type counters struct {
 	// lockWaits counts the waits for the write lock, and lockWaitTime is
 	// their time in nanoseconds (acquire, submit).
 	lockWaits, lockWaitTime atomic.Int64
-	// checkpointTime is the time of the checkpoints the driver ran, in
+	// checkpoints counts the checkpoints the driver ran, those that failed
+	// too (checkpoint, restartWAL), and checkpointTime is their time in
 	// nanoseconds.
-	checkpointTime atomic.Int64
+	checkpoints, checkpointTime atomic.Int64
 	// walFrames is the length of the WAL in frames as the last writer left
 	// it, and pageSize the page size of the file, 0 until a connection read
 	// it.
@@ -257,7 +258,7 @@ func (l *writeLock) report(hits, misses int64) FileStats {
 			Busy:         n.errs[BUSY].Load(),
 		},
 		WAL: WALStats{
-			Checkpoints:    l.walCheckpoints.Load() + l.walTries.Load(),
+			Checkpoints:    n.checkpoints.Load(),
 			CheckpointTime: time.Duration(n.checkpointTime.Load()),
 		},
 		Errors:     n.errors(),
