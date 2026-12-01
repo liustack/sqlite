@@ -374,8 +374,9 @@ func (t *tx) Rollback() error { return t.end("ROLLBACK") }
 var errExecCut = errors.New("sqlite: the connection can no longer be used: the statements of the Exec before this one ran, and this one and those after it did not")
 
 // ExecContext runs every statement of query in turn. The arguments go to the
-// statements in order: each takes as many as it has parameters. A statement
-// that fails ends it: the statements before it stay done.
+// statements in order: each takes as many as it has parameters, and the last
+// every one left, so that arguments that do not fit fail it before it runs.
+// A statement that fails ends it: the statements before it stay done.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	defer c.unmark()
 	var res result
@@ -405,6 +406,13 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		}
 		st := newStmt(c, s, query[:len(query)-len(tail)], false)
 		n := min(st.nparams, len(args))
+		if csqlite.NoStatement(tail) {
+			// The last statement takes every argument left, so that its
+			// bind refuses one too many before it runs, as it refuses one
+			// too few, alone or in a batch. Found after it ran, they would
+			// fail an Exec that committed.
+			n = len(args)
+		}
 		part := make([]driver.NamedValue, n)
 		for i := range part {
 			part[i] = args[i]

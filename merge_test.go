@@ -442,6 +442,80 @@ func TestExecArgsOfSeveralStatements(t *testing.T) {
 	}
 }
 
+// An Exec whose arguments do not fit its statement runs nothing of it, and
+// says so: one argument too many or too few, a name too many, too few, or
+// of no parameter. The statement fails before it steps, both alone and in
+// the batch of another connection, which binds it there (runOne), and the
+// other writes of that batch run. A statement of the Exec before the one
+// that does not fit ran, as with any other error of a later statement.
+func TestExecArgsNotFit(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name   string
+		sql    string
+		args   []any
+		before int // the rows of h the statements before it write
+	}{
+		{"one too many", `INSERT INTO t(x) VALUES (?)`, []any{1, 2}, 0},
+		{"one too few", `INSERT INTO t VALUES (?, ?)`, []any{1}, 0},
+		{"one too many, then a comment", `INSERT INTO t(x) VALUES (?); -- done`, []any{1, 2}, 0},
+		{"a name too many", `INSERT INTO t(x) VALUES (:a)`, []any{sql.Named("a", 1), sql.Named("b", 2)}, 0},
+		{"a name too few", `INSERT INTO t VALUES (:a, :b)`, []any{sql.Named("a", 1)}, 0},
+		{"a name of no parameter", `INSERT INTO t(x) VALUES (:a)`, []any{sql.Named("b", 1)}, 0},
+		{"one too many after a statement", `INSERT INTO h VALUES (?); INSERT INTO t(x) VALUES (?)`, []any{1, 2, 3}, 1},
+		{"one too few after a statement", `INSERT INTO h VALUES (?); INSERT INTO t VALUES (?, ?)`, []any{1, 2}, 1},
+	} {
+		for _, merged := range []bool{false, true} {
+			if merged && c.before > 0 {
+				continue // the statement after the first finds the lock free
+			}
+			t.Run(fmt.Sprintf("%s/merged %v", c.name, merged), func(t *testing.T) {
+				db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode(WAL)")
+				mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(x, y); CREATE TABLE u(x); CREATE TABLE g(x)`)
+				var holder *sql.Tx
+				if merged {
+					var err error
+					if holder, err = db.BeginTx(ctx, nil); err != nil {
+						t.Fatal(err)
+					}
+					mExec(t, holder, `INSERT INTO u VALUES (1)`)
+				}
+				bad := make(chan error, 1)
+				go func() {
+					_, err := db.ExecContext(ctx, c.sql, c.args...)
+					bad <- err
+				}()
+				var good chan execAnswer
+				if merged {
+					waitFor(t, 1)
+					good = execAsync(ctx, db, `INSERT INTO g VALUES (1)`)
+					waitFor(t, 2)
+					if err := holder.Commit(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := await(t, bad, "the Exec"); err == nil {
+					t.Fatal("an Exec whose arguments do not fit its statement succeeded")
+				}
+				if n := mCount(t, db, `SELECT count(*) FROM t`); n != 0 {
+					t.Fatalf("the Exec failed and wrote %d rows", n)
+				}
+				if n := mCount(t, db, `SELECT count(*) FROM h`); n != c.before {
+					t.Fatalf("%d rows of the statements before, want %d", n, c.before)
+				}
+				if merged {
+					if a := await(t, good, "the other write of the batch"); a.err != nil {
+						t.Fatalf("the other write of the batch got %v", a.err)
+					}
+					if n := mCount(t, db, `SELECT count(*) FROM g`); n != 1 {
+						t.Fatalf("%d rows of the other write of the batch", n)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestMissingArgument(t *testing.T) {
 	db := mOpen(t, "file:"+mPath(t))
 	mExec(t, db, `CREATE TABLE a(x, y)`)
