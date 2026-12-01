@@ -677,6 +677,8 @@ type Stmt struct {
 	writes    bool
 	paused    bool
 	rollbacks uint32
+	// again says Reprepares was seen above zero (PreparedAgain).
+	again bool
 }
 
 // lost says whether a statement that writes lost its transaction while it
@@ -693,12 +695,33 @@ func (s *Stmt) lost() bool {
 // touches nothing only its connection has: run on another connection of
 // the same file, it does the same. After SQLite prepared the statement again
 // (a change of the schema can add a trigger or make a table a virtual one),
-// it is sorted again first.
+// it is sorted again first (Sort).
 func (s *Stmt) Mergeable() bool {
-	if p := s.Reprepares(); p != s.sorted {
-		s.kind, s.sorted = s.classify(), p
-	}
+	s.Sort()
 	return s.kind == writesMain
+}
+
+// Sort sorts the statement again when SQLite prepared it again since it was
+// last sorted, and gives the error of the prepare that takes. A statement
+// whose SQL no longer prepares is not mergeable: run on its own connection,
+// it gives its own error. It is sorted again at the next call, as the error
+// may pass (memory that ran out).
+//
+// SQLite runs statements of its own as it prepares one (it reads the
+// schema, and a virtual table reads its tables as it is connected), and
+// when one of them runs out of memory it rolls the transaction back. A
+// caller in a transaction looks at AutoCommit after an error.
+func (s *Stmt) Sort() error {
+	p := s.Reprepares()
+	if p == s.sorted {
+		return nil
+	}
+	kind, err := s.classify()
+	s.kind = kind
+	if err == nil {
+		s.sorted = p
+	}
+	return err
 }
 
 // Reclassify makes the next Mergeable sort the statement again: SQLite
@@ -707,15 +730,17 @@ func (s *Stmt) Reclassify() { s.sorted = -1 }
 
 // classify prepares the SQL of the statement once more and gives what
 // goClassify sees now. SQLite prepares it again in sqlite3_step from the
-// same SQL and the same schema. A statement that no longer prepares is not
-// mergeable: run on its own connection, it gives its own error.
-func (s *Stmt) classify() int32 {
+// same SQL and the same schema. One that does not prepare is private.
+func (s *Stmt) classify() (int32, error) {
 	t, _, err := s.c.Prepare(cstring(sqlite3_sql(s.c.sp, s.p)))
-	if err != nil || t == nil {
-		return private
+	if err != nil {
+		return private, err
+	}
+	if t == nil {
+		return private, nil
 	}
 	defer t.Finalize()
-	return t.kind
+	return t.kind, nil
 }
 
 // ChangesConn says the statement changes the connection itself: a PRAGMA
@@ -741,8 +766,25 @@ func (c *Conn) ChangedItself() bool { return c.changed }
 func (c *Conn) JustChanged() bool { return c.justChanged }
 
 // Reprepares is how many times SQLite prepared the statement again, after a
-// change of the schema.
-func (s *Stmt) Reprepares() int { return int(int32(sqlite3_stmt_status(s.c.sp, s.p, 5, 0))) } // SQLITE_STMTSTATUS_REPREPARE
+// change of the schema or for the value of an argument, counted modulo 2^32
+// as SQLite counts it: never negative, so never the -1 of Reclassify.
+func (s *Stmt) Reprepares() int { return int(uint32(sqlite3_stmt_status(s.c.sp, s.p, 5, 0))) } // SQLITE_STMTSTATUS_REPREPARE
+
+// PreparedAgain says SQLite prepared the statement again at least once, as
+// far as the calls of PreparedAgain saw. Once true it stays true: the count
+// of Reprepares comes back to zero after 2^32. Between two runs SQLite
+// prepares a statement again a few times at most, so a caller that asks
+// before each run sees it.
+func (s *Stmt) PreparedAgain() bool {
+	if !s.again && s.Reprepares() != 0 {
+		s.again = true
+	}
+	return s.again
+}
+
+// MemUsed is about how many bytes the statement holds, the values of its
+// parameters included.
+func (s *Stmt) MemUsed() int { return int(int32(sqlite3_stmt_status(s.c.sp, s.p, 99, 0))) } // SQLITE_STMTSTATUS_MEMUSED
 
 func (s *Stmt) err(r uintptr) error { return s.c.err(int(int32(r))) }
 
@@ -771,7 +813,9 @@ func (s *Stmt) Reset() error {
 	return err
 }
 
-// ClearBindings sets every parameter to NULL.
+// ClearBindings sets every parameter to NULL. In SQLite 3.54.1 it makes
+// SQLite prepare the statement again at its next step when the plan looked
+// at the value of any parameter.
 func (s *Stmt) ClearBindings() error {
 	if err := s.c.brokenErr(); err != nil {
 		return err

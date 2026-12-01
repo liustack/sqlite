@@ -275,3 +275,339 @@ func TestQueryCacheJoinOfAttached(t *testing.T) {
 		t.Fatalf("got %v after aux was attached again", got)
 	}
 }
+
+// SQLite marks a parameter whose value its plan looked at, such as one
+// compared with = when the WHERE clause or ORDER BY leaves a choice of
+// plans, and prepares the statement again when a new value calls for
+// another plan. sqlite3_clear_bindings prepares it again at its next step
+// whatever the values are, so a kept query is not cleared before it runs
+// again, and is kept.
+func TestQueryKeptWhenPlanLooksAtArgument(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `CREATE TABLE t(k TEXT, v); INSERT INTO t VALUES ('a', 2), ('a', 1), ('b', 3)`)
+	for _, q := range []string{
+		`SELECT v FROM t WHERE k = ? ORDER BY v`,
+		`SELECT min(v) FROM t WHERE k = ?`,
+	} {
+		r := openRows(t, c, q, "a")
+		first := r.s
+		drain(t, r)
+		r.Close()
+		for _, k := range []string{"b", "a", "a"} {
+			r := openRows(t, c, q, k)
+			if r.s != first {
+				t.Fatalf("%s: prepared again", q)
+			}
+			drain(t, r)
+			r.Close()
+		}
+		if n := first.s.Reprepares(); n != 0 {
+			t.Errorf("%s: SQLite prepared it again %d times", q, n)
+		}
+	}
+}
+
+// A statement of the program's own that runs again is not prepared again
+// for its arguments.
+func TestStmtNotPreparedAgainForArguments(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `CREATE TABLE t(k TEXT, v); INSERT INTO t VALUES ('a', 2), ('a', 1), ('b', 3)`)
+	ds, err := c.PrepareContext(context.Background(), `SELECT v FROM t WHERE k = ? ORDER BY v`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+	s := ds.(*stmt)
+	for _, k := range []string{"a", "b", "a"} {
+		dr, err := s.QueryContext(context.Background(), []driver.NamedValue{{Ordinal: 1, Value: k}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drain(t, dr.(*rows))
+		dr.Close()
+	}
+	if n := s.s.Reprepares(); n != 0 {
+		t.Errorf("SQLite prepared it again %d times", n)
+	}
+}
+
+// A kept query lets go of its text and BLOB arguments as its rows close,
+// and stays kept.
+func TestQueryKeptLetsArgumentsGo(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `CREATE TABLE t(k TEXT, b BLOB, v)`)
+	const q = `SELECT v FROM t WHERE k = ? OR b = ? OR v = ? ORDER BY v`
+	r := openRows(t, c, q, "a", []byte("b"), int64(1))
+	s := r.s
+	drain(t, r)
+	r.Close()
+	if c.queries[q] != s {
+		t.Fatal("not kept")
+	}
+	before := s.s.MemUsed()
+	const n = 1 << 20
+	r = openRows(t, c, q, strings.Repeat("a", n), make([]byte, n), int64(1))
+	if r.s != s {
+		t.Fatal("prepared again")
+	}
+	if held := s.s.MemUsed(); held < before+2*n {
+		t.Fatalf("%d bytes held with the rows open, %d before: MemUsed does not count the arguments", held, before)
+	}
+	drain(t, r)
+	r.Close()
+	if c.queries[q] != s {
+		t.Fatal("not kept")
+	}
+	if after := s.s.MemUsed(); after > before+n/2 {
+		t.Errorf("%d bytes held after the rows closed, %d before", after, before)
+	}
+}
+
+// A plan that holds only for the value of an argument, such as one that
+// uses a partial index or the prefix of a LIKE pattern, is made again by
+// SQLite when the value changes, also for a kept statement that was not
+// cleared: each run gives the rows of its own arguments.
+func TestQueryPlanOfArgumentFollowsValue(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `PRAGMA case_sensitive_like = ON;
+		CREATE TABLE t(k TEXT, v INTEGER);
+		CREATE INDEX t_a ON t(v) WHERE k = 'a';
+		CREATE INDEX t_k ON t(k);
+		INSERT INTO t VALUES ('a', 1), ('a', 2), ('b', 3), ('ab', 4), ('ba', 5)`)
+	for _, tc := range []struct {
+		q    string
+		args []any
+		want string
+	}{
+		{`SELECT v FROM t WHERE k = ? AND v > 0 ORDER BY v`, []any{"a"}, "[1 2]"},
+		{`SELECT v FROM t WHERE k = ? AND v > 0 ORDER BY v`, []any{"b"}, "[3]"},
+		{`SELECT v FROM t WHERE k = ? AND v > 0 ORDER BY v`, []any{"a"}, "[1 2]"},
+		{`SELECT v FROM t WHERE k = ? AND v > 0 ORDER BY v`, []any{int64(1)}, "[]"},
+		{`SELECT v FROM t WHERE k LIKE ? ORDER BY v`, []any{"a%"}, "[1 2 4]"},
+		{`SELECT v FROM t WHERE k LIKE ? ORDER BY v`, []any{"b%"}, "[3 5]"},
+		{`SELECT v FROM t WHERE k LIKE ? ORDER BY v`, []any{"%a"}, "[1 2 5]"},
+		{`SELECT v FROM t WHERE k LIKE ? ORDER BY v`, []any{"a%"}, "[1 2 4]"},
+	} {
+		r := openRows(t, c, tc.q, tc.args...)
+		got := fmt.Sprint(drain(t, r))
+		r.Close()
+		if got != tc.want {
+			t.Errorf("%s with %v: got %s, want %s", tc.q, tc.args, got, tc.want)
+		}
+	}
+}
+
+// prepStmt prepares query as a statement of the program's own.
+func prepStmt(t *testing.T, c *conn, query string) *stmt {
+	t.Helper()
+	ds, err := c.PrepareContext(context.Background(), query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ds.Close() })
+	return ds.(*stmt)
+}
+
+func namedArgs(args []any) []driver.NamedValue {
+	nv := make([]driver.NamedValue, len(args))
+	for i, a := range args {
+		nv[i] = driver.NamedValue{Ordinal: i + 1, Value: a}
+	}
+	return nv
+}
+
+// stmtRows runs s with args and gives the first column of its rows.
+func stmtRows(t *testing.T, s *stmt, args ...any) string {
+	t.Helper()
+	dr, err := s.QueryContext(context.Background(), namedArgs(args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := dr.(*rows)
+	defer r.Close()
+	return fmt.Sprint(drain(t, r))
+}
+
+// As SQLite 3.54.1 prepares a statement again, it gives the new program the
+// marks of the old one that say a parameter matters only as 0 or 1, also
+// for a parameter the new plan depends on wholly. A new value bound over
+// such a mark then runs the plan made for the old value: a partial index
+// that holds none of its rows. A statement SQLite prepared again is cleared
+// before it is bound, as SQLite prepares it again then, so that each run
+// gives the rows of its own arguments: the program's own statement, and a
+// statement of the batch cache as runOne runs it.
+func TestStmtPreparedAgainFollowsArguments(t *testing.T) {
+	t.Run("partial index of two parameters", func(t *testing.T) {
+		c := memConn(t)
+		mustExec(t, c, `CREATE TABLE t(k INTEGER, j TEXT, v INTEGER);
+			CREATE INDEX p ON t(v) WHERE k = 5 AND j = 'x';
+			INSERT INTO t VALUES (5, 'x', 1), (5, 'x', 2), (5, 'y', 3), (6, 'y', 4)`)
+		s := prepStmt(t, c, `SELECT v FROM t WHERE k = ? AND j = ? ORDER BY v`)
+		for _, tc := range []struct {
+			k    int64
+			j    string
+			want string
+		}{{5, "x", "[1 2]"}, {5, "y", "[3]"}, {5, "x", "[1 2]"}, {5, "y", "[3]"}} {
+			if got := stmtRows(t, s, tc.k, tc.j); got != tc.want {
+				t.Errorf("(%d, %s): got %s, want %s", tc.k, tc.j, got, tc.want)
+			}
+		}
+	})
+	t.Run("partial index made after the prepare", func(t *testing.T) {
+		c := memConn(t)
+		mustExec(t, c, `CREATE TABLE t(k TEXT, v INTEGER); INSERT INTO t VALUES ('a', 1), ('a', 2), ('b', 3)`)
+		s := prepStmt(t, c, `SELECT v FROM t WHERE k = ? ORDER BY v`)
+		if got := stmtRows(t, s, "a"); got != "[1 2]" {
+			t.Fatalf("got %s", got)
+		}
+		mustExec(t, c, `CREATE INDEX p ON t(v) WHERE k = 'a'`)
+		for _, tc := range []struct{ k, want string }{{"a", "[1 2]"}, {"b", "[3]"}, {"a", "[1 2]"}, {"b", "[3]"}} {
+			if got := stmtRows(t, s, tc.k); got != tc.want {
+				t.Errorf("%s: got %s, want %s", tc.k, got, tc.want)
+			}
+		}
+	})
+	for _, q := range []string{
+		`UPDATE t SET n = n + 1 WHERE rowid IN (SELECT rowid FROM t WHERE k = ? AND j = ? ORDER BY v LIMIT 100)`,
+		`UPDATE t SET n = n + 1 WHERE k = ? AND j = ? AND v = (SELECT min(v) FROM t WHERE k = ?1 AND j = ?2)`,
+	} {
+		for _, batch := range []bool{false, true} {
+			c := memConn(t)
+			mustExec(t, c, `CREATE TABLE t(k INTEGER, j TEXT, v INTEGER, n INTEGER DEFAULT 0);
+				CREATE INDEX p ON t(v) WHERE k = 5 AND j = 'x';
+				INSERT INTO t(k, j, v) VALUES (5, 'x', 1), (5, 'x', 2), (5, 'y', 3), (6, 'y', 4)`)
+			var own *stmt
+			if !batch {
+				own = prepStmt(t, c, q)
+			}
+			for _, j := range []string{"x", "y", "x", "y"} {
+				args := namedArgs([]any{int64(5), j})
+				var n int64
+				if batch {
+					s, err := c.cached(q)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := s.bind(args); err != nil {
+						t.Fatal(err)
+					}
+					r, _, err := s.step(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					n = r.n
+				} else {
+					r, err := own.ExecContext(context.Background(), args)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n, _ = r.RowsAffected()
+				}
+				want := map[string]int64{"x": 2, "y": 1}[j]
+				if strings.Contains(q, "min(v)") {
+					want = 1
+				}
+				if n != want {
+					t.Errorf("batch %v, %s with (5, %s): %d rows, want %d", batch, q, j, n, want)
+				}
+			}
+		}
+	}
+}
+
+// A statement of the program's own lets go of the text and BLOB of its last
+// run as it binds the next, also when a number takes its place.
+func TestStmtLetsGoOfTextBoundOver(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `CREATE TABLE t(x)`)
+	s := prepStmt(t, c, `INSERT INTO t VALUES (?)`)
+	exec := func(v any) {
+		t.Helper()
+		if _, err := s.ExecContext(context.Background(), namedArgs([]any{v})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(int64(1))
+	before := s.s.MemUsed()
+	exec(strings.Repeat("a", 1<<20))
+	exec(int64(2))
+	if after := s.s.MemUsed(); after > before+1<<19 {
+		t.Errorf("%d bytes held after a number took the place of the text, %d before", after, before)
+	}
+}
+
+// Exec of a statement whose rows are open is refused, as a second Query of
+// it is: it would step the statement under its rows and reset it, and the
+// rows would start again from the first.
+func TestStmtExecWhileRowsOpen(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `CREATE TABLE t(v); INSERT INTO t VALUES (1), (2), (3)`)
+	s := prepStmt(t, c, `SELECT v FROM t ORDER BY v`)
+	dr, err := s.QueryContext(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := dr.(*rows)
+	defer r.Close()
+	row := make([]driver.Value, 1)
+	if err := r.Next(row); err != nil {
+		t.Fatal(err)
+	}
+	got := []driver.Value{row[0]}
+	if _, err := s.ExecContext(context.Background(), nil); err == nil {
+		t.Error("Exec ran while the rows of its statement were open")
+	}
+	got = append(got, drain(t, r)...)
+	if fmt.Sprint(got) != "[1 2 3]" {
+		t.Errorf("rows %v", got)
+	}
+}
+
+// The queries a connection keeps hold at most maxKeptBytes, and one that
+// holds more than maxKeptBytes/8 is not kept.
+func TestQueryCacheBoundedBytes(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `CREATE TABLE t(x)`)
+	in := func(n int, literal bool) string {
+		var b strings.Builder
+		b.WriteString(`SELECT x FROM t WHERE x IN (`)
+		for i := range n {
+			if i > 0 {
+				b.WriteString(`,`)
+			}
+			if literal {
+				fmt.Fprintf(&b, `'v%d'`, i)
+			} else {
+				b.WriteString(`?`)
+			}
+		}
+		b.WriteString(`) ORDER BY x`)
+		return b.String()
+	}
+	big := in(5000, true)
+	queryOne(t, c, big)
+	if c.queries[big] != nil {
+		t.Error("a query of 5000 values is kept")
+	}
+	for n := 200; n < 200+maxQueries; n++ {
+		args := make([]any, n)
+		for i := range args {
+			args[i] = int64(i)
+		}
+		queryOne(t, c, in(n, false), args...)
+	}
+	sum := 0
+	for _, s := range c.queries {
+		if s.size > maxKeptBytes/8 {
+			t.Errorf("a query of %d bytes is kept", s.size)
+		}
+		sum += s.size
+	}
+	if sum != c.queryBytes || sum > maxKeptBytes || len(c.queries) == maxQueries {
+		t.Errorf("%d queries kept, %d bytes, counted %d", len(c.queries), sum, c.queryBytes)
+	}
+	mustExec(t, c, `PRAGMA case_sensitive_like = ON`)
+	if len(c.queries) != 0 || c.queryBytes != 0 {
+		t.Errorf("%d queries, %d bytes after a change", len(c.queries), c.queryBytes)
+	}
+}
