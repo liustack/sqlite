@@ -444,7 +444,8 @@ func TestExecArgsOfSeveralStatements(t *testing.T) {
 
 // An Exec whose arguments do not fit its statement runs nothing of it, and
 // says so: one argument too many or too few, a name too many, too few, or
-// of no parameter. The statement fails before it steps, both alone and in
+// of no parameter, two arguments for one parameter, as one name twice or a
+// name and a number. The statement fails before it steps, both alone and in
 // the batch of another connection, which binds it there (runOne), and the
 // other writes of that batch run. A statement of the Exec before the one
 // that does not fit ran, as with any other error of a later statement.
@@ -462,6 +463,10 @@ func TestExecArgsNotFit(t *testing.T) {
 		{"a name too many", `INSERT INTO t(x) VALUES (:a)`, []any{sql.Named("a", 1), sql.Named("b", 2)}, 0},
 		{"a name too few", `INSERT INTO t VALUES (:a, :b)`, []any{sql.Named("a", 1)}, 0},
 		{"a name of no parameter", `INSERT INTO t(x) VALUES (:a)`, []any{sql.Named("b", 1)}, 0},
+		{"a name twice", `INSERT INTO t(x) VALUES (:a)`, []any{sql.Named("a", 1), sql.Named("a", 2)}, 0},
+		// :a is parameter 1, and so is ?1.
+		{"a number and a name of one parameter", `INSERT INTO t VALUES (:a, ?1)`, []any{5, sql.Named("a", 1)}, 0},
+		{"a name and a number of one parameter", `INSERT INTO t VALUES (:a, ?1)`, []any{sql.Named("a", 1), 5}, 0},
 		{"one too many after a statement", `INSERT INTO h VALUES (?); INSERT INTO t(x) VALUES (?)`, []any{1, 2, 3}, 1},
 		{"one too few after a statement", `INSERT INTO h VALUES (?); INSERT INTO t VALUES (?, ?)`, []any{1, 2}, 1},
 	} {
