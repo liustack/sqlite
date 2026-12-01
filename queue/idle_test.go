@@ -10,20 +10,18 @@ package queue
 import (
 	"context"
 	"runtime"
-	"syscall"
 	"testing"
 	"time"
 )
 
-// cpuTime is the CPU time the process used so far, in user and system
-// mode.
+// cpuTime is processCPU, failing t when it fails.
 func cpuTime(t *testing.T) time.Duration {
 	t.Helper()
-	var u syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
+	d, err := processCPU()
+	if err != nil {
 		t.Fatal(err)
 	}
-	return time.Duration(u.Utime.Nano() + u.Stime.Nano())
+	return d
 }
 
 // A Consume with nothing to do uses next to no CPU: it looks for messages

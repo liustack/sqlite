@@ -175,8 +175,21 @@ func (q *Queue) startClean() {
 	}
 	go func() {
 		defer q.cl.end(done)
-		q.clean(context.Background())
+		q.round(context.Background(), "publish")
 	}()
+}
+
+// round runs a round of cleanup that by started, telling q.hook.
+func (q *Queue) round(ctx context.Context, by string) error {
+	h := q.hook
+	if h != nil && h.begin != nil {
+		h.begin(by)
+	}
+	err := q.clean(ctx)
+	if h != nil && h.end != nil {
+		h.end(by, err)
+	}
+	return err
 }
 
 // clean runs a round of cleanup of the queue. It moves the messages of
@@ -243,8 +256,8 @@ func (q *Queue) batches(ctx context.Context, query string, args ...any) error {
 		if err == nil {
 			n, err = res.RowsAffected()
 		}
-		if q.cleanRun != nil {
-			q.cleanRun(start, time.Since(start), n)
+		if h := q.hook; h != nil && h.run != nil {
+			h.run(query, start, time.Since(start), n)
 		}
 		if err != nil {
 			return err

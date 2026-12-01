@@ -119,10 +119,23 @@ type Queue struct {
 
 	lim limits
 	cl  *cleaner
-	// cleanRun, when set by a test, gets each run of a statement of cleanup
-	// that writes: when it began to wait for a connection, how long it ran
-	// and how many rows it changed.
-	cleanRun func(start time.Time, d time.Duration, rows int64)
+	// hook, when set by a test, is told of cleanup as it runs.
+	hook *cleanHook
+}
+
+// A cleanHook is told of cleanup as it runs, for a test. Each field may be
+// nil.
+type cleanHook struct {
+	// tick: a tick of the ticker of a Consume, due at due (the time the
+	// ticker sends) and received at got, and whether a round started on it.
+	tick func(due, got time.Time, started bool)
+	// begin and end: a round, started by a Consume or a Publish (by), as it
+	// begins, and once it ended with err.
+	begin func(by string)
+	end   func(by string, err error)
+	// run: a run of a statement of cleanup that writes, query, which began
+	// to wait for a connection at start, ran for d and changed rows rows.
+	run func(query string, start time.Time, d time.Duration, rows int64)
 }
 
 // limits is how long the queue keeps what, and how it cleans up. Tests make

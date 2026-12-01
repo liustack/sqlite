@@ -302,11 +302,11 @@ func TestCleanupKeepsUp(t *testing.T) {
 	q.cl.wait()
 	var mu sync.Mutex
 	var runs []span
-	q.cleanRun = func(start time.Time, d time.Duration, rows int64) {
+	q.hook = &cleanHook{run: func(_ string, start time.Time, d time.Duration, rows int64) {
 		mu.Lock()
 		runs = append(runs, span{start, start.Add(d), rows})
 		mu.Unlock()
-	}
+	}}
 	cleaned := make(chan error, 1)
 	start := time.Now()
 	go func() { cleaned <- q.clean(context.Background()) }()
@@ -502,8 +502,9 @@ type point struct {
 
 // steady checks, at each point after warm, that the rows are no more than
 // the messages that came within window before it, plus slack: the rows
-// stay at what that window brings, however long the test runs.
-func steady(t *testing.T, what string, points []point, warm time.Time, window time.Duration, slack int) {
+// stay at what that window brings, however long the test runs. It gives
+// the time of the first point that fails, or the zero time.
+func steady(t *testing.T, what string, points []point, warm time.Time, window time.Duration, slack int) time.Time {
 	t.Helper()
 	checked := 0
 	for i, p := range points {
@@ -520,7 +521,7 @@ func steady(t *testing.T, what string, points []point, warm time.Time, window ti
 		}
 		if limit := int(p.came-from) + slack; p.rows > limit {
 			t.Errorf("%v in: %d %s, want at most %d, what came in the last %v and %d", p.at.Sub(points[0].at), p.rows, what, limit, window, slack)
-			return
+			return p.at
 		}
 		checked++
 	}
@@ -529,6 +530,7 @@ func steady(t *testing.T, what string, points []point, warm time.Time, window ti
 	}
 	last := points[len(points)-1]
 	t.Logf("%d came in %v, %d %s at the end", last.came, last.at.Sub(points[0].at), last.rows, what)
+	return time.Time{}
 }
 
 // waitPoints waits at least run, and until the sampler took 20 points from
@@ -911,6 +913,7 @@ func TestDeadCapped(t *testing.T) {
 		}
 	}
 	commit := commitTime(t, db)
+	rt := traceRounds(t, db, q)
 	consume(t, q, func(context.Context, *Message) error { return errors.New("always fails") }, MaxAttempts(1), Workers(8))
 	dead := func() int { return look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dead_at IS NOT NULL`) }
 	var mu sync.Mutex
@@ -984,7 +987,184 @@ func TestDeadCapped(t *testing.T) {
 	for i := range points {
 		points[i].rows -= maxDead
 	}
-	steady(t, "dead messages over maxDead", points, points[0].at, window, 10)
+	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10); !at.IsZero() {
+		rt.log(t, points, at)
+	}
+}
+
+// A roundTrace keeps what cleanup of a queue did, for a test to say when it
+// fails: each round, who started it, when it began and ended, how many
+// dead messages there were as it began, and what each statement of it
+// changed, and each tick of the ticker of a Consume, with how late it came.
+// And when the goroutines of the process did not run: a heartbeat due each
+// millisecond that runs over 10ms late, with the CPU time the process used
+// meanwhile, which says whether the process got no CPU or used it for
+// something else.
+type roundTrace struct {
+	every time.Duration
+	names map[string]string
+
+	mu     sync.Mutex
+	rounds []*roundRec
+	cur    *roundRec
+	ticks  []tickRec
+	stalls []stallRec
+}
+
+type roundRec struct {
+	by         string
+	start, end time.Time
+	dead       int
+	stmts      []string
+	err        error
+}
+
+type tickRec struct {
+	due, got time.Time
+	started  bool
+}
+
+// A stallRec is a time the heartbeat did not run, from from to to, and the
+// CPU time the process used meanwhile (-1 when it could not be read).
+type stallRec struct {
+	from, to time.Time
+	cpu      time.Duration
+}
+
+// traceRounds has the cleanup of q told to a roundTrace, and runs its
+// heartbeat until t ends. It counts the dead messages as each round
+// begins, on db.
+func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
+	s := q.cleanSQL()
+	rt := &roundTrace{every: q.lim.every, names: map[string]string{
+		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
+	}}
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		cpu := func() time.Duration {
+			d, err := processCPU()
+			if err != nil {
+				return -1
+			}
+			return d
+		}
+		last, lastCPU := time.Now(), cpu()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			now, used := time.Now(), cpu()
+			if now.Sub(last) > 10*time.Millisecond {
+				r := stallRec{from: last, to: now, cpu: -1}
+				if used >= 0 && lastCPU >= 0 {
+					r.cpu = used - lastCPU
+				}
+				rt.mu.Lock()
+				rt.stalls = append(rt.stalls, r)
+				rt.mu.Unlock()
+			}
+			last, lastCPU = now, used
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-stopped
+	})
+	q.hook = &cleanHook{
+		tick: func(due, got time.Time, started bool) {
+			rt.mu.Lock()
+			rt.ticks = append(rt.ticks, tickRec{due, got, started})
+			rt.mu.Unlock()
+		},
+		begin: func(by string) {
+			r := &roundRec{by: by, start: time.Now(), dead: -1}
+			db.QueryRow(`SELECT count(*) FROM ` + defaultTable + ` WHERE dead_at IS NOT NULL`).Scan(&r.dead)
+			rt.mu.Lock()
+			rt.cur = r
+			rt.mu.Unlock()
+		},
+		end: func(_ string, err error) {
+			rt.mu.Lock()
+			if r := rt.cur; r != nil {
+				r.end, r.err = time.Now(), err
+				rt.rounds = append(rt.rounds, r)
+			}
+			rt.cur = nil
+			rt.mu.Unlock()
+		},
+		run: func(query string, _ time.Time, d time.Duration, rows int64) {
+			name := rt.names[query]
+			if name == "" {
+				name = "other"
+			}
+			rt.mu.Lock()
+			if r := rt.cur; r != nil {
+				r.stmts = append(r.stmts, fmt.Sprintf("%s %v %d", name, d.Round(10*time.Microsecond), rows))
+			}
+			rt.mu.Unlock()
+		},
+	}
+	return rt
+}
+
+// log logs the rounds, the ticks and the stalls, by their time from the
+// first point, and the points of the last 500ms up to failed, the time of
+// the point that failed. A tick is due when the ticker's period says, the
+// time it sends.
+func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time) {
+	t.Helper()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	zero := points[0].at
+	type line struct {
+		at   time.Time
+		text string
+	}
+	var lines []line
+	ms := func(at time.Time) string { return fmt.Sprintf("%+.1fms", float64(at.Sub(zero).Microseconds())/1000) }
+	for _, r := range rt.rounds {
+		text := fmt.Sprintf("round by %s, %d dead as it began, ran %v: %s", r.by, r.dead, r.end.Sub(r.start).Round(10*time.Microsecond), strings.Join(r.stmts, ", "))
+		if r.err != nil {
+			text += fmt.Sprintf(", failed: %v", r.err)
+		}
+		lines = append(lines, line{r.start, text})
+	}
+	var prev time.Time
+	for _, k := range rt.ticks {
+		text := fmt.Sprintf("tick due %s", ms(k.due))
+		if !prev.IsZero() {
+			text += fmt.Sprintf(", %v after the one before (every %v)", k.due.Sub(prev).Round(10*time.Microsecond), rt.every)
+		}
+		text += fmt.Sprintf(", received %v late", k.got.Sub(k.due).Round(10*time.Microsecond))
+		if !k.started {
+			text += ", started no round"
+		}
+		prev = k.due
+		lines = append(lines, line{k.got, text})
+	}
+	for _, s := range rt.stalls {
+		text := fmt.Sprintf("stall: the heartbeat, due each 1ms, did not run for %v (until %s), ", s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
+		if s.cpu < 0 {
+			text += "the CPU time of the process could not be read"
+		} else {
+			text += fmt.Sprintf("and the process used %v of CPU meanwhile (GOMAXPROCS %d)", s.cpu.Round(10*time.Microsecond), runtime.GOMAXPROCS(0))
+		}
+		lines = append(lines, line{s.from, text})
+	}
+	for _, p := range points {
+		if !p.at.Before(failed.Add(-500*time.Millisecond)) && !p.at.After(failed) {
+			lines = append(lines, line{p.at, fmt.Sprintf("point: %d came, %d dead over maxDead", p.came, p.rows)})
+		}
+	}
+	slices.SortStableFunc(lines, func(a, b line) int { return a.at.Compare(b.at) })
+	var b strings.Builder
+	for _, l := range lines {
+		fmt.Fprintf(&b, "\n%s %s", ms(l.at), l.text)
+	}
+	t.Logf("what cleanup did:%s", b.String())
 }
 
 // When the disk is full, Consume tries again and returns the error once it

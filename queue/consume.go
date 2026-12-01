@@ -326,15 +326,21 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 func (c *consumer) cleanLoop(ctx context.Context) {
 	t := time.NewTicker(c.q.lim.every)
 	defer t.Stop()
+	var due, got time.Time
 	for first := true; ; first = false {
-		if done, ok := c.q.cl.claim(c.q.lim.every, first); ok {
-			c.q.clean(ctx)
+		done, ok := c.q.cl.claim(c.q.lim.every, first)
+		if h := c.q.hook; h != nil && h.tick != nil && !first {
+			h.tick(due, got, ok)
+		}
+		if ok {
+			c.q.round(ctx, "consume")
 			c.q.cl.end(done)
 		}
 		select {
 		case <-c.quit:
 			return
-		case <-t.C:
+		case due = <-t.C:
+			got = time.Now()
 		}
 	}
 }
