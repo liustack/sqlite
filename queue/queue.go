@@ -106,8 +106,8 @@ type Queue struct {
 	// on a connection would be found first.
 	table, subs string
 	sig         *queuehook.Signal
-	// reg is the queue as the signal of its file holds it, for sqlite.Stats:
-	// each round of cleanup gives it the messages it counted (count).
+	// reg is the queue as the driver holds it for sqlite.Stats: each round
+	// of cleanup gives it the messages it counted (count).
 	reg *queuehook.Queue
 	// fromV02 says the queue is on the default table, the one the messages
 	// of the table of v0.2 (oldTable) move to.
@@ -290,9 +290,25 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	// SQLite does not tell apart names of tables in other cases of ASCII
 	// letters, and the name has no other letters (validTable).
 	q.cl = cleanerOf(db, strings.ToLower(c.table), name, c.lim.every)
-	q.reg = q.sig.Queue(c.table, name)
+	if err := q.register(ctx, c.table); err != nil {
+		return nil, err
+	}
 	q.startClean()
 	return q, nil
+}
+
+// register gives the queue to sqlite.Stats, which lists it while db has a
+// connection to its file. Last in New: a New that fails lists nothing.
+func (q *Queue) register(ctx context.Context, table string) error {
+	c, err := q.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return c.Raw(func(driverConn any) (err error) {
+		q.reg, err = queuehook.Register(driverConn, table, q.name)
+		return err
+	})
 }
 
 // subsSQL gives the subscriptions of queue ?1, one in each row (sub): its

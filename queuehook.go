@@ -16,6 +16,16 @@ import (
 
 func init() {
 	queuehook.Of = signalOfConn
+	queuehook.Register = registerQueue
+}
+
+// registerQueue is queuehook.Register.
+func registerQueue(driverConn any, table, name string) (*queuehook.Queue, error) {
+	c, ok := driverConn.(*conn)
+	if !ok {
+		return nil, errors.New("sqlite: not a connection of github.com/liustack/sqlite")
+	}
+	return c.queues.Of(table, name), nil
 }
 
 // signalOfConn is queuehook.Of.

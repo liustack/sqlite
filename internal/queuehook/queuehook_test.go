@@ -75,23 +75,23 @@ func TestSignalCount(t *testing.T) {
 }
 
 // A queue is registered once, whatever case of letters its table is named
-// in, and the queues of a file come sorted by table and then name.
-func TestSignalQueues(t *testing.T) {
-	var s Signal
-	if q := s.Queues(); len(q) != 0 {
-		t.Fatalf("%d queues on a new signal", len(q))
+// in, and the queues come sorted by table and then name.
+func TestQueues(t *testing.T) {
+	var s Queues
+	if q := s.All(); len(q) != 0 {
+		t.Fatalf("%d queues at first", len(q))
 	}
-	b := s.Queue("jobs", "b")
-	a := s.Queue("jobs", "a")
-	s.Queue("_liustack_queue", "x")
-	if s.Queue("JOBS", "b") != b {
+	b := s.Of("jobs", "b")
+	a := s.Of("jobs", "a")
+	s.Of("_liustack_queue", "x")
+	if s.Of("JOBS", "b") != b {
 		t.Fatal("the table in other cases of letters made another queue")
 	}
-	if s.Queue("jobs", "B") == b {
+	if s.Of("jobs", "B") == b {
 		t.Fatal("a name in other cases of letters is the same queue")
 	}
 	var got []string
-	for _, q := range s.Queues() {
+	for _, q := range s.All() {
 		got = append(got, q.Table+"/"+q.Name)
 	}
 	if want := "_liustack_queue/x jobs/B jobs/a jobs/b"; strings.Join(got, " ") != want {

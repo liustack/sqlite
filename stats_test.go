@@ -437,14 +437,32 @@ func TestStatsMemory(t *testing.T) {
 	}
 }
 
-// The queues of a file are those registered on its signal, with no numbers
-// until a round of cleanup counted them.
+// queueOf registers the queue name in table with db, as queue.New
+// does.
+func queueOf(t *testing.T, db *sql.DB, table, name string) *queuehook.Queue {
+	t.Helper()
+	c, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var q *queuehook.Queue
+	if err := c.Raw(func(dc any) (err error) {
+		q, err = queuehook.Register(dc, table, name)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+// The queues of a file are those registered with its databases, with no
+// numbers until a round of cleanup counted them.
 func TestStatsQueues(t *testing.T) {
 	path := mPath(t)
 	db := mOpen(t, path)
-	s := signalOf(t, db)
-	s.Queue("jobs", "b")
-	a := s.Queue("jobs", "a")
+	queueOf(t, db, "jobs", "b")
+	a := queueOf(t, db, "jobs", "a")
 	f := fileReport(t, path)
 	if len(f.Queues) != 2 || f.Queues[0].Name != "a" || f.Queues[1].Name != "b" || !f.Queues[0].AsOf.IsZero() || f.Queues[0].Subs == nil {
 		t.Fatalf("queues %+v", f.Queues)
@@ -455,6 +473,25 @@ func TestStatsQueues(t *testing.T) {
 	want := QueueSubStats{Sub: "x", Waiting: 1, Delayed: 2, Held: 3, Dead: 4, OldestWaitTime: time.Second}
 	if !q.AsOf.Equal(at) || len(q.Subs) != 1 || q.Subs[0] != want {
 		t.Fatalf("queue %+v, want %v %+v", q, at, want)
+	}
+}
+
+// A queue that two databases of the file opened is listed once, with the
+// later count, and the queues of a database go as it closes.
+func TestStatsQueuesOfTwo(t *testing.T) {
+	path := mPath(t)
+	db1, db2 := mOpen(t, path), mOpen(t, path)
+	queueOf(t, db1, "jobs", "a").Count(time.Now(), []queuehook.Backlog{{Waiting: 2}})
+	queueOf(t, db1, "jobs", "b")
+	at := time.Now().Add(time.Second)
+	queueOf(t, db2, "JOBS", "a").Count(at, []queuehook.Backlog{{Waiting: 1}})
+	f := fileReport(t, path)
+	if len(f.Queues) != 2 || f.Queues[0].Name != "a" || !f.Queues[0].AsOf.Equal(at) || f.Queues[1].Name != "b" {
+		t.Fatalf("queues %+v", f.Queues)
+	}
+	db1.Close()
+	if f := fileReport(t, path); len(f.Queues) != 1 || f.Queues[0].Name != "a" || f.Queues[0].Table != "JOBS" {
+		t.Fatalf("queues %+v once the first database closed", f.Queues)
 	}
 }
 

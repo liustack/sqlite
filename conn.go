@@ -29,6 +29,9 @@ type conn struct {
 
 	wl      *writeLock // the file's write lock, nil for memory
 	writing bool       // the connection holds wl
+	// queues are those of the connector (Connector.queues), which Stats
+	// lists while the connection is open.
+	queues *queuehook.Queues
 	// shared and keepOut are the connection's part of the counts of wl, and
 	// waitCtx is the context of what the connection runs now outside a
 	// step: a prepare, a BEGIN, the PRAGMAs of the DSN (busy.go).

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -71,4 +72,38 @@ func TestReportQueues(t *testing.T) {
 		q.Subs[0].Waiting != 2 || q.Subs[1].Waiting != 2 || q.Subs[0].Dead != 0 {
 		t.Fatalf("%+v, want audit and mail with 2 messages waiting each", q.Subs)
 	}
+}
+
+// A queue is listed while its database has a connection to the file. Once
+// the database closes, the file opened again by another lists the queues of
+// that one only, also while the program still holds the old queue.
+func TestReportQueuesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	db := openPath(t, path)
+	jobs := newQueue(t, db, "jobs")
+	publish(t, jobs, "a")
+	if err := jobs.round(t.Context(), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if f := reported(t, path); f == nil || len(f.Queues) != 1 || f.Queues[0].AsOf.IsZero() {
+		t.Fatalf("sqlite.Stats of the file of a queue: %+v", f)
+	}
+	db.Close()
+
+	again := openPath(t, path)
+	if err := again.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	f := reported(t, path)
+	if f == nil {
+		t.Fatal("sqlite.Stats does not list the file opened again")
+	}
+	if len(f.Queues) != 0 {
+		t.Fatalf("queues %+v of a database that closed", f.Queues)
+	}
+	newQueue(t, again, "jobs")
+	if f := reported(t, path); len(f.Queues) != 1 || !f.Queues[0].AsOf.IsZero() {
+		t.Fatalf("queues %+v, want the new one, not counted yet", f.Queues)
+	}
+	runtime.KeepAlive(jobs)
 }

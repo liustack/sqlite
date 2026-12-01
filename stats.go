@@ -63,7 +63,9 @@ type FileStats struct {
 	// kept by its connection.
 	Statements StatementStats
 	// Queues are the queues of package queue that this process opened on
-	// the file, sorted by Table and then Name.
+	// the file with a database (sql.DB) that has a connection to it now,
+	// sorted by Table and then Name. A queue that two of them opened is
+	// listed once, with the later count.
 	Queues []QueueStats
 	// Replica is how replication of the file stands, nil when this process
 	// does not replicate it.
@@ -192,6 +194,7 @@ func Stats() Report {
 	type open struct {
 		l            *writeLock
 		hits, misses int64
+		queues       []*queuehook.Queues // those of the connectors of its connections
 	}
 	// The counts of the connections are read with the list held, as a
 	// connection that closes adds its own to those of its file then: read
@@ -203,12 +206,15 @@ func Stats() Report {
 		for _, c := range l.conns {
 			f.hits += c.hits.Load()
 			f.misses += c.misses.Load()
+			if !slices.Contains(f.queues, c.queues) {
+				f.queues = append(f.queues, c.queues)
+			}
 		}
 		files = append(files, f)
 	}
 	writeLocks.Unlock()
 	for _, f := range files {
-		r.Files = append(r.Files, f.l.report(f.hits, f.misses))
+		r.Files = append(r.Files, f.l.report(f.hits, f.misses, f.queues))
 	}
 	slices.SortStableFunc(r.Files, func(a, b FileStats) int { return strings.Compare(a.Path, b.Path) })
 	return r
@@ -244,8 +250,8 @@ type counters struct {
 }
 
 // report is what Stats says of the file of l, whose connections had hits
-// and misses.
-func (l *writeLock) report(hits, misses int64) FileStats {
+// and misses and whose connectors have queues.
+func (l *writeLock) report(hits, misses int64, queues []*queuehook.Queues) FileStats {
 	n := &l.n
 	f := FileStats{
 		Path: l.path,
@@ -268,10 +274,21 @@ func (l *writeLock) report(hits, misses int64) FileStats {
 	if page := n.pageSize.Load(); page > 0 {
 		f.WAL.SizeBytes = n.walFrames.Load() * (page + walFrameHeader)
 	}
-	if s := l.signal.Load(); s != nil {
-		for _, q := range s.Queues() {
-			f.Queues = append(f.Queues, queueStats(q))
+	var all []*queuehook.Queue
+	for _, r := range queues {
+		all = append(all, r.All()...)
+	}
+	// Two sql.DB of the file may each have opened the queue: their last
+	// counts are of the same rows, and the later one is given.
+	slices.SortStableFunc(all, queuehook.CompareQueues)
+	for i, q := range all {
+		if i+1 < len(all) && queuehook.CompareQueues(q, all[i+1]) == 0 {
+			if a, b := q.Counted(), all[i+1].Counted(); a != nil && (b == nil || a.At.After(b.At)) {
+				all[i+1] = q
+			}
+			continue
 		}
+		f.Queues = append(f.Queues, queueStats(q))
 	}
 	if g := n.replica.Load(); g != nil {
 		s := (*g)()
