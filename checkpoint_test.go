@@ -10,6 +10,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -513,4 +514,82 @@ func TestBusyTimeoutFailedPragma(t *testing.T) {
 	if dc := failKeptPragma(t, c, "busy_timeout"); dc.busyTimeout != 7*time.Millisecond {
 		t.Errorf("the write lock waits %v, want the 7 ms SQLite has", dc.busyTimeout)
 	}
+}
+
+// A commit of another process while this one checkpoints leaves frames the
+// checkpoint did not see, so the next writer cannot start the WAL over and
+// adds its frames at the end, as every writer after it does until a later
+// checkpoint. Then each commit writes past the end of the file, and its sync
+// waits longer on some disks: on ext4 a writer that wrote all the time beside
+// another process committed at a third of its speed. So the checkpoint runs
+// once more at once, and copies those frames too.
+func TestCheckpointAfterOtherProcessCommitted(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(50)")
+	walTable(t, db)
+	l := walLock(t, db)
+	p := startPeer(t, "driver", path)
+	p.want(`SELECT count(*) FROM t`, "2000")
+
+	// The sync of the database file at the end of the next checkpoint waits
+	// until the other process has committed.
+	var armed atomic.Bool
+	syncing, committed := make(chan struct{}), make(chan struct{})
+	vfs.SetFault(func(name string, op vfs.Op) int {
+		if op == vfs.OpSync && strings.HasSuffix(name, "m.db") && armed.CompareAndSwap(true, false) {
+			close(syncing)
+			<-committed
+		}
+		return vfs.OK
+	})
+	t.Cleanup(func() { vfs.SetFault(nil) })
+	ran0 := l.walCheckpoints.Load()
+	armed.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		for k := 0; l.walCheckpoints.Load() == ran0; k++ {
+			if k > 200 {
+				done <- errors.New("no checkpoint in 200 writes")
+				return
+			}
+			if _, err := db.Exec(`UPDATE t SET v = randomblob(1000) WHERE k = ?`, k); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	select {
+	case <-syncing:
+	case err := <-done:
+		t.Fatalf("no checkpoint synced the database: %v", err)
+	}
+	p.want(`INSERT INTO t VALUES (2000, randomblob(1000))`, "")
+	close(committed)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// The next commit starts the WAL over.
+	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 0`)
+	if n := walFrames(t, db); n > 10 {
+		t.Errorf("the WAL has %d frames after the commit that followed the checkpoint, want it started over", n)
+	}
+}
+
+// walFrames is the length of the WAL of db in frames.
+func walFrames(t *testing.T, db *sql.DB) uint32 {
+	t.Helper()
+	sc, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	var n uint32
+	ok := false
+	sc.Raw(func(dc any) error { n, _, ok = dc.(*conn).c.WALNow(); return nil })
+	if !ok {
+		t.Fatal("the connection has not read the WAL")
+	}
+	return n
 }

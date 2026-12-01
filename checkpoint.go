@@ -74,9 +74,24 @@ func (c *conn) walDue(l *writeLock, frames int64, salt uint32) bool {
 // and waits for no one. One that could not run, as when c has a query open
 // or another checkpoint runs, does not count: the next commit tries again,
 // as SQLite does at each commit past wal_autocheckpoint.
+//
+// A writer of another process can commit while it runs, as the write lock
+// of SQLite is free (no writer of this process can: c holds l). The
+// checkpoint copies only the frames it saw, so the next writer cannot start
+// the WAL over, and every commit adds its frames at the end of the file
+// until the next checkpoint, each a write that makes the file longer, whose
+// sync takes longer on some disks: on ext4 with synchronous=FULL a writer
+// committed at a third of its speed. And a writer of another process that
+// waits for the lock gets it in the time of a checkpoint more often than
+// in the gaps between commits. So when the WAL grew while it ran, it runs
+// once more at once, and copies those frames, most often a few.
 func (c *conn) checkpoint(l *writeLock, frames int64) {
-	if _, _, err := c.c.Checkpoint(csqlite.CheckpointPassive); err != nil {
+	saw, _, err := c.c.Checkpoint(csqlite.CheckpointPassive)
+	if err != nil {
 		return
+	}
+	if now, salt, ok := c.c.WALNow(); ok && salt == l.walSalt && int64(now) > int64(saw) {
+		c.c.Checkpoint(csqlite.CheckpointPassive)
 	}
 	l.walAt = frames
 	l.walCheckpoints.Add(1)
