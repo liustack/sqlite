@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -129,7 +130,7 @@ func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (*result, err
 		return nil, errStmtClosed
 	}
 	if c.retired() {
-		return nil, driver.ErrBadConn
+		return nil, c.refusal()
 	}
 	if err := c.txEnded(); err != nil {
 		return nil, err
@@ -242,7 +243,7 @@ func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (*rows, erro
 		return nil, errStmtClosed
 	}
 	if c.retired() {
-		return nil, driver.ErrBadConn
+		return nil, c.refusal()
 	}
 	if err := c.txEnded(); err != nil {
 		return nil, err
@@ -308,7 +309,9 @@ func (s *stmt) bind(args []driver.NamedValue) error {
 		return fmt.Errorf("sqlite: %d arguments for %d parameters", len(args), s.nparams)
 	}
 	// bound marks what the arguments bind when some have names: SQLite would
-	// read a parameter left out as NULL.
+	// read a parameter left out as NULL, and keep the last of two arguments
+	// for one parameter. Without names each argument has a number of its
+	// own.
 	var small [64]bool
 	var bound []bool
 	if named {
@@ -326,6 +329,12 @@ func (s *stmt) bind(args []driver.NamedValue) error {
 			}
 		} else if i > s.nparams {
 			return fmt.Errorf("sqlite: %d arguments for %d parameters", len(args), s.nparams)
+		}
+		if bound != nil {
+			if bound[i-1] {
+				return fmt.Errorf("sqlite: two arguments for parameter %s", s.param(i))
+			}
+			bound[i-1] = true
 		}
 		var err error
 		switch v := a.Value.(type) {
@@ -357,14 +366,19 @@ func (s *stmt) bind(args []driver.NamedValue) error {
 		if err != nil {
 			return err
 		}
-		if bound != nil {
-			bound[i-1] = true
-		}
 	}
 	if bound != nil {
 		return s.allBound(bound)
 	}
 	return nil
+}
+
+// param names parameter i in an error: by its name, or its number.
+func (s *stmt) param(i int) string {
+	if n := s.s.ParamName(i); n != "" {
+		return n
+	}
+	return strconv.Itoa(i)
 }
 
 // allBound says each parameter has an argument, given what bound marks. One
@@ -373,13 +387,9 @@ func (s *stmt) bind(args []driver.NamedValue) error {
 // it does with no names.
 func (s *stmt) allBound(bound []bool) error {
 	for i := range s.nparams {
-		if bound[i] {
-			continue
+		if !bound[i] {
+			return fmt.Errorf("sqlite: no argument for parameter %s", s.param(i+1))
 		}
-		if n := s.s.ParamName(i + 1); n != "" {
-			return fmt.Errorf("sqlite: no argument for parameter %s", n)
-		}
-		return fmt.Errorf("sqlite: no argument for parameter %d", i+1)
 	}
 	return nil
 }

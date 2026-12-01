@@ -442,6 +442,129 @@ func TestExecArgsOfSeveralStatements(t *testing.T) {
 	}
 }
 
+// An Exec whose arguments do not fit its statement runs nothing of it, and
+// says so: one argument too many or too few, a name too many, too few, or
+// of no parameter, two arguments for one parameter, as one name twice or a
+// name and a number. The statement fails before it steps, both alone and in
+// the batch of another connection, which binds it there (runOne), and the
+// other writes of that batch run. A statement of the Exec before the one
+// that does not fit ran, as with any other error of a later statement.
+func TestExecArgsNotFit(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		name   string
+		sql    string
+		args   []any
+		before int // the rows of h the statements before it write
+	}{
+		{"one too many", `INSERT INTO t(x) VALUES (?)`, []any{1, 2}, 0},
+		{"one too few", `INSERT INTO t VALUES (?, ?)`, []any{1}, 0},
+		{"one too many, then a comment", `INSERT INTO t(x) VALUES (?); -- done`, []any{1, 2}, 0},
+		{"a name too many", `INSERT INTO t(x) VALUES (:a)`, []any{sql.Named("a", 1), sql.Named("b", 2)}, 0},
+		{"a name too few", `INSERT INTO t VALUES (:a, :b)`, []any{sql.Named("a", 1)}, 0},
+		{"a name of no parameter", `INSERT INTO t(x) VALUES (:a)`, []any{sql.Named("b", 1)}, 0},
+		{"a name twice", `INSERT INTO t(x) VALUES (:a)`, []any{sql.Named("a", 1), sql.Named("a", 2)}, 0},
+		// :a is parameter 1, and so is ?1.
+		{"a number and a name of one parameter", `INSERT INTO t VALUES (:a, ?1)`, []any{5, sql.Named("a", 1)}, 0},
+		{"a name and a number of one parameter", `INSERT INTO t VALUES (:a, ?1)`, []any{sql.Named("a", 1), 5}, 0},
+		{"one too many after a statement", `INSERT INTO h VALUES (?); INSERT INTO t(x) VALUES (?)`, []any{1, 2, 3}, 1},
+		{"one too few after a statement", `INSERT INTO h VALUES (?); INSERT INTO t VALUES (?, ?)`, []any{1, 2}, 1},
+	} {
+		for _, merged := range []bool{false, true} {
+			if merged && c.before > 0 {
+				continue // the statement after the first finds the lock free
+			}
+			t.Run(fmt.Sprintf("%s/merged %v", c.name, merged), func(t *testing.T) {
+				db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode(WAL)")
+				mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(x, y); CREATE TABLE u(x); CREATE TABLE g(x)`)
+				var holder *sql.Tx
+				if merged {
+					var err error
+					if holder, err = db.BeginTx(ctx, nil); err != nil {
+						t.Fatal(err)
+					}
+					mExec(t, holder, `INSERT INTO u VALUES (1)`)
+				}
+				bad := make(chan error, 1)
+				go func() {
+					_, err := db.ExecContext(ctx, c.sql, c.args...)
+					bad <- err
+				}()
+				var good chan execAnswer
+				if merged {
+					waitFor(t, 1)
+					good = execAsync(ctx, db, `INSERT INTO g VALUES (1)`)
+					waitFor(t, 2)
+					if err := holder.Commit(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := await(t, bad, "the Exec"); err == nil {
+					t.Fatal("an Exec whose arguments do not fit its statement succeeded")
+				}
+				if n := mCount(t, db, `SELECT count(*) FROM t`); n != 0 {
+					t.Fatalf("the Exec failed and wrote %d rows", n)
+				}
+				if n := mCount(t, db, `SELECT count(*) FROM h`); n != c.before {
+					t.Fatalf("%d rows of the statements before, want %d", n, c.before)
+				}
+				if merged {
+					if a := await(t, good, "the other write of the batch"); a.err != nil {
+						t.Fatalf("the other write of the batch got %v", a.err)
+					}
+					if n := mCount(t, db, `SELECT count(*) FROM g`); n != 1 {
+						t.Fatalf("%d rows of the other write of the batch", n)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A query or a prepared statement takes one statement, and a text of more
+// is refused without the statements after the first being prepared: SQLite
+// applies a PRAGMA that sets something as it prepares it.
+func TestOneStatementPreparesNoOther(t *testing.T) {
+	ctx := context.Background()
+	db := mOpen(t, "file:"+mPath(t))
+	sc, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	mExec(t, sc, `PRAGMA temp_store=FILE; CREATE TEMP TABLE tt(x); INSERT INTO tt VALUES (1)`)
+	for _, call := range []struct {
+		name string
+		do   func(q string) error
+	}{
+		{"Query", func(q string) error {
+			rows, err := sc.QueryContext(ctx, q)
+			if err == nil {
+				rows.Close()
+			}
+			return err
+		}},
+		{"Prepare", func(q string) error {
+			st, err := sc.PrepareContext(ctx, q)
+			if err == nil {
+				st.Close()
+			}
+			return err
+		}},
+	} {
+		if err := call.do(`SELECT 1; PRAGMA temp_store=MEMORY`); err == nil {
+			t.Errorf("%s of two statements succeeded", call.name)
+		}
+		var n int
+		if err := sc.QueryRowContext(ctx, `SELECT count(*) FROM tt`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("after the %s the temporary table has %d rows, %v: the PRAGMA after the first statement took effect", call.name, n, err)
+		}
+		if err := call.do(`SELECT 1; -- one statement`); err != nil {
+			t.Errorf("%s of one statement and a comment: %v", call.name, err)
+		}
+	}
+}
+
 func TestMissingArgument(t *testing.T) {
 	db := mOpen(t, "file:"+mPath(t))
 	mExec(t, db, `CREATE TABLE a(x, y)`)
@@ -2014,4 +2137,375 @@ func TestReleaseDropsRequestOfCallerThatLeft(t *testing.T) {
 	if l.held || len(l.queue) != 0 {
 		t.Fatalf("held %v, %d in the queue: want the lock free", l.held, len(l.queue))
 	}
+}
+
+// heldBatch is a database whose Go function hold() blocks the first time it
+// is called, until goOn is called: a statement that calls it is running in
+// SQLite once started is closed.
+type heldBatch struct {
+	db      *sql.DB
+	started chan struct{}
+	goOn    func()
+}
+
+func newHeldBatch(t *testing.T) *heldBatch {
+	t.Helper()
+	started, held := make(chan struct{}), make(chan struct{})
+	start := sync.OnceFunc(func() { close(started) })
+	goOn := sync.OnceFunc(func() { close(held) })
+	t.Cleanup(goOn)
+	cn, err := NewConnector("file:"+mPath(t)+"?_pragma=journal_mode(WAL)", WithFunction("hold", 0, func([]driver.Value) (driver.Value, error) {
+		start()
+		<-held
+		return int64(1), nil
+	}, Innocuous))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(cn)
+	t.Cleanup(func() { db.Close() })
+	mExec(t, db, `CREATE TABLE h(x); CREATE TABLE t(x); CREATE TABLE u(x)`)
+	return &heldBatch{db: db, started: started, goOn: goOn}
+}
+
+// heldInsert writes 100 rows into u, and stops in hold() at the first.
+const heldInsert = `INSERT INTO u SELECT hold() FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r LIMIT 100) SELECT x FROM r)`
+
+// waitFor waits until n callers wait for a write lock.
+func waitFor(t *testing.T, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); waiting() < n; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d statements wait", waiting(), n)
+		}
+	}
+}
+
+// execAnswer is what an Exec gave: its RowsAffected, or its error.
+type execAnswer struct {
+	n   int64
+	err error
+}
+
+func execAsync(ctx context.Context, db *sql.DB, q string) chan execAnswer {
+	ch := make(chan execAnswer, 1)
+	go func() {
+		r, err := db.ExecContext(ctx, q)
+		var n int64
+		if err == nil {
+			n, err = r.RowsAffected()
+		}
+		ch <- execAnswer{n, err}
+	}()
+	return ch
+}
+
+func await[T any](t *testing.T, ch chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s does not return", what)
+		panic("unreachable")
+	}
+}
+
+// heldBatchRun has a transaction begun by begin (one row in h) give the
+// lock back to a batch of two queued callers: the first inserts a row into
+// t, then the second runs heldInsert with ctx. stop is called while the
+// second statement runs in SQLite, in hold(), which goes on a little later,
+// for stop to reach SQLite.
+func heldBatchRun(t *testing.T, b *heldBatch, begin func() (*sql.Tx, error), ctx context.Context, stop func()) (first, second execAnswer) {
+	t.Helper()
+	tx, err := begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, tx, `INSERT INTO h VALUES (1)`)
+	firstCh := execAsync(context.Background(), b.db, `INSERT INTO t VALUES (1)`)
+	waitFor(t, 1)
+	secondCh := execAsync(ctx, b.db, heldInsert)
+	waitFor(t, 2)
+	committed := make(chan error, 1)
+	go func() { committed <- tx.Commit() }()
+	await(t, b.started, "the second statement of the batch")
+	stop()
+	time.Sleep(20 * time.Millisecond)
+	b.goOn()
+	if err := await(t, committed, "the holder's commit"); err != nil {
+		t.Fatal(err)
+	}
+	return await(t, firstCh, "the first caller"), await(t, secondCh, "the second caller")
+}
+
+// checkHeldBatch checks what the two callers of heldBatchRun got against
+// the database: each must be told what became of its rows. The first may
+// lose its write only to the second's own context, which ended the whole
+// transaction (cancelled): it then gets SQLITE_ABORT_ROLLBACK over the
+// interrupt, and its row is not there. Otherwise it must succeed. The
+// holder's row, committed before the batch, is there whatever happens.
+func checkHeldBatch(t *testing.T, b *heldBatch, first, second execAnswer, secondCtx context.Context, cancelled bool) {
+	t.Helper()
+	if n := mCount(t, b.db, `SELECT count(*) FROM h`); n != 1 {
+		t.Errorf("h holds %d rows, want the 1 of the holder", n)
+	}
+	var e *Error
+	rows := mCount(t, b.db, `SELECT count(*) FROM t`)
+	switch {
+	case first.err == nil:
+		if first.n != 1 || rows != 1 {
+			t.Errorf("the first caller succeeded with %d rows, and t holds %d: want 1 and 1", first.n, rows)
+		}
+	case cancelled && errors.As(first.err, &e) && e.ExtendedCode() == ABORT_ROLLBACK && !errors.Is(first.err, context.Canceled) &&
+		errors.As(errors.Unwrap(first.err), &e) && e.Code() == INTERRUPT:
+		if rows != 0 {
+			t.Errorf("the first caller got %v, and t holds its row", first.err)
+		}
+	default:
+		t.Errorf("the first caller got %v (t holds %d rows), want its own result", first.err, rows)
+	}
+	n := mCount(t, b.db, `SELECT count(*) FROM u`)
+	switch {
+	case second.err == nil:
+		if second.n != 100 || n != 100 {
+			t.Errorf("the second caller succeeded with %d rows, and u holds %d: want 100 and 100", second.n, n)
+		}
+	case secondCtx.Err() != nil && errors.Is(second.err, secondCtx.Err()):
+		if n != 0 {
+			t.Errorf("the second caller got %v, and u holds %d of its rows", second.err, n)
+		}
+	default:
+		t.Errorf("the second caller got %v, not the error of its own context (u holds %d rows)", second.err, n)
+	}
+}
+
+// The context of one caller ends while its statement runs in a batch, after
+// the statement of another caller ran in the same transaction. The driver
+// interrupts the statement, and SQLite rolls the whole transaction back:
+// the other caller's write is gone too. Each caller must be told so, and
+// none may be told a write succeeded that is not there.
+func TestMergeCancelAnswersTruly(t *testing.T) {
+	b := newHeldBatch(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first, second := heldBatchRun(t, b, func() (*sql.Tx, error) { return b.db.Begin() }, ctx, cancel)
+	checkHeldBatch(t, b, first, second, ctx, true)
+}
+
+// The connection that runs a batch has rows open that hold no transaction
+// (a query of no table) as it gives the lock back to the queue. The context
+// of those rows ends while a statement of the batch runs. It is the context
+// of none of the callers of the batch, so none of them may lose its write
+// to it.
+func TestMergeRowsCancelKeepsBatch(t *testing.T) {
+	b := newHeldBatch(t)
+	sc, err := b.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	rctx, rcancel := context.WithCancel(context.Background())
+	defer rcancel()
+	rows, err := sc.QueryContext(rctx, `SELECT 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	first, second := heldBatchRun(t, b, func() (*sql.Tx, error) { return sc.BeginTx(context.Background(), nil) }, context.Background(), rcancel)
+	checkHeldBatch(t, b, first, second, context.Background(), false)
+}
+
+// A connection with a statement not done runs no batch for others, neither
+// as it gives the lock back nor as it is handed the lock for a request of
+// its own. SQLite keeps an interrupt of a connection for as long as one of
+// its statements is not done, and every statement the connection starts
+// meanwhile fails with it. Here an interrupt is left on the connection, as
+// one that came just after the statement it was for ended.
+func TestBusyConnRunsNoBatch(t *testing.T) {
+	for _, way := range []string{"release", "lead"} {
+		t.Run(way, func(t *testing.T) {
+			c, other := twoConns(t)
+			mustExec(t, c, `CREATE TABLE t(x)`)
+			const q = `INSERT INTO t VALUES (2)`
+			ds, err := c.PrepareContext(context.Background(), q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ds.Close()
+			rows, err := c.QueryContext(context.Background(), `SELECT 1`, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			if err := c.c.Interrupt(); err != nil {
+				t.Fatal(err)
+			}
+			queued := batchReq(`INSERT INTO t VALUES (1)`)
+			queued.key = c.key
+			wl := c.wl
+			wl.mu.Lock()
+			wl.held = true
+			wl.queue = append(wl.queue, queued)
+			wl.mu.Unlock()
+			switch way {
+			case "release":
+				wl.release(c)
+			case "lead":
+				own := batchReq(q)
+				own.key, own.handed = c.key, true
+				// The request of c itself runs alone on c, and SQLite gives
+				// it the interrupt of its own connection, as it would
+				// without group commit.
+				if _, err := c.answered(context.Background(), ds.(*stmt), own); !isCode(err, INTERRUPT) {
+					t.Errorf("c's own request got %v, want the interrupt of its connection", err)
+				}
+			}
+			if queued.err != nil || !queued.handed {
+				t.Fatalf("the queued request got %v, handed %v: want the lock handed to its caller", queued.err, queued.handed)
+			}
+			if n := countOf(t, other, `SELECT count(*) FROM t`); n != 0 {
+				t.Fatalf("%d rows: c ran a statement for another caller", n)
+			}
+		})
+	}
+}
+
+// An interrupt that comes as a merged statement ends stays on the
+// connection: the watch of the statement stops only once the interrupt is
+// done, and SQLite lets an interrupt go only as a statement starts while no
+// other statement of the connection runs. In a batch none does (canMerge),
+// and each request is reset before its RELEASE, so the next statement of the
+// batch, whatever it is, lets the interrupt go and runs as usual. With a
+// statement of the connection running, the interrupt stays and fails it.
+// Either way the transaction stays open only on a connection that is bad,
+// and each caller is told the truth: a success for a write that is there
+// once the connection closes, an error for one that is not, and nothing for
+// a request that goes back to the queue, which never ran.
+func TestLateInterrupt(t *testing.T) {
+	reqs := []struct {
+		sql   string
+		count string // its row, as the other connection counts it
+		alone int    // the extended code it gets when nothing comes late
+	}{
+		{`INSERT INTO t VALUES (1)`, `SELECT count(*) FROM t WHERE x = 1`, 0},
+		// Undone by ROLLBACK TO merge, as its own COMMIT would fail.
+		{`INSERT INTO f VALUES (5)`, `SELECT count(*) FROM f`, CONSTRAINT_FOREIGNKEY},
+		// Its step leaves rows to read: it must be reset before its RELEASE.
+		{`INSERT INTO t VALUES (2) RETURNING x`, `SELECT count(*) FROM t WHERE x = 2`, 0},
+		{`INSERT INTO t VALUES (3)`, `SELECT count(*) FROM t WHERE x = 3`, 0},
+	}
+	// Each statement of the batch the driver runs itself, each time it runs.
+	for _, at := range []struct {
+		sql string
+		n   int
+	}{
+		{"BEGIN IMMEDIATE", 1},
+		{"SAVEPOINT merge", 1}, {"SAVEPOINT merge", 2}, {"SAVEPOINT merge", 3}, {"SAVEPOINT merge", 4},
+		{"ROLLBACK TO merge", 1},
+		{"RELEASE merge", 1}, {"RELEASE merge", 2}, {"RELEASE merge", 3}, {"RELEASE merge", 4},
+		{"COMMIT", 1},
+	} {
+		for _, running := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s %d/running %v", at.sql, at.n, running), func(t *testing.T) {
+				cn, err := NewConnector("file:" + mPath(t) + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var cs [2]*conn
+				for i := range cs {
+					dc, err := cn.Connect(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					cs[i] = dc.(*conn)
+					t.Cleanup(func() { cs[i].Close() })
+				}
+				c, other := cs[0], cs[1]
+				mustExec(t, c, `CREATE TABLE t(x); CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE f(x REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)`)
+				var rows driver.Rows
+				if running {
+					// Only a batch run from here can have one: canMerge
+					// refuses it.
+					if rows, err = c.QueryContext(context.Background(), `SELECT 1`, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				batch := make([]*request, len(reqs))
+				for i, q := range reqs {
+					batch[i] = batchReq(q.sql)
+				}
+				seen := 0
+				setControlFault(t, func(cc *conn, sql string) error {
+					if cc != c || sql != at.sql {
+						return nil
+					}
+					if !running && c.c.Active() {
+						t.Errorf("a statement of the batch is not done as %s starts", sql)
+					}
+					if seen++; seen == at.n {
+						c.c.Interrupt()
+					}
+					return nil
+				})
+				back := c.runBatch(batch)
+				controlFault = nil
+				if seen < at.n {
+					t.Fatalf("%s ran %d times, want %d", at.sql, seen, at.n)
+				}
+				if !c.c.AutoCommit() && !c.bad {
+					t.Fatal("the transaction of the batch is open on a connection that is not bad")
+				}
+				if rows != nil {
+					rows.Close()
+				}
+				c.Close()
+				queued := map[*request]bool{}
+				for _, r := range back {
+					queued[r] = true
+				}
+				for i, r := range batch {
+					n := countOf(t, other, reqs[i].count)
+					if queued[r] {
+						select {
+						case <-r.done:
+							t.Errorf("%s: back in the queue, and answered", r.sql)
+						default:
+						}
+						if n != 0 {
+							t.Errorf("%s: back in the queue, and its row is there", r.sql)
+						}
+						continue
+					}
+					select {
+					case <-r.done:
+					default:
+						t.Fatalf("%s: neither answered nor back in the queue", r.sql)
+					}
+					if r.err == nil && n != 1 || r.err != nil && n != 0 {
+						t.Errorf("%s: got %v, and %d of its rows are there", r.sql, r.err, n)
+					}
+					if !running && codeOf(r.err) != reqs[i].alone {
+						t.Errorf("%s: got %v, want what it gets alone (code %d)", r.sql, r.err, reqs[i].alone)
+					}
+				}
+				if !running && len(back) != 0 {
+					t.Errorf("%d requests back in the queue: the late interrupt stopped the batch", len(back))
+				}
+			})
+		}
+	}
+}
+
+// codeOf is the extended code of err, 0 for nil and -1 for an error that is
+// not SQLite's.
+func codeOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		return e.ExtendedCode()
+	}
+	return -1
 }
