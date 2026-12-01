@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,6 +51,22 @@ func fileReport(t *testing.T, path string) FileStats {
 	return f
 }
 
+// slowOp has each op on a file whose name ends with suffix sleep d first,
+// for the rest of the test. The times of Stats are read on the clock of Go,
+// which moves a tick of the system's timer at a time on windows, up to
+// 15.625ms: a commit or a checkpoint shorter than a tick may read 0 there.
+// A sleep ends by that same clock, so an event that sleeps d reads d at
+// least on every system.
+func slowOp(t *testing.T, suffix string, op vfs.Op, d time.Duration) {
+	vfs.SetFault(func(path string, o vfs.Op) int {
+		if o == op && strings.HasSuffix(path, suffix) {
+			time.Sleep(d)
+		}
+		return vfs.OK
+	})
+	t.Cleanup(func() { vfs.SetFault(nil) })
+}
+
 // A write or a transaction that changed rows and committed is a commit, with
 // the time it took. One rolled back, one that failed and one that changed
 // nothing are not.
@@ -58,6 +75,8 @@ func TestStatsCommits(t *testing.T) {
 	db := mOpen(t, path)
 	mExec(t, db, `CREATE TABLE t (x INTEGER PRIMARY KEY, y)`)
 	w0 := fileReport(t, path).Writes
+	// Each commit writes the WAL, and each write of it takes 1ms more.
+	slowOp(t, "-wal", vfs.OpWrite, time.Millisecond)
 
 	mExec(t, db, `INSERT INTO t VALUES (1, 'a')`)
 	tx, err := db.Begin()
@@ -85,8 +104,8 @@ func TestStatsCommits(t *testing.T) {
 	if n := w.Commits - w0.Commits; n != 2 {
 		t.Errorf("%d commits, want 2: a write and a transaction", n)
 	}
-	if w.CommitTime <= w0.CommitTime {
-		t.Errorf("commit time %v, was %v", w.CommitTime, w0.CommitTime)
+	if d := w.CommitTime - w0.CommitTime; d < 2*time.Millisecond {
+		t.Errorf("commit time %v of two commits that write the WAL for 1ms at least each", d)
 	}
 	if w.Merged != w0.Merged || w.LockWaits != w0.LockWaits || w.Busy != w0.Busy {
 		t.Errorf("one writer: %+v, was %+v", w, w0)
@@ -122,6 +141,9 @@ func TestStatsMerged(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	// Each write read the start of its wait before it counted as waiting,
+	// so each waits 1ms at least, on every clock (slowOp).
+	time.Sleep(time.Millisecond)
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -141,8 +163,8 @@ func TestStatsMerged(t *testing.T) {
 	if d := w.LockWaits - w0.LockWaits; d != n {
 		t.Errorf("%d lock waits, want %d", d, n)
 	}
-	if w.LockWaitTime <= w0.LockWaitTime {
-		t.Errorf("lock wait time %v, was %v", w.LockWaitTime, w0.LockWaitTime)
+	if d := w.LockWaitTime - w0.LockWaitTime; d < n*time.Millisecond {
+		t.Errorf("lock wait time %v of %d writes that waited 1ms at least each", d, n)
 	}
 	if w.Busy != w0.Busy {
 		t.Errorf("%d busy, was %d", w.Busy, w0.Busy)
@@ -248,15 +270,19 @@ func TestStatsCheckpoints(t *testing.T) {
 	db := mOpen(t, "file:"+path+"?_pragma=wal_autocheckpoint(10)&_pragma=page_size(4096)")
 	mExec(t, db, `CREATE TABLE t (x)`)
 	f0 := fileReport(t, path)
+	// In WAL mode only a checkpoint writes the database file, and each
+	// write of it takes 1ms more. Each checkpoint here copies pages.
+	slowOp(t, ".db", vfs.OpWrite, time.Millisecond)
 	for range 40 {
 		mExec(t, db, `INSERT INTO t VALUES (randomblob(3000))`)
 	}
 	f := fileReport(t, path)
-	if d := f.WAL.Checkpoints - f0.WAL.Checkpoints; d < 3 {
-		t.Errorf("%d checkpoints in 40 writes of a page each, wal_autocheckpoint 10", d)
+	n := f.WAL.Checkpoints - f0.WAL.Checkpoints
+	if n < 3 {
+		t.Errorf("%d checkpoints in 40 writes of a page each, wal_autocheckpoint 10", n)
 	}
-	if f.WAL.CheckpointTime <= f0.WAL.CheckpointTime {
-		t.Errorf("checkpoint time %v, was %v", f.WAL.CheckpointTime, f0.WAL.CheckpointTime)
+	if d := f.WAL.CheckpointTime - f0.WAL.CheckpointTime; d < time.Duration(n)*time.Millisecond {
+		t.Errorf("checkpoint time %v of %d checkpoints that write the database for 1ms at least each", d, n)
 	}
 	if n := f.WAL.SizeBytes; n <= 0 || n%(4096+24) != 0 {
 		t.Errorf("the WAL is %d bytes, want frames of 4096+24 bytes", n)
@@ -704,6 +730,8 @@ func TestStatsTxCommitTime(t *testing.T) {
 	db := mOpen(t, path)
 	mExec(t, db, `CREATE TABLE t (x)`)
 	w0 := fileReport(t, path).Writes
+	// The COMMIT writes the WAL, and each write of it takes 1ms more.
+	slowOp(t, "-wal", vfs.OpWrite, time.Millisecond)
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -716,8 +744,8 @@ func TestStatsTxCommitTime(t *testing.T) {
 	if d := w.Commits - w0.Commits; d != 1 {
 		t.Errorf("%d commits, want 1", d)
 	}
-	if d := w.CommitTime - w0.CommitTime; d <= 0 {
-		t.Errorf("commit time %v of a transaction", d)
+	if d := w.CommitTime - w0.CommitTime; d < time.Millisecond {
+		t.Errorf("commit time %v of a transaction whose COMMIT writes the WAL for 1ms at least", d)
 	}
 }
 
@@ -730,8 +758,16 @@ func TestStatsFailedCheckpoint(t *testing.T) {
 	l := walLock(t, db)
 	f0, ok0 := fileReport(t, path), l.walCheckpoints.Load()
 	// In WAL mode only a checkpoint writes the database file: the first
-	// one fails, and no write follows it.
-	failed := failOp(t, ".db", vfs.OpWrite, 1, vfs.IOErrWrite)
+	// write fails after 1ms (slowOp), and no write follows it.
+	var failed atomic.Int64
+	vfs.SetFault(func(path string, op vfs.Op) int {
+		if op == vfs.OpWrite && strings.HasSuffix(path, ".db") && failed.Add(1) == 1 {
+			time.Sleep(time.Millisecond)
+			return vfs.IOErrWrite
+		}
+		return vfs.OK
+	})
+	t.Cleanup(func() { vfs.SetFault(nil) })
 	for i := 0; failed.Load() == 0; i++ {
 		if i == 40 {
 			t.Fatal("no checkpoint in 40 writes of a page each, wal_autocheckpoint 10")
@@ -746,8 +782,8 @@ func TestStatsFailedCheckpoint(t *testing.T) {
 	if d := f.WAL.Checkpoints - f0.WAL.Checkpoints; d != 1 {
 		t.Errorf("%d checkpoints, the driver ran one that failed", d)
 	}
-	if f.WAL.CheckpointTime <= f0.WAL.CheckpointTime {
-		t.Errorf("checkpoint time %v, was %v before the one that failed", f.WAL.CheckpointTime, f0.WAL.CheckpointTime)
+	if d := f.WAL.CheckpointTime - f0.WAL.CheckpointTime; d < time.Millisecond {
+		t.Errorf("checkpoint time %v of one that failed after 1ms", d)
 	}
 }
 
