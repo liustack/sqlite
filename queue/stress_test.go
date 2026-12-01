@@ -253,12 +253,11 @@ func TestConsumerMemory(t *testing.T) {
 
 // Cleanup keeps up with the messages handled with a key: 300,000 rows
 // whose keys are no longer kept (a million with QUEUE_STRESS) are deleted
-// a batch at a time, and a Publish waits for at most two statements of
-// cleanup: the one that holds the write lock as it comes, and the next,
-// which may run in one batch with it. Each Publish, before and during the
-// round, has a key of its own and writes a row. The test counts the
-// statements and the rows each changed. How long they take follows the
-// disk, and is logged, not checked.
+// a batch at a time, and a Publish waits for no more than a few statements
+// of cleanup. Each Publish, before and during the round, has a key of its
+// own and writes a row. The bound on a Publish follows the longest
+// statement of cleanup, so that a slow disk does not fail the test, and a
+// round that keeps the write lock over many statements does.
 func TestCleanupKeepsUp(t *testing.T) {
 	n := sized(300_000, 1_000_000)
 	// The driver checkpoints while it holds the write lock, each time the
@@ -311,7 +310,6 @@ func TestCleanupKeepsUp(t *testing.T) {
 	cleaned := make(chan error, 1)
 	start := time.Now()
 	go func() { cleaned <- q.clean(context.Background()) }()
-	var publishes []span
 	var during timings
 	var took time.Duration
 	t.Cleanup(func() {
@@ -320,8 +318,7 @@ func TestCleanupKeepsUp(t *testing.T) {
 		}
 	})
 	for took == 0 {
-		s := timeKeyed(fmt.Sprint("during", len(publishes)))
-		publishes = append(publishes, s)
+		s := timeKeyed(fmt.Sprint("during", len(during)))
 		during = append(during, s.to.Sub(s.from))
 		select {
 		case err := <-cleaned:
@@ -345,9 +342,10 @@ func TestCleanupKeepsUp(t *testing.T) {
 	for _, r := range runs {
 		stmts = append(stmts, r.to.Sub(r.from))
 	}
-	t.Logf("%d rows deleted in %v, %.0f a second, in %d statements: %v median, %v at 99%%, %v at most. Publish before: %v median, %v at 99%%, %v at most. During: %d, %v, %v, %v",
+	step := clockStep()
+	t.Logf("%d rows deleted in %v, %.0f a second, in %d statements: %v median, %v at 99%%, %v at most. Publish before: %v median, %v at 99%%, %v at most. During: %d, %v, %v, %v. A step of the clock: %v",
 		n, took, rate, len(runs), stmts.at(0.5), stmts.at(0.99), stmts.at(1),
-		before.at(0.5), before.at(0.99), before.at(1), len(during), during.at(0.5), during.at(0.99), during.at(1))
+		before.at(0.5), before.at(0.99), before.at(1), len(during), during.at(0.5), during.at(0.99), during.at(1), step)
 	// A queue that handles messages as fast as Consume can makes a few
 	// tens of thousands of rows a second at most: cleanup goes faster.
 	if rate < 10_000 {
@@ -358,20 +356,34 @@ func TestCleanupKeepsUp(t *testing.T) {
 			t.Fatalf("a statement of cleanup changed %d rows, want at most a batch (%d)", r.rows, q.lim.batch)
 		}
 	}
-	// The statements a Publish waited behind are those that ended while it
-	// ran. One that starts to wait as the Publish returns did not keep it
-	// waiting.
-	for _, p := range publishes {
-		behind := 0
-		for _, r := range runs {
-			if r.to.After(p.from) && !r.to.After(p.to) {
-				behind++
-			}
-		}
-		if behind > 2 {
-			t.Fatalf("a Publish of %v waited behind %d statements of cleanup, want at most 2", p.to.Sub(p.from), behind)
+	// A Publish waits for the statement of cleanup that holds the write lock
+	// as it comes, at most one more that may run in one batch with it, and
+	// its own commit, which takes about as long as one of them: 3 of the
+	// longest statement, and the longest Publish before the round. The
+	// times are read on the clock of Go, which moves a tick of the system's
+	// timer at a time on windows: the Publish may read a step long, and the
+	// longest Publish before a step short. A round that kept the write lock
+	// over several statements makes a Publish wait for all of them, however
+	// fast each one is.
+	if limit := 3*stmts.at(1) + before.at(1) + 2*step; during.at(1) > limit {
+		t.Errorf("a Publish took %v while cleanup ran, want at most %v: 3 of the longest statement of cleanup (%v), the longest Publish before (%v) and 2 steps of the clock (%v)",
+			during.at(1), limit, stmts.at(1), before.at(1), step)
+	}
+}
+
+// clockStep is how far apart readings of the clock of Go are at least: a
+// few nanoseconds on most systems, a tick of the system's timer on windows.
+// It is the median of 20 steps between readings that differ.
+func clockStep() time.Duration {
+	var steps timings
+	last := time.Now()
+	for len(steps) < 20 {
+		if d := time.Since(last); d > 0 {
+			steps = append(steps, d)
+			last = last.Add(d)
 		}
 	}
+	return steps.at(0.5)
 }
 
 // The file does not shrink when messages are deleted, and the pages they
