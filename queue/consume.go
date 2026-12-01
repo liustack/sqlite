@@ -101,10 +101,10 @@ type consumeConfig struct {
 	maxRun      time.Duration
 	logger      *slog.Logger
 	t           timing
-	// trace, when set by a test, gets how long each take ran ("take"),
-	// from when it began to wait for a connection, and each read of what
-	// it took ("fetch").
-	trace func(step string, d time.Duration)
+	// trace, when set by a test, gets when each statement of a take
+	// started and how long it ran ("take"), its wait for the write lock
+	// counted, and the same of each read of what it took ("fetch").
+	trace func(step string, start time.Time, d time.Duration)
 }
 
 // ConsumeOption is an option of Consume.
@@ -773,10 +773,11 @@ func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 		// When ctx ends as it waits for the write lock, it does not run. Once
 		// it runs, the end of ctx does not interrupt it (q.stmtCtx).
 		sctx, cancel := c.q.stmtCtx(ctx)
+		issued := time.Now()
 		res, err := c.q.execOn(sctx, conn, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
 		cancel()
 		if c.cfg.trace != nil {
-			c.cfg.trace("take", time.Since(start))
+			c.cfg.trace("take", issued, time.Since(issued))
 		}
 		if err != nil {
 			// The take committed nothing, so there is nothing to give back,
@@ -823,7 +824,7 @@ func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int6
 		start := time.Now()
 		t.jobs, t.err = c.fetch(bg, conn, token)
 		if c.cfg.trace != nil {
-			c.cfg.trace("fetch", time.Since(start))
+			c.cfg.trace("fetch", start, time.Since(start))
 		}
 	}
 	// Some are gone, or may be: those not read.

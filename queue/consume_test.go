@@ -1220,24 +1220,48 @@ func TestRenewWaits(t *testing.T) {
 // what it took, for the message of a test that fails on a wait.
 type takeTrace struct {
 	mu    sync.Mutex
-	steps []string
+	steps []traceStep
+}
+
+type traceStep struct {
+	step  string
+	start time.Time
+	d     time.Duration
 }
 
 // option gives the ConsumeOption that has a Consume tell tr.
 func (tr *takeTrace) option() ConsumeOption {
 	return consumeFunc(func(c *consumeConfig) {
-		c.trace = func(step string, d time.Duration) {
+		c.trace = func(step string, start time.Time, d time.Duration) {
 			tr.mu.Lock()
-			tr.steps = append(tr.steps, fmt.Sprintf("%s %v", step, d.Round(10*time.Microsecond)))
+			tr.steps = append(tr.steps, traceStep{step, start, d})
 			tr.mu.Unlock()
 		}
 	})
 }
 
+// lastTake gives when the last statement of a take that started before t
+// started, or the zero time.
+func (tr *takeTrace) lastTake(t time.Time) time.Time {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	var last time.Time
+	for _, s := range tr.steps {
+		if s.step == "take" && s.start.Before(t) && s.start.After(last) {
+			last = s.start
+		}
+	}
+	return last
+}
+
 func (tr *takeTrace) String() string {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	return strings.Join(tr.steps, ", ")
+	var out []string
+	for _, s := range tr.steps {
+		out = append(out, fmt.Sprintf("%s %v", s.step, s.d.Round(10*time.Microsecond)))
+	}
+	return strings.Join(out, ", ")
 }
 
 // Past MaxRun, the context of a handler ends, the attempt is a failure, and
@@ -1307,9 +1331,13 @@ func TestMaxRun(t *testing.T) {
 	}, MaxRun(100*time.Millisecond), Workers(2), short, tr.option())
 	first := recv(t, calls, "the message is taken")
 	second := recv(t, calls, "the message is taken again")
-	// The hold was renewed until MaxRun, and ended up to 300ms after.
-	if d := second.at.Sub(first.at); second.m.Attempt != 2 || d < 300*time.Millisecond || d > 800*time.Millisecond {
-		t.Fatalf("taken again at attempt %d %v after, want attempt 2 after MaxRun and the hold. Takes: %v", second.m.Attempt, d, tr)
+	// The hold was renewed until MaxRun, and ended up to 300ms after. It
+	// counts from when the statement of the take runs: from when it
+	// started at the earliest, before the take committed and the handler
+	// was called.
+	taken := tr.lastTake(first.at)
+	if d := second.at.Sub(taken); second.m.Attempt != 2 || d < 300*time.Millisecond || d > 800*time.Millisecond {
+		t.Fatalf("taken again at attempt %d %v after the first take started, want attempt 2 after MaxRun and the hold. Takes: %v", second.m.Attempt, d, tr)
 	}
 	eventually(t, 5*time.Second, "the message is handled", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
 	if running.Load() != 1 || most.Load() != 2 {
