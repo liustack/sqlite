@@ -110,7 +110,7 @@ if errors.As(err, &e) && e.ExtendedCode() == sqlite.ABORT_ROLLBACK {
 }
 ```
 
-The driver never turns these errors into `driver.ErrBadConn`: `database/sql` would try the statement again by itself, which is running it again. The one `driver.ErrBadConn` is for a request that did nothing, on a connection that went bad or is not used again (section 4). When that request is a later statement of an `Exec` of several, or rows of its connection are open, it gets an error of the driver instead: `database/sql` would run the statements before it again, or wait for those rows for ever (section 4).
+The driver never turns these errors into `driver.ErrBadConn`: `database/sql` would try the statement again by itself, which is running it again. The one `driver.ErrBadConn` is for a request that did nothing, on a connection that went bad or is not used again (section 4). When that request is a later statement of an `Exec` of several, or rows or a transaction of `database/sql` still hold its connection, it gets an error of the driver instead: `database/sql` would run the statements before it again, or wait for those rows or that transaction for ever as it closes the `sql.Conn` (section 4).
 
 ## 7. What a change to this code must keep
 

@@ -376,7 +376,7 @@ func TestBadConnRunsNothing(t *testing.T) {
 					// At its end already, so c still runs a batch.
 					kept := openRows(t, c, `SELECT 1 WHERE 0`)
 					defer kept.Close()
-					want = errRowsOpen
+					want = errConnHeld
 				}
 				makeBad(t, c)
 				rows, err := way.call(c, p.(*stmt), r.(*stmt))
@@ -405,7 +405,9 @@ func TestBadConnCommitsNothing(t *testing.T) {
 	ctx := context.Background()
 	// A sql.Tx begun on a sql.Conn gives the error of Commit to the
 	// sql.Conn, which database/sql closes on driver.ErrBadConn: with rows of
-	// the sql.Conn open, the error is another (TestBadSQLConnRowsOpen).
+	// the sql.Conn open, the error is another (TestBadSQLConnRowsOpen). While
+	// the transaction is open, so is a call that does not end it
+	// (TestSpentSQLConnTxOpen).
 	for _, open := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rows open %v", open), func(t *testing.T) {
 			c, other := twoConns(t)
@@ -414,7 +416,7 @@ func TestBadConnCommitsNothing(t *testing.T) {
 			if open {
 				kept := openRows(t, c, `SELECT 1 WHERE 0`)
 				defer kept.Close()
-				want = errRowsOpen
+				want = errConnHeld
 			}
 			tx, err := c.BeginTx(ctx, driver.TxOptions{})
 			if err != nil {
@@ -422,6 +424,12 @@ func TestBadConnCommitsNothing(t *testing.T) {
 			}
 			mustExec(t, c, `INSERT INTO t VALUES (9)`)
 			c.bad = true
+			if _, err := c.ExecContext(ctx, `INSERT INTO t VALUES (8)`, nil); !errors.Is(err, errConnHeld) || errors.Is(err, driver.ErrBadConn) {
+				t.Errorf("a statement in the transaction gave %v, want %v", err, errConnHeld)
+			}
+			if err := c.Ping(ctx); !errors.Is(err, errConnHeld) || errors.Is(err, driver.ErrBadConn) {
+				t.Errorf("Ping in the transaction gave %v, want %v", err, errConnHeld)
+			}
 			if err := tx.Commit(); !errors.Is(err, want) || open && errors.Is(err, driver.ErrBadConn) {
 				t.Errorf("Commit gave %v, want %v", err, want)
 			}
@@ -669,7 +677,7 @@ func TestBadSQLConnRowsOpen(t *testing.T) {
 				<-done
 				t.Fatal("the call on the bad sql.Conn did not return while its rows were open")
 			}
-			if !errors.Is(err, errRowsOpen) || errors.Is(err, driver.ErrBadConn) {
+			if !errors.Is(err, errConnHeld) || errors.Is(err, driver.ErrBadConn) {
 				t.Fatalf("got %v, want an error that the rows of the connection are open", err)
 			}
 			if n := mCount(t, db, `SELECT count(*) FROM t WHERE x = 9`); n != 0 {

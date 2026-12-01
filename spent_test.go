@@ -9,6 +9,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -178,6 +179,65 @@ func TestSpentInTransaction(t *testing.T) {
 	defer v.Close()
 	if n := queryOne(t, v, "SELECT count(*) FROM t"); n[0] != int64(2) {
 		t.Errorf("the table holds %v rows, not the 2 of the transaction", n[0])
+	}
+}
+
+// A sql.Conn whose transaction SQLITE_FULL left open, which the program
+// pings before it ends the transaction. database/sql closes a sql.Conn that
+// gets driver.ErrBadConn before the call returns, and the close waits for
+// the transaction, which the program ends once the call returned: the call
+// would never return. So the call gets an error that says the connection is
+// still held, and the sql.Conn stays open until the transaction ends.
+func TestSpentSQLConnTxOpen(t *testing.T) {
+	ctx := context.Background()
+	db := mOpen(t, "file:"+filepath.Join(t.TempDir(), "s.db")+"?_pragma=journal_mode(WAL)")
+	mExec(t, db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB NOT NULL)")
+	sc, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	tx, err := sc.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	mExec(t, tx, "INSERT INTO t(v) VALUES ('before')")
+	mExec(t, tx, "PRAGMA max_page_count=8")
+	const many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100) " +
+		"INSERT INTO t(v) SELECT randomblob(4000) FROM n"
+	if _, err := tx.Exec(many); !isCode(err, FULL) {
+		t.Fatalf("the statement gave %v", err)
+	}
+	var spent, open bool
+	sc.Raw(func(dc any) error {
+		c := dc.(*conn)
+		spent, open = c.c.Spent(), !c.c.AutoCommit()
+		return nil
+	})
+	if !spent || !open {
+		t.Fatalf("spent %v, transaction open %v: the test needs both", spent, open)
+	}
+	done := make(chan error, 1)
+	go func() { done <- sc.PingContext(ctx) }()
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		tx.Rollback() // lets the call return
+		<-done
+		t.Fatal("the ping of the sql.Conn did not return while its transaction was open")
+	}
+	if !errors.Is(err, errConnHeld) || errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("the ping gave %v, want the error that the connection is still held", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.PingContext(ctx); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("with the transaction over the ping gave %v, want driver.ErrBadConn", err)
+	}
+	if err := sc.PingContext(ctx); !errors.Is(err, sql.ErrConnDone) {
+		t.Errorf("the sql.Conn after driver.ErrBadConn: %v, want sql.ErrConnDone", err)
 	}
 }
 

@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: 276386fa339b
+translatedFrom: ab647e21707b
 ---
 
 # 合并提交的规则
@@ -110,7 +110,7 @@ if errors.As(err, &e) && e.ExtendedCode() == sqlite.ABORT_ROLLBACK {
 }
 ```
 
-驱动不把这类错误包成 `driver.ErrBadConn`，否则 `database/sql` 会自动重试，又成了重跑。唯一给 `driver.ErrBadConn` 的，是连接作废或不再使用、自己又什么都没做的请求（见第四节）。这个请求如果是一次 `Exec` 里第一条之后的语句，或者它的连接上还有没关的 rows，拿到的是驱动自己的错误：不然 `database/sql` 会把前面的语句重跑一遍，或者一直等那些 rows（见第四节）。
+驱动不把这类错误包成 `driver.ErrBadConn`，否则 `database/sql` 会自动重试，又成了重跑。唯一给 `driver.ErrBadConn` 的，是连接作废或不再使用、自己又什么都没做的请求（见第四节）。这个请求如果是一次 `Exec` 里第一条之后的语句，或者它的连接上还有没关的 rows 或没结束的 `database/sql` 事务，拿到的是驱动自己的错误：不然 `database/sql` 会把前面的语句重跑一遍，或者在关掉 `sql.Conn` 时一直等那些 rows 或那个事务（见第四节）。
 
 ## 七、改这部分代码时必须守住的
 

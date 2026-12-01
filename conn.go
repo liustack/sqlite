@@ -421,7 +421,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		r, err := st.exec(ctx, part)
 		st.Close() // st.s, which prepareAgain may have replaced
 		if err != nil {
-			if !first && (errors.Is(err, driver.ErrBadConn) || errors.Is(err, errRowsOpen)) {
+			if !first && (errors.Is(err, driver.ErrBadConn) || errors.Is(err, errConnHeld)) {
 				// database/sql would run the whole Exec again on another
 				// connection, and the statements before this one ran.
 				err = errExecCut
@@ -508,24 +508,33 @@ func (c *conn) retired() bool {
 	return c.closed || c.bad || c.c.Broken() || c.c.Spent() && c.tx == nil && c.c.AutoCommit()
 }
 
-// errRowsOpen is the error of a call a connection refuses (retired) while
-// rows of it are open.
-var errRowsOpen = errors.New("sqlite: the connection can no longer be used, and ran nothing: close its rows, and then the sql.Conn")
+// errConnHeld is the error of a call a connection refuses (retired) while
+// database/sql still holds it: rows of it are open, or a transaction.
+var errConnHeld = errors.New("sqlite: the connection can no longer be used, and ran nothing: close its rows and end its transaction, then close its sql.Conn")
 
 // refusal is the error of a call c refuses, which ran nothing: it is
-// retired. It is driver.ErrBadConn, on which database/sql runs the call on
-// another connection, or closes the sql.Conn or sql.Tx it came by, unless
-// rows of c are open. Those can only be the rows of a sql.Conn, and
-// database/sql closes that sql.Conn before the call returns, which waits
-// for its rows, while the program closes them only once the call returned:
-// the call would never return. So with rows open the error is one that
-// database/sql hands to the program as it is, and the sql.Conn stays open
-// until the program closes it. A bad connection keeps the write lock until
-// then: every writer of the file waits for that close.
+// retired, or a Ping finds it not usable. It is driver.ErrBadConn, on which
+// database/sql runs the call on another connection, or closes the sql.Conn
+// or sql.Tx it came by, unless database/sql still holds c: rows of c are
+// open, or a transaction of database/sql (tx). Then c is the connection of
+// a sql.Conn, or of a sql.Tx that ignores driver.ErrBadConn on its
+// statements. database/sql closes a sql.Conn before the call returns, and
+// the close waits for its rows and its transaction, which the program ends
+// only once the call returned: the call would never return. So then the
+// error is one database/sql hands to the program as it is, and the sql.Conn
+// stays open until the program closes it. A bad connection keeps the write
+// lock until then: every writer of the file waits for that close.
+//
+// The transaction's own Commit or Rollback gives driver.ErrBadConn when no
+// rows are open (tx.end forgets the transaction first): database/sql lets go
+// of the transaction's hold before it closes the sql.Conn.
 func (c *conn) refusal() error {
+	if c.tx != nil {
+		return errConnHeld
+	}
 	for s := c.live; s != nil; s = s.next {
 		if s.rows != nil {
-			return errRowsOpen
+			return errConnHeld
 		}
 	}
 	return driver.ErrBadConn
