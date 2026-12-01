@@ -1149,13 +1149,17 @@ func (rt *roundTrace) starved() []stallRec {
 
 // beat runs the heartbeat of rt until t ends: it is due each 1ms, and a
 // time it did not run for more than 10ms is a stall. The clock of Go moves
-// a step at a time, a tick of the system's timer on windows (15.6ms): two
-// readings a step apart may be a step longer apart than they say, or a
-// step shorter. So a stall is more than 10ms and a step between two
-// readings, and is a step shorter than they say: it is never longer than
-// the time the heartbeat did not run.
+// a step at a time: two readings a step apart may be a step longer apart
+// than they say, or a step shorter. So a stall is more than 10ms and a
+// step between two readings, and is a step shorter than they say: it is
+// never longer than the time the heartbeat did not run. On windows the
+// step is a tick of the system's timer, which any process may change
+// while the test runs: the longest tick there is, 15.625ms.
 func (rt *roundTrace) beat(t *testing.T) {
-	step := clockStep()
+	step := 15625 * time.Microsecond
+	if runtime.GOOS != "windows" {
+		step = clockStep()
+	}
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -1207,7 +1211,7 @@ func TestBeatSteps(t *testing.T) {
 		lost += s.to.Sub(s.from)
 	}
 	if lost > run/2 {
-		t.Errorf("the process got no CPU for %v of %v, by %d stalls of the heartbeat (a step of the clock is %v)", lost, run, len(rt.starved()), clockStep())
+		t.Errorf("the process got no CPU for %v of %v, by %d stalls of the heartbeat", lost, run, len(rt.starved()))
 	}
 }
 
