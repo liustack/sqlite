@@ -458,7 +458,9 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// that ended. The hold is counted from when the statement runs, not
 		// from when it began to wait for the write lock. It takes none
 		// unless the subscription may take them, checked on the few it
-		// picked.
+		// picked. The limit is +?5, not ?5: SQLite plans a LIMIT ? for the
+		// value bound and compiles the statement again for each new value,
+		// which would double what a take costs.
 		take: `UPDATE ` + t + ` SET
 				state = CASE WHEN ` + last + ` THEN 3 ELSE ` + held + ` END,
 				` + attempt + ` = CASE WHEN ` + last + ` THEN ` + attempt + ` ELSE ` + attempt + ` + 1 END,
@@ -466,10 +468,10 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 				run_at = CASE WHEN ` + last + ` THEN ` + goneRunAt + ` ELSE ` + nowMS + ` + ?4 END,
 				dead_at = CASE WHEN ` + last + ` THEN ` + goneDeadAt + ` ELSE dead_at END` + takeErr + `
 			WHERE id IN (SELECT id FROM (
-				SELECT id, run_at FROM (SELECT id, run_at` + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
+				SELECT id, run_at FROM (SELECT id, run_at` + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT +?5)
 				UNION ALL
-				SELECT id, run_at FROM (SELECT id, run_at` + in + held + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT ?5)
-				) WHERE ` + open + ` ORDER BY run_at, id LIMIT ?5)`,
+				SELECT id, run_at FROM (SELECT id, run_at` + in + held + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT +?5)
+				) WHERE ` + open + ` ORDER BY run_at, id LIMIT +?5)`,
 		// The messages still held for token ?3. A take holds all of its
 		// messages until the same time, so they come in the order of id.
 		fetch: `SELECT id, body, ` + attempt + `, published_at, dedup_key IS NOT NULL, coalesce(error, ''), dead_at` + in + held + ` AND token = ?3 ORDER BY run_at, id`,

@@ -7,7 +7,10 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -86,4 +89,60 @@ func TestQueueMerges(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The take of a Consume is a write the driver keeps on its connection: SQLite
+// does not compile it again for its arguments, and so a take costs no
+// compile. The take is the write of the queue with UNION ALL.
+func TestQueueTakeKept(t *testing.T) {
+	db := mOpen(t, "file:"+mPath(t))
+	db.SetMaxOpenConns(2)
+	q, err := mq.New(t.Context(), db, "jobs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 5
+	for range n {
+		if err := q.Publish(t.Context(), []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var handled atomic.Int64
+	err = q.Consume(ctx, func(context.Context, *mq.Message) error {
+		if handled.Add(1) == n {
+			cancel()
+		}
+		return nil
+	}, mq.Workers(1))
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	// The connections of the pool, each with the writes it keeps.
+	var kept []string
+	for _, sc := range []*sql.Conn{mustConn(t, db), mustConn(t, db)} {
+		sc.Raw(func(dc any) error {
+			for k := range dc.(*conn).writes {
+				kept = append(kept, k)
+			}
+			return nil
+		})
+		defer sc.Close()
+	}
+	for _, k := range kept {
+		if strings.HasPrefix(strings.TrimSpace(k), "UPDATE") && strings.Contains(k, "UNION ALL") {
+			return
+		}
+	}
+	t.Errorf("no connection keeps the take; they keep %d writes", len(kept))
+}
+
+func mustConn(t *testing.T, db *sql.DB) *sql.Conn {
+	t.Helper()
+	c, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }

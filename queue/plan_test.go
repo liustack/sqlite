@@ -7,8 +7,11 @@ package queue
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/liustack/sqlite/internal/csqlite"
 )
 
 // plan is the query plan of a statement, a line for each step.
@@ -68,29 +71,95 @@ func TestConsumePlans(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	for _, dead := range []bool{false, true} {
-		s := q.consumeSQL(dead)
-		// A dead message keeps why it died: the statements of a Consume with
-		// Dead write no error.
-		errs := func(args []any) []any {
-			if dead {
-				return args[:len(args)-1]
-			}
-			return args
+		noScans(t, q, consumeStmts(q, dead))
+	}
+}
+
+// consumeStmts are the statements of a Consume, with Dead or without, and
+// arguments for them.
+func consumeStmts(q *Queue, dead bool) []stmt {
+	s := q.consumeSQL(dead)
+	// A dead message keeps why it died: the statements of a Consume with
+	// Dead write no error.
+	errs := func(args []any) []any {
+		if dead {
+			return args[:len(args)-1]
 		}
-		held := []any{1, 2, 3, "error"}
-		noScans(t, q, []stmt{
-			{"next", s.next, []any{"jobs", "a", 1}},
-			{"take", s.take, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
-			{"fetch", s.fetch, []any{"jobs", "", 1}},
-			{"release", s.release, []any{"jobs", "", 1}},
-			{"died", s.died, []any{"jobs", "", 1}},
-			{"renew", s.renew, []any{1, "[[1,2],[3,4]]"}},
-			{"done", s.done, held[:2]},
-			{"keep", s.keep, held[:3]},
-			{"retry", s.retry, errs(held)},
-			{"again", s.again, held[:3]},
-			{"dead", s.dead, errs([]any{1, 2, "error"})},
-		})
+		return args
+	}
+	held := []any{1, 2, 3, "error"}
+	return []stmt{
+		{"next", s.next, []any{"jobs", "a", 1}},
+		{"take", s.take, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
+		{"fetch", s.fetch, []any{"jobs", "", 1}},
+		{"release", s.release, []any{"jobs", "", 1}},
+		{"died", s.died, []any{"jobs", "", 1}},
+		{"renew", s.renew, []any{1, "[[1,2],[3,4]]"}},
+		{"done", s.done, held[:2]},
+		{"keep", s.keep, held[:3]},
+		{"retry", s.retry, errs(held)},
+		{"again", s.again, held[:3]},
+		{"dead", s.dead, errs([]any{1, 2, "error"})},
+	}
+}
+
+// The statements of a Consume keep their program from one run to the next.
+// SQLite compiles a statement again before each run when its plan was made
+// for the value of an argument, as for LIMIT ?: a take would then cost two
+// compiles, and the driver keeps no such statement.
+func TestConsumeStatementsCompileOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	q := newQueue(t, openPath(t, path), "jobs")
+	c, err := csqlite.Open(path, csqlite.OpenReadWrite|csqlite.OpenURI, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.BusyTimeout(5000); err != nil {
+		t.Fatal(err)
+	}
+	for _, dead := range []bool{false, true} {
+		for _, st := range consumeStmts(q, dead) {
+			s, _, err := c.Prepare(st.query)
+			if err != nil {
+				t.Fatalf("%s: %v", st.name, err)
+			}
+			// Numbers other than 0 and 1: SQLite may plan for a 0 or a 1 and
+			// compile again when the value leaves them.
+			for _, add := range []int64{10, 20} {
+				for i, a := range st.args {
+					switch v := a.(type) {
+					case int:
+						err = s.BindInt64(i+1, int64(v)+add)
+					case string:
+						err = s.BindText(i+1, v)
+					default:
+						t.Fatalf("%s: argument %d is a %T", st.name, i+1, a)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				for {
+					row, err := s.Step()
+					if err != nil {
+						t.Fatalf("%s: %v", st.name, err)
+					}
+					if !row {
+						break
+					}
+				}
+				if err := s.Reset(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if s.PreparedAgain() {
+				t.Errorf("%s (dead %v): SQLite compiled it again for other arguments", st.name, dead)
+			}
+			if err := s.Finalize(); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 
