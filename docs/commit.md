@@ -17,29 +17,29 @@ audience: developers
 <optional body: why the change was made, and trade-offs that are not obvious>
 ```
 
-- The summary is at most 72 characters, with no period at the end.
-- type: `feat` `fix` `docs` `style` `refactor` `perf` `test` `build` `ci` `chore` `revert`.
-- scope is the package or area, such as `engine`, `libc`, `gen`, `driver`, `docs`.
-- For a breaking change, add `!` after the type, or write `BREAKING CHANGE:` at the end of the body.
-- No semicolons, and no dashes as punctuation.
-- No signature or co-author lines.
+- Keep the summary to at most 72 characters, with no period at the end.
+- Use one of these types: `feat` `fix` `docs` `style` `refactor` `perf` `test` `build` `ci` `chore` `revert`.
+- `scope` is the package or area, such as `engine`, `libc`, `gen`, `driver` or `docs`.
+- Mark a breaking change with `!` after the type, or put `BREAKING CHANGE:` at the end of the body.
+- Do not use semicolons or dashes as punctuation.
+- Do not add signature or co-author lines.
 
 ## Atomic commits
 
-- One commit does one thing, and can be verified and reverted on its own.
-- A behavior change and its tests go in the same commit.
-- Pure refactors, formatting and renames are committed on their own.
-- A change to `engine/`, to the generator or to `scripts/gen-engine.sh` goes in the same commit as the generated files it changes, once they are checked in. Never edit generated files by hand.
+- Each commit does one thing and can be verified and reverted on its own.
+- Put a behavior change and its tests in the same commit.
+- Commit pure refactors, formatting and renames on their own.
+- Commit changes to `engine/`, the generator or `scripts/gen-engine.sh` together with the generated files they change, once those files are checked in. Never edit generated files by hand.
 - Do not commit build output: `.build/`, `*.test`, `*.out`.
 
 ## Branches and merges
 
 - Work on a branch (`git switch -c <branch>`), not on `main`.
-- A branch goes into `main` with a merge commit (`git merge --no-ff`), whose message is `merge: <what the branch does>`. `git log --first-parent main` then reads as the list of changes.
+- Merge a branch into `main` with a merge commit (`git merge --no-ff`), using the message `merge: <what the branch does>`. That way `git log --first-parent main` reads as the list of changes.
 - Run [the checks](testing.md#before-committing) before every commit.
 
 ## The changelog
 
-- A merge that changes what users get (a fix, a new feature, a new limit, a supported target) adds a line under `Unreleased` in [CHANGELOG.md](../CHANGELOG.md): what changed for the user, not how. Tests, CI, benchmarks and docs get no line.
-- A change that an issue asked for links the issue and thanks the person who opened it.
-- Before a tag, `Unreleased` becomes `vX.Y.Z (date)`, in its own commit.
+- When a merge changes what users get (a fix, a new feature, a new limit or a supported target), add a line under `Unreleased` in [CHANGELOG.md](../CHANGELOG.md). State what changed for the user, not how. Do not add a line for tests, CI, benchmarks or docs.
+- If an issue asked for the change, link the issue and thank the person who opened it.
+- Before a tag, rename `Unreleased` to `vX.Y.Z (date)` in its own commit.
