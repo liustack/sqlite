@@ -9,15 +9,18 @@ package sqlite
 
 import "time"
 
+// pollOther is how long a connection that another process keeps out sleeps
+// before it looks again (busyWait).
+const pollOther = time.Millisecond
+
 // busyWait is how the connection waits when SQLite finds a file locked
 // (csqlite.BusyFunc), in the place of SQLite's own busy handler, which
-// sleeps 1, 2, 5 and up to 100 ms and looks again. It sleeps as long, and
+// sleeps 1, 2, 5 and up to 100 ms and looks again. It sleeps no longer, and
 // SQLite then tries its lock again, as before. Two things end the sleep
-// early.
+// early, and one makes it shorter.
 //
-// The first is the lock going. Against a lock held by another connection of
-// this process the sleep is blind, and both cases come with a rollback
-// journal:
+// The first is the lock going, when another connection of this process
+// holds it. Both cases come with a rollback journal:
 //
 //   - A writer keeps every other connection out for its whole commit, and the
 //     next writer is in before the sleep ends. So a connection kept out is
@@ -38,7 +41,23 @@ import "time"
 // connection's main database. Then it is woken for nothing or not woken,
 // and the sleep is the one SQLite would take.
 //
-// The second is the context of the call, when it is done: the connection
+// The second is another process. A connection that holds the write lock of
+// its process (writing, or leading a batch), and does not wait for readers
+// of the process, is kept out by another process, which gives no sign when
+// it lets go. A sleep of up to 100 ms mostly ends while that process holds
+// the lock again: beside one that commits a short transaction after the
+// other, or one that writes from many goroutines, the wait could run out.
+// So the connection looks again each millisecond (pollOther), and catches
+// the gaps between the other's commits and its checkpoints. The busy
+// timeout counts the time of each sleep, as before: the short sleeps do not
+// make it give up sooner, and only the tries in between are not counted.
+// When the other process runs this driver, its writers that this process
+// keeps out do the same. A writer that gets in while the other process
+// checkpoints leaves frames the checkpoint did not copy, so the WAL of that
+// process cannot start over for as long as this one goes on writing
+// (docs/wal-growth.md).
+//
+// The third is the context of the call, when it is done: the connection
 // gives up and gets SQLITE_BUSY, which ctxErr makes the error of the context.
 func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struct{}) bool {
 	var done, freed <-chan struct{}
@@ -71,6 +90,10 @@ func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struc
 				return ok
 			}
 		}
+	}
+	if freed == nil && (c.writing || c.leading) {
+		// Another process holds the lock.
+		sleep = min(sleep, pollOther)
 	}
 	t := time.NewTimer(sleep)
 	defer t.Stop()

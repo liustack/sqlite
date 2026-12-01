@@ -127,10 +127,11 @@ func busyLockFree(t *testing.T, l *writeLock) {
 // hold the file, waits until the last of them lets go. It is the one that
 // holds SQLite's PENDING, whatever the driver says of it: the connection
 // that runs a batch of the queue as it gives the write lock back is no
-// longer writing for the driver.
+// longer writing for the driver, and the readers it waits for are not
+// another process.
 func TestBusyWaitForReaders(t *testing.T) {
 	l := &writeLock{held: true, freed: make(chan struct{}, 1)}
-	writer := &conn{wl: l}
+	writer := &conn{wl: l, leading: true}
 	writer.noteLock(1, 1)
 	r1, r2 := &conn{wl: l}, &conn{wl: l}
 	r1.noteLock(1, 0)
@@ -156,6 +157,26 @@ func TestBusyWaitForReaders(t *testing.T) {
 	busyStill(t, out)
 	r1.noteLock(-1, 0)
 	busyAnswer(t, out, true)
+}
+
+// A connection that holds the write lock of the process, or runs a batch of
+// the queue with it, and waits for no reader of the process, is kept out by
+// another process: it looks again after pollOther, however long SQLite's
+// handler would sleep. One that does not hold the lock sleeps as long as
+// SQLite's handler would (TestBusyWaitEnds).
+func TestBusyWaitOtherProcess(t *testing.T) {
+	for _, c := range []*conn{
+		{wl: &writeLock{held: true}, writing: true},
+		{wl: &writeLock{held: true}, leading: true},
+	} {
+		start := time.Now()
+		if !c.busyWait(time.Hour, false, nil) {
+			t.Fatal("the wait gave up")
+		}
+		if d := time.Since(start); d < pollOther || d > 5*time.Second {
+			t.Fatalf("writing %v, leading %v: the wait took %v, want %v", c.writing, c.leading, d, pollOther)
+		}
+	}
 }
 
 // A lock no connection of the process holds is waited for as SQLite would,

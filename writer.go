@@ -684,6 +684,8 @@ func (c *conn) endWrite() {
 // a failure ends the whole transaction (an IO error, an interrupt, ON
 // CONFLICT ROLLBACK), the statements that had run are gone with it.
 func (c *conn) runBatch(batch []*request) (back []*request) {
+	c.leading = true
+	defer func() { c.leading = false }()
 	// The statements set c's last_insert_rowid, which is c's own.
 	own := c.c.LastInsertRowID()
 	defer c.c.SetLastInsertRowID(own)

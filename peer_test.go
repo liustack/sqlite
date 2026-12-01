@@ -176,6 +176,50 @@ func (p *peer) do(q string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// many runs q n times in the peer with no pause in between: they are sent
+// without waiting for what the peer prints. It returns what the peer
+// printed for each that printed something, an error or rows, and the
+// longest time between the ends of two statements, or from the call to the
+// end of the first: as the peer always has the next statement to run, that
+// is about how long its slowest statement took.
+func (p *peer) many(q string, n int) (printed []string, slowest time.Duration) {
+	p.t.Helper()
+	end := ""
+	if p.cmd.Args[0] == "sqlite3" {
+		end = ";\n.print " + peerDone
+	}
+	go func() {
+		// A write that fails leaves the peer short of statements: the
+		// reads below fail then.
+		w := bufio.NewWriter(p.in)
+		for range n {
+			w.WriteString(q + end + "\n")
+		}
+		w.Flush()
+	}()
+	last := time.Now()
+	for i := range n {
+		var b strings.Builder
+		for {
+			line, err := p.out.ReadString('\n')
+			if err != nil {
+				p.t.Fatalf("peer: %s, %d of %d: %v after %q", q, i, n, err, b.String())
+			}
+			if line == peerDone+"\n" {
+				break
+			}
+			b.WriteString(line)
+		}
+		now := time.Now()
+		slowest = max(slowest, now.Sub(last))
+		last = now
+		if s := strings.TrimSpace(b.String()); s != "" {
+			printed = append(printed, s)
+		}
+	}
+	return printed, slowest
+}
+
 // up waits until the shell runs, before it reads the database: a newer
 // shell reads it at its first statement, also one like SELECT 1.
 func (p *peer) up() {
