@@ -8,6 +8,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -218,4 +222,121 @@ func TestQueueSignalFollower(t *testing.T) {
 		t.Fatal("no signal for a marked statement that followed an unmarked one")
 	}
 	wg.Wait()
+}
+
+// The driver lets go of the signal of a file once nothing holds it: no queue
+// and no connection of the file. A program that opens many files, with a
+// queue on each, does not keep a signal for each of them until it exits, and
+// a file made later in the place of one of them, which can get the same
+// inode, does not get its signal.
+func TestQueueSignalLetGo(t *testing.T) {
+	path := mPath(t)
+	file := func() os.FileInfo {
+		db := mOpen(t, path+asSQLite)
+		mExec(t, db, `CREATE TABLE t (x)`)
+		signalOf(t, db)
+		if !signalKept(path) {
+			t.Fatal("no signal kept for the file")
+		}
+		file, err := fileOf(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}()
+	waitLetGo(t, file)
+}
+
+// waitLetGo waits until the driver keeps no signal of files, running the
+// GC, and fails the test after 5 seconds.
+func waitLetGo(t *testing.T, files ...os.FileInfo) {
+	t.Helper()
+	kept := func() int {
+		writeLocks.Lock()
+		defer writeLocks.Unlock()
+		n := 0
+		for _, fs := range writeLocks.signals {
+			for _, f := range files {
+				if os.SameFile(fs.file, f) {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		runtime.GC()
+		n := kept()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d signals that nothing holds are still kept", n, len(files))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// signalKept says whether the driver keeps a signal for the file at path.
+func signalKept(path string) bool {
+	file, err := fileOf(path)
+	if err != nil {
+		return false
+	}
+	writeLocks.Lock()
+	defer writeLocks.Unlock()
+	for _, fs := range writeLocks.signals {
+		if os.SameFile(fs.file, file) {
+			return true
+		}
+	}
+	return false
+}
+
+// Signals that nothing holds are let go also while other files keep being
+// looked up: looking up the signal of one file keeps no other alive.
+func TestQueueSignalLetGoWhileLooking(t *testing.T) {
+	dir := t.TempDir()
+	fileAt := func(name string) os.FileInfo {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := fileOf(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	var dropped []os.FileInfo
+	for i := range 50 {
+		file := fileAt(fmt.Sprintf("q%d.db", i))
+		writeLocks.Lock()
+		signalOfFile(file)
+		writeLocks.Unlock()
+		dropped = append(dropped, file)
+	}
+	looked := fileAt("looked.db")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			writeLocks.Lock()
+			findSignal(looked)
+			writeLocks.Unlock()
+		}
+	})
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+	waitLetGo(t, dropped...)
 }

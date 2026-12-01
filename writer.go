@@ -14,10 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
@@ -162,27 +164,58 @@ const maxBatch = 256
 var writeLocks struct {
 	sync.Mutex
 	all []*writeLock
-	// signals holds the signal of each file a queue asked for, for as
-	// long as the process runs: the write lock of a file goes with its
-	// last connection, and the next one finds the signal here.
+	// signals holds the signal of each file a queue asked for, while a
+	// queue or the write lock of the file holds it: the write lock of a
+	// file goes with its last connection, and the next one finds the
+	// signal here.
 	signals []fileSignal
 }
 
-// fileSignal is the signal of a file.
+// fileSignal is the signal of a file. The queues that wait on it and the
+// write lock of the file hold it, not the list of signals: once none does,
+// the GC frees it and dropSignal takes it off the list.
 type fileSignal struct {
 	file os.FileInfo
-	s    *queuehook.Signal
+	s    weak.Pointer[queuehook.Signal]
+}
+
+// findSignal is the signal of file, nil if none. writeLocks is held.
+func findSignal(file os.FileInfo) *queuehook.Signal {
+	for _, fs := range writeLocks.signals {
+		// Only the signal of file is read: reading a weak pointer while the
+		// GC marks keeps what it points to for that cycle, so reading every
+		// one would keep the signals nothing holds.
+		if os.SameFile(fs.file, file) {
+			if s := fs.s.Value(); s != nil {
+				return s
+			}
+		}
+	}
+	return nil
+}
+
+// addSignal puts the new signal s of file on the list, until the GC frees
+// it. writeLocks is held.
+func addSignal(file os.FileInfo, s *queuehook.Signal) {
+	ws := weak.Make(s)
+	writeLocks.signals = append(writeLocks.signals, fileSignal{file, ws})
+	runtime.AddCleanup(s, dropSignal, ws)
+}
+
+// dropSignal takes the signal that ws pointed to off the list, once the GC
+// freed it.
+func dropSignal(ws weak.Pointer[queuehook.Signal]) {
+	writeLocks.Lock()
+	defer writeLocks.Unlock()
+	writeLocks.signals = slices.DeleteFunc(writeLocks.signals, func(fs fileSignal) bool { return fs.s == ws })
 }
 
 // newWriteLock is a write lock for file, with the signal a queue asked
 // for. writeLocks is held.
 func newWriteLock(file os.FileInfo) *writeLock {
 	l := &writeLock{file: file, freed: make(chan struct{}, 1)}
-	for _, fs := range writeLocks.signals {
-		if os.SameFile(fs.file, file) {
-			l.signal.Store(fs.s)
-			break
-		}
+	if s := findSignal(file); s != nil {
+		l.signal.Store(s)
 	}
 	writeLocks.all = append(writeLocks.all, l)
 	return l

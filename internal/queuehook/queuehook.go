@@ -29,8 +29,10 @@ type Wake struct{}
 // waits covers by looking again now and then: a write by another process,
 // and a write that reached the file as a database attached to another.
 //
-// A file has one Signal for as long as the process runs, whatever
-// connections to it open and close.
+// A file keeps its Signal, whatever connections to it open and close, while
+// a queue holds the Signal or a connection to the file is open. Once neither
+// is the case the driver lets go of it, and the file gets a new one when a
+// queue next asks.
 type Signal struct {
 	n       atomic.Uint64
 	waiting atomic.Bool
