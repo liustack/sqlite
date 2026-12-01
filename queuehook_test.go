@@ -296,6 +296,27 @@ func signalKept(path string) bool {
 	return false
 }
 
+// The signal of a file that a queue holds is the one its write lock fires,
+// also when the write lock was made by an ATTACH of the file to another
+// database, at a moment the file had no connection of its own.
+func TestQueueSignalAttach(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, path+asSQLite)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	s := signalOf(t, db)
+	db.SetMaxIdleConns(0) // every connection of the file closes as it is given back
+	mExec(t, db, `SELECT 1`)
+	other := mOpen(t, filepath.Join(t.TempDir(), "o.db")+asSQLite)
+	other.SetMaxOpenConns(1)
+	mExec(t, other, `ATTACH ? AS f`, path)
+	db.SetMaxIdleConns(2)
+	_, ch := s.Wait()
+	mExec(t, db, `INSERT INTO t VALUES (1)`, queuehook.Wake{})
+	if !fired(ch, time.Second) {
+		t.Fatal("no signal after the write lock of the file came from an ATTACH")
+	}
+}
+
 // Signals that nothing holds are let go also while other files keep being
 // looked up: looking up the signal of one file keeps no other alive.
 func TestQueueSignalLetGoWhileLooking(t *testing.T) {
