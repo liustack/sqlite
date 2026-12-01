@@ -1483,10 +1483,12 @@ func TestShutdown(t *testing.T) {
 		at   time.Time
 	}
 	calls := make(chan call, 4)
+	tr := &takeTrace{}
+	again := time.Now()
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		calls <- call{string(m.Body), time.Now()}
 		return nil
-	}, opts...)
+	}, append(opts, tr.option())...)
 	got := map[string]time.Time{}
 	for range 3 {
 		select {
@@ -1496,8 +1498,10 @@ func TestShutdown(t *testing.T) {
 			t.Fatalf("handled %v, then nothing", got)
 		}
 	}
-	if d := got["obeys"].Sub(returned); d > 200*time.Millisecond {
-		t.Errorf("the message given back was taken %v after, want at once", d)
+	// From when the next Consume starts: the checks and the sleep above are
+	// the test's own. A hold or a backoff would keep it a second or an hour.
+	if d := got["obeys"].Sub(again); d > 200*time.Millisecond {
+		t.Errorf("the message given back was taken %v after the next Consume started (%v after the first returned), want at once. Each step, from when it started: %s", d, got["obeys"].Sub(returned), tr.since(again))
 	}
 	if got["ignores"].Before(holdEnds) {
 		t.Errorf("the message of the handler that does not return was taken %v before its hold ended", holdEnds.Sub(got["ignores"]))
