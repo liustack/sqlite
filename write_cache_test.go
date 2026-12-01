@@ -337,3 +337,27 @@ func TestExecWriteCacheBoundedBytes(t *testing.T) {
 		t.Errorf("%d writes, %d bytes after a change", len(c.writes), c.writeBytes)
 	}
 }
+
+// A connection a host callback broke runs no more C, and keeps no write: its
+// own write can succeed before a batch it runs for others breaks it.
+func TestExecWriteCacheNotOnBrokenConn(t *testing.T) {
+	c := fileConn(t, filepath.Join(t.TempDir(), "w.db"))
+	mustExec(t, c, `CREATE TABLE t(x)`)
+	const q = `INSERT INTO t VALUES (1)`
+	p, _, err := c.prepare(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := newStmt(c, p, q, false)
+	defer st.Close()
+	if _, err := st.exec(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !c.keepsWrite(st) {
+		t.Fatal("not kept on a sound connection")
+	}
+	c.c.BreakForTest("test: a host callback panicked")
+	if c.keepsWrite(st) {
+		t.Error("kept on a broken connection")
+	}
+}

@@ -32,7 +32,8 @@ const maxKeptBytes = 512 << 10
 // Writes are not kept here: they have rules of their own (keepsWrite). A
 // PRAGMA is not kept either, as SQLite prepares one again each time it runs.
 // And conn.prepare empties the cache when the connection prepares a
-// statement that changes it.
+// statement that changes it. A connection a host callback broke keeps
+// nothing (keepsWrite).
 func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 	c.queryTick++
 	if s := c.queries[query]; s != nil && s.rows == nil {
@@ -44,8 +45,11 @@ func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 		return nil, err
 	}
 	s := newStmt(c, p, sql, true)
+	if c.c.Broken() || !p.ReadOnly() || p.Private() || p.IsExplain() || c.queries[query] != nil {
+		return s, nil
+	}
 	size := p.MemUsed() + len(query)
-	if !p.ReadOnly() || p.Private() || p.IsExplain() || c.queries[query] != nil || size > maxKeptBytes/8 || !c.queryRoom(size) {
+	if size > maxKeptBytes/8 || !c.queryRoom(size) {
 		return s, nil
 	}
 	if c.queries == nil {
@@ -146,11 +150,18 @@ const maxWrites = 64
 // of each transaction, is alone. It is the rule of the batch cache, whose
 // statements are run for connections of the same key.
 //
-// A write SQLite prepared again as it ran is not kept, as one whose plan
-// looks at an argument is (LIMIT ?, a partial index): bind clears such a
-// statement before each run, and so a kept write is one bind never clears.
+// A write SQLite prepared again is not kept, as one whose plan looks at an
+// argument is once it ran on c (LIMIT ?, a partial index): bind clears such
+// a statement before each run, and so a kept write is one bind never
+// clears. One that another connection ran in its batch was never bound on
+// c: SQLite prepares it again at its first run on c, and execKept lets it
+// go.
+//
+// A connection a host callback broke keeps nothing, as it runs no more C
+// (internal/csqlite): its own write can succeed before the batch it then
+// runs for others breaks it.
 func (c *conn) keepsWrite(s *stmt) bool {
-	return !c.private() && !s.explain && !s.changesConn && !s.s.PreparedAgain() && s.s.Mergeable()
+	return !c.c.Broken() && !c.private() && !s.explain && !s.changesConn && !s.s.PreparedAgain() && s.s.Mergeable()
 }
 
 // keepWrite keeps s, which ran once, for query, with its text and BLOB
@@ -186,14 +197,15 @@ func (c *conn) keepWrite(query string, s *stmt) {
 }
 
 // execKept runs s, the write kept for query, with args. It lets s go when it
-// failed, so that the next Exec prepares from nothing, and when SQLite
-// prepared it again (the schema changed), so that the next one is sorted
-// again. Otherwise its text and BLOB arguments go.
+// failed, so that the next Exec prepares from nothing, when SQLite prepared
+// it again (the schema changed), so that the next one is sorted again, and
+// when the connection broke (keepsWrite). Otherwise its text and BLOB
+// arguments go.
 func (c *conn) execKept(ctx context.Context, query string, s *stmt, args []driver.NamedValue) (driver.Result, error) {
 	c.writeTick++
 	s.used = c.writeTick
 	r, err := s.exec(ctx, args)
-	if err != nil || s.s.Reprepares() != s.keptAt || s.letGo() != nil {
+	if err != nil || c.c.Broken() || s.s.Reprepares() != s.keptAt || s.letGo() != nil {
 		c.dropWrite(query)
 	}
 	if err != nil {
