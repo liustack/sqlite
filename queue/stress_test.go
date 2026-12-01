@@ -1147,14 +1147,15 @@ func (rt *roundTrace) starved() []stallRec {
 	return out
 }
 
-// traceRounds has the cleanup of q told to a roundTrace, and runs its
-// heartbeat until t ends. It counts the dead messages as each round
-// begins, on db.
-func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
-	s := q.cleanSQL()
-	rt := &roundTrace{every: q.lim.every, names: map[string]string{
-		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
-	}}
+// beat runs the heartbeat of rt until t ends: it is due each 1ms, and a
+// time it did not run for more than 10ms is a stall. The clock of Go moves
+// a step at a time, a tick of the system's timer on windows (15.6ms): two
+// readings a step apart may be a step longer apart than they say, or a
+// step shorter. So a stall is more than 10ms and a step between two
+// readings, and is a step shorter than they say: it is never longer than
+// the time the heartbeat did not run.
+func (rt *roundTrace) beat(t *testing.T) {
+	step := clockStep()
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -1173,8 +1174,8 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 			case <-time.After(time.Millisecond):
 			}
 			now, used := time.Now(), cpu()
-			if now.Sub(last) > 10*time.Millisecond {
-				r := stallRec{from: last, to: now, cpu: -1, procs: runtime.GOMAXPROCS(0)}
+			if now.Sub(last) > 10*time.Millisecond+step {
+				r := stallRec{from: last.Add(step), to: now, cpu: -1, procs: runtime.GOMAXPROCS(0)}
 				if used >= 0 && lastCPU >= 0 {
 					r.cpu = used - lastCPU
 				}
@@ -1189,6 +1190,36 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 		close(stop)
 		<-stopped
 	})
+}
+
+// A heartbeat that runs as due has no stall in which the process got no
+// CPU, on windows too, where the clock of Go moves a tick of the system's
+// timer at a time: a heartbeat of an idle process sees it move 15.6ms at
+// once, in which the process used no CPU. Half the time of the test lets
+// a real stall or two be.
+func TestBeatSteps(t *testing.T) {
+	rt := &roundTrace{}
+	rt.beat(t)
+	const run = 500 * time.Millisecond
+	time.Sleep(run)
+	var lost time.Duration
+	for _, s := range rt.starved() {
+		lost += s.to.Sub(s.from)
+	}
+	if lost > run/2 {
+		t.Errorf("the process got no CPU for %v of %v, by %d stalls of the heartbeat (a step of the clock is %v)", lost, run, len(rt.starved()), clockStep())
+	}
+}
+
+// traceRounds has the cleanup of q told to a roundTrace, and runs its
+// heartbeat until t ends. It counts the dead messages as each round
+// begins, on db.
+func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
+	s := q.cleanSQL()
+	rt := &roundTrace{every: q.lim.every, names: map[string]string{
+		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
+	}}
+	rt.beat(t)
 	q.hook = &cleanHook{
 		tick: func(due, got time.Time, started bool) {
 			rt.mu.Lock()
