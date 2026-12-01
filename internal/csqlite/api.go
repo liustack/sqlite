@@ -744,6 +744,10 @@ func (c *Conn) JustChanged() bool { return c.justChanged }
 // change of the schema.
 func (s *Stmt) Reprepares() int { return int(int32(sqlite3_stmt_status(s.c.sp, s.p, 5, 0))) } // SQLITE_STMTSTATUS_REPREPARE
 
+// MemUsed is about how many bytes the statement holds, the values of its
+// parameters included.
+func (s *Stmt) MemUsed() int { return int(int32(sqlite3_stmt_status(s.c.sp, s.p, 99, 0))) } // SQLITE_STMTSTATUS_MEMUSED
+
 func (s *Stmt) err(r uintptr) error { return s.c.err(int(int32(r))) }
 
 // Finalize frees the statement.
@@ -771,7 +775,9 @@ func (s *Stmt) Reset() error {
 	return err
 }
 
-// ClearBindings sets every parameter to NULL.
+// ClearBindings sets every parameter to NULL. In SQLite 3.54.1 it makes
+// SQLite prepare the statement again at its next step when the plan looked
+// at the value of any parameter.
 func (s *Stmt) ClearBindings() error {
 	if err := s.c.brokenErr(); err != nil {
 		return err

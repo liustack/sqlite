@@ -76,21 +76,35 @@ func (c *conn) dropQuery(s *stmt) {
 }
 
 // keepQuery is what the rows of a kept statement do as they close, after the
-// reset gave err: the statement goes back to the cache with its arguments
-// let go. A statement that failed is finalized instead, so that the next
-// query prepares from nothing, and so is one SQLite prepared again after a
-// change of the schema: what it reads may have changed, and the next query
-// sorts it again (a table may have become a Go table, whose plan is made in
-// Go as SQLite prepares the query).
+// reset gave err: the statement goes back to the cache with its text and
+// BLOB arguments let go (letGo). A statement that failed is finalized
+// instead, so that the next query prepares from nothing, and so is one
+// SQLite prepared again: after a change of the schema what it reads may have
+// changed, and the next query sorts it again (a table may have become a Go
+// table, whose plan is made in Go as SQLite prepares the query).
 func (c *conn) keepQuery(s *stmt, err error) error {
 	if err == nil && s.s.Reprepares() == s.keptAt {
-		err = s.s.ClearBindings()
+		err = s.letGo()
 		if err == nil {
 			return nil
 		}
 	}
 	c.dropQuery(s)
 	return err
+}
+
+// letGo binds NULL to the parameters that hold text or a BLOB, so that a
+// kept statement holds no copy of a caller's argument. Its other parameters
+// keep their numbers, which take no memory: a NULL there could make SQLite
+// prepare the statement again (bind).
+func (s *stmt) letGo() error {
+	for _, i := range s.held {
+		if err := s.s.BindNull(i); err != nil {
+			return err
+		}
+	}
+	s.held = s.held[:0]
+	return nil
 }
 
 // dropQueries empties the cache: as the connection closes, or when it

@@ -32,12 +32,12 @@ The caller's own `*sql.Stmt` is not the driver's: the caller decides how long it
 2. **It is found by its whole SQL text.** Text that differs by one space is another statement.
 3. **While rows of a statement are open, it is not shared.** A second query of the same SQL prepares a statement of its own, which is let go once used and never kept.
 4. **When the cache is full, the statement used longest ago with no rows open is let go.** When all 64 have open rows, the new statement is not kept.
-5. **A kept statement lets its arguments go as its rows close** (`sqlite3_clear_bindings`), so the driver does not hold memory of the caller's. SQLite copies arguments as they are bound, so this is about memory only.
+5. **A kept statement lets its text and BLOB arguments go as its rows close** (it binds NULL to them), so the driver does not hold memory of the caller's. SQLite copies arguments as they are bound, so this is about memory only. Numbers stay: they take no memory, and a NULL in their place could make SQLite prepare the statement again (see the last part).
 
 ## 3. When statements are let go
 
 6. **The connection prepares a statement that changes it: all go.** A PRAGMA that sets something, ATTACH, DETACH, creating or dropping a temporary object. This counts from the prepare, whether the statement runs or its prepare succeeds (`JustChanged` in `conn.prepare`). Why: SQLite applies a PRAGMA that sets something as it prepares it, and the kept statements were prepared with the settings of before.
-7. **SQLite prepared the statement again (the schema changed): it goes as its rows close.** Why: what it reads may have changed, a table may have become a Go table, and the next query sorts it again.
+7. **SQLite prepared the statement again (the schema changed, or a new argument called for another plan): it goes as its rows close.** Why: what it reads may have changed, a table may have become a Go table, and the next query sorts it again.
 8. **It failed: it goes as its rows close.** The next query prepares from nothing, without the state of a failure.
 9. **The query fails at its first step: it goes at once.**
 10. **The connection closes: all go.** A statement whose rows are still open is let go by its rows as they close.
@@ -65,5 +65,7 @@ The caller's own `*sql.Stmt` is not the driver's: the caller decides how long it
 - **Only keep statements whose program depends on nothing but the SQL text and the schema.** A statement whose program also depends on a setting of the connection that can change without SQLite knowing must not be kept. Before keeping another kind of statement, show this, then add tests.
 - **The authorizer misses some reads** (the columns of `USING` and `NATURAL JOIN`). Go tables are covered by `xBestIndex`, the temp database and attached ones by rule 6. A change to the authorizer, the Go module or rule 6 must keep all three in mind.
 - **A kept statement SQLite prepared again is not run on its old sorting.** The query cache lets it go, the batch cache sorts it again.
+- **A statement SQLite never prepared again is bound without `sqlite3_clear_bindings`.** Each run binds every parameter, and a call that leaves one out is refused, so a statement never runs with a value of before. When the plan of a statement looked at the value of an argument (a column compared with `=` next to an `ORDER BY` or a `min()`, a `LIKE` pattern, a partial index, a `LIMIT`), SQLite 3.54.1 prepares it again at its next step after `sqlite3_clear_bindings`, even for the same values. A bind does that only where SQLite marked that the new value may call for another plan. Clearing made such queries prepare twice on every call and never stay kept.
+- **A statement SQLite prepared again is cleared before each bind.** As SQLite 3.54.1 prepares a statement again, it gives the new program marks of the old one that can be wrong for it, and a bind can then run the plan made for the old value: a partial index that holds none of the rows of the new one (fixed after 3.54.1, SQLite check-in 836eec040f). Cleared, the statement is prepared again for each run whose plan looks at an argument, as before. The query cache never binds such a statement: it lets one go once SQLite prepared it again (rule 7).
 - **Each rule has tests.** They are in `query_cache_test.go`, `query_cache_public_test.go`, `merge_test.go` and `internal/csqlite`.
 - **When a rule changes, change with it:** both languages of this page, the summary in [architecture.md](architecture.md), and the tests it touches.

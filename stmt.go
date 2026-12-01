@@ -53,6 +53,9 @@ type stmt struct {
 	decl     []string
 	isTime   []bool
 	prepared int
+	// held are the parameters the last bind gave text or a BLOB, of which
+	// SQLite keeps a copy until the parameter is bound again (letGo).
+	held []int
 }
 
 // columns reads the names and declared types of the columns, once for each
@@ -295,8 +298,32 @@ func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (*rows, erro
 	return r, nil
 }
 
+// bind gives each parameter of the statement its argument, and refuses
+// arguments that leave one out, so that the statement runs with the values
+// of this call alone. A bind that fails leaves some parameters with the
+// values of before, and the statement does not run.
+//
+// A statement SQLite never prepared again is not cleared first: in SQLite
+// 3.54.1 sqlite3_clear_bindings makes SQLite prepare the statement again at
+// its next step whenever its plan looked at the value of a parameter, even
+// for the same values, where binding a parameter does that only when the new
+// value calls for another plan. It first lets go of the text and BLOB of the
+// last bind (letGo), which binding a number over them would keep.
+//
+// A statement SQLite prepared again is cleared first. As SQLite 3.54.1
+// prepares a statement again, it gives the new program the marks of the old
+// one that say a parameter matters only as 0 or 1, also for a parameter the
+// new plan depends on wholly, such as one a partial index compares (fixed in
+// SQLite after 3.54.1, check-in 836eec040f). Binding a new value over such a
+// mark would run the plan made for the old value. Clearing makes SQLite
+// prepare it again for the new values, as it did before.
 func (s *stmt) bind(args []driver.NamedValue) error {
-	if err := s.s.ClearBindings(); err != nil {
+	if s.s.Reprepares() > 0 {
+		if err := s.s.ClearBindings(); err != nil {
+			return err
+		}
+		s.held = s.held[:0]
+	} else if err := s.letGo(); err != nil {
 		return err
 	}
 	named := false
@@ -353,11 +380,14 @@ func (s *stmt) bind(args []driver.NamedValue) error {
 			if v == nil {
 				err = s.s.BindNull(i) // as mattn/go-sqlite3 does
 			} else {
+				s.held = append(s.held, i)
 				err = s.s.BindBlob(i, v)
 			}
 		case string:
+			s.held = append(s.held, i)
 			err = s.s.BindText(i, v)
 		case time.Time:
+			s.held = append(s.held, i)
 			err = s.s.BindText(i, v.Format(timeFormat))
 		default:
 			return fmt.Errorf("sqlite: cannot bind %T", v)
