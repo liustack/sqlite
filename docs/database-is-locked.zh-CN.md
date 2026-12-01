@@ -5,7 +5,7 @@ read_when:
   - 想决定要不要改事务开始的方式（_txlock）
   - 要写一个先读后写的事务
   - 被问到 SQLite 能不能承受很多写者同时写
-translatedFrom: 0051644d3bf0
+translatedFrom: 2178ec18c2fb
 ---
 
 # database is locked
@@ -78,7 +78,7 @@ tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 照上面做了以后，`database is locked`（`sqlite.BUSY`）只会是下面几种情况之一：
 
 - **写入快过磁盘能提交的速度**，而且持续得比 `busy_timeout` 还久。这是真的过载了：给请求回一个「稍后再试」的错误，或者少放一些写进来。把 `busy_timeout` 调长（`_pragma=busy_timeout(10000)`），也只是对着同一块磁盘等得更久。
-- **别的进程也在写同一个文件**，比如定时任务或 `sqlite3` 命令行。排队只在一个进程里面，进程之间走的是 SQLite 自己的锁和忙等，各用各的 `busy_timeout`。给那个进程也设上 `busy_timeout`（命令行里是 `.timeout 5000`）。
+- **别的进程也在写同一个文件**，比如定时任务或 `sqlite3` 命令行。驱动是按一个进程用一个数据库文件来设计的，写者的队伍只排在这个进程里面。别的进程只有 SQLite 自己的锁。这个进程全速写的时候，那边可能要等满自己的 `busy_timeout`，那边的长事务也会让这个进程的写等着。用别的驱动的进程、`sqlite3` 命令行或其他工具，不保证不报 `database is locked`。SQLite 的锁仍然保证数据安全。给那个进程也设上 `busy_timeout`（命令行里是 `.timeout 5000`），事务也要写短。
 - **数据库是用 `_txlock=deferred` 打开的，又有事务先读后写。** 要从 `BEGIN` 起把整个事务重跑，不能只重跑失败的那一句。更好的办法是去掉 `_txlock=deferred`。
 - **没标只读的事务跑得比 `busy_timeout` 还久**，比如用普通的 `db.Begin()` 开始的报表或导出。它从头到尾拿着写锁。用 `sql.TxOptions{ReadOnly: true}` 开始它。
 - **一个 goroutine 开着事务，却用 `db` 而不是 `tx` 去写。** 这次写走的是另一个连接，等的是自己那个事务拿着的锁。事务结束之前，每条语句都用 `tx` 执行。
