@@ -280,6 +280,7 @@ func TestConsumeOptions(t *testing.T) {
 		{"no handler", q, nil, nil, "no handler"},
 		{"no worker", q, h, []ConsumeOption{Workers(0)}, "Workers(0)"},
 		{"less than no prefetch", q, h, []ConsumeOption{Prefetch(-1)}, "Prefetch(-1)"},
+		{"too much prefetch", q, h, []ConsumeOption{Prefetch(maxPrefetch + 1)}, "Prefetch(1001)"},
 		{"no attempt", q, h, []ConsumeOption{MaxAttempts(0)}, "MaxAttempts(0)"},
 		{"no run", q, h, []ConsumeOption{MaxRun(0)}, "MaxRun(0s)"},
 		{"no name", named, h, []ConsumeOption{Sub("")}, "Sub with no name"},

@@ -34,6 +34,10 @@ const (
 	// defaultAheadBytes is the most bytes of bodies the messages that
 	// Prefetch takes ahead hold.
 	defaultAheadBytes = 16 << 20
+	// maxPrefetch is the most Prefetch may be. Past 1000 a backlog drains
+	// little faster, and more messages come again after a crash. Each
+	// message held is a timer and a row of each renewal.
+	maxPrefetch = 1000
 )
 
 const (
@@ -157,12 +161,12 @@ func Dead() ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.dead =
 func Workers(n int) ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.workers = n }) }
 
 // Prefetch lets Consume hold up to n messages more than its workers run: 0
-// if not given. They are messages taken ahead, which wait for a worker, and
-// messages whose handler returned and whose result is not yet written: the
-// worker goes on to the next message while the result is written. The
-// messages taken ahead hold at most 16 MiB of bodies. It drains a backlog
-// faster when handlers take less than a millisecond or so, as each worker no
-// longer waits for a write before its next message.
+// if not given, at most 1000. They are messages taken ahead, which wait for
+// a worker, and messages whose handler returned and whose result is not yet
+// written: the worker goes on to the next message while the result is
+// written. The messages taken ahead hold at most 16 MiB of bodies. It
+// drains a backlog faster when handlers take less than a millisecond or so,
+// as each worker no longer waits for a write before its next message.
 //
 // The cost is in what a crash does. When the process dies, these messages
 // come again once their hold ends, within 30 seconds, as those of the
@@ -311,8 +315,8 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 		return errors.New("queue: Consume with no handler")
 	case cfg.workers < 1:
 		return fmt.Errorf("queue: Workers(%d): want 1 or more", cfg.workers)
-	case cfg.prefetch < 0:
-		return fmt.Errorf("queue: Prefetch(%d): want 0 or more", cfg.prefetch)
+	case cfg.prefetch < 0 || cfg.prefetch > maxPrefetch:
+		return fmt.Errorf("queue: Prefetch(%d): want 0 to %d", cfg.prefetch, maxPrefetch)
 	case cfg.maxAttempts < 1:
 		return fmt.Errorf("queue: MaxAttempts(%d): want 1 or more", cfg.maxAttempts)
 	case cfg.maxRun <= 0:
