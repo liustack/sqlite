@@ -586,16 +586,24 @@ func TestDocPublishEvery(t *testing.T) {
 		defer mu.Unlock()
 		return len(starts) == n
 	})
+	if n == 0 {
+		t.Fatal("no message published")
+	}
 	slices.SortFunc(starts, time.Time.Compare)
+	// The clock may pass into the next period between first, read above,
+	// and the first Publish, which publishes for the period it runs in.
+	if !starts[0].Equal(first) && !starts[0].Equal(first.Add(period)) {
+		t.Fatalf("periods %v, want them to start at %v or the period after", starts, first)
+	}
 	for i, at := range starts {
-		if want := first.Add(time.Duration(i) * period); !at.Equal(want) {
-			t.Fatalf("periods %v, want one for each period from %v on", starts, first)
+		if want := starts[0].Add(time.Duration(i) * period); !at.Equal(want) {
+			t.Fatalf("periods %v, want one for each period from %v on", starts, starts[0])
 		}
 	}
 	// The ticker looks 60 times a period: the last period may have begun
 	// after the last look.
-	if want := int(last.Sub(first)/period) + 1; n != want && n != want-1 {
-		t.Fatalf("%d messages from %v to %v, want one for each period", n, first, last)
+	if want := int(last.Sub(starts[0])/period) + 1; n != want && n != want-1 {
+		t.Fatalf("%d messages from %v to %v, want one for each period", n, starts[0], last)
 	}
 }
 
