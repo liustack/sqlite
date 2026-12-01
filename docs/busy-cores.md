@@ -31,11 +31,11 @@ A program that answers requests from the network waits tens of milliseconds at m
 
 ## 2. Where the wait comes from
 
-**The time slice of Go.** A goroutine that computes keeps its core for up to 10 ms before the runtime gives the core to the next one. With N goroutines that never block on one core, each waits up to N times 10 ms for its turn: 32 goroutines, about a third of a second. A call that leaves the core a few times (a write to the file, a sync, the end of its slice) waits that long each time. No database is needed to see it: 8 goroutines that only compute on one core make a step of 1 µs take up to 240 ms (161 ms on linux).
+**Go's time slice.** A goroutine that computes keeps its core for up to 10 ms before the runtime hands it to the next one. When N goroutines never block on one core, each waits up to N times 10 ms for its turn: with 32 goroutines, that is about a third of a second. If a call leaves the core a few times (for a file write, a sync or the end of its slice), it waits that long each time. You do not need a database to see this. On one core, 8 goroutines that only compute make a 1 µs step take up to 240 ms (161 ms on linux).
 
-**A wake that takes the core.** A goroutine that wakes another and then blocks hands its core to the one it woke, ahead of everyone who was waiting. `database/sql` does this when a connection is released while goroutines wait for one: the connection goes to a waiter, and the goroutine that released it blocks for its next connection. On one core, with more goroutines than connections and no pause between calls, the core can go round a few goroutines this way for seconds while the others wait ([golang/go#73964](https://github.com/golang/go/issues/73964)). `database/sql` with a driver that only computes shows it alone: 64 goroutines, 32 connections, one core, and the longest call is 3.5 to 4 s of a 4 s run. With two cores it is 40 to 61 ms.
+**A wake that takes the core.** When a goroutine wakes another and then blocks, it hands its core straight to the one it woke, ahead of every other waiting goroutine. `database/sql` does this when a goroutine returns a connection while others wait for one. The connection goes to a waiter, and the goroutine that returned it blocks waiting for its next connection. On one core, with more goroutines than connections and no pause between calls, a few goroutines can pass the core among themselves for seconds while the rest wait ([golang/go#73964](https://github.com/golang/go/issues/73964)). You can see this with `database/sql` and a driver that only computes: with 64 goroutines, 32 connections and one core, the longest call takes 3.5 to 4 s of a 4 s run. With two cores it drops to 40 to 61 ms.
 
-A server does not get there. Its goroutines block on the network between requests, and a goroutine that blocks on the network wakes no one.
+A server does not hit this. Between requests its goroutines block on the network, and blocking on the network wakes no one.
 
 ## 3. What the driver does
 
@@ -43,39 +43,39 @@ A goroutine that waits for a Go mutex sleeps, and once it is woken it waits for 
 
 - A reader takes the read slot of the WAL index its process has locked by counting itself in, with one atomic step.
 - The writer takes the write slot with a lock no reader takes.
-- A connection that asks for a slot exclusive, to write or to move a read mark, does not wait for another connection of the process. When one holds the slot, takes it or gives it back just then, the ask looks at the slot again for about 20 µs, and is refused if the slot is still not free.
+- A connection requesting an exclusive slot, to write or to move a read mark, does not wait for another connection in the same process. If another connection holds, takes or releases the slot right then, the request checks the slot again for about 20 µs, and is refused if the slot is still not free.
 
 How it is built is in [Architecture](architecture.md#layers).
 
 ## 4. What the driver does not do
 
-It does not give its core up (`runtime.Gosched`). A goroutine that gives up its core goes to the back of a queue that is served once in 61 turns, behind every goroutine that did not. A reader that gave the core up every 64 statements ran 2 300 reads a second beside one goroutine that computes, on one core. Without, it runs 420 000 to 460 000. No number of statements makes this safe: how long a statement takes is not known to the driver.
+The driver does not give up its core (`runtime.Gosched`). A goroutine that does goes to the back of a queue served once in 61 turns, behind every goroutine that did not. On one core beside one computing goroutine, a reader that gave up its core every 64 statements ran 2 300 reads a second, compared to 420 000 to 460 000 without it. No statement count makes this safe, because the driver does not know how long a statement takes.
 
-It does not share the cores between readers and writers. Which goroutine runs next is the choice of the scheduler, and a rule in the driver that favours one side takes from the other more than it gives, as the reader above shows. On one core of linux, a writer beside 8 readers that never pause writes 3 000 to 5 000 times a second, and beside 2 readers 14 000.
+The driver does not share cores between readers and writers. The scheduler decides which goroutine runs next, and any rule in the driver that favours one side takes more from the other than it gives, as the reader above shows. On one linux core, a writer beside 8 readers that never pause writes 3 000 to 5 000 times a second, and beside 2 readers 14 000.
 
-One rule does put a connection ahead of the writers, and it guards against an error, not for speed. Without WAL, a connection that a writer keeps out and that has waited half its busy timeout goes before the next writer ([Architecture](architecture.md#one-writer-per-file)). It would otherwise get `database is locked` beside a file that was free between every two commits.
+One rule does put a connection ahead of writers, to prevent an error rather than for speed. Outside WAL mode, a connection blocked by a writer goes ahead of the next writer once it has waited half its busy timeout ([Architecture](architecture.md#one-writer-per-file)). Otherwise it would get `database is locked` even though the file was free between every two commits.
 
 ## 5. What a program can do
 
-- **Give the runtime more than one core.** The wait of seconds needs one core: with `GOMAXPROCS=2` the longest call above falls from 3.5 s to 40 to 61 ms.
-- **On a machine with one core, set `GOMAXPROCS` to 2 or more.** The kernel then shares the core between threads in shorter turns than Go's 10 ms. On linux the longest step of a goroutine that computes fell from 181 ms to 33 ms.
-- **Keep long computations off the goroutines that answer requests,** or have them pause. Every goroutine that computes for 10 ms adds 10 ms to the round.
-- **Measure with load from another process.** Goroutines that call the database in a loop with no pause measure the scheduler of Go, in any driver.
+- **Give the runtime more than one core.** Waits of several seconds need one core: with `GOMAXPROCS=2`, the longest call above falls from 3.5 s to 40 to 61 ms.
+- **On a single-core machine, set `GOMAXPROCS` to 2 or more.** The kernel then shares the core across threads in shorter turns than Go's 10 ms. On linux, the longest step of a computing goroutine fell from 181 ms to 33 ms.
+- **Keep long computations off request goroutines,** or have them pause. Every goroutine that computes for 10 ms adds 10 ms to the round.
+- **Send load from another process when measuring.** Goroutines that call the database in a loop with no pause measure Go's scheduler, in any driver.
 
 ## 6. How to measure it
 
 Two questions need two kinds of test.
 
-- **How much work a second.** Goroutines that call the database in a loop with no pause. This says how much the driver gets done on the cores it has. It does not say how long a call takes: the longest call of such a run is the round of the scheduler (section 2).
-- **How long a call takes.** Requests sent at a fixed rate from another process, each timed from the moment it was due, not from the moment it was sent. Pick rates below the most the program answers, such as 40% and 70% of it, run each a few times, and change the order of what you compare from round to round. `benchrun latency` does this for each driver ([bench/README.md](../bench/README.md#how-long-a-request-takes)).
+- **How much work a second.** Run goroutines that call the database in a loop with no pause. This shows how much work the driver gets done on the cores it has. It does not show how long a call takes: the longest call in such a run is the scheduler's round (section 2).
+- **How long a call takes.** Send requests at a fixed rate from another process, timing each one from when it was due, not from when it was sent. Pick rates below the most the program can answer, such as 40% and 70% of it, run each rate a few times, and vary the order of what you compare from round to round. `benchrun latency` does this for each driver ([bench/README.md](../bench/README.md#how-long-a-request-takes)).
 
-Reads and writes are reported together. In WAL mode a reader that sees a new commit drops the pages it holds, because they may have changed, and reads the pages on its path again. So reads fall as writes rise, in any driver: 8 readers on 10 cores read 1 000 000 times a second with no writer, 750 000 beside 2 000 writes a second and 480 000 beside 16 000. Compare reads at the same rate of writes. A change that lets the writer commit more makes the readers read less, and that is not a slower read.
+Reads and writes are reported together. In WAL mode, a reader that sees a new commit drops the pages it holds, because they may have changed, and reads the pages on its path again. So reads fall as writes rise, in any driver: 8 readers on 10 cores read 1 000 000 times a second with no writer, 750 000 beside 2 000 writes a second, and 480 000 beside 16 000. Compare reads at the same rate of writes. A change that lets the writer commit more makes the readers read less, and that does not mean reads got slower.
 
 ## 7. What a change to the driver must keep
 
-- On the path of each transaction, no wait for a `sync.Mutex`, a channel or a condition that another transaction can hold up. Use an atomic step, or `TryLock` with an answer for when it fails. The tests of `internal/vfs/shm_nowait_test.go` hold each mutex and check that the call returns.
-- `SQLITE_BUSY` is true: it is answered only for a slot that a connection or another process holds, takes or gives back. A checkpoint does not ask again, and "database is locked" with no reader and no writer is a bug.
+- On the path of each transaction, do not wait on a `sync.Mutex`, a channel or a condition that another transaction can hold up. Use an atomic step, or `TryLock` with a response for when it fails. The tests in `internal/vfs/shm_nowait_test.go` hold each mutex and check that the call still returns.
+- `SQLITE_BUSY` must be real: return it only for a slot that a connection or another process holds, takes or releases. A checkpoint does not retry, and "database is locked" with no reader and no writer is a bug.
 - No `runtime.Gosched` on the path of a statement.
-- A change to a lock or a wake is measured with readers that fill every core, at `GOMAXPROCS` 1, 2, 4 and all cores: 8 readers with one writer, 8 readers with 8 writers, 2 readers with one writer. Speed with idle cores says nothing about it.
-- Reads and writes are measured together, and reads are compared at the same rate of writes (section 6).
+- Measure any change to a lock or a wake with readers filling every core, at `GOMAXPROCS` 1, 2, 4 and all cores: 8 readers with one writer, 8 readers with 8 writers, and 2 readers with one writer. Speed with idle cores says nothing about it.
+- Measure reads and writes together, and compare reads at the same write rate (section 6).
 - No rule that shares the cores between readers and writers (section 4).
