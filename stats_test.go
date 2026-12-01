@@ -728,18 +728,25 @@ func TestStatsFailedCheckpoint(t *testing.T) {
 	mExec(t, db, `CREATE TABLE t (x)`)
 	l := walLock(t, db)
 	f0, ok0 := fileReport(t, path), l.walCheckpoints.Load()
-	// In WAL mode only a checkpoint writes the database file.
+	// In WAL mode only a checkpoint writes the database file: the first
+	// one fails, and no write follows it.
 	failed := failOp(t, ".db", vfs.OpWrite, 1, vfs.IOErrWrite)
-	for range 40 {
+	for i := 0; failed.Load() == 0; i++ {
+		if i == 40 {
+			t.Fatal("no checkpoint in 40 writes of a page each, wal_autocheckpoint 10")
+		}
 		mExec(t, db, `INSERT INTO t VALUES (randomblob(3000))`)
 	}
 	vfs.SetFault(nil)
-	if failed.Load() != 1 {
-		t.Fatalf("%d checkpoints failed, want 1", failed.Load())
+	if n := l.walCheckpoints.Load() - ok0; n != 0 {
+		t.Fatalf("%d checkpoints ran before the one that failed", n)
 	}
-	ran := l.walCheckpoints.Load() - ok0 + 1
-	if d := fileReport(t, path).WAL.Checkpoints - f0.WAL.Checkpoints; d != ran {
-		t.Errorf("%d checkpoints, the driver ran %d of which one failed", d, ran)
+	f := fileReport(t, path)
+	if d := f.WAL.Checkpoints - f0.WAL.Checkpoints; d != 1 {
+		t.Errorf("%d checkpoints, the driver ran one that failed", d)
+	}
+	if f.WAL.CheckpointTime <= f0.WAL.CheckpointTime {
+		t.Errorf("checkpoint time %v, was %v before the one that failed", f.WAL.CheckpointTime, f0.WAL.CheckpointTime)
 	}
 }
 
