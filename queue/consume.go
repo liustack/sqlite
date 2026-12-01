@@ -250,7 +250,9 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // return stays held for it for up to 30 seconds more, so that two handlers
 // do not run it at once, and its goroutine stays. Once Consume returned, it
 // writes nothing to the database: what such a handler returns later is not
-// written, and its message comes again.
+// written, and its message comes again. Messages taken as ctx ended go back
+// at once, the take not counted: if that write fails, Consume returns its
+// error, and they come again once their hold ends.
 //
 // Consume returns an error at once when its options are wrong, when the
 // subscription is not declared, and when the database is closed. When the
@@ -536,11 +538,12 @@ type job struct {
 
 func (j *job) key() holdKey { return holdKey{j.m.ID, j.token} }
 
-// The statements of Consume that write run with q.write, or q.onConn: a
-// wait for a connection or the write lock that ends is a failure of the
-// database, and once a statement runs, nothing ends it. The results are
-// written after the caller's context ended. A take that waits as it ends
-// does not run, and one that runs then runs to its end.
+// The statements of Consume that write run with q.write, or on a
+// connection of q.onConn with the context of q.stmtCtx: a wait for a
+// connection or the write lock that ends is a failure of the database, and
+// once a statement runs, nothing ends it. The results are written after
+// the caller's context ended. A take that waits as it ends does not run,
+// and one that runs then runs to its end.
 
 // lookCtx is the context of a statement that looks for messages: a read,
 // which no other caller's write waits on. It waits for a connection up to
@@ -655,6 +658,9 @@ func (c *consumer) run(ctx context.Context) error {
 			// cancels the contexts of the handlers that run, and what they
 			// write finds no row.
 			return c.shutdown(err)
+		case notGiven(err) && ctx.Err() != nil:
+			// More than the end of ctx: what the take took stays held.
+			return c.shutdown(err)
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
 		case err != nil:
@@ -748,46 +754,93 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 
 // take takes up to n messages with one statement and starts their
 // handlers. A message taken MaxAttempts times is made dead instead. It
-// says how many messages the statement took or made dead.
+// says how many messages the statement took or made dead. What follows the
+// take, up to the start of the handlers, runs on the connection of the
+// take: other callers that took the other connections of the pool do not
+// keep it from giving back what it took, and a database closed meanwhile
+// does not keep it from reading what it took.
 func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
 	// The hold counts from when the statement runs, after this.
 	holdEnds := time.Now().Add(c.cfg.t.lease)
-	// When ctx ends as it waits for the write lock, it does not run. Once
-	// it runs, the end of ctx does not interrupt it (q.stmtCtx).
-	res, err := c.q.write(ctx, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
+	var t took
+	err := c.q.onConn(ctx, func(bg context.Context, conn *sql.Conn) error {
+		// When ctx ends as it waits for the write lock, it does not run. Once
+		// it runs, the end of ctx does not interrupt it (q.stmtCtx).
+		sctx, cancel := c.q.stmtCtx(ctx)
+		res, err := c.q.execOn(sctx, conn, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
+		cancel()
+		if err != nil {
+			// The take committed nothing, so there is nothing to give back,
+			// and onConn may run it on another connection.
+			return err
+		}
+		t = c.afterTake(ctx, bg, conn, token, res)
+		return nil
+	})
 	if err != nil {
-		// The take committed nothing, so there is nothing to give back.
 		return 0, err
 	}
-	taken, err := res.RowsAffected()
-	if err != nil || taken == 0 {
-		return 0, err
+	c.logGone(t.died)
+	if t.err != nil || len(t.jobs) == 0 {
+		return t.n, t.err
 	}
 	if ctx.Err() != nil {
-		// ctx ended as they were taken: they are not handled, and go back
-		// at once. Those the take made dead stay dead.
-		err := c.release(token)
-		c.gone(token)
-		return taken, err
+		// ctx ended as the messages gone were logged: they are not handled.
+		return t.n, c.release(c.q.db, token)
 	}
-	jobs, err := c.fetch(ctx, token)
-	if err != nil {
-		c.release(token)
-		return taken, err
-	}
-	if int(taken) > len(jobs) {
-		c.gone(token)
-	}
-	if ctx.Err() != nil {
-		// ctx ended as they were taken: they are not handled.
-		return taken, c.release(token)
-	}
-	for _, j := range jobs {
+	for _, j := range t.jobs {
 		j.holdEnds = holdEnds
 		c.start(j)
 	}
-	return taken, nil
+	return t.n, nil
+}
+
+// took is what a take did: how many messages it took or made dead, those
+// it holds, to be handled, those it made dead or gave up, to be logged, and
+// what failed after it.
+type took struct {
+	n    int64
+	jobs []*job
+	died []goneRow
+	err  error
+}
+
+// afterTake does on conn what follows the take for token, whose result is
+// res: it reads the messages the take holds, or gives them back when ctx
+// ended or the read failed, and reads those it made dead or gave up. bg
+// never ends.
+func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int64, res sql.Result) took {
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return took{err: err}
+	}
+	t := took{n: n}
+	if ctx.Err() == nil {
+		t.jobs, t.err = c.fetch(bg, conn, token)
+	}
+	// Some are gone, or may be: those not read.
+	gone := ctx.Err() != nil || t.err != nil || int(n) > len(t.jobs)
+	if ctx.Err() != nil || t.err != nil {
+		// Not handled: they go back at once, the take not counted. Those the
+		// take made dead stay dead.
+		t.jobs = nil
+		t.err = errors.Join(t.err, c.release(conn, token))
+	}
+	if !gone {
+		return t
+	}
+	if !c.cfg.dead {
+		// The take committed: they read the messages that died.
+		c.q.sig.Fire()
+	}
+	if c.cfg.logger != nil {
+		// Read now, and logged once the connection went back to the pool:
+		// a Logger may write to the database, and its panic leaves no
+		// connection taken.
+		t.died, _ = c.died(bg, conn, token)
+	}
+	return t
 }
 
 // leaseMS is how long a take or a renewal holds, in milliseconds.
@@ -795,12 +848,10 @@ func (c *consumer) leaseMS() int64 {
 	return (c.cfg.t.lease + time.Millisecond - 1).Milliseconds()
 }
 
-// fetch reads the messages still held for token. A message whose hold
-// ended and that another Consume took is not.
-func (c *consumer) fetch(ctx context.Context, token int64) ([]*job, error) {
-	sctx, cancel := c.lookCtx(ctx)
-	defer cancel()
-	rows, err := c.q.db.QueryContext(sctx, c.sql.fetch, c.q.name, c.cfg.sub, token)
+// fetch reads on conn the messages still held for token. A message whose
+// hold ended and that another Consume took is not.
+func (c *consumer) fetch(ctx context.Context, conn *sql.Conn, token int64) ([]*job, error) {
+	rows, err := conn.QueryContext(ctx, c.sql.fetch, c.q.name, c.cfg.sub, token)
 	if err != nil {
 		return nil, err
 	}
@@ -822,32 +873,36 @@ func (c *consumer) fetch(ctx context.Context, token int64) ([]*job, error) {
 	return jobs, rows.Err()
 }
 
-// release gives back the messages still held for token, as if they were
-// not taken. If it fails, they come again once the hold ends, with the take
-// counted.
-func (c *consumer) release(token int64) error {
-	_, err := c.q.write(c.bg, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{})
-	return err
+// release gives back on ex the messages still held for token, as if they
+// were not taken. If it fails, they come again once the hold ends, with the
+// take counted, and its error is a *notGivenBack.
+func (c *consumer) release(ex execer, token int64) error {
+	sctx, cancel := c.q.stmtCtx(c.bg)
+	defer cancel()
+	if _, err := c.q.execOn(sctx, ex, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{}); err != nil {
+		return &notGivenBack{err}
+	}
+	return nil
 }
 
-// gone tells of the messages that the take for token made dead, or gave
-// up: it wakes the Consumes of the dead messages that wait, and logs them.
-func (c *consumer) gone(token int64) {
-	if !c.cfg.dead {
-		// The take committed: they read the messages that died.
-		c.q.sig.Fire()
-	}
-	if c.cfg.logger == nil {
-		return
-	}
-	var died []goneRow
-	c.q.onConn(c.bg, func(ctx context.Context, conn *sql.Conn) error {
-		var err error
-		died, err = c.died(ctx, conn, token)
-		return err
-	})
-	// Once the connection went back to the pool: a Logger may write to the
-	// database, and its panic leaves no connection taken.
+// notGivenBack is the error of messages taken that could not be given
+// back. Consume returns it when they were taken as its context ended.
+type notGivenBack struct{ err error }
+
+func (e *notGivenBack) Error() string {
+	return "queue: messages taken and not handled were not given back, they come again once their hold ends, the take counted: " + e.err.Error()
+}
+
+func (e *notGivenBack) Unwrap() error { return e.err }
+
+// notGiven says whether err has a *notGivenBack.
+func notGiven(err error) bool {
+	var e *notGivenBack
+	return errors.As(err, &e)
+}
+
+// logGone logs the messages that a take made dead, or gave up.
+func (c *consumer) logGone(died []goneRow) {
 	for _, g := range died {
 		c.log(slog.LevelError, c.goneMsg(), g.id, g.attempt, g.err)
 	}

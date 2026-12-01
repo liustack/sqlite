@@ -203,7 +203,7 @@ When ctx ends, `Consume` takes no new message and gives the handlers that run up
 
 Then `Consume` returns nil. Once it returned, it writes nothing to the database: what a late handler returns is not written, and its message comes again, the take counted. So the program may close the database as soon as `Consume` returned.
 
-`Consume` does not cut short a statement of its own that runs as ctx ends: the driver may commit it together with the writes of other goroutines, and those would be rolled back with it. A statement that still waits for the write lock as ctx ends does not run, and `Consume` does not wait for it. What a take that ran as ctx ended took goes back at once, the take not counted. And a Go function of the program that a statement of the queue calls (SQLite's clock, when the program replaced it with `sqlite.WithFunction`), or a trigger of the program on the table of the queue, keeps `Consume` waiting for as long as it runs.
+`Consume` does not cut short a statement of its own that runs as ctx ends: the driver may commit it together with the writes of other goroutines, and those would be rolled back with it. A statement that still waits for the write lock as ctx ends does not run, and `Consume` does not wait for it. What a take that ran as ctx ended took goes back at once, the take not counted. If that write fails, `Consume` returns its error, and those messages come again once their hold ends, the take counted. And a Go function of the program that a statement of the queue calls (SQLite's clock, when the program replaced it with `sqlite.WithFunction`), or a trigger of the program on the table of the queue, keeps `Consume` waiting for as long as it runs.
 
 ## Dead messages
 

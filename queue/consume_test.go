@@ -88,11 +88,16 @@ type blocker struct {
 	release chan struct{}
 }
 
-// blockingDB opens a database whose connections have block().
-func blockingDB(t *testing.T) (*sql.DB, *blocker) {
+// blockingDB opens a database whose connections have block(), with the
+// parameters params in its name.
+func blockingDB(t *testing.T, params ...string) (*sql.DB, *blocker) {
 	t.Helper()
 	b := &blocker{in: make(chan struct{}, 1), release: make(chan struct{})}
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "q.db"),
+	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "q.db"))
+	if len(params) > 0 {
+		dsn += "?" + strings.Join(params, "&")
+	}
+	db, err := sqlite.Open(dsn,
 		sqlite.WithFunction("block", 0, func([]driver.Value) (driver.Value, error) {
 			select {
 			case b.in <- struct{}{}:
