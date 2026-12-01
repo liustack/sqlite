@@ -1,4 +1,4 @@
-<!-- translatedFrom: fb751bc20aaf -->
+<!-- translatedFrom: 23eccc53ae9d -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -316,6 +316,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 | [放在数据库里的队列](docs/queue.zh-CN.md) | 想在后台发邮件、调 webhook，失败了自动重试，进程死了也一条不丢 |
 | [队列和 RabbitMQ、BullMQ、honker 对比](docs/queue-compared.zh-CN.md) | 想知道不上 RabbitMQ、不上 Redis，只用数据库里一张表够不够 |
 | [所有核都忙的时候](docs/busy-cores.zh-CN.md) | 读或写偶尔要等几十毫秒以上，或者只在一两个核上跑 |
+| [驱动的运行数据](docs/stats.zh-CN.md) | 想在状态页或监控里看数据库过得怎么样：提交、等待、错误、WAL、内存、队列和副本 |
 | [上游](docs/upstream.zh-CN.md) | 想知道用的是哪个 SQLite，或者怎么升级到新版 |
 | [更新记录](CHANGELOG.md)（英文） | 升级前想知道这一版改了什么 |
 | [Testing](docs/testing.md)、[Commits](docs/commit.md)（英文） | 准备改代码 |

@@ -5,6 +5,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 ## Unreleased
 
 - **A queue hears at once of a message its own process published, also after its file was attached to another database.** When a database ATTACHed the file of a queue at a moment the file had no connection of its own, the queue was no longer told of the writes of its process, and looked for new messages only once a second. A program that opens many files, each with a queue, also no longer keeps a little memory for each of them until it exits: the driver lets go of it once the queue and every connection of the file are gone.
+- **A status page can show how the database is doing.** `sqlite.Stats()` gives, for each database file open in the process, how many transactions committed and how long that took, how many writes group commit merged, how often and how long writes waited for each other, `database is locked` and the other errors by code, the checkpoints and the length of the WAL, how far behind each queue is and how far replication got, and how much memory SQLite holds. It runs no SQL and never waits for a write, so a program can call it on every request of its status page, and encode it with `encoding/json` as it is. The numbers of a queue come from its round of cleanup, which now also counts the messages of each subscription, as `q.Stats` does: one read more, at most once a minute. See [docs/stats.md](docs/stats.md).
 
 ## v0.3.0 (2026-12-02)
 
