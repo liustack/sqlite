@@ -523,6 +523,9 @@ func (c *Capturer) FullCopies() int {
 // Dir is the staging folder of the level 0 files.
 func (c *Capturer) Dir() string { return c.dir }
 
+// Path is the database, as SQLite names it.
+func (c *Capturer) Path() string { return c.path }
+
 // step stages what was committed, or a full copy when the WAL was lost, and
 // checkpoints when the WAL is long enough. Past the limit it stops staging
 // and only checkpoints, until nothing staged is pending.
