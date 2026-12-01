@@ -15,12 +15,13 @@ Background work has to go somewhere: into a broker, into Redis, or into a table 
 
 ## In short
 
-- **With every message on the disk before the call returns, this queue pushes two to three times as many messages a second, one at a time, as a RabbitMQ quorum queue or BullMQ.** It takes about as many as RabbitMQ, and with 64 goroutines a little over twice as many as BullMQ.
+- **At the same safety, this queue moves messages at RabbitMQ's speed, not faster everywhere:** more single pushes and about as many takes, and fewer than a RabbitMQ consumer that holds 100 messages.
+- **With every message on the disk before the call returns, this queue pushes two to three times as many messages a second, one at a time, as a RabbitMQ quorum queue or BullMQ.** It takes about as many as RabbitMQ, and with 64 goroutines twice as many as BullMQ.
 - **BullMQ as it is usually run is the least safe of the four.** With the Redis setting its guide recommends, a crash of Redis can lose jobs it already accepted. This queue and honker lose nothing when a program crashes, at any setting, and neither does a RabbitMQ quorum queue. See [the next section](#how-safe-each-setting-is).
-- **Taking 100 messages at a time empties a backlog over five times as fast, in RabbitMQ and here.** RabbitMQ's documentation says to run consumers that way. Here it is `PopN` with `AckAll`, and each confirmation is still on the disk when the call returns. See [below](#rabbitmq-the-way-it-is-usually-run).
+- **RabbitMQ empties a backlog faster when its consumers hold 100 messages at a time:** with 64 consumers five times as fast as this queue, and the gap is larger with fewer. The price is up to 100 messages sitting with one consumer, behind a slow handler, while others are idle. Here a `Consume` takes as many messages as it has free workers with one write, and writes the result of each on its own. See [below](#rabbitmq-the-way-it-is-usually-run).
 - **RabbitMQ and BullMQ serve programs on many machines.** This queue is a table in one file on one machine.
 - **A queue in the database commits a message together with your own write.** This queue and honker do that. A broker and Redis cannot.
-- **honker does not get faster with more goroutines**: each of its writes pays for a commit of its own. With 64 goroutines, at honker's own setting, this queue pushed 10 times as many messages a second and took 40 times as many.
+- **honker does not get faster with more goroutines**: each of its writes pays for a commit of its own. With 64 goroutines, at honker's own setting, this queue pushed 8 times as many messages a second and took 42 times as many.
 
 ## How safe each setting is
 
@@ -48,13 +49,13 @@ Four loops, the same for all four:
 | Take and confirm | takes one message and confirms it, from a queue filled before the clock starts |
 | Both at once | that many goroutines push while as many take and confirm |
 
-Messages are 100 bytes. Each loop ran for 3 seconds, three times, with 1, 16 and 64 goroutines, and the tables give the middle run in messages a second. The four ran one after the other within 45 minutes, on a machine that did nothing else.
+In this queue the goroutines that take are the workers of one `Consume`. Messages are 100 bytes. Each loop ran for 3 seconds, three times, with 1, 16 and 64 goroutines, and the tables give the middle run in messages a second. The four ran one after the other within about an hour on 2026-12-01, on a machine that did nothing else.
 
 The machine is the one of the [benchmarks](benchmarks.md): a Google Cloud VM with 4 cores of an AMD EPYC 7B13 and ext4 on a persistent disk. On that disk a sync of a file that keeps its length takes 0.37 ms with `fdatasync` and 1.1 ms with `fsync`. When the file grew, either takes 1.2 ms. Clients and servers shared the 4 cores.
 
 | | Version | How it ran |
 | --- | --- | --- |
-| This queue | commit 18f48a4 | WAL, one `*sql.DB` |
+| This queue | commit d75c3b2 | WAL, one `*sql.DB` |
 | RabbitMQ | 4.4.1 on Erlang 27.3.4.20 | one node with the settings it is released with, [amqp091-go](https://github.com/rabbitmq/amqp091-go) 1.17.0, a connection for each producer and each consumer. Publishes are mandatory: the broker would send back a message that reaches no queue |
 | BullMQ | 6.7.10 with ioredis 6.1.0, on Redis 8.12.0 and Node 26.13.1 | one Redis with its append-only file on and its snapshots off, and otherwise the settings it is released with. One Node process: one `Queue` that every loop adds to, and one `Worker` whose concurrency is the number of goroutines of the others. Finished jobs are removed |
 | honker | v0.6.0 | its extension loaded into mattn/go-sqlite3 1.14.48 by its own Go binding |
@@ -62,55 +63,53 @@ The machine is the one of the [benchmarks](benchmarks.md): a Google Cloud VM wit
 ## Level 1: every message on the disk before the call returns
 
 - **This queue**: `synchronous=FULL`, the default.
-- **RabbitMQ**: a [quorum queue](https://www.rabbitmq.com/docs/quorum-queues), persistent messages, and the producer waits for the broker's confirm. Consumers confirm each message and hold one at a time (a prefetch of 1), as a `Pop` does.
+- **RabbitMQ**: a [quorum queue](https://www.rabbitmq.com/docs/quorum-queues), persistent messages, and the producer waits for the broker's confirm. Consumers confirm each message and hold one at a time (a prefetch of 1), as a `Consume` with one worker does.
 - **BullMQ**: Redis with `appendfsync always`.
 - **honker**: its binding sets `synchronous=NORMAL` and has no option for another. For this table the binding was changed in one line to set `FULL`.
 
 | Messages a second | This queue | RabbitMQ, quorum queue | BullMQ, Redis `always` | honker, changed to `FULL` |
 | --- | ---: | ---: | ---: | ---: |
-| Push, 1 goroutine | 1,845 | 699 | 701 | 704 |
-| Push, 16 | 13,065 | 5,829 | 5,322 | 636 |
-| Push, 64 | 41,585 | 18,243 | 13,606 | 360 |
-| Push 1000 at once | 87,058 | 41,976 | 18,877 | 24,606 |
-| Take and confirm, 1 | 909 | 714 | 687 | 326 |
-| Take and confirm, 16 | 7,041 | 5,993 | 4,471 | 316 |
-| Take and confirm, 64 | 20,019 | 19,173 | 9,391 | 288 |
-| Both at once, 1 | 610 | 414 | 386 | 230 |
-| Both at once, 16 | 5,630 | 5,311 | 3,697 | 209 |
-| Both at once, 64 | 16,088 | 12,881 | 7,088 | 87 |
+| Push, 1 goroutine | 1,710 | 589 | 632 | 675 |
+| Push, 16 | 12,193 | 5,343 | 4,715 | 597 |
+| Push, 64 | 33,578 | 16,370 | 12,131 | 435 |
+| Push 1000 at once | 134,604 | 37,621 | 16,831 | 24,477 |
+| Take and confirm, 1 | 768 | 588 | 597 | 265 |
+| Take and confirm, 16 | 5,613 | 5,298 | 3,932 | 280 |
+| Take and confirm, 64 | 17,188 | 16,091 | 8,562 | 244 |
+| Both at once, 1 | 542 | 357 | 358 | 194 |
+| Both at once, 16 | 5,066 | 4,523 | 3,427 | 163 |
+| Both at once, 64 | 14,430 | 10,674 | 6,513 | 146 |
 
 What the rows say:
 
 - **One goroutine pays for one sync of the disk with each message, and the sync is not the same everywhere.** This driver syncs with `fdatasync`, as SQLite does when it is built for Linux the usual way, and a WAL file that is used again keeps its length: that is the 0.37 ms sync. mattn/go-sqlite3, under honker, is built to call `fsync`, which also writes the times of the file: the 1.1 ms sync. Redis appends to a file that grows: the 1.2 ms sync. All of these are as safe as each other, since `fdatasync` writes everything that reading the data back needs.
 - **With more goroutines, this queue, RabbitMQ and Redis all put many messages into one sync.** Here that is the driver's [group commit](group-commit.md). honker has nothing like it, so its numbers fall as goroutines are added: they take turns, and each still pays for its own sync.
-- **Taking a message costs this queue two writes, both on the disk before `Pop` and `Ack` return.** RabbitMQ's consumer sends its confirmation and does not wait: the protocol has no answer to it. So a consumer of RabbitMQ never learns when its confirmation is safe, and a consumer here does.
+- **This queue writes the result of each message on its own, and a worker takes its next message only once that write is on the disk.** The write that takes messages takes as many as there are free workers. RabbitMQ's consumer sends its confirmation and does not wait: the protocol has no answer to it. So a consumer of RabbitMQ never learns when its confirmation is safe.
 - **On this level, pushing 1000 at once is the fastest way in for all four.** Use it whenever messages come in groups.
 
 ## RabbitMQ the way it is usually run
 
 Two things make RabbitMQ faster than the table above shows, and each has a price.
 
-**Consumers that hold many messages.** With a prefetch of 100 the broker sends a consumer up to 100 messages ahead of its confirmations. RabbitMQ's documentation [recommends 100 to 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput). This queue does the same with `PopN` and `AckAll` ([Many messages at once](queue.md#many-messages-at-once)), still on level 1: `AckAll` returns once its confirmations are on the disk.
+**Consumers that hold many messages.** With a prefetch of 100 the broker sends a consumer up to 100 messages ahead of its confirmations. RabbitMQ's documentation [recommends 100 to 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput). A `Consume` here holds no message ahead of its workers: it takes as many as it has free workers with one write, and writes the result of each on its own ([How fast](queue.md#how-fast)).
 
-| Messages a second, 1 / 16 / 64 consumers | One at a time | 100 at a time |
+| Messages a second, 1 / 16 / 64 consumers | Take and confirm | Both at once |
 | --- | ---: | ---: |
-| Take and confirm, this queue (`Pop` and `Ack`, then `PopN` and `AckAll`) | 903 / 7,037 / 19,778 | 40,997 / 98,504 / 110,181 |
-| Take and confirm, RabbitMQ quorum queue (prefetch 1, then 100) | 714 / 5,993 / 19,173 | 28,409 / 88,829 / 97,164 |
-| Both at once, RabbitMQ quorum queue | 414 / 5,311 / 12,881 | 403 / 5,438 / 12,644 |
+| This queue, `Consume` with 1, 16 and 64 workers | 768 / 5,613 / 17,188 | 542 / 5,066 / 14,430 |
+| RabbitMQ quorum queue, prefetch 1 | 588 / 5,298 / 16,091 | 357 / 4,523 / 10,674 |
+| RabbitMQ quorum queue, prefetch 100 | 25,718 / 77,344 / 92,570 | 358 / 5,009 / 11,224 |
 
-With 64 consumers a backlog empties five times as fast as one message at a time, in both, and one consumer alone does 40 to 45 times as much. As in the first table, a RabbitMQ consumer sends its confirmations and does not wait for an answer to each. For RabbitMQ a steady flow gains nothing: there pushing is the limit. The price is the same in both: up to 100 messages sit with a consumer. They are not lost when it dies, they are handed out again, but they wait behind a slow handler while other consumers are idle, and more of them are handled twice.
+With a prefetch of 100 and 64 consumers, RabbitMQ empties a backlog almost six times as fast as with a prefetch of 1, and five times as fast as this queue. One consumer alone does 44 times as much. As in the first table, a RabbitMQ consumer sends its confirmations and does not wait for an answer to each. A steady flow gains little: there pushing is the limit. The price: up to 100 messages sit with a consumer. They are not lost when it dies, they are handed out again, but they wait behind a slow handler while other consumers are idle, and more of them are handled twice.
 
-This queue's two numbers are from a second run of its benchmarks (`linux-amd64-liustack-batch.txt`), which is why `Pop` and `Ack` differs a little from the first table. Its pushing and taking at once was not measured with batches.
-
-**Classic queues.** RabbitMQ's documentation says [classic queues](https://www.rabbitmq.com/docs/classic-queues) are for uses where data safety is not a priority. One producer got 3,409 confirms a second on a disk where a sync takes at least 0.37 ms, which is 2,700 syncs a second at most. So these confirms did not each wait for a sync of the disk, and the numbers are not on level 1:
+**Classic queues.** RabbitMQ's documentation says [classic queues](https://www.rabbitmq.com/docs/classic-queues) are for uses where data safety is not a priority. One producer got 3,059 confirms a second on a disk where a sync takes at least 0.37 ms, which is 2,700 syncs a second at most. So these confirms did not each wait for a sync of the disk, and the numbers are not on level 1:
 
 | Classic queue, 1 / 16 / 64 | Messages a second |
 | --- | ---: |
-| Push | 3,409 / 17,369 / 28,327 |
-| Push 1000 at once | 66,135 |
-| Take and confirm, prefetch 1 | 7,597 / 30,300 / 37,607 |
-| Take and confirm, prefetch 100 | 55,804 / 69,342 / 54,128 |
-| Both at once, prefetch 1 | 2,061 / 11,043 / 16,497 |
+| Push | 3,059 / 15,781 / 24,266 |
+| Push 1000 at once | 61,060 |
+| Take and confirm, prefetch 1 | 7,304 / 27,480 / 27,240 |
+| Take and confirm, prefetch 100 | 43,025 / 48,011 / 56,429 |
+| Both at once, prefetch 1 | 1,888 / 10,073 / 14,413 |
 
 ## Levels 2 and 3: without waiting for the disk
 
@@ -118,16 +117,16 @@ Here a call returns before the disk has the message. The first two columns are o
 
 | Messages a second | This queue, `NORMAL` | honker, as it comes | BullMQ, Redis `everysec` (level 3) |
 | --- | ---: | ---: | ---: |
-| Push, 1 goroutine | 13,011 | 13,452 | 7,802 |
-| Push, 16 | 63,487 | 12,405 | 30,578 |
-| Push, 64 | 113,680 | 11,082 | 34,984 |
-| Push 1000 at once | 96,519 | 26,584 | 25,098 |
-| Take and confirm, 1 | 8,164 | 911 | 5,024 |
-| Take and confirm, 16 | 26,527 | 983 | 16,245 |
-| Take and confirm, 64 | 42,137 | 1,014 | 17,699 |
-| Both at once, 1 | 4,958 | 895 | 5,184 |
-| Both at once, 16 | 20,918 | 996 | 10,940 |
-| Both at once, 64 | 31,334 | 1,005 | 11,831 |
+| Push, 1 goroutine | 12,959 | 13,435 | 7,701 |
+| Push, 16 | 53,566 | 12,238 | 30,078 |
+| Push, 64 | 85,408 | 10,784 | 34,307 |
+| Push 1000 at once | 157,535 | 26,754 | 24,523 |
+| Take and confirm, 1 | 6,134 | 906 | 4,778 |
+| Take and confirm, 16 | 21,554 | 951 | 15,812 |
+| Take and confirm, 64 | 40,044 | 963 | 17,239 |
+| Both at once, 1 | 4,411 | 899 | 4,984 |
+| Both at once, 16 | 17,905 | 1,050 | 10,525 |
+| Both at once, 64 | 30,379 | 1,000 | 11,461 |
 
 honker had no failed call in any run: no `database is locked`. BullMQ's Node process used up to 83% of one core at this setting, so part of its limit here may be Node and not Redis. In the level 1 table it stayed under 55%.
 
@@ -152,9 +151,9 @@ The take-and-confirm loop starts with thousands of messages waiting, which is wh
 | A confirmation is on the disk when it returns | yes | the consumer is not told | only with `appendfsync always` | not after a power loss |
 | A message commits with your own write | yes | no | no | yes |
 | Programs on other machines | no | yes | yes | no |
-| Other processes on the same machine | yes, a waiting `Pop` sees their message within a second | yes | yes | yes, within milliseconds |
+| Other processes on the same machine | yes, a waiting `Consume` sees their message within a second | yes | yes | yes, within milliseconds |
 | The queue survives the loss of the machine | up to the last upload of the [replica](replication.md) | yes, with three or more nodes | up to what the replica had received: Redis sends to replicas after it answers | not on its own |
-| A consumer takes many messages at once | yes, up to 1000 with `PopN` | yes | in the paid edition | yes |
+| A consumer takes many messages at once | yes, as many as `Consume` has free workers, with one write | yes | in the paid edition | yes |
 | Routing, schedules, priorities | no | routing, one message to many queues, priorities | schedules, priorities, rate limits, jobs that wait for other jobs | priorities, schedules |
 | Languages | Go | most | Node, Python, Go and more | Python, Node, Go and more |
 | What you run beside your program | nothing | a broker | a Redis that holds every job in memory | nothing, but its Go binding needs cgo |

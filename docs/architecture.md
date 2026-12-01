@@ -196,9 +196,9 @@ On an Apple M4 (WAL, `synchronous=NORMAL`, one autocommit `INSERT` per call, `be
 
 | Writers | mattn (cgo) | this driver |
 | --- | --- | --- |
-| 1 | 6.0 µs | 6.1 µs |
-| 8 | 6.9 µs | 3.0 µs |
-| 64 | 9.7 µs | 1.2 µs |
+| 1 | 6.1 µs | 6.2 µs |
+| 8 | 6.7 µs | 3.1 µs |
+| 64 | 9.6 µs | 1.2 µs |
 
 More drivers and linux are in [benchmarks.md](benchmarks.md).
 
@@ -241,16 +241,16 @@ The `replica` package copies a database to S3-compatible storage as it changes. 
 
 ## Queues
 
-The `queue` package keeps a queue of messages in a table of the database. How to use it and what it guarantees is in [queue.md](queue.md). It is written against `database/sql` with SQL anyone could write, and gets one thing from the driver that its users do not (`internal/queuehook`): a signal for each database file, fired when a write marked for a queue ends.
+The `queue` package keeps a queue of messages in tables of the database. How to use it and what it guarantees is in [queue.md](queue.md). It is written against `database/sql` with SQL anyone could write, and gets one thing from the driver that its users do not (`internal/queuehook`): a signal for each database file, fired when a write marked for a queue ends.
 
-- **The mark.** The queue adds a last argument of type `queuehook.Wake` to the statements that make a message ready. The driver takes it off before the arguments are bound (`CheckNamedValue` returns `driver.ErrRemoveArgument`) and notes on the connection that a queue waits for this write. In group commit the mark goes with the request to the connection that runs it.
-- **The signal.** A connection that gives the write lock back after a marked write fires the signal of the file. A `Pop` that found nothing waits for whichever comes first: the signal, the time the next message comes due, or a second (for a push by another process). The signal belongs to the file and lives as long as the process, so it outlives every connection. A write that is not marked fires nothing, so the other writes of a program cost the same with a `Pop` waiting as without.
-- **Taking a message.** A `Pop` reads up to 64 messages that are ready, then takes one with an `UPDATE` that names the `id` of the row, its `token` (a number the `Pop` that last took the row gave it, which no other hold has) and its state. No row changed means another `Pop` or another process was first, and it goes on to the next. That `UPDATE`, `Push` and `Ack` are autocommit writes through `Exec`, so the writes of many goroutines share commits ([group commit](#group-commit)).
-- **When another write ends the batch.** A write of the queue can be rolled back with its batch because another caller's statement failed in it, and is then answered `SQLITE_ABORT_ROLLBACK` ([group-commit.md](group-commit.md), rule 12). The queue does not pass that on. Each of its statements does the same whenever it runs, so it runs the statement again, in a transaction of its own. A transaction is in no batch, so no other caller can end it. A `Push` in the caller's transaction is not run again: its error goes to the caller.
+- **The mark.** The queue adds a last argument of type `queuehook.Wake` to the statements that make a message ready (`Publish`, a handler that failed, a message given back, `Requeue`). The driver takes it off before the arguments are bound (`CheckNamedValue` returns `driver.ErrRemoveArgument`) and notes on the connection that a queue waits for this write. In group commit the mark goes with the request to the connection that runs it.
+- **The signal.** A connection that gives the write lock back after a marked write fires the signal of the file. A `Consume` that found nothing waits for whichever comes first: the signal, the time the next message comes due, or a second (for a message published by another process). The signal belongs to the file and lives as long as the process, so it outlives every connection. A write that is not marked fires nothing, so the other writes of a program cost the same with a `Consume` waiting as without.
+- **Taking a message.** `Consume` takes up to a batch of messages that are ready with one `UPDATE`, which holds them for a time and gives them a `token` (a number chosen at random for that take, which no other hold has). What the handler returns is written by the `id` of the row, its `token` and its state, so a result is written only while the message is still held for that take. A message whose hold ended is taken again by whichever `Consume` comes first. That `UPDATE`, `Publish` and the writes that end a handler are autocommit writes through `Exec`, so the writes of many goroutines share commits ([group commit](#group-commit)).
+- **When another write ends the batch.** A write of the queue can be rolled back with its batch because another caller's statement failed in it, and is then answered `SQLITE_ABORT_ROLLBACK` ([group-commit.md](group-commit.md), rule 12). The queue does not pass that on. Each of its statements does the same whenever it runs, so it runs the statement again, in a transaction of its own. A transaction is in no batch, so no other caller can end it. A `PublishTx` in the caller's transaction is not run again: its error goes to the caller.
 
 ## Making the engine faster
 
-The engine is slower than the same C built by clang: on an Apple M4, work inside the engine takes up to 1.43 times as long, and 1.20 times in the geometric mean (see [benchmarks.md](benchmarks.md#against-sqlite-in-c)). Part of it is the price of the route itself. liustack/beastjs, which compiles its C the same way, measured 11 to 13% for the same C with the same options, from arguments and results passed on the Go stack, address-taken locals on the shadow stack, and a few more instructions per call. Work to win some of it back follows what beastjs learned from the many routes it tried and left:
+The engine is slower than the same C built by clang: on an Apple M4, work inside the engine takes up to 1.47 times as long, and 1.21 times in the geometric mean (see [benchmarks.md](benchmarks.md#against-sqlite-in-c)). Part of it is the price of the route itself. liustack/beastjs, which compiles its C the same way, measured 11 to 13% for the same C with the same options, from arguments and results passed on the Go stack, address-taken locals on the shadow stack, and a few more instructions per call. Work to win some of it back follows what beastjs learned from the many routes it tried and left:
 
 - **Nothing private to Go.** No `go:linkname` into the runtime, no reliance on how Go uses a register, nothing the Go team may change in a release. Each Go version would have to be checked again, and one could break the driver.
 - **The engine stays on the goroutine stack.** Running it on a stack of its own, as cgo, wazero and purego do, would turn a fault in the C into the end of the whole process instead of a panic of one call.

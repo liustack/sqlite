@@ -7,7 +7,10 @@ package sqlite
 
 import (
 	"context"
-	"os"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,90 +19,130 @@ import (
 	mq "github.com/liustack/sqlite/queue"
 )
 
-// The writes of a queue are statements group commit merges: with many
-// goroutines pushing and popping, they share commits, no call gets database
-// is locked, and the WAL stays within what the driver lets it grow to with
-// readers on it (wallimit.go: the limit, and a quarter more before the next
-// try).
+// The statement of Publish is one group commit merges: with many goroutines
+// publishing, they share commits and no call gets database is locked. So it
+// is with named subscriptions, where the statement writes a row for each,
+// and with a key, where it reads the table first.
 func TestQueueMerges(t *testing.T) {
-	p := mPath(t)
-	db := mOpen(t, "file:"+p+"?_pragma=journal_mode(wal)")
-	db.SetMaxOpenConns(32)
+	for _, c := range []struct {
+		name string
+		subs []string
+		key  bool
+	}{
+		{name: "default subscription"},
+		{name: "subscriptions", subs: []string{"a", "b", "c"}},
+		{name: "keys", key: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := mOpen(t, "file:"+mPath(t))
+			db.SetMaxOpenConns(64)
+			var opts []mq.Option
+			if c.subs != nil {
+				opts = append(opts, mq.Subscriptions(c.subs...))
+			}
+			q, err := mq.New(t.Context(), db, "jobs", opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc, err := db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wl *writeLock
+			sc.Raw(func(dc any) error { wl = dc.(*conn).wl; return nil })
+			sc.Close()
+			commits0, merged0 := wl.stats.commits.Load(), wl.stats.merged.Load()
+
+			d := time.Second
+			if testing.Short() {
+				d = 200 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), d)
+			defer cancel()
+			var published atomic.Int64
+			var wg sync.WaitGroup
+			for g := range 64 {
+				wg.Go(func() {
+					for i := 0; ctx.Err() == nil; i++ {
+						var popts []mq.PublishOption
+						if c.key {
+							popts = append(popts, mq.Dedup(fmt.Sprint(g, "-", i)))
+						}
+						if err := q.Publish(context.Background(), []byte("x"), popts...); err != nil {
+							t.Errorf("Publish: %v", err)
+							return
+						}
+						published.Add(1)
+					}
+				})
+			}
+			wg.Wait()
+			n := published.Load()
+			commits, merged := wl.stats.commits.Load()-commits0, wl.stats.merged.Load()-merged0
+			t.Logf("%d messages in %v: %d of them were merged into %d commits", n, d, merged, commits)
+			if merged < n/2 {
+				t.Errorf("%d of %d Publish calls merged: the statement of Publish does not merge", merged, n)
+			}
+			rows := n * int64(max(1, len(c.subs)))
+			if got := mCount(t, db, `SELECT count(*) FROM _liustack_queue`); int64(got) != rows {
+				t.Errorf("%d rows, want %d", got, rows)
+			}
+		})
+	}
+}
+
+// The take of a Consume is a write the driver keeps on its connection: SQLite
+// does not compile it again for its arguments, and so a take costs no
+// compile. The take is the write of the queue with UNION ALL.
+func TestQueueTakeKept(t *testing.T) {
+	db := mOpen(t, "file:"+mPath(t))
+	db.SetMaxOpenConns(2)
 	q, err := mq.New(t.Context(), db, "jobs")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc, err := db.Conn(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wl *writeLock
-	sc.Raw(func(dc any) error { wl = dc.(*conn).wl; return nil })
-	sc.Close()
-	commits0, merged0 := wl.stats.commits.Load(), wl.stats.merged.Load()
-
-	// The 64 that push outrun the 16 that pop: what is left is taken after.
-	d := time.Second
-	if testing.Short() {
-		d = 200 * time.Millisecond
-	}
-	pushing, cancelPush := context.WithTimeout(t.Context(), d)
-	defer cancelPush()
-	popping, cancelPop := context.WithCancel(t.Context())
-	defer cancelPop()
-	var pushed, popped atomic.Int64
-	var pushers, poppers sync.WaitGroup
-	for range 64 {
-		pushers.Go(func() {
-			for pushing.Err() == nil {
-				if err := q.Push(context.Background(), db, []byte("x")); err != nil {
-					t.Errorf("Push: %v", err)
-					return
-				}
-				pushed.Add(1)
-			}
-		})
-	}
-	for range 16 {
-		poppers.Go(func() {
-			for {
-				m, err := q.Pop(popping)
-				if err != nil {
-					if popping.Err() == nil {
-						t.Errorf("Pop: %v", err)
-					}
-					return
-				}
-				if err := m.Ack(context.Background()); err != nil {
-					t.Errorf("Ack: %v", err)
-					return
-				}
-				popped.Add(1)
-			}
-		})
-	}
-	pushers.Wait()
-	for deadline := time.Now().Add(time.Minute); popped.Load() < pushed.Load(); {
-		if t.Failed() || time.Now().After(deadline) {
-			t.Fatalf("%d of %d messages taken", popped.Load(), pushed.Load())
+	const n = 5
+	for range n {
+		if err := q.Publish(t.Context(), []byte("x")); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	cancelPop()
-	poppers.Wait()
-	if n := mCount(t, db, `SELECT count(*) FROM `+mq.DefaultTable); n != 0 {
-		t.Fatalf("%d rows left", n)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var handled atomic.Int64
+	err = q.Consume(ctx, func(context.Context, *mq.Message) error {
+		if handled.Add(1) == n {
+			cancel()
+		}
+		return nil
+	}, mq.Workers(1))
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
-	commits, merged := wl.stats.commits.Load()-commits0, wl.stats.merged.Load()-merged0
-	t.Logf("%d messages in %v: %d of the %d writes were merged into %d commits", pushed.Load(), d, merged, 3*pushed.Load(), commits)
-	if merged < pushed.Load() {
-		t.Errorf("%d statements merged for %d messages: the writes of the queue do not merge", merged, pushed.Load())
+	// The connections of the pool, each with the writes it keeps.
+	var kept []string
+	for _, sc := range []*sql.Conn{mustConn(t, db), mustConn(t, db)} {
+		sc.Raw(func(dc any) error {
+			for k := range dc.(*conn).writes {
+				kept = append(kept, k)
+			}
+			return nil
+		})
+		defer sc.Close()
 	}
-	fi, err := os.Stat(p + "-wal")
+	for _, k := range kept {
+		if strings.HasPrefix(strings.TrimSpace(k), "UPDATE") && strings.Contains(k, "UNION ALL") {
+			return
+		}
+	}
+	t.Errorf("no connection keeps the take; they keep %d writes", len(kept))
+}
+
+func mustConn(t *testing.T, db *sql.DB) *sql.Conn {
+	t.Helper()
+	c, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Size() > defaultWALLimit*3/2 {
-		t.Errorf("the WAL is %d bytes: want it under %d", fi.Size(), defaultWALLimit*3/2)
-	}
+	return c
 }

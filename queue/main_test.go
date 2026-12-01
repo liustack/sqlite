@@ -6,84 +6,127 @@
 package queue
 
 import (
-	"context"
 	"database/sql"
-	"fmt"
-	"math/rand/v2"
-	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	_ "github.com/liustack/sqlite"
 )
 
-// The test binary run with one of these set is another process that uses
-// the queue of the database file named by the value.
-const (
-	pushEnv    = "QUEUE_TEST_PUSH"    // pushes one message and leaves
-	consumeEnv = "QUEUE_TEST_CONSUME" // takes messages until it is killed
-)
-
-func TestMain(m *testing.M) {
-	if path := os.Getenv(pushEnv); path != "" {
-		os.Exit(asHelper(path, func(ctx context.Context, db *sql.DB, q *Queue) error {
-			return q.Push(ctx, db, []byte("from another process"))
-		}))
-	}
-	if path := os.Getenv(consumeEnv); path != "" {
-		os.Exit(asHelper(path, consume))
-	}
-	os.Exit(m.Run())
+// openDB opens a new database file. params are more parameters of the DSN,
+// such as "_pragma=busy_timeout(200)".
+func openDB(t *testing.T, params ...string) *sql.DB {
+	t.Helper()
+	return openPath(t, filepath.Join(t.TempDir(), "q.db"), params...)
 }
 
-// helper is the command that runs the test binary as another process.
-func helper(env, path string) *exec.Cmd {
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), env+"="+path)
-	cmd.Stderr = os.Stderr
-	return cmd
-}
-
-func asHelper(path string, f func(context.Context, *sql.DB, *Queue) error) int {
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=journal_mode(wal)")
-	if err == nil {
-		var q *Queue
-		ctx := context.Background()
-		if q, err = New(ctx, db, "jobs", Timeout(300*time.Millisecond), MaxAttempts(1000)); err == nil {
-			err = f(ctx, db, q)
-		}
+func openPath(t *testing.T, path string, params ...string) *sql.DB {
+	t.Helper()
+	dsn := "file:" + filepath.ToSlash(path)
+	if len(params) > 0 {
+		dsn += "?" + strings.Join(params, "&")
 	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "helper:", err)
-		return 1
+		t.Fatal(err)
 	}
-	return 0
+	t.Cleanup(func() {
+		waitRounds()
+		db.Close()
+	})
+	return db
 }
 
-// consume takes messages, notes each in the table seen and confirms it,
-// four at a time, until the process is killed.
-func consume(ctx context.Context, db *sql.DB, q *Queue) error {
-	q.poll = 20 * time.Millisecond
-	errs := make(chan error, 4)
-	for range 4 {
-		go func() {
-			for {
-				m, err := q.Pop(ctx)
-				if err != nil {
-					errs <- err
-					return
-				}
-				if _, err := db.ExecContext(ctx, `INSERT INTO seen VALUES (?)`, string(m.Body)); err != nil {
-					errs <- err
-					return
-				}
-				time.Sleep(time.Duration(1+rand.IntN(4)) * time.Millisecond)
-				if err := m.Ack(ctx); err != nil && err != ErrExpired {
-					errs <- err
-					return
-				}
-			}
-		}()
-	}
-	return <-errs
+// waitRounds waits for the rounds of cleanup that run to end, so that none
+// writes once the test closed its database and deletes its directory.
+func waitRounds() {
+	cleaners.Range(func(_, c any) bool {
+		c.(*cleaner).wait()
+		return true
+	})
 }
+
+func newQueue(t *testing.T, db *sql.DB, name string, opts ...Option) *Queue {
+	t.Helper()
+	q, err := New(t.Context(), db, name, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+func publish(t *testing.T, q *Queue, body string, opts ...PublishOption) {
+	t.Helper()
+	if err := q.Publish(t.Context(), []byte(body), opts...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// row is a row of the table of messages.
+type row struct {
+	id                 int64
+	queue, sub         string
+	state, attempt     int
+	runAt, publishedAt int64
+	body               []byte
+	key, err           sql.NullString
+}
+
+// rowsOf gives the rows of the table where cond holds, by id.
+func rowsOf(t *testing.T, db *sql.DB, table, cond string, args ...any) []row {
+	t.Helper()
+	rs, err := db.Query(`SELECT id, queue, sub, state, attempt, run_at, published_at, body, dedup_key, error FROM `+table+
+		` WHERE `+cond+` ORDER BY id`, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	var out []row
+	for rs.Next() {
+		var r row
+		if err := rs.Scan(&r.id, &r.queue, &r.sub, &r.state, &r.attempt, &r.runAt, &r.publishedAt, &r.body, &r.key, &r.err); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	if err := rs.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func count(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return n
+}
+
+// subsOf gives the subscriptions of a queue as the table has them, by name.
+func subsOf(t *testing.T, db *sql.DB, table, queue string) []string {
+	t.Helper()
+	rs, err := db.Query(`SELECT sub FROM `+table+`_subs WHERE queue = ? ORDER BY sub`, queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	var out []string
+	for rs.Next() {
+		var s string
+		if err := rs.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	if err := rs.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// ms is t in the milliseconds the table keeps.
+func ms(t time.Time) int64 { return t.UnixMilli() }

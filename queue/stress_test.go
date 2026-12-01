@@ -1,0 +1,1330 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package queue
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/liustack/sqlite/internal/vfs"
+)
+
+// The tests of this file push the queue to the extreme cases its docs
+// give: a large backlog, large messages, many rows to clean up, many
+// subscriptions, a subscription nobody handles, a handler that always
+// fails, a disk that is full. They run small by default. With
+// QUEUE_STRESS set they run at the sizes of the docs, a million messages
+// and more, which takes minutes:
+//
+//	QUEUE_STRESS=1 go test -run 'Test(Backlog|ConsumerMemory|CleanupKeepsUp|FileStopsGrowing|KeysSteady|ManySubscriptions|StoppedSubscription|DeadCapped|CrashingHandler)' -timeout 1h ./queue
+//
+// The tests that mostly wait, and set no hook of the package, run in
+// parallel with each other, after the others: those that time a call or
+// measure memory run alone.
+
+// stress says whether QUEUE_STRESS is set.
+func stress() bool { return os.Getenv("QUEUE_STRESS") != "" }
+
+// sized is short, or long with QUEUE_STRESS.
+func sized(short, long int) int {
+	if stress() {
+		return long
+	}
+	return short
+}
+
+// backlog adds n messages of size random bytes to subscription sub of
+// queue, waiting, as Publish leaves them.
+func backlog(t *testing.T, db *sql.DB, queue, sub string, n, size int) {
+	t.Helper()
+	now := ms(time.Now())
+	each := max(1, min(10_000, (64<<20)/size))
+	for n > 0 {
+		k := min(n, each)
+		_, err := db.Exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?4)
+			INSERT INTO `+defaultTable+` (queue, sub, state, run_at, body, published_at)
+			SELECT ?1, ?2, 0, ?3, randomblob(?5), ?3 FROM c`, queue, sub, now, k, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n -= k
+	}
+	checkpoint(t, db)
+}
+
+// checkpoint copies the WAL into the database and starts it over, so that
+// the checkpoint of a large write does not fall into what a test times.
+// A reader or a writer can block it, and it says so in its first column:
+// then it tries again, for up to 10 seconds.
+func checkpoint(t *testing.T, db *sql.DB) {
+	t.Helper()
+	end := time.Now().Add(10 * time.Second)
+	for {
+		var busy, frames, copied int
+		if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &frames, &copied); err != nil {
+			t.Fatal(err)
+		}
+		if busy == 0 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the checkpoint was blocked for 10s: %d of %d frames copied", copied, frames)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// look is count for a goroutine other than the test's: it reports an
+// error with t.Error, and gives -1.
+func look(t *testing.T, db *sql.DB, query string) int {
+	var n int
+	if err := db.QueryRow(query).Scan(&n); err != nil {
+		t.Errorf("%s: %v", query, err)
+		return -1
+	}
+	return n
+}
+
+// pages is how many pages the database has.
+func pages(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	return count(t, db, `PRAGMA page_count`)
+}
+
+// liveHeap is the bytes of the Go heap in use after a collection: where
+// the bodies of the messages a process holds are.
+func liveHeap() int64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
+
+// timings is how long each of some calls took.
+type timings []time.Duration
+
+// at is the p-th quantile, p from 0 to 1.
+func (d timings) at(p float64) time.Duration {
+	s := slices.Clone(d)
+	slices.Sort(s)
+	return s[int(p*float64(len(s)-1))]
+}
+
+// timePublish publishes n messages one after the other, and gives how long
+// each took. Message i is body with i written over its first bytes.
+func timePublish(t *testing.T, q *Queue, n int, body []byte, opts ...PublishOption) timings {
+	t.Helper()
+	d := make(timings, 0, n)
+	for i := range n {
+		b := slices.Clone(body)
+		copy(b, strconv.Itoa(i))
+		start := time.Now()
+		if err := q.Publish(t.Context(), b, opts...); err != nil {
+			t.Fatal(err)
+		}
+		d = append(d, time.Since(start))
+	}
+	return d
+}
+
+// timeTakes runs a Consume of one worker and gives how long it takes for
+// each message, over n messages after a few that warm it up.
+func timeTakes(t *testing.T, q *Queue, n int) time.Duration {
+	t.Helper()
+	handled := make(chan struct{}, n+50)
+	r := consume(t, q, func(context.Context, *Message) error {
+		handled <- struct{}{}
+		return nil
+	}, Workers(1))
+	for range 50 {
+		recv(t, handled, "a message is handled")
+	}
+	start := time.Now()
+	for range n {
+		recv(t, handled, "a message is handled")
+	}
+	took := time.Since(start) / time.Duration(n)
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	return took
+}
+
+// A backlog makes neither Publish nor a take slower, and takes no memory
+// of the process: both go by the index, and Consume holds only what its
+// workers handle. 100,000 messages wait, a million with QUEUE_STRESS.
+func TestBacklog(t *testing.T) {
+	n := sized(100_000, 1_000_000)
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	body := make([]byte, 100)
+	emptyPub := timePublish(t, q, 300, body).at(0.5)
+	emptyTake := timeTakes(t, q, 200)
+	heap0 := liveHeap()
+
+	backlog(t, db, "jobs", "", n, 100)
+	fullPub := timePublish(t, q, 300, body).at(0.5)
+	fullTake := timeTakes(t, q, 200)
+	heap1 := liveHeap()
+	t.Logf("empty: Publish %v, a take and its result %v. %d waiting: %v, %v. Go heap %+d KiB",
+		emptyPub, emptyTake, n, fullPub, fullTake, (heap1-heap0)>>10)
+	if fullPub > 3*emptyPub+2*time.Millisecond || fullTake > 3*emptyTake+2*time.Millisecond {
+		t.Errorf("with %d messages waiting Publish takes %v and a take %v, want about the %v and %v of an empty queue", n, fullPub, fullTake, emptyPub, emptyTake)
+	}
+	if heap1-heap0 > 8<<20 {
+		t.Errorf("the Go heap grew by %d KiB with %d messages waiting", (heap1-heap0)>>10, n)
+	}
+}
+
+// Consume runs at most Workers handlers at once and holds at most Workers
+// messages, so a backlog of the largest messages takes no more memory than
+// Workers of them: 100 messages of 1 MiB wait, 2,000 with QUEUE_STRESS.
+// The handlers count themselves, so that one more for a moment is seen,
+// and a sampler reads the rows held and the Go heap.
+func TestConsumerMemory(t *testing.T) {
+	n := sized(100, 2000)
+	const workers = 4
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	backlog(t, db, "jobs", "", n, maxBody)
+	base := liveHeap()
+
+	var peak, held atomic.Int64
+	stopSample := sample(t, 10*time.Millisecond, func() {
+		if h := liveHeap() - base; h > peak.Load() {
+			peak.Store(h)
+		}
+		if h := int64(look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`)); h > held.Load() {
+			held.Store(h)
+		}
+	})
+	var handled, running, most atomic.Int64
+	done := make(chan struct{})
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		now := running.Add(1)
+		defer running.Add(-1)
+		for old := most.Load(); now > old && !most.CompareAndSwap(old, now); old = most.Load() {
+		}
+		if len(m.Body) != maxBody {
+			return NoRetry(fmt.Errorf("a body of %d bytes", len(m.Body)))
+		}
+		time.Sleep(2 * time.Millisecond)
+		if handled.Add(1) == int64(n) {
+			close(done)
+		}
+		return nil
+	}, Workers(workers))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Minute):
+		t.Fatalf("%d of %d handled", handled.Load(), n)
+	}
+	stopSample()
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d messages of 1 MiB: at most %d handlers at once and %d messages held, the Go heap at most %d KiB over before",
+		n, most.Load(), held.Load(), peak.Load()>>10)
+	if most.Load() > workers {
+		t.Errorf("%d handlers ran at once, want at most Workers (%d)", most.Load(), workers)
+	}
+	if held.Load() > workers {
+		t.Errorf("%d messages held at once, want at most Workers (%d)", held.Load(), workers)
+	}
+	if limit := int64(4*workers*maxBody + 8<<20); peak.Load() > limit {
+		t.Errorf("the Go heap grew by %d KiB, want at most %d KiB for %d workers", peak.Load()>>10, limit>>10, workers)
+	}
+}
+
+// Cleanup keeps up with the messages handled with a key: 300,000 rows
+// whose keys are no longer kept (a million with QUEUE_STRESS) are deleted
+// a batch at a time, and a Publish waits for no more than a few statements
+// of cleanup. Each Publish, before and during the round, has a key of its
+// own and writes a row. The bound on a Publish follows the longest
+// statement of cleanup, so that a slow disk does not fail the test, and a
+// round that keeps the write lock over many statements does.
+func TestCleanupKeepsUp(t *testing.T) {
+	n := sized(300_000, 1_000_000)
+	// The driver checkpoints while it holds the write lock, each time the
+	// WAL grew by 1000 pages, and a Publish that comes then waits for it.
+	// Cleanup changes pages all over the table, so a checkpoint while it
+	// runs copies up to a thousand pages to the database file: tens of
+	// milliseconds on a fast disk, seconds on one that writes a few hundred
+	// pages a second. That wait is the driver's, the same for any write of
+	// as many pages. The times the test logs are those the queue holds the
+	// lock for, so the WAL is not checkpointed while it runs.
+	db := openDB(t, "_pragma=wal_autocheckpoint(0)", "_wal_limit=0")
+	q := newQueue(t, db, "jobs")
+	now := ms(time.Now())
+	for left := n; left > 0; left -= 10_000 {
+		_, err := db.Exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?3)
+			INSERT INTO `+defaultTable+` (queue, sub, state, run_at, body, published_at, dedup_key)
+			SELECT 'jobs', '', 2, ?1, x'', ?1, 'k' || (?2 + i) FROM c`, now-1, n-left, min(left, 10_000))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkpoint(t, db)
+	body := make([]byte, 100)
+	// span is when a Publish or a statement of cleanup ran.
+	type span struct {
+		from, to time.Time
+		rows     int64
+	}
+	timeKeyed := func(key string) span {
+		start := time.Now()
+		if err := q.Publish(t.Context(), body, Dedup(key)); err != nil {
+			t.Fatal(err)
+		}
+		return span{from: start, to: time.Now()}
+	}
+	var before timings
+	for i := range 300 {
+		s := timeKeyed(fmt.Sprint("before", i))
+		before = append(before, s.to.Sub(s.from))
+	}
+
+	q.cl.wait()
+	var mu sync.Mutex
+	var runs []span
+	q.hook = &cleanHook{run: func(_ string, start time.Time, d time.Duration, rows int64) {
+		mu.Lock()
+		runs = append(runs, span{start, start.Add(d), rows})
+		mu.Unlock()
+	}}
+	cleaned := make(chan error, 1)
+	start := time.Now()
+	go func() { cleaned <- q.clean(context.Background()) }()
+	var during timings
+	var took time.Duration
+	t.Cleanup(func() {
+		if took == 0 {
+			<-cleaned // before the database closes
+		}
+	})
+	for took == 0 {
+		s := timeKeyed(fmt.Sprint("during", len(during)))
+		during = append(during, s.to.Sub(s.from))
+		select {
+		case err := <-cleaned:
+			took = time.Since(start)
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+		}
+	}
+	if left := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`); left != 0 {
+		t.Fatalf("%d rows kept for keys left after a round", left)
+	}
+	if got, want := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0`), len(before)+len(during); got != want {
+		t.Fatalf("%d messages waiting, want the %d published", got, want)
+	}
+	rate := float64(n) / took.Seconds()
+	mu.Lock()
+	defer mu.Unlock()
+	var stmts timings
+	for _, r := range runs {
+		stmts = append(stmts, r.to.Sub(r.from))
+	}
+	step := clockStep()
+	t.Logf("%d rows deleted in %v, %.0f a second, in %d statements: %v median, %v at 99%%, %v at most. Publish before: %v median, %v at 99%%, %v at most. During: %d, %v, %v, %v. A step of the clock: %v",
+		n, took, rate, len(runs), stmts.at(0.5), stmts.at(0.99), stmts.at(1),
+		before.at(0.5), before.at(0.99), before.at(1), len(during), during.at(0.5), during.at(0.99), during.at(1), step)
+	// A queue that handles messages as fast as Consume can makes a few
+	// tens of thousands of rows a second at most: cleanup goes faster.
+	if rate < 10_000 {
+		t.Errorf("cleanup deleted %.0f rows a second, want more than 10,000", rate)
+	}
+	for _, r := range runs {
+		if r.rows > int64(q.lim.batch) {
+			t.Fatalf("a statement of cleanup changed %d rows, want at most a batch (%d)", r.rows, q.lim.batch)
+		}
+	}
+	// A Publish waits for the statement of cleanup that holds the write lock
+	// as it comes, at most one more that may run in one batch with it, and
+	// its own commit, which takes about as long as one of them: 3 of the
+	// longest statement, and the longest Publish before the round. The
+	// times are read on the clock of Go, which moves a tick of the system's
+	// timer at a time on windows: the Publish may read a step long, and the
+	// longest Publish before a step short. A round that kept the write lock
+	// over several statements makes a Publish wait for all of them, however
+	// fast each one is.
+	if limit := 3*stmts.at(1) + before.at(1) + 2*step; during.at(1) > limit {
+		t.Errorf("a Publish took %v while cleanup ran, want at most %v: 3 of the longest statement of cleanup (%v), the longest Publish before (%v) and 2 steps of the clock (%v)",
+			during.at(1), limit, stmts.at(1), before.at(1), step)
+	}
+}
+
+// clockStep is how far apart readings of the clock of Go are at least: a
+// few nanoseconds on most systems, a tick of the system's timer on windows.
+// It is the median of 20 steps between readings that differ.
+func clockStep() time.Duration {
+	var steps timings
+	last := time.Now()
+	for len(steps) < 20 {
+		if d := time.Since(last); d > 0 {
+			steps = append(steps, d)
+			last = last.Add(d)
+		}
+	}
+	return steps.at(0.5)
+}
+
+// The file does not shrink when messages are deleted, and the pages they
+// leave are used again: after a burst of 10,000 messages is handled (a
+// million with QUEUE_STRESS), the file is as large as with the burst in
+// it, and the next burst makes it no larger.
+func TestFileStopsGrowing(t *testing.T) {
+	t.Parallel()
+	n := sized(10_000, 1_000_000)
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	body := make([]byte, 100)
+	// burst gives the pages with the burst waiting, and once it is handled.
+	burst := func() (peak, after int) {
+		for left := n; left > 0; left -= 1000 {
+			func() {
+				tx, err := db.Begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback() // when it fails
+				for range min(left, 1000) {
+					if err := q.PublishTx(t.Context(), tx, body); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}()
+		}
+		checkpoint(t, db)
+		peak = pages(t, db)
+		var handled atomic.Int64
+		done := make(chan struct{})
+		start := time.Now()
+		r := consume(t, q, func(context.Context, *Message) error {
+			if handled.Add(1) == int64(n) {
+				close(done)
+			}
+			return nil
+		}, Workers(64))
+		// A million messages take minutes on one core: the test waits as
+		// long as messages are handled, and fails once none was for a
+		// minute.
+		for last, lastAt := int64(0), time.Now(); ; {
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				if h := handled.Load(); h != last {
+					last, lastAt = h, time.Now()
+				} else if time.Since(lastAt) > time.Minute {
+					t.Fatalf("%d of %d handled in %v, none in the last minute", h, n, time.Since(start).Round(time.Second))
+				}
+				continue
+			}
+			break
+		}
+		t.Logf("%d handled in %v", n, time.Since(start).Round(time.Millisecond))
+		if err := r.stop(t, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if left := count(t, db, `SELECT count(*) FROM `+defaultTable); left != 0 {
+			t.Fatalf("%d rows left", left)
+		}
+		checkpoint(t, db)
+		return peak, pages(t, db)
+	}
+	var peaks, afters [3]int
+	for i := range 3 {
+		peaks[i], afters[i] = burst()
+	}
+	t.Logf("pages with each burst of %d waiting: %v, once handled: %v", n, peaks, afters)
+	for i := range 3 {
+		if afters[i] < peaks[i] {
+			t.Errorf("burst %d: the file shrank from %d pages to %d once handled, want it kept for the next", i+1, peaks[i], afters[i])
+		}
+	}
+	if limit := peaks[0] + peaks[0]/50 + 8; peaks[1] > limit || peaks[2] > limit || afters[2] > limit {
+		t.Errorf("the file grew from %d pages to %d and %d, want the pages used again", peaks[0], peaks[1], peaks[2])
+	}
+}
+
+// sample runs f each every until stop is called or the test ends, also when
+// it ends with Fatal. stop may be called more than once.
+func sample(t *testing.T, every time.Duration, f func()) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			f()
+			select {
+			case <-quit:
+				return
+			case <-time.After(every):
+			}
+		}
+	}()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() { close(quit) })
+		<-done
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// point is what a test of a steady state saw at a time: how many messages
+// came by then (published, or for one test died), and how many rows of
+// its kind there were.
+type point struct {
+	at   time.Time
+	came int64
+	rows int
+}
+
+// steady checks, at each point after warm, that the rows are no more than
+// the messages that came within window before it, plus slack: the rows
+// stay at what that window brings, however long the test runs. It gives
+// the time of the first point that fails, or the zero time. The window of
+// a point is longer by the stalls of starved within it, times the process
+// got no CPU, in order, none overlapping (nil: none).
+func steady(t *testing.T, what string, points []point, warm time.Time, window time.Duration, slack int, starved []stallRec) time.Time {
+	t.Helper()
+	checked := 0
+	for i, p := range points {
+		if p.at.Before(warm) {
+			continue
+		}
+		start := windowStart(p.at, window, starved)
+		// The count at the start of the window: the one of the last point
+		// before it, at most the count then: what came in the window counts.
+		from := int64(0)
+		for _, e := range points[:i] {
+			if e.at.Before(start) {
+				from = e.came
+			}
+		}
+		if limit := int(p.came-from) + slack; p.rows > limit {
+			span := window.String()
+			if d := p.at.Sub(start); d > window {
+				span = fmt.Sprintf("%v (%v and %v the process got no CPU)", d, window, d-window)
+			}
+			t.Errorf("%v in: %d %s, want at most %d, what came in the last %s and %d", p.at.Sub(points[0].at), p.rows, what, limit, span, slack)
+			return p.at
+		}
+		checked++
+	}
+	if checked < 10 {
+		t.Fatalf("%d points checked", checked)
+	}
+	last := points[len(points)-1]
+	t.Logf("%d came in %v, %d %s at the end", last.came, last.at.Sub(points[0].at), last.rows, what)
+	return time.Time{}
+}
+
+// windowStart is when the window of window before at starts, once the
+// stalls of starved within it are left out: it holds window of the time
+// the process got CPU. With no stall in it, it is window before at.
+func windowStart(at time.Time, window time.Duration, starved []stallRec) time.Time {
+	need, cur := window, at
+	for i := len(starved) - 1; i >= 0; i-- {
+		s := starved[i]
+		if !s.from.Before(cur) {
+			continue
+		}
+		to := s.to
+		if to.After(cur) {
+			to = cur
+		}
+		ran := cur.Sub(to)
+		if ran >= need {
+			break
+		}
+		need -= ran
+		cur = s.from
+	}
+	return cur.Add(-need)
+}
+
+// The window of steady is longer by the stalls within it, and only by
+// them.
+func TestWindowStart(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1000, 0)
+	ms := func(n int) time.Time { return at.Add(time.Duration(n) * time.Millisecond) }
+	stall := func(from, to int) stallRec { return stallRec{from: ms(from), to: ms(to)} }
+	for _, c := range []struct {
+		name    string
+		starved []stallRec
+		want    int // ms from at
+	}{
+		{"no stall", nil, -150},
+		{"a stall before the window", []stallRec{stall(-400, -200)}, -150},
+		{"a stall after at", []stallRec{stall(10, 50)}, -150},
+		{"a stall within", []stallRec{stall(-100, -40)}, -210},
+		{"a stall across the start", []stallRec{stall(-170, -120)}, -200},
+		{"a stall up to at", []stallRec{stall(-180, 5)}, -330},
+		{"two stalls within", []stallRec{stall(-180, -160), stall(-100, -40)}, -230},
+		{"a stall that only the longer window reaches", []stallRec{stall(-240, -200), stall(-100, -40)}, -250},
+		{"a stall before the longer window", []stallRec{stall(-300, -250), stall(-100, -40)}, -210},
+	} {
+		if got := windowStart(at, 150*time.Millisecond, c.starved); !got.Equal(ms(c.want)) {
+			t.Errorf("%s: the window starts at %v, want %v", c.name, got.Sub(at), ms(c.want).Sub(at))
+		}
+	}
+}
+
+// waitPoints waits at least run, and until the sampler took 20 points from
+// warmUp after its first, calling each meanwhile, every 20ms: a slow
+// machine takes longer, not fewer points.
+func waitPoints(t *testing.T, mu *sync.Mutex, points *[]point, warmUp, run time.Duration, each func()) {
+	t.Helper()
+	start := time.Now()
+	for {
+		each()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		warm := 0
+		if len(*points) > 0 {
+			from := (*points)[0].at.Add(warmUp)
+			for _, p := range *points {
+				if !p.at.Before(from) {
+					warm++
+				}
+			}
+		}
+		mu.Unlock()
+		if took := time.Since(start); took >= run && warm >= 20 {
+			return
+		} else if took > run+time.Minute {
+			t.Fatalf("%d points after the warm up in %v", warm, took)
+		}
+	}
+}
+
+// alive fails the test if the Consume of r returned.
+func (r *running) alive(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.ended:
+		t.Fatalf("Consume returned: %v", r.err)
+	default:
+	}
+}
+
+// publishFor publishes from one goroutine, a message each every, until the
+// test stops it or ends, giving the count so far. Message i has body i.
+func publishFor(t *testing.T, q *Queue, every time.Duration, opts func(i int64) []PublishOption) (published *atomic.Int64, stop func()) {
+	published = new(atomic.Int64)
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for i := int64(0); ; i++ {
+			select {
+			case <-quit:
+				return
+			case <-tick.C:
+			}
+			if err := q.Publish(context.Background(), fmt.Append(nil, i), opts(i)...); err != nil {
+				t.Error(err)
+				return
+			}
+			published.Add(1)
+		}
+	}()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() { close(quit) })
+		<-done
+	}
+	t.Cleanup(stop)
+	return published, stop
+}
+
+// The rows kept for the keys of messages handled stay at about what
+// keepKey brings: 24 hours of messages, here made 150 milliseconds. Each
+// message has a key of its own and is handled at once. And a key is kept
+// for that time: a message published again with the key of one handled
+// less than keepKey before is not let in.
+func TestKeysSteady(t *testing.T) {
+	t.Parallel()
+	run := time.Duration(sized(1000, 20_000)) * time.Millisecond
+	keep, every := 150*time.Millisecond, 25*time.Millisecond
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.keepKey, l.every = keep, every }))
+	type done struct {
+		key string
+		at  time.Time // before the handler returned, so before its result
+	}
+	var mu sync.Mutex
+	var recent []done
+	again := map[string]bool{} // the bodies of messages published again that a handler got
+	r := consume(t, q, func(_ context.Context, m *Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		b := string(m.Body)
+		if strings.HasPrefix(b, "again") {
+			again[b] = true
+			return nil
+		}
+		recent = append(recent, done{b, time.Now()})
+		if len(recent) > 1000 {
+			recent = slices.Delete(recent, 0, 500)
+		}
+		return nil
+	}, Workers(4))
+	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(i int64) []PublishOption { return []PublishOption{Dedup(fmt.Sprint(i))} })
+	var points []point
+	stopSample := sample(t, 20*time.Millisecond, func() {
+		p := point{at: time.Now(), came: published.Load()}
+		p.rows = look(t, db, `SELECT count(*) FROM `+defaultTable)
+		mu.Lock()
+		points = append(points, p)
+		mu.Unlock()
+	})
+	// Each 20ms, the key of a message handled 10ms or more before is
+	// published again. When Publish returned less than keep after the
+	// handler of the first, the key was kept when it ran (kept for keep
+	// from its result), and the message must not be let in.
+	var mustDrop []string
+	tries := 0
+	publishAgain := func() {
+		mu.Lock()
+		var d done
+		for i := len(recent) - 1; i >= 0; i-- {
+			if time.Since(recent[i].at) >= 10*time.Millisecond {
+				d = recent[i]
+				break
+			}
+		}
+		mu.Unlock()
+		if d.key == "" {
+			return
+		}
+		tries++
+		body := fmt.Sprint("again", tries)
+		if err := q.Publish(t.Context(), []byte(body), Dedup(d.key)); err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(d.at) < keep {
+			mustDrop = append(mustDrop, body)
+		}
+	}
+	waitPoints(t, &mu, &points, keep+2*every, run, publishAgain)
+	// Where a commit is slow, a Publish waits behind the other writes, and
+	// fewer of them return within keep: it goes on until 10 did.
+	for deadline := time.Now().Add(time.Minute); len(mustDrop) < 10; {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d keys published again in time", len(mustDrop), tries)
+		}
+		publishAgain()
+		time.Sleep(20 * time.Millisecond)
+	}
+	stopPub()
+	stopSample()
+	r.alive(t)
+	// A key goes once keepKey passed and then a round of cleanup, which
+	// starts each every and may wait a little for the write lock.
+	steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50, nil)
+	for _, b := range mustDrop {
+		mu.Lock()
+		got := again[b]
+		mu.Unlock()
+		if got || count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE CAST(body AS TEXT) = ?`, b) != 0 {
+			t.Fatalf("%s, published with the key of a message handled less than %v before, was let in", b, keep)
+		}
+	}
+	t.Logf("%d keys published again in time, none let in", len(mustDrop))
+}
+
+// A queue of 64 subscriptions keeps a copy of each message for each: the
+// file grows by 64 bodies for a message. Publish is still one statement,
+// and its time grows with the 64 rows it writes, not with the commit.
+func TestManySubscriptions(t *testing.T) {
+	n := sized(200, 2000)
+	db := openDB(t)
+	var names []string
+	for i := range maxSubscriptions {
+		names = append(names, fmt.Sprintf("s%02d", i))
+	}
+	one := newQueue(t, db, "one")
+	many := newQueue(t, db, "many", Subscriptions(names...))
+	body := make([]byte, 1024)
+	checkpoint(t, db)
+	p0 := pages(t, db)
+	oneTook := timePublish(t, one, n, body)
+	checkpoint(t, db)
+	p1 := pages(t, db)
+	manyTook := timePublish(t, many, n, body)
+	checkpoint(t, db)
+	p2 := pages(t, db)
+	t.Logf("%d messages of 1 KiB. One subscription: Publish %v median, %v at 99%%, %d pages. 64: %v, %v, %d pages",
+		n, oneTook.at(0.5), oneTook.at(0.99), p1-p0, manyTook.at(0.5), manyTook.at(0.99), p2-p1)
+	// Each subscription has a copy of each message.
+	rows, err := db.Query(`SELECT sub, count(*), count(DISTINCT body) FROM ` + defaultTable + `
+		WHERE queue = 'many' AND length(body) = 1024 GROUP BY sub ORDER BY sub`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subs []string
+	for rows.Next() {
+		var sub string
+		var all, distinct int
+		if err := rows.Scan(&sub, &all, &distinct); err != nil {
+			t.Fatal(err)
+		}
+		if all != n || distinct != n {
+			t.Errorf("subscription %s has %d rows of %d messages, want one of each of the %d", sub, all, distinct, n)
+		}
+		subs = append(subs, sub)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(subs, names) {
+		t.Errorf("the messages are in subscriptions %v, want %v", subs, names)
+	}
+	if got := count(t, db, `SELECT count(DISTINCT body) FROM `+defaultTable+` WHERE queue = 'many'`); got != n {
+		t.Errorf("%d messages in the queue, want %d", got, n)
+	}
+	if grew := float64(p2-p1) / float64(p1-p0); grew < 40 || grew > 80 {
+		t.Errorf("64 subscriptions took %.1f times the pages of one, want about 64", grew)
+	}
+	if manyTook.at(0.5) > 4*oneTook.at(0.5)+10*time.Millisecond {
+		t.Errorf("Publish to 64 subscriptions took %v, to one %v", manyTook.at(0.5), oneTook.at(0.5))
+	}
+}
+
+// A subscription that nobody handles does not make the table grow without
+// end: its messages are dead once they waited for stale, and the dead go
+// after deadFor. Here 7 days are 100 milliseconds and 30 days 300, and
+// the test runs for 1.5 seconds, 105 of those days (20 seconds with
+// QUEUE_STRESS). The rows of the subscription stay at what stale and
+// deadFor bring, and the file stops growing. Each message of the
+// subscription is seen waiting, then dead, then gone, in that order.
+func TestStoppedSubscription(t *testing.T) {
+	t.Parallel()
+	run := time.Duration(sized(1500, 20_000)) * time.Millisecond
+	stale, deadFor, every := 100*time.Millisecond, 300*time.Millisecond, 25*time.Millisecond
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", Subscriptions("live", "stopped"), limited(func(l *limits) {
+		l.stale, l.deadFor, l.every = stale, deadFor, every
+	}))
+	r := consume(t, q, func(context.Context, *Message) error { return nil }, Sub("live"))
+	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(int64) []PublishOption { return nil })
+	const gone = -1
+	type trace struct {
+		first  time.Time
+		states []int // as seen, each once: 0 waiting, 3 dead, gone
+	}
+	var mu sync.Mutex
+	var points []point
+	var sizes []int
+	traces := map[string]*trace{}
+	stopSample := sample(t, 20*time.Millisecond, func() {
+		p := point{at: time.Now(), came: published.Load()}
+		now := map[string]int{}
+		rows, err := db.Query(`SELECT CAST(body AS TEXT), state FROM ` + defaultTable + ` WHERE sub = 'stopped' AND body <> x''`)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		for rows.Next() {
+			var b string
+			var s int
+			if err := rows.Scan(&b, &s); err != nil {
+				t.Error(err)
+			}
+			now[b] = s
+		}
+		if err := rows.Close(); err != nil {
+			t.Error(err)
+		}
+		p.rows = look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'stopped'`)
+		size := look(t, db, `PRAGMA page_count`)
+		mu.Lock()
+		defer mu.Unlock()
+		points = append(points, p)
+		sizes = append(sizes, size)
+		for b, s := range now {
+			tr := traces[b]
+			if tr == nil {
+				tr = &trace{first: p.at}
+				traces[b] = tr
+			}
+			if n := len(tr.states); n == 0 || tr.states[n-1] != s {
+				tr.states = append(tr.states, s)
+			}
+		}
+		for b, tr := range traces {
+			if _, ok := now[b]; !ok && tr.states[len(tr.states)-1] != gone {
+				tr.states = append(tr.states, gone)
+			}
+		}
+	})
+	warmUp := stale + deadFor + 2*every
+	waitPoints(t, &mu, &points, warmUp, run, func() {})
+	// Where a commit is slow, fewer messages come in the run: enough of
+	// them for the check of their states.
+	eventually(t, time.Minute, "40 messages published", func() bool { return published.Load() >= 40 })
+	stopPub()
+	mu.Lock()
+	inRun := len(points) // the points of the run, for the checks of rows and pages
+	mu.Unlock()
+	// Each message of the subscription goes in the end: the sampler goes
+	// on until it saw each go. A message dies and goes at a round of
+	// cleanup after stale and deadFor. Where a commit is slow, a round
+	// waits for the write lock behind the other writes, statement by
+	// statement, and a message can go half a second late or more.
+	eventually(t, time.Minute, "each message of the stopped subscription gone", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, tr := range traces {
+			if tr.states[len(tr.states)-1] != gone {
+				return false
+			}
+		}
+		return true
+	})
+	stopSample()
+	r.alive(t)
+	points, sizes = points[:inRun], sizes[:inRun]
+	warm := points[0].at.Add(warmUp)
+	steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, nil)
+	// The messages first seen after the first point: seen from their start.
+	rank := map[int]int{stateWaiting: 0, stateDead: 1, gone: 2}
+	var eligible, whole int
+	for b, tr := range traces {
+		if !tr.first.After(points[0].at) {
+			continue
+		}
+		eligible++
+		for i, s := range tr.states {
+			r, ok := rank[s]
+			if !ok || i > 0 && r <= rank[tr.states[i-1]] || i == len(tr.states)-1 && s != gone {
+				t.Fatalf("message %s of the stopped subscription was seen in states %v, want waiting (0), then dead (3), then gone (%d)", b, tr.states, gone)
+			}
+		}
+		if len(tr.states) == 3 {
+			whole++
+		}
+	}
+	t.Logf("%d messages seen from their start to their end, %d of them waiting, then dead, then gone", eligible, whole)
+	if eligible < 20 || whole < eligible/2 {
+		t.Fatalf("%d messages seen from their start to their end, %d of them waiting, then dead, then gone: want 20 or more, and half of them", eligible, whole)
+	}
+	// The pages at the end of the warm up, and the most after.
+	var atWarm, most int
+	for i, p := range points {
+		if p.at.Before(warm.Add(stale + deadFor)) {
+			atWarm = sizes[i]
+		} else {
+			most = max(most, sizes[i])
+		}
+	}
+	t.Logf("pages: %d once warm, %d at most after", atWarm, most)
+	if most > atWarm+atWarm/5+16 {
+		t.Errorf("the file grew from %d pages to %d", atWarm, most)
+	}
+}
+
+// A handler that always fails, while messages keep coming, leaves at most
+// maxDead dead messages, and those that died since the last round of
+// cleanup: 200 here, with a round each 25ms, and the 10,000 of the docs
+// with QUEUE_STRESS.
+func TestDeadCapped(t *testing.T) {
+	t.Parallel()
+	maxDead, every := 200, 25*time.Millisecond
+	if stress() {
+		maxDead = defaultLimits().maxDead
+	}
+	n := 4 * maxDead
+	// The messages come over 20 rounds.
+	pause := 20 * every / time.Duration(n/10)
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.maxDead, l.every = maxDead, every }))
+	for _, s := range []string{
+		`CREATE TABLE counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT`,
+		`INSERT INTO counts VALUES ('probe', 0)`,
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := commitTime(t, db)
+	rt := traceRounds(t, db, q)
+	consume(t, q, func(context.Context, *Message) error { return errors.New("always fails") }, MaxAttempts(1), Workers(8))
+	dead := func() int { return look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dead_at IS NOT NULL`) }
+	var mu sync.Mutex
+	var points []point
+	// Each message dies: those that died by now are those published and
+	// no longer waiting or held. pubMu keeps a commit, and its count, from
+	// falling between the count of those published and the read of the
+	// table, and the one read sees the messages alive and the dead at the
+	// same time.
+	var pubMu sync.Mutex
+	published := 0
+	var commits timings
+	stopSample := sample(t, 20*time.Millisecond, func() {
+		p := point{at: time.Now()}
+		var alive int
+		pubMu.Lock()
+		err := db.QueryRow(`SELECT count(*) FILTER (WHERE state IN (0, 1)), count(*) FILTER (WHERE dead_at IS NOT NULL) FROM `+defaultTable).Scan(&alive, &p.rows)
+		p.came = int64(published - alive)
+		pubMu.Unlock()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		points = append(points, p)
+		mu.Unlock()
+	})
+	for range n / 10 {
+		func() {
+			pubMu.Lock()
+			defer pubMu.Unlock()
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback() // when it fails
+			for range 10 {
+				if err := q.PublishTx(t.Context(), tx, []byte("m")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := time.Now()
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			commits = append(commits, time.Since(start))
+			published += 10
+		}()
+		time.Sleep(pause)
+	}
+	eventually(t, time.Minute, "every message is dead or dropped", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state IN (0, 1)`) == 0
+	})
+	eventually(t, 10*time.Second, fmt.Sprintf("%d dead messages are left", maxDead), func() bool { return dead() == maxDead })
+	stopSample()
+	// The dead messages over maxDead are those that died since a round of
+	// cleanup last dropped them. One that dies just after the over
+	// statement of a round waits for the rest of that round (sweep), for
+	// the next round, which starts up to every later, and for its
+	// statements up to over (stale twice, and expired): 5 writes. Each
+	// waits for the write lock behind at most one batch of the handlers'
+	// writes, which commits once, and then commits: 10 commits, and 12 with
+	// the reads of the round. So the window is every and 12 commits, and no
+	// less than the 6 every that a fast disk needs. A commit is as long as
+	// it takes in this run, on this disk and under the load of the other
+	// tests: the slower of the median of 30 timed before the messages
+	// come, and the median of those that publish them.
+	commit = max(commit, commits.at(0.5))
+	window := max(6*every, every+12*commit)
+	t.Logf("a commit takes %v: a window of %v", commit, window)
+	for i := range points {
+		points[i].rows -= maxDead
+	}
+	// Cleanup cannot run while the process gets no CPU, so the window is
+	// longer by each time that happened within it, and by nothing else:
+	// the heartbeat ran over 10ms late, and the process used less than a
+	// tenth of the CPU its threads could have used meanwhile. Each such
+	// time is measured as it happens, in this run: the window does not
+	// assume a slow machine. A stall while the process used the CPU, for
+	// a busy loop of its own say, does not count, and with no stall the
+	// window is as above.
+	starved := rt.starved()
+	var lost time.Duration
+	for _, s := range starved {
+		lost += s.to.Sub(s.from)
+	}
+	t.Logf("%d times the process got no CPU, %v in all", len(starved), lost)
+	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10, starved); !at.IsZero() {
+		rt.log(t, points, at)
+	}
+}
+
+// A roundTrace keeps what cleanup of a queue did, for a test to say when it
+// fails: each round, who started it, when it began and ended, how many
+// dead messages there were as it began, and what each statement of it
+// changed, and each tick of the ticker of a Consume, with how late it came.
+// And when the goroutines of the process did not run: a heartbeat due each
+// millisecond that runs over 10ms late, with the CPU time the process used
+// meanwhile, which says whether the process got no CPU or used it for
+// something else.
+type roundTrace struct {
+	every time.Duration
+	names map[string]string
+
+	mu     sync.Mutex
+	rounds []*roundRec
+	cur    *roundRec
+	ticks  []tickRec
+	stalls []stallRec
+}
+
+type roundRec struct {
+	by         string
+	start, end time.Time
+	dead       int
+	stmts      []string
+	err        error
+}
+
+type tickRec struct {
+	due, got time.Time
+	started  bool
+}
+
+// A stallRec is a time the heartbeat did not run, from from to to, the CPU
+// time the process used meanwhile (-1 when it could not be read) and
+// GOMAXPROCS then.
+type stallRec struct {
+	from, to time.Time
+	cpu      time.Duration
+	procs    int
+}
+
+// noCPU says whether the process got no CPU in the stall: it used less
+// than a tenth of what its threads running Go code could have used.
+func (s stallRec) noCPU() bool {
+	return s.cpu >= 0 && 10*s.cpu < s.to.Sub(s.from)*time.Duration(s.procs)
+}
+
+// starved gives the stalls in which the process got no CPU, in order.
+func (rt *roundTrace) starved() []stallRec {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	var out []stallRec
+	for _, s := range rt.stalls {
+		if s.noCPU() {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// traceRounds has the cleanup of q told to a roundTrace, and runs its
+// heartbeat until t ends. It counts the dead messages as each round
+// begins, on db.
+func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
+	s := q.cleanSQL()
+	rt := &roundTrace{every: q.lim.every, names: map[string]string{
+		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
+	}}
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		cpu := func() time.Duration {
+			d, err := processCPU()
+			if err != nil {
+				return -1
+			}
+			return d
+		}
+		last, lastCPU := time.Now(), cpu()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			now, used := time.Now(), cpu()
+			if now.Sub(last) > 10*time.Millisecond {
+				r := stallRec{from: last, to: now, cpu: -1, procs: runtime.GOMAXPROCS(0)}
+				if used >= 0 && lastCPU >= 0 {
+					r.cpu = used - lastCPU
+				}
+				rt.mu.Lock()
+				rt.stalls = append(rt.stalls, r)
+				rt.mu.Unlock()
+			}
+			last, lastCPU = now, used
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-stopped
+	})
+	q.hook = &cleanHook{
+		tick: func(due, got time.Time, started bool) {
+			rt.mu.Lock()
+			rt.ticks = append(rt.ticks, tickRec{due, got, started})
+			rt.mu.Unlock()
+		},
+		begin: func(by string) {
+			r := &roundRec{by: by, start: time.Now(), dead: -1}
+			db.QueryRow(`SELECT count(*) FROM ` + defaultTable + ` WHERE dead_at IS NOT NULL`).Scan(&r.dead)
+			rt.mu.Lock()
+			rt.cur = r
+			rt.mu.Unlock()
+		},
+		end: func(_ string, err error) {
+			rt.mu.Lock()
+			if r := rt.cur; r != nil {
+				r.end, r.err = time.Now(), err
+				rt.rounds = append(rt.rounds, r)
+			}
+			rt.cur = nil
+			rt.mu.Unlock()
+		},
+		run: func(query string, _ time.Time, d time.Duration, rows int64) {
+			name := rt.names[query]
+			if name == "" {
+				name = "other"
+			}
+			rt.mu.Lock()
+			if r := rt.cur; r != nil {
+				r.stmts = append(r.stmts, fmt.Sprintf("%s %v %d", name, d.Round(10*time.Microsecond), rows))
+			}
+			rt.mu.Unlock()
+		},
+	}
+	return rt
+}
+
+// log logs the rounds, the ticks and the stalls, by their time from the
+// first point, and the points of the last 500ms up to failed, the time of
+// the point that failed. A tick is due when the ticker's period says, the
+// time it sends.
+func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time) {
+	t.Helper()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	zero := points[0].at
+	type line struct {
+		at   time.Time
+		text string
+	}
+	var lines []line
+	ms := func(at time.Time) string { return fmt.Sprintf("%+.1fms", float64(at.Sub(zero).Microseconds())/1000) }
+	for _, r := range rt.rounds {
+		text := fmt.Sprintf("round by %s, %d dead as it began, ran %v: %s", r.by, r.dead, r.end.Sub(r.start).Round(10*time.Microsecond), strings.Join(r.stmts, ", "))
+		if r.err != nil {
+			text += fmt.Sprintf(", failed: %v", r.err)
+		}
+		lines = append(lines, line{r.start, text})
+	}
+	var prev time.Time
+	for _, k := range rt.ticks {
+		text := fmt.Sprintf("tick due %s", ms(k.due))
+		if !prev.IsZero() {
+			text += fmt.Sprintf(", %v after the one before (every %v)", k.due.Sub(prev).Round(10*time.Microsecond), rt.every)
+		}
+		text += fmt.Sprintf(", received %v late", k.got.Sub(k.due).Round(10*time.Microsecond))
+		if !k.started {
+			text += ", started no round"
+		}
+		prev = k.due
+		lines = append(lines, line{k.got, text})
+	}
+	for _, s := range rt.stalls {
+		text := fmt.Sprintf("stall: the heartbeat, due each 1ms, did not run for %v (until %s), ", s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
+		if s.cpu < 0 {
+			text += "the CPU time of the process could not be read: the window is not longer for it"
+		} else {
+			text += fmt.Sprintf("and the process used %v of CPU meanwhile (GOMAXPROCS %d): ", s.cpu.Round(10*time.Microsecond), s.procs)
+			if s.noCPU() {
+				text += "no CPU, the window is longer for it"
+			} else {
+				text += "it had CPU, the window is not longer for it"
+			}
+		}
+		lines = append(lines, line{s.from, text})
+	}
+	for _, p := range points {
+		if !p.at.Before(failed.Add(-500*time.Millisecond)) && !p.at.After(failed) {
+			lines = append(lines, line{p.at, fmt.Sprintf("point: %d came, %d dead over maxDead", p.came, p.rows)})
+		}
+	}
+	slices.SortStableFunc(lines, func(a, b line) int { return a.at.Compare(b.at) })
+	var b strings.Builder
+	for _, l := range lines {
+		fmt.Fprintf(&b, "\n%s %s", ms(l.at), l.text)
+	}
+	t.Logf("what cleanup did:%s", b.String())
+}
+
+// When the disk is full, Consume tries again and returns the error once it
+// failed for giveUp: it tries several times, from 10ms apart to 50ms here.
+// A Consume started once there is room again handles the messages.
+func TestConsumeDiskFull(t *testing.T) {
+	// The VFS knows a file by the name it was opened with, links followed.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "q.db")
+	db := openPath(t, path)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	var full atomic.Bool
+	var failed atomic.Int64 // writes that found the disk full
+	full.Store(true)
+	vfs.SetFault(func(p string, op vfs.Op) int {
+		if full.Load() && op == vfs.OpWrite && strings.HasPrefix(p, path) {
+			failed.Add(1)
+			return vfs.Full
+		}
+		return vfs.OK
+	})
+	t.Cleanup(func() { vfs.SetFault(nil) })
+	short := timed(func(t *timing) {
+		t.giveUp = 500 * time.Millisecond
+		t.retryWait = [2]time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
+	})
+	handled := make(chan string, 1)
+	h := func(ctx context.Context, m *Message) error {
+		handled <- string(m.Body)
+		return nil
+	}
+	start := time.Now()
+	err = consume(t, q, h, short).wait(t, 5*time.Second)
+	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "full") || took < 500*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("Consume with the disk full: %v after %v, want the error after 500ms", err, took)
+	}
+	// About 12 tries in 500ms, which make about 20 writes that fail: 3 is
+	// far from what a slow machine makes.
+	t.Logf("%d writes found the disk full", failed.Load())
+	if n := failed.Load(); n < 3 {
+		t.Fatalf("%d writes found the disk full before Consume gave up, want it to try again", n)
+	}
+	select {
+	case b := <-handled:
+		t.Fatalf("%s handled with the disk full", b)
+	default:
+	}
+	full.Store(false)
+	consume(t, q, h, short)
+	if b := recv(t, handled, "the message is handled once there is room"); b != "x" {
+		t.Fatalf("handled %q", b)
+	}
+	eventually(t, 5*time.Second, "the message is gone", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+	})
+	var ok string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&ok); err != nil || ok != "ok" {
+		t.Fatalf("integrity_check: %q, %v", ok, err)
+	}
+}
