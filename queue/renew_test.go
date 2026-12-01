@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -342,6 +343,55 @@ func checkTryBeforeCancel(t *testing.T, tries []time.Time, cancel time.Time) {
 		at = append(at, s.Sub(cancel).Round(time.Millisecond))
 	}
 	t.Fatalf("no try came shortly before the cancel: the tries came at %v from it", at)
+}
+
+// Once Consume stops, no renewal starts, also when the try that ran as it
+// stopped failed after a wait longer than the pace, as one that waited
+// busy_timeout for the write lock: the timer of the next try is then due as
+// the stop is, and a select picks one of the two at random. A renewal then
+// would hold the message of a handler whose result Consume gave up on for
+// a hold more, and Consume would wait for it. Each round has both due at
+// once.
+func TestNoRenewalAfterStop(t *testing.T) {
+	for range 30 {
+		var stopped, after atomic.Bool
+		in := make(chan struct{}, 1)
+		f := func() error {
+			if stopped.Load() {
+				after.Store(true)
+			}
+			select {
+			case in <- struct{}{}:
+			default:
+			}
+			time.Sleep(20 * time.Millisecond) // as a wait for the write lock
+			return errors.New("database is locked")
+		}
+		renewHook.Store(&f)
+		t.Cleanup(func() { renewHook.Store(nil) })
+		j := &job{m: Message{ID: 1}, token: 1, ctx: t.Context(), holdEnds: time.Now().Add(time.Hour)}
+		c := &consumer{
+			cfg:  consumeConfig{t: timing{lease: time.Hour, renew: 10 * time.Millisecond, retryWait: [2]time.Duration{5 * time.Millisecond, 50 * time.Millisecond}}},
+			held: map[holdKey]*job{j.key(): j},
+			quit: make(chan struct{}),
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.renewLoop()
+		}()
+		recv(t, in, "a try runs")
+		stopped.Store(true)
+		// As stop does, while the try waits.
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		close(c.quit)
+		recv(t, done, "renewLoop returns")
+		if after.Load() {
+			t.Fatal("a renewal started once Consume stopped")
+		}
+	}
 }
 
 // Consume returns on time while renewals fail: the wait before the next try

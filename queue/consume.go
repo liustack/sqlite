@@ -1277,6 +1277,13 @@ func (c *consumer) renewLoop() {
 			return
 		case <-t.C:
 		}
+		// The stop goes first when the timer is due too, as after a try that
+		// waited longer than the pace.
+		select {
+		case <-c.quit:
+			return
+		default:
+		}
 		start := time.Now()
 		err := c.renew()
 		if c.cfg.trace != nil {
@@ -1340,8 +1347,11 @@ func (c *consumer) cancelAt() time.Time {
 func (c *consumer) renew() error {
 	var held [][2]int64
 	c.mu.Lock()
+	// Nothing once Consume stops (stop sets closed, then quit): a message
+	// whose result it gave up on stays held until its hold ends, not for
+	// a hold more.
 	for _, j := range c.held {
-		if j.returned || j.ctx.Err() == nil {
+		if !c.closed && (j.returned || j.ctx.Err() == nil) {
 			held = append(held, [2]int64{j.m.ID, j.token})
 		}
 	}
