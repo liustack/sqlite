@@ -6,7 +6,7 @@ read_when:
   - 被问到 sqlite.Stats 有没有开销，会不会等写入
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 8adadf91a9f7
+translatedFrom: 593b40ec1d16
 ---
 
 # 驱动的运行数据
@@ -25,7 +25,7 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 
 ## 里面有什么
 
-字段在 JSON 里还是 Go 的名字。时长是 `time.Duration`，在 JSON 里是纳秒数，名字以 `Time` 结尾。大小以 `Bytes` 结尾。计数器从进程启动开始数，只增不减。下面标了「当前值」的，是此刻的值。
+字段在 JSON 里还是 Go 的名字。时长是 `time.Duration`，在 JSON 里是纳秒数，名字以 `Time` 结尾。在 Windows 上，读这些时长用的时钟跟着系统定时器一步一步走，一步最长 15.6 ms：单次提交、等待或检查点可能差出最多一步（很短的一次常常记成 0），只有很多次加起来的时间才接近实际。大小以 `Bytes` 结尾。计数器从进程启动开始数，只增不减。下面标了「当前值」的，是此刻的值。
 
 `Memory` 是 SQLite 的内存，整个进程只有一份：
 

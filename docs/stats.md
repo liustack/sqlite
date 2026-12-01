@@ -24,7 +24,7 @@ It takes no argument and covers the whole process. It runs no SQL and never wait
 
 ## What is in it
 
-The fields keep their Go names in JSON. A duration is a `time.Duration`, a number of nanoseconds in JSON, and its name ends in `Time`. A size ends in `Bytes`. A counter counts from the start of the process and only grows. A gauge, marked below, is a value of now.
+The fields keep their Go names in JSON. A duration is a `time.Duration`, a number of nanoseconds in JSON, and its name ends in `Time`. On Windows the clock these durations are read on moves in steps of the system timer, up to 15.6 ms: one commit, wait or checkpoint can be off by up to a step (a short one often counts 0), and only a sum over many of them is close. A size ends in `Bytes`. A counter counts from the start of the process and only grows. A gauge, marked below, is a value of now.
 
 `Memory` is SQLite's memory, once for the whole process:
 

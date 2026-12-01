@@ -27,6 +27,9 @@ import (
 // its file stays open. A gauge, marked as such, is a value of now. Each field
 // is read on its own as Stats runs, so the fields are not of one instant: a
 // commit that ends while Stats runs may be in Commits and not yet in Merged.
+// On windows the clock the times are read on moves in steps of the system's
+// timer, up to 15.6ms: one commit, wait or checkpoint can be off by up to a
+// step (a short one often reads 0), and only a sum over many is close.
 type Report struct {
 	// Memory is SQLite's memory, of the whole process.
 	Memory MemoryStats
