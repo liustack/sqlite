@@ -424,8 +424,9 @@ func TestStatsMemory(t *testing.T) {
 	if m.InUseBytes <= 0 || m.HighWaterBytes < m.InUseBytes || m.HighWaterBytes < 1000000 {
 		t.Fatalf("memory %+v, after a row of a megabyte", m)
 	}
-	// A large block SQLite frees leaves InUseBytes, not HighWaterBytes.
-	const big = 16 << 20
+	// A large block SQLite frees leaves InUseBytes, not HighWaterBytes. It
+	// takes SQLite past the most it held before, whatever ran before.
+	big := max(16<<20, m.HighWaterBytes-m.InUseBytes+(1<<20))
 	mExec(t, db, `SELECT length(randomblob(?))`, big)
 	after := Stats().Memory
 	if after.HighWaterBytes < m.InUseBytes+big {
