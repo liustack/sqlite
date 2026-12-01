@@ -333,18 +333,20 @@ func TestQueueSignalLetGoWhileLooking(t *testing.T) {
 		return file
 	}
 	var dropped []os.FileInfo
+	var held []*queuehook.Signal
 	for i := range 50 {
 		file := fileAt(fmt.Sprintf("q%d.db", i))
 		writeLocks.Lock()
-		signalOfFile(file)
+		held = append(held, signalOfFile(file))
 		writeLocks.Unlock()
 		dropped = append(dropped, file)
 	}
 	looked := fileAt("looked.db")
 	stop := make(chan struct{})
+	looking := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for {
+		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
@@ -353,11 +355,68 @@ func TestQueueSignalLetGoWhileLooking(t *testing.T) {
 			writeLocks.Lock()
 			findSignal(looked)
 			writeLocks.Unlock()
+			if i == 0 {
+				close(looking)
+			}
 		}
 	})
 	defer func() {
 		close(stop)
 		wg.Wait()
 	}()
+	// The signals are let go only once the lookups run.
+	<-looking
+	runtime.KeepAlive(held)
 	waitLetGo(t, dropped...)
+}
+
+// A file can have two signals on the list for a moment: one the GC freed,
+// whose cleanup has not run yet, and a new one that a queue holds. The
+// cleanup of the freed one takes only its own off the list.
+func TestQueueSignalTwoEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.db")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := fileOf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func() int { // writeLocks is held
+		n := 0
+		for _, fs := range writeLocks.signals {
+			if os.SameFile(fs.file, file) {
+				n++
+			}
+		}
+		return n
+	}
+	for round := range 50 {
+		writeLocks.Lock()
+		signalOfFile(file)
+		// The cleanup of that signal waits for writeLocks, held here.
+		runtime.GC()
+		if findSignal(file) != nil {
+			writeLocks.Unlock()
+			t.Fatalf("round %d: the signal that nothing holds was not freed", round)
+		}
+		s := signalOfFile(file)
+		writeLocks.Unlock()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			writeLocks.Lock()
+			n, got := count(), findSignal(file)
+			writeLocks.Unlock()
+			if got != s {
+				t.Fatalf("round %d: the signal of the file is %p, the queue holds %p", round, got, s)
+			}
+			if n == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: %d signals of the file kept", round, n)
+			}
+		}
+		runtime.KeepAlive(s)
+	}
+	waitLetGo(t, file)
 }
