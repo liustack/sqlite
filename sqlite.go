@@ -312,14 +312,6 @@ func (c *Connector) setUp(conn *conn) error {
 	if err := c.choose(conn); err != nil {
 		return err
 	}
-	if conn.wl != nil && conn.wl.n.pageSize.Load() == 0 {
-		// For the length of the WAL that Stats gives: the page size of a
-		// file does not change in WAL mode. It is no reason to fail the
-		// open: when it cannot be read, the next connection reads it.
-		if size, err := pragmaInt(cc, "page_size"); err == nil {
-			conn.wl.n.pageSize.Store(size)
-		}
-	}
 	// A connection SQLite opened read-only, as when the file is, runs
 	// differently from the others of its key. So does one the DSN gave
 	// defer_foreign_keys, which SQLite turns off at the end of each
@@ -428,6 +420,7 @@ func (c *conn) setWAL(stmt string) error {
 		return err
 	}
 	if strings.EqualFold(mode, "wal") {
+		c.notePageSize()
 		if stmt == chosenWAL {
 			return nil
 		}
@@ -442,6 +435,9 @@ func (c *conn) setWAL(stmt string) error {
 	deadline := time.Now().Add(timeout)
 	for wait := time.Millisecond; ; wait = min(2*wait, 50*time.Millisecond) {
 		err := c.c.Exec(stmt)
+		if err == nil {
+			c.notePageSize()
+		}
 		var e *csqlite.Error
 		if !errors.As(err, &e) || e.ExtendedCode() != 5 || !time.Now().Before(deadline) {
 			return err
@@ -453,6 +449,22 @@ func (c *conn) setWAL(stmt string) error {
 			return err // SQLITE_BUSY: Connect gives the error of the context
 		case <-t.C:
 		}
+	}
+}
+
+// notePageSize keeps the page size of the main database of c, which c just
+// found in WAL mode or put there, for the length of the WAL that Stats
+// gives. SQLite has just read it from the file, and it does not change in
+// WAL mode: read before, as a connection that does not write opens a new
+// file, it could be the default and not the page size a writer gives the
+// file. The read does nothing on the file, and it is no reason to fail the
+// open: when it fails, the next connection reads it.
+func (c *conn) notePageSize() {
+	if c.wl.n.pageSize.Load() != 0 {
+		return
+	}
+	if size, err := pragmaInt(c.c, "page_size"); err == nil {
+		c.wl.n.pageSize.Store(size)
 	}
 }
 
