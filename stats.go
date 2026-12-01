@@ -87,10 +87,11 @@ type WriteStats struct {
 	Merged int64
 	// CommitTime is the time those commits took: the COMMIT of a batch, of
 	// a sql.Tx or of a transaction run with Exec, and the whole of a write
-	// that ran alone, as its commit is part of it. A commit that comes as
-	// the rows of a Query close (INSERT ... RETURNING, or a COMMIT run with
-	// Query) counts without its time. Divided by Commits it is about what a
-	// commit costs.
+	// that ran alone, as its commit is part of it. A write run with Query
+	// commits inside Query or the reading of its rows (a COMMIT in Query
+	// itself, an INSERT ... RETURNING as its rows are read to the end or
+	// close), and counts once its rows close, without its time. Divided by
+	// Commits it is about what a commit costs.
 	CommitTime time.Duration
 	// LockWaits counts the times a write, a transaction or the replicator
 	// found the write lock of the file held, and waited.
@@ -151,9 +152,10 @@ type ErrorStats struct {
 // statement (docs/query-cache.md). The statements a program prepares itself
 // (Prepare) are not counted.
 type StatementStats struct {
-	// Hits counts those that ran a statement their connection kept.
+	// Hits counts those that found their statement kept by their
+	// connection.
 	Hits int64
-	// Misses counts those that prepared their statement.
+	// Misses counts those that did not, and so prepared it.
 	Misses int64
 }
 

@@ -6,7 +6,7 @@ read_when:
   - 被问到 sqlite.Stats 有没有开销，会不会等写入
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 67efcb88c204
+translatedFrom: 8adadf91a9f7
 ---
 
 # 驱动的运行数据
@@ -74,7 +74,7 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 - **已经不开着的文件。** 文件的最后一个连接关闭后，它就从列表里消失，数字也一起没了，再打开时计数器从零开始。开了复制的文件，复制器还在跑就一直在列表里。`sqlite.Open` 的连接池会关掉闲置 5 分钟的连接，所以 5 分钟没人用的数据库不会出现在列表里。一个队列在它的 `*sql.DB` 连着这个文件的最后一个连接关闭时消失。
 - **其他进程。** 只数这个进程的调用。
 - **一部分检查点。** 开了复制的文件由它的复制器做的检查点，SQLite 给附加了数据库的连接做的检查点，以及程序自己发的 `PRAGMA wal_checkpoint`，都不算。
-- **少数提交的时间。** 用 `Query` 跑的写入，比如 `INSERT ... RETURNING` 或者 `COMMIT`，在它的 rows 关闭时才提交：它算进 `Commits`，但不算时间。
+- **少数提交的时间。** 用 `Query` 跑的写入，是在 `Query` 或者读 rows 的过程中提交的：`COMMIT` 在 `Query` 里就提交了，`INSERT ... RETURNING` 在 rows 读完或者关闭时提交。它在 rows 关闭时算进 `Commits`，但不算时间。
 - **两次写入之间的 WAL。** 进程第一次往 WAL 模式的文件里写之前，`WAL.SizeBytes` 是 0，之后只在写入结束时才变：复制器做的检查点要到下一次写入才反映出来，文件离开 WAL 模式后保留最后的长度。
 - **预编译的语句。** 程序自己的 `*sql.Stmt` 不算进 `Statements`：它本来就只预编译一次。
 - **只是被附加的文件。** 用 `ATTACH` 附加到某个连接上的文件，附加期间会出现在列表里，写它的操作算在那个连接自己的文件上。

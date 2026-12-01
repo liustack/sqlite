@@ -73,7 +73,7 @@ A queue's numbers come from its last round of cleanup, which runs at most once a
 - **Files no longer open.** A file drops out once its last connection closes, its numbers with it, and when it opens again its counters start from zero. A replicated file stays while its replicator runs. The pool of `sqlite.Open` closes a connection that was idle for 5 minutes, so a database no one used for that long is not listed. A queue drops out with the last connection of its `*sql.DB` to the file.
 - **Other processes.** Only the calls of this process are counted.
 - **Some checkpoints.** Those of a replicated file, which its replicator runs, those SQLite runs for a connection with an attached database, and a program's own `PRAGMA wal_checkpoint` are not counted.
-- **The time of a few commits.** A write run with `Query`, such as `INSERT ... RETURNING` or a `COMMIT`, commits as its rows close: it counts in `Commits` without its time.
+- **The time of a few commits.** A write run with `Query` commits inside `Query` or the reading of its rows: a `COMMIT` in `Query` itself, an `INSERT ... RETURNING` as its rows are read to the end or close. It counts in `Commits` once its rows close, without its time.
 - **The WAL between writes.** `WAL.SizeBytes` is 0 until the process first writes to the file in WAL mode, and then changes only as a write ends: a checkpoint of the replicator shows at the next write, and a file that leaves WAL mode keeps its last length.
 - **Prepared statements.** A `*sql.Stmt` of the program is not in `Statements`: it is prepared once by design.
 - **A file only attached.** A file attached to a connection with `ATTACH` is listed while it is attached, and the writes to it count on the file of the connection.

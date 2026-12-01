@@ -329,7 +329,7 @@ func check(ctx context.Context, q *queue.Queue) error {
 
 It reads all the subscriptions at one moment. It reads an entry of an index for each message of the queue, so with a large backlog it takes longer: call it each minute, not on each request.
 
-Each round of cleanup (below) counts them too, and `sqlite.Stats()` gives what the last round counted for every queue of the process, with no query of its own ([stats.md](stats.md)).
+Each round of cleanup (below) counts them too, and `sqlite.Stats()` gives what the last round counted, with no query of its own, for each queue whose `*sql.DB` has a connection to the file now, once for a queue that two of them opened ([stats.md](stats.md)).
 
 ## What the queue keeps, and for how long
 
