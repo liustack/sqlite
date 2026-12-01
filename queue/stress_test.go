@@ -1220,6 +1220,9 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
 	}}
 	rt.beat(t)
+	// New may have started a round, if every passed within it: it reads
+	// the hook.
+	q.cl.wait()
 	q.hook = &cleanHook{
 		tick: func(due, got time.Time, started bool) {
 			rt.mu.Lock()
