@@ -31,10 +31,10 @@ type Report struct {
 	// Memory is SQLite's memory, of the whole process.
 	Memory MemoryStats
 	// Files has a FileStats for each database file the driver has open now,
-	// sorted by Path. A file drops out once its last connection closes, its
-	// numbers with it: opened again, it starts from zero. Open's pool closes
-	// a connection idle for 5 minutes, so a database no one used for that
-	// long is not listed.
+	// sorted by Path. A file drops out once its last connection closes and
+	// no replicator runs on it, its numbers with it: opened again, it starts
+	// from zero. Open's pool closes a connection idle for 5 minutes, so a
+	// database no one used for that long is not listed.
 	Files []FileStats
 }
 
@@ -76,15 +76,21 @@ type FileStats struct {
 type WriteStats struct {
 	// Commits counts the transactions that changed rows and committed:
 	// each batch of group commit, and each write or transaction that ran on
-	// its own. One that changed only the schema is not counted.
+	// its own. One that changed only the schema is not counted. Rows are
+	// those SQLite counts for the connection (total_changes()), which tells
+	// neither the database they are in nor whether a ROLLBACK TO undid
+	// them: a transaction that wrote only temporary tables counts, and so
+	// does one whose rows a ROLLBACK TO all undid.
 	Commits int64
-	// Merged counts the writes that group commit ran in a batch, which
-	// committed together.
+	// Merged counts the writes that ran without an error in the batches of
+	// group commit that Commits counts.
 	Merged int64
 	// CommitTime is the time those commits took: the COMMIT of a batch, of
 	// a sql.Tx or of a transaction run with Exec, and the whole of a write
-	// that ran alone, as its commit is part of it. Divided by Commits it is
-	// about what a commit costs.
+	// that ran alone, as its commit is part of it. A commit that comes as
+	// the rows of a Query close (INSERT ... RETURNING, or a COMMIT run with
+	// Query) counts without its time. Divided by Commits it is about what a
+	// commit costs.
 	CommitTime time.Duration
 	// LockWaits counts the times a write, a transaction or the replicator
 	// found the write lock of the file held, and waited.
@@ -93,30 +99,39 @@ type WriteStats struct {
 	// a batch took their write, or they gave up.
 	LockWaitTime time.Duration
 	// Busy counts the calls that returned SQLITE_BUSY, "database is
-	// locked". Errors counts them too, under Other.
+	// locked": a lock stayed held past the busy timeout, or SQLite gave up
+	// at once, as with a busy timeout of 0 (docs/database-is-locked.md).
+	// Errors counts them too, under Other.
 	Busy int64
 }
 
 // WALStats is the WAL of a file.
 type WALStats struct {
-	// Checkpoints counts the checkpoints the driver ran on the file: those
-	// it runs each wal_autocheckpoint pages, and those that start the WAL
-	// over past _wal_limit. A replicated file's are run by its replicator,
-	// and a program's own PRAGMA wal_checkpoint is not counted.
+	// Checkpoints counts the checkpoints the driver ran on the file, those
+	// that failed too: those it runs each wal_autocheckpoint pages, and
+	// those that start the WAL over past _wal_limit. Not counted: those of
+	// a replicated file, which its replicator runs, those SQLite runs for
+	// a connection with an attached database, and a program's own PRAGMA
+	// wal_checkpoint.
 	Checkpoints int64
 	// CheckpointTime is the time they took, the writers of the file
 	// waiting meanwhile.
 	CheckpointTime time.Duration
-	// SizeBytes is the length of the WAL after the last write of the
-	// process, 0 when it started over or the file is not in WAL mode. A
-	// gauge. The -wal file on the disk can be longer: SQLite writes it from
-	// the start again once it starts over.
+	// SizeBytes is the length of the WAL as the last write of the process
+	// left it, 0 once the driver started it over. A gauge. It stays 0 until
+	// a connection puts the file in WAL mode or finds it so as it opens,
+	// which each one does unless its DSN names another journal mode or it
+	// cannot write. A checkpoint of the replicator shows at the next write,
+	// and a file that leaves WAL mode keeps its last length. The -wal file
+	// on the disk can be longer: SQLite writes it from the start again once
+	// it starts over.
 	SizeBytes int64
 }
 
 // ErrorStats counts the errors of SQLite that calls on a file returned to
 // the program, by their primary result code (Error.Code). The error of a
-// context that ended is not counted.
+// context that ended is not counted, nor an error of the driver itself, as
+// for a transaction that already ended or an argument it cannot bind.
 type ErrorStats struct {
 	// Full counts SQLITE_FULL, a full disk.
 	Full int64

@@ -37,31 +37,31 @@ The fields keep their Go names in JSON. A duration is a `time.Duration`, a numbe
 
 | Field | What it counts |
 | --- | --- |
-| `Writes.Commits` | Transactions that changed rows and committed: each batch of group commit, and each write or transaction that ran on its own. One that only changed the schema is not counted. |
-| `Writes.Merged` | Writes that group commit ran in a batch, which committed together. |
+| `Writes.Commits` | Transactions that changed rows and committed: each batch of group commit, and each write or transaction that ran on its own. One that only changed the schema is not counted. Rows are those SQLite counts for the connection (`total_changes()`), which tells neither the database they are in nor whether a `ROLLBACK TO` undid them: a transaction that wrote only temporary tables counts, and so does one whose rows a `ROLLBACK TO` all undid. |
+| `Writes.Merged` | Writes that ran without an error in the batches of group commit that `Commits` counts. |
 | `Writes.CommitTime` | The time of those commits: the `COMMIT` of a batch or of a transaction, and the whole of a write that ran alone, since its commit is part of it. |
 | `Writes.LockWaits` | Times a write, a transaction or the replicator found the write lock of the file held, and waited. |
 | `Writes.LockWaitTime` | How long they waited: until they had the lock, a batch took their write, or they gave up. |
 | `Writes.Busy` | Calls that returned `database is locked` (`SQLITE_BUSY`). They are in `Errors.Other` too. |
-| `WAL.Checkpoints` | Checkpoints the driver ran: one each `wal_autocheckpoint` pages, and those that start the WAL over past `_wal_limit`. |
+| `WAL.Checkpoints` | Checkpoints the driver ran, those that failed too: one each `wal_autocheckpoint` pages, and those that start the WAL over past `_wal_limit`. |
 | `WAL.CheckpointTime` | The time they took. Writers of the file wait meanwhile. |
-| `WAL.SizeBytes` | How long the WAL was after the last write, 0 once it started over. A gauge. |
+| `WAL.SizeBytes` | How long the WAL was as the last write left it, 0 once the driver started it over. A gauge. |
 | `Errors.Full`, `IO`, `Corrupt`, `Constraint` | Errors that calls returned, by code: a full disk, a file that could not be read or written, a damaged file, a constraint that failed. |
 | `Errors.Other`, `OtherCodes` | Every other error, and how many of each code, by its name in `codes.go`: `{"BUSY": 2, "ERROR": 5}`. |
 | `Statements.Hits`, `Misses` | Calls of `Query` and `Exec` that found their statement kept by their connection, and those that prepared it ([query-cache.md](query-cache.md)). |
-| `Queues` | The queues of package `queue` that this process opened on the file, by table and then name. |
+| `Queues` | The queues of package `queue` that this process opened on the file with a `*sql.DB` that has a connection to it now, by table and then name. A queue two of them opened is listed once, with the later count. |
 | `Replica` | How replication of the file stands, as `Status` of package `replica` says. `null` when this process does not replicate it. |
 
-The error of a context that ended is not counted in `Errors`.
+`Errors` counts only errors of SQLite. The error of a context that ended is not counted, nor an error of the driver itself, such as a transaction that already ended or an argument it cannot bind.
 
-A queue's numbers come from its last round of cleanup, which runs at most once a minute ([queue.md](queue.md#stats)). `AsOf` says when they were counted, and stays the zero time until a round has run: a process that only publishes counts first a minute after it used the queue. `Subs` has, for each subscription, what `q.Stats` gives. For numbers of now, call `q.Stats(ctx)`.
+A queue's numbers come from its last round of cleanup, which runs at most once a minute ([queue.md](queue.md#stats)). `AsOf` says when they were counted, and stays the zero time until a round has run: a process that only publishes counts first when it publishes a minute or more after it opened the queue, so not at all when it stops before that. `Subs` has, for each subscription, what `q.Stats` gives. For numbers of now, call `q.Stats(ctx)`.
 
 ## Reading it
 
 - A rate is the difference of a counter between two reports, divided by the time between them.
 - Each field is read on its own, so the fields of one report are not of one instant. A commit that ends while `Stats` runs may be in `Commits` and not yet in `Merged`.
 - `CommitTime / Commits` is about what a commit costs. When it grows, the disk got slower.
-- `LockWaitTime / LockWaits` is how long a write waits for the others. When `Busy` is not 0, a write waited past `busy_timeout`: see [database-is-locked.md](database-is-locked.md).
+- `LockWaitTime / LockWaits` is how long a write waits for the others. When `Busy` is not 0, calls got `database is locked`: a lock stayed held past `busy_timeout`, or SQLite gave up at once, as with a `busy_timeout` of 0. See [database-is-locked.md](database-is-locked.md).
 - `Merged` against `Commits` shows how much group commit shares: with one writer at a time it stays at 0.
 - `Misses` that grow as fast as `Hits` come from queries whose SQL differs each time, such as `IN` lists of different lengths.
 - A `WAL.SizeBytes` that keeps growing means reads hold the WAL: see [wal-growth.md](wal-growth.md).
@@ -70,9 +70,10 @@ A queue's numbers come from its last round of cleanup, which runs at most once a
 
 ## What it leaves out
 
-- **Files no longer open.** A file drops out once its last connection closes, its numbers with it, and when it opens again its counters start from zero. The pool of `sqlite.Open` closes a connection that was idle for 5 minutes, so a database no one used for that long is not listed.
+- **Files no longer open.** A file drops out once its last connection closes, its numbers with it, and when it opens again its counters start from zero. A replicated file stays while its replicator runs. The pool of `sqlite.Open` closes a connection that was idle for 5 minutes, so a database no one used for that long is not listed. A queue drops out with the last connection of its `*sql.DB` to the file.
 - **Other processes.** Only the calls of this process are counted.
-- **Some checkpoints.** A replicated file is checkpointed by its replicator, and a program's own `PRAGMA wal_checkpoint` is not counted.
-- **The time of a few commits.** A write run with `Query`, such as `INSERT ... RETURNING`, commits as its rows close: it counts in `Commits` without its time.
+- **Some checkpoints.** Those of a replicated file, which its replicator runs, those SQLite runs for a connection with an attached database, and a program's own `PRAGMA wal_checkpoint` are not counted.
+- **The time of a few commits.** A write run with `Query`, such as `INSERT ... RETURNING` or a `COMMIT`, commits as its rows close: it counts in `Commits` without its time.
+- **The WAL of some files.** `WAL.SizeBytes` stays 0 until a connection puts the file in WAL mode or finds it so as it opens, which each one does unless its DSN names another journal mode or it cannot write. A checkpoint of the replicator shows at the next write, and a file that leaves WAL mode keeps its last length.
 - **Prepared statements.** A `*sql.Stmt` of the program is not in `Statements`: it is prepared once by design.
 - **A file only attached.** A file attached to a connection with `ATTACH` is listed while it is attached, and the writes to it count on the file of the connection.

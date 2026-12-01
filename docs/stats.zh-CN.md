@@ -6,7 +6,7 @@ read_when:
   - 被问到 sqlite.Stats 有没有开销，会不会等写入
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 7fcee08ec46a
+translatedFrom: ec8af80227b1
 ---
 
 # 驱动的运行数据
@@ -38,31 +38,31 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 
 | 字段 | 数的是什么 |
 | --- | --- |
-| `Writes.Commits` | 改了行并且提交了的事务：合并提交的每一批，以及每个单独跑的写入或事务。只改了表结构的不算。 |
-| `Writes.Merged` | 合并提交放进同一批、一起提交的写入。 |
+| `Writes.Commits` | 改了行并且提交了的事务：合并提交的每一批，以及每个单独跑的写入或事务。只改了表结构的不算。行数按 SQLite 给这个连接数的算（`total_changes()`），它既不分行在哪个数据库里，也不管有没有被 `ROLLBACK TO` 撤销：只写了临时表的事务也算，行全被 `ROLLBACK TO` 撤销了的事务也算。 |
+| `Writes.Merged` | `Commits` 算进去的那些合并提交批次里，没出错的写入。 |
 | `Writes.CommitTime` | 这些提交花的时间：一批或一个事务的 `COMMIT`，以及单独跑的写入的全部时间，因为提交就在里面。 |
 | `Writes.LockWaits` | 写入、事务或者复制器发现文件的写锁被占着、于是去等的次数。 |
 | `Writes.LockWaitTime` | 它们等了多久：等到拿到锁，或者等到某一批把它的写入接走，或者等到放弃。 |
 | `Writes.Busy` | 返回 `database is locked`（`SQLITE_BUSY`）的调用。它们也算在 `Errors.Other` 里。 |
-| `WAL.Checkpoints` | 驱动做的检查点：每 `wal_autocheckpoint` 页一次的，以及 WAL 超过 `_wal_limit` 时让它从头写的。 |
+| `WAL.Checkpoints` | 驱动做的检查点，失败的也算：每 `wal_autocheckpoint` 页一次的，以及 WAL 超过 `_wal_limit` 时让它从头写的。 |
 | `WAL.CheckpointTime` | 它们花的时间。这期间文件的写者都在等。 |
-| `WAL.SizeBytes` | 最后一次写入之后 WAL 有多长，从头开始写之后是 0。当前值。 |
+| `WAL.SizeBytes` | 最后一次写入留下的 WAL 有多长，驱动让它从头写之后是 0。当前值。 |
 | `Errors.Full`、`IO`、`Corrupt`、`Constraint` | 调用返回的错误，按错误码分：磁盘满了，文件读不了或写不了，文件坏了，约束没通过。 |
 | `Errors.Other`、`OtherCodes` | 其他所有错误，以及每种错误码各有多少，用 `codes.go` 里的名字：`{"BUSY": 2, "ERROR": 5}`。 |
 | `Statements.Hits`、`Misses` | `Query` 和 `Exec` 的调用里，找到连接留着的语句的次数，和重新预编译的次数（[query-cache.zh-CN.md](query-cache.zh-CN.md)）。 |
-| `Queues` | 这个进程在这个文件上打开的 `queue` 包的队列，先按表再按名字排序。 |
+| `Queues` | 这个进程用某个 `*sql.DB` 在这个文件上打开的 `queue` 包的队列，只列此刻还有连接连着这个文件的 `*sql.DB` 的，先按表再按名字排序。两个 `*sql.DB` 都打开了的同一个队列只列一次，用较晚的那次计数。 |
 | `Replica` | 这个文件的复制情况，和 `replica` 包的 `Status` 说的一样。进程没有复制这个文件时是 `null`。 |
 
-context 结束导致的错误不算进 `Errors`。
+`Errors` 只数 SQLite 的错误。context 结束导致的错误不算，驱动自己的错误也不算，比如事务已经结束了，或者参数绑不上。
 
-队列的数字来自它最近一轮清理，清理最多一分钟一次（[queue.zh-CN.md](queue.zh-CN.md#stats)）。`AsOf` 是这些数字是什么时候数的，还没跑过一轮时是零值时间：一个只发布的进程，要在用了队列一分钟之后才第一次数。`Subs` 里每个订阅有一项，内容和 `q.Stats` 给的一样。想要此刻的数字，调 `q.Stats(ctx)`。
+队列的数字来自它最近一轮清理，清理最多一分钟一次（[queue.zh-CN.md](queue.zh-CN.md#stats)）。`AsOf` 是这些数字是什么时候数的，还没跑过一轮时是零值时间：一个只发布的进程，要等它在打开队列一分钟以后又发布时才第一次数，所以如果它在那之前就不再发布，就一直不会数。`Subs` 里每个订阅有一项，内容和 `q.Stats` 给的一样。想要此刻的数字，调 `q.Stats(ctx)`。
 
 ## 怎么读
 
 - 速率就是两次读到的计数器之差，除以两次之间隔了多久。
 - 每个字段都是单独读的，所以同一份数据里的字段不是同一时刻的。`Stats` 运行时正好结束的一次提交，可能已经算进 `Commits`，还没算进 `Merged`。
 - `CommitTime / Commits` 大约就是一次提交的成本。它变大，说明磁盘变慢了。
-- `LockWaitTime / LockWaits` 是一个写入要等其他写入多久。`Busy` 不是 0，说明有写入等过了 `busy_timeout`：见 [database-is-locked.zh-CN.md](database-is-locked.zh-CN.md)。
+- `LockWaitTime / LockWaits` 是一个写入要等其他写入多久。`Busy` 不是 0，说明有调用拿到了 `database is locked`：要么锁被占着超过了 `busy_timeout`，要么 SQLite 当场就放弃了，比如 `busy_timeout` 是 0 的时候。见 [database-is-locked.zh-CN.md](database-is-locked.zh-CN.md)。
 - 拿 `Merged` 和 `Commits` 比，能看出合并提交分摊了多少：每次只有一个写者时它一直是 0。
 - `Misses` 和 `Hits` 涨得一样快，说明查询的 SQL 每次都不一样，比如长度不同的 `IN` 列表。
 - `WAL.SizeBytes` 一直在涨，说明有读占着 WAL：见 [wal-growth.zh-CN.md](wal-growth.zh-CN.md)。
@@ -71,9 +71,10 @@ context 结束导致的错误不算进 `Errors`。
 
 ## 它不包括什么
 
-- **已经不开着的文件。** 文件的最后一个连接关闭后，它就从列表里消失，数字也一起没了，再打开时计数器从零开始。`sqlite.Open` 的连接池会关掉闲置 5 分钟的连接，所以 5 分钟没人用的数据库不会出现在列表里。
+- **已经不开着的文件。** 文件的最后一个连接关闭后，它就从列表里消失，数字也一起没了，再打开时计数器从零开始。开了复制的文件，复制器还在跑就一直在列表里。`sqlite.Open` 的连接池会关掉闲置 5 分钟的连接，所以 5 分钟没人用的数据库不会出现在列表里。一个队列在它的 `*sql.DB` 连着这个文件的最后一个连接关闭时消失。
 - **其他进程。** 只数这个进程的调用。
-- **一部分检查点。** 开了复制的文件由它的复制器做检查点，程序自己发的 `PRAGMA wal_checkpoint` 也不算。
-- **少数提交的时间。** 用 `Query` 跑的写入，比如 `INSERT ... RETURNING`，在它的 rows 关闭时才提交：它算进 `Commits`，但不算时间。
+- **一部分检查点。** 开了复制的文件由它的复制器做的检查点，SQLite 给附加了数据库的连接做的检查点，以及程序自己发的 `PRAGMA wal_checkpoint`，都不算。
+- **少数提交的时间。** 用 `Query` 跑的写入，比如 `INSERT ... RETURNING` 或者 `COMMIT`，在它的 rows 关闭时才提交：它算进 `Commits`，但不算时间。
+- **一些文件的 WAL。** 要等有连接在打开时把文件切到 WAL 模式，或者发现它已经是 WAL 模式，`WAL.SizeBytes` 才不再是 0。每个连接打开时都会这么做，除非它的 DSN 指定了别的日志模式，或者它不能写。复制器做的检查点要到下一次写入才反映出来，文件离开 WAL 模式后保留最后的长度。
 - **预编译的语句。** 程序自己的 `*sql.Stmt` 不算进 `Statements`：它本来就只预编译一次。
 - **只是被附加的文件。** 用 `ATTACH` 附加到某个连接上的文件，附加期间会出现在列表里，写它的操作算在那个连接自己的文件上。
