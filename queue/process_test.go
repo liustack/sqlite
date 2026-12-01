@@ -58,10 +58,11 @@ func envInt(name string) int {
 }
 
 var helpers = map[string]func(ctx context.Context, q *Queue) int{
-	"crash":   crashHelper,
-	"hold":    holdHelper,
-	"publish": publishHelper,
-	"busy":    busyHelper,
+	"crash":    crashHelper,
+	"hold":     holdHelper,
+	"publish":  publishHelper,
+	"busy":     busyHelper,
+	"prefetch": prefetchHelper,
 }
 
 func runHelper(name, path string) int {
@@ -129,6 +130,29 @@ func holdHelper(ctx context.Context, q *Queue) int {
 
 // holdRenew is how often holdHelper renews its hold.
 const holdRenew = 150 * time.Millisecond
+
+// prefetchHelper consumes with one worker and Prefetch(2), and holds of 2
+// seconds, renewed each holdRenew. Its handler says "taken B N", B the body
+// and N the attempt. For the message "a" it then waits for a line on its
+// standard input, says "returned a" and returns nil. For the others it
+// waits until the process is killed.
+func prefetchHelper(ctx context.Context, q *Queue) int {
+	in := bufio.NewReader(os.Stdin)
+	err := q.Consume(ctx, func(ctx context.Context, m *Message) error {
+		say("taken %s %d", m.Body, m.Attempt)
+		if string(m.Body) != "a" {
+			select {}
+		}
+		if _, err := in.ReadString('\n'); err != nil {
+			say("error %v", err)
+			select {}
+		}
+		say("returned a")
+		return nil
+	}, Workers(1), Prefetch(2), timed(func(t *timing) { t.lease, t.renew = 2*time.Second, holdRenew }))
+	say("error %v", err)
+	return 1
+}
 
 // publishHelper publishes from 8 goroutines until it is killed, each
 // message with a body of its own: alone with Publish, or with PublishTx in
@@ -567,6 +591,88 @@ func TestKilledHolder(t *testing.T) {
 	t.Logf("taken %v after the hold ended", at.Sub(holdEnds))
 	if at.Before(holdEnds.Add(-5*time.Millisecond)) || at.After(holdEnds.Add(holdRenew+time.Second)) {
 		t.Fatalf("taken %v after the hold ended, want within a second", at.Sub(holdEnds))
+	}
+}
+
+// When the process dies, the messages Prefetch took ahead and those whose
+// result was not yet written come again once their hold ends, each take
+// counted, as the message of the handler that ran: a, whose handler
+// returned and whose result the test kept from being written, b, whose
+// handler ran on the worker meanwhile, and c, taken ahead and waiting for
+// it. d, never taken, comes at once.
+func TestKilledPrefetch(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "q.db")
+	db := openPath(t, path)
+	q := newQueue(t, db, "jobs")
+	for _, b := range []string{"a", "b", "c", "d"} {
+		publish(t, q, b)
+	}
+	h := startHelper(t, "prefetch", path)
+	h.waitFor(t, "taken a 1", 1)
+	if got := heldBodies(t, q); !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Fatalf("held: %q, want a, b and c", got)
+	}
+	// The transaction holds the write lock of the file: the helper writes
+	// nothing while it is open.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE orders (body TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	h.begin(t)
+	h.waitFor(t, "taken b 1", 1)
+	said := h.kill()
+	if !slices.Contains(said, "returned a") {
+		t.Fatalf("the helper said %q, want a returned", said)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	holdEnds := map[string]time.Time{}
+	for _, r := range rowsOf(t, db, defaultTable, "1") {
+		b := string(r.body)
+		switch {
+		case b == "d" && r.state == stateWaiting && r.attempt == 0:
+		case b != "d" && r.state == stateTaken && r.attempt == 1:
+			holdEnds[b] = time.UnixMilli(r.runAt)
+		default:
+			t.Fatalf("after the kill: %+v, want a, b and c held, d waiting", r)
+		}
+	}
+	if len(holdEnds) != 3 {
+		t.Fatalf("held after the kill: %v, want a, b and c", holdEnds)
+	}
+	type call struct {
+		body    string
+		attempt int
+		at      time.Time
+	}
+	calls := make(chan call, 4)
+	start := time.Now()
+	consume(t, q, func(_ context.Context, m *Message) error {
+		calls <- call{string(m.Body), m.Attempt, time.Now()}
+		return nil
+	})
+	for range 4 {
+		c := recv(t, calls, "a message is handled")
+		if c.body == "d" {
+			if c.attempt != 1 || c.at.Sub(start) > 500*time.Millisecond {
+				t.Errorf("d: attempt %d, %v after the Consume started, want attempt 1 at once", c.attempt, c.at.Sub(start))
+			}
+			continue
+		}
+		ends := holdEnds[c.body]
+		t.Logf("%s taken %v after its hold ended", c.body, c.at.Sub(ends))
+		if c.attempt != 2 {
+			t.Errorf("%s: attempt %d, want 2: the take that died counts", c.body, c.attempt)
+		}
+		if c.at.Before(ends.Add(-5*time.Millisecond)) || c.at.After(ends.Add(holdRenew+time.Second)) {
+			t.Errorf("%s taken %v after its hold ended, want within a second", c.body, c.at.Sub(ends))
+		}
 	}
 }
 

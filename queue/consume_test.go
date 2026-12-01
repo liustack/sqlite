@@ -237,6 +237,9 @@ func TestConsumeDefaults(t *testing.T) {
 	if defaultWorkers != 10 || defaultMaxAttempts != 20 || maxError != 4096 {
 		t.Errorf("Workers %d, MaxAttempts %d, the error kept %d bytes: want 10, 20, 4096", defaultWorkers, defaultMaxAttempts, maxError)
 	}
+	if defaultAheadBytes != 16<<20 {
+		t.Errorf("the messages taken ahead hold %d bytes, want 16 MiB", defaultAheadBytes)
+	}
 	if l.maxDead != 10000 || l.batch != 1000 {
 		t.Errorf("dead messages kept %d, rows a statement of cleanup changes %d: want 10000, 1000", l.maxDead, l.batch)
 	}
@@ -276,6 +279,7 @@ func TestConsumeOptions(t *testing.T) {
 	}{
 		{"no handler", q, nil, nil, "no handler"},
 		{"no worker", q, h, []ConsumeOption{Workers(0)}, "Workers(0)"},
+		{"less than no prefetch", q, h, []ConsumeOption{Prefetch(-1)}, "Prefetch(-1)"},
 		{"no attempt", q, h, []ConsumeOption{MaxAttempts(0)}, "MaxAttempts(0)"},
 		{"no run", q, h, []ConsumeOption{MaxRun(0)}, "MaxRun(0s)"},
 		{"no name", named, h, []ConsumeOption{Sub("")}, "Sub with no name"},

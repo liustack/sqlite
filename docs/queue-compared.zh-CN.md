@@ -5,7 +5,7 @@ read_when:
   - 被问到这个队列和 RabbitMQ、BullMQ、honker 或别的队列比怎么样
   - 改队列时可能动到这些数字，或者要重新发布它们
 audience: users
-translatedFrom: dca1f368a554
+translatedFrom: 7be05c7b05d5
 ---
 
 # 队列和 RabbitMQ、BullMQ、honker 放在一起比
@@ -85,14 +85,14 @@ translatedFrom: dca1f368a554
 
 - **一个 goroutine 每发一条消息就要付一次刷盘，而各家的刷盘并不一样。** 这个驱动用 `fdatasync` 刷盘，SQLite 在 Linux 上按常规方式编译时也是这样，而反复使用的 WAL 文件长度不变：这就是 0.37 ms 的那种刷盘。honker 底下的 mattn/go-sqlite3 编出来调的是 `fsync`，它还要写文件的时间戳：这就是 1.1 ms 的那种。Redis 是往一个不断变长的文件后面追加：这就是 1.2 ms 的那种。这几种一样安全，因为读回数据需要的东西 `fdatasync` 都会写下去。
 - **goroutine 多了以后，这个队列、RabbitMQ 和 Redis 都能把很多条消息放进一次刷盘。** 在这里靠的是驱动的[合并提交](group-commit.zh-CN.md)。honker 没有这样的东西，所以 goroutine 越多它的数字越低：大家轮流写，每个还是要付自己的那次刷盘。
-- **这个队列每条消息的结果各写一次，结果落盘了，worker 才去取下一条。** 领消息的那次写入，空闲的 worker 有几个就领几条。RabbitMQ 的消费者把确认发出去就不等了：协议里没有对它的应答。所以 RabbitMQ 的消费者永远不知道自己的确认什么时候算安全。
+- **不加设置时，这个队列每条消息的结果各写一次，结果落盘了，worker 才去取下一条。** 领消息的那次写入，空闲的 worker 有几个就领几条。RabbitMQ 的消费者把确认发出去就不等了：协议里没有对它的应答。所以 RabbitMQ 的消费者永远不知道自己的确认什么时候算安全。
 - **在这一档，一次推 1000 条是四家各自最快的入队方式。** 消息成批来的时候都该这么用。
 
 ## RabbitMQ 平常的跑法
 
 有两件事能让 RabbitMQ 比上面那张表更快，每件都有代价。
 
-**消费者一次拿很多条。** prefetch 为 100 时，broker 会在消费者确认之前先发给它最多 100 条。RabbitMQ 的文档[建议 100 到 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput)。这个队列的 `Consume` 不在 worker 之外多拿消息：空闲的 worker 有几个，就用一次写入领几条，每条的结果各写一次（[速度](queue.zh-CN.md#有多快)）。
+**消费者一次拿很多条。** prefetch 为 100 时，broker 会在消费者确认之前先发给它最多 100 条。RabbitMQ 的文档[建议 100 到 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput)。不加设置时，这个队列的 `Consume` 不在 worker 之外多拿消息：空闲的 worker 有几个，就用一次写入领几条，每条的结果各写一次（[速度](queue.zh-CN.md#有多快)）。[`Prefetch(n)`](queue.zh-CN.md#prefetch) 让它在这之外最多再拿 `n` 条，有的先拿着等 worker，有的处理完了结果还没写，代价见下文。
 
 | 每秒消息数，1 / 16 / 64 个消费者 | 取加确认 | 边推边取 |
 | --- | ---: | ---: |
@@ -100,7 +100,7 @@ translatedFrom: dca1f368a554
 | RabbitMQ quorum 队列，prefetch 1 | 588 / 5,298 / 16,091 | 357 / 4,523 / 10,674 |
 | RabbitMQ quorum 队列，prefetch 100 | 25,718 / 77,344 / 92,570 | 358 / 5,009 / 11,224 |
 
-prefetch 为 100、64 个消费者时，RabbitMQ 清积压的速度差不多是 prefetch 为 1 时的六倍，是这个队列的五倍。单独一个消费者是 44 倍。和第一张表一样，RabbitMQ 的消费者把确认发出去，不逐个等应答。持续的流量快不了多少：那时候卡在推上。代价是：一个消费者手上最多放着 100 条消息。消费者死了它们不会丢，会重新发出去，但是别的消费者闲着的时候，它们得排在一个慢的处理函数后面等，被处理两次的消息也更多。
+prefetch 为 100、64 个消费者时，RabbitMQ 清积压的速度差不多是 prefetch 为 1 时的六倍，是这个队列的五倍。单独一个消费者是 44 倍。和第一张表一样，RabbitMQ 的消费者把确认发出去，不逐个等应答。持续的流量快不了多少：那时候卡在推上。代价是：一个消费者手上最多放着 100 条消息。消费者死了它们不会丢，会重新发出去，但是别的消费者闲着的时候，它们得排在一个慢的处理函数后面等，被处理两次的消息也更多。`Prefetch(100)` 让一个 `Consume` 付同样的代价，在同型号的机器上，1、16、64 个 worker 时清积压的速度分别是不加设置时的 16 倍、4 倍和 1.5 倍，每个结果写完了照样在盘上（[Prefetch](queue.zh-CN.md#prefetch)）。
 
 **classic 队列。** RabbitMQ 的文档说 [classic 队列](https://www.rabbitmq.com/docs/classic-queues)适合数据安全不是首要考虑的场合。一个生产者每秒拿到了 3,059 个确认，而这块盘上一次刷盘至少 0.37 ms，也就是每秒最多刷 2,700 次。所以这些确认并不是每个都等了一次刷盘，这些数字不在第 1 档：
 
@@ -154,7 +154,7 @@ honker 每一轮都没有失败的调用：没有出现 `database is locked`。B
 | 别的机器上的程序 | 不行 | 行 | 行 | 不行 |
 | 同一台机器上别的进程 | 行，等着的 `Consume` 一秒内看到它们的消息 | 行 | 行 | 行，几毫秒内 |
 | 机器没了队列还在 | 到[副本](replication.zh-CN.md)最后一次上传为止 | 在，要三个或更多节点 | 到副本已经收到的为止：Redis 是先答复再发给副本 | 它自己做不到 |
-| 一个消费者一次取很多条 | 能，一个 `Consume` 一次写入领走和空闲 worker 一样多的消息 | 能 | 付费版能 | 能 |
+| 一个消费者一次取很多条 | 能，一个 `Consume` 一次写入领走和空闲 worker 一样多的消息，用 `Prefetch(n)` 时再多领最多 `n` 条 | 能 | 付费版能 | 能 |
 | 路由、定时、优先级 | 没有 | 路由、一条消息发到多个队列、优先级 | 定时、优先级、限速、等别的任务完成再跑的任务 | 优先级、定时 |
 | 语言 | Go | 大多数语言 | Node、Python、Go 等 | Python、Node、Go 等 |
 | 程序旁边还要跑什么 | 什么都不用 | 一个 broker | 一个 Redis，所有任务都放在它的内存里 | 什么都不用，但它的 Go 绑定需要 cgo |

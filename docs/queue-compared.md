@@ -84,14 +84,14 @@ What the rows say:
 
 - **One goroutine pays for one sync of the disk with each message, and the sync is not the same everywhere.** This driver syncs with `fdatasync`, as SQLite does when it is built for Linux the usual way, and a WAL file that is used again keeps its length: that is the 0.37 ms sync. mattn/go-sqlite3, under honker, is built to call `fsync`, which also writes the times of the file: the 1.1 ms sync. Redis appends to a file that grows: the 1.2 ms sync. All of these are as safe as each other, since `fdatasync` writes everything that reading the data back needs.
 - **With more goroutines, this queue, RabbitMQ and Redis all put many messages into one sync.** Here that is the driver's [group commit](group-commit.md). honker has nothing like it, so its numbers fall as goroutines are added: they take turns, and each still pays for its own sync.
-- **This queue writes the result of each message on its own, and a worker takes its next message only once that write is on the disk.** The write that takes messages takes as many as there are free workers. RabbitMQ's consumer sends its confirmation and does not wait: the protocol has no answer to it. So a consumer of RabbitMQ never learns when its confirmation is safe.
+- **This queue, as it comes, writes the result of each message on its own, and a worker takes its next message only once that write is on the disk.** The write that takes messages takes as many as there are free workers. RabbitMQ's consumer sends its confirmation and does not wait: the protocol has no answer to it. So a consumer of RabbitMQ never learns when its confirmation is safe.
 - **On this level, pushing 1000 at once is the fastest way in for all four.** Use it whenever messages come in groups.
 
 ## RabbitMQ the way it is usually run
 
 Two things make RabbitMQ faster than the table above shows, and each has a price.
 
-**Consumers that hold many messages.** With a prefetch of 100 the broker sends a consumer up to 100 messages ahead of its confirmations. RabbitMQ's documentation [recommends 100 to 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput). A `Consume` here holds no message ahead of its workers: it takes as many as it has free workers with one write, and writes the result of each on its own ([How fast](queue.md#how-fast)).
+**Consumers that hold many messages.** With a prefetch of 100 the broker sends a consumer up to 100 messages ahead of its confirmations. RabbitMQ's documentation [recommends 100 to 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput). A `Consume` here, as it comes, holds no message ahead of its workers: it takes as many as it has free workers with one write, and writes the result of each on its own ([How fast](queue.md#how-fast)). [`Prefetch(n)`](queue.md#prefetch) lets it hold up to `n` more, taken ahead or with the result not yet written, at the price described below.
 
 | Messages a second, 1 / 16 / 64 consumers | Take and confirm | Both at once |
 | --- | ---: | ---: |
@@ -99,7 +99,7 @@ Two things make RabbitMQ faster than the table above shows, and each has a price
 | RabbitMQ quorum queue, prefetch 1 | 588 / 5,298 / 16,091 | 357 / 4,523 / 10,674 |
 | RabbitMQ quorum queue, prefetch 100 | 25,718 / 77,344 / 92,570 | 358 / 5,009 / 11,224 |
 
-With a prefetch of 100 and 64 consumers, RabbitMQ empties a backlog almost six times as fast as with a prefetch of 1, and five times as fast as this queue. One consumer alone does 44 times as much. As in the first table, a RabbitMQ consumer sends its confirmations and does not wait for an answer to each. A steady flow gains little: there pushing is the limit. The price: up to 100 messages sit with a consumer. They are not lost when it dies, they are handed out again, but they wait behind a slow handler while other consumers are idle, and more of them are handled twice.
+With a prefetch of 100 and 64 consumers, RabbitMQ empties a backlog almost six times as fast as with a prefetch of 1, and five times as fast as this queue. One consumer alone does 44 times as much. As in the first table, a RabbitMQ consumer sends its confirmations and does not wait for an answer to each. A steady flow gains little: there pushing is the limit. The price: up to 100 messages sit with a consumer. They are not lost when it dies, they are handed out again, but they wait behind a slow handler while other consumers are idle, and more of them are handled twice. `Prefetch(100)` costs a `Consume` the same, and on a machine of the same type made it drain a backlog 16, 4 and 1.5 times as fast with 1, 16 and 64 workers, each result still on the disk once written ([Prefetch](queue.md#prefetch)).
 
 **Classic queues.** RabbitMQ's documentation says [classic queues](https://www.rabbitmq.com/docs/classic-queues) are for uses where data safety is not a priority. One producer got 3,059 confirms a second on a disk where a sync takes at least 0.37 ms, which is 2,700 syncs a second at most. So these confirms did not each wait for a sync of the disk, and the numbers are not on level 1:
 
@@ -153,7 +153,7 @@ The take-and-confirm loop starts with thousands of messages waiting, which is wh
 | Programs on other machines | no | yes | yes | no |
 | Other processes on the same machine | yes, a waiting `Consume` sees their message within a second | yes | yes | yes, within milliseconds |
 | The queue survives the loss of the machine | up to the last upload of the [replica](replication.md) | yes, with three or more nodes | up to what the replica had received: Redis sends to replicas after it answers | not on its own |
-| A consumer takes many messages at once | yes, as many as `Consume` has free workers, with one write | yes | in the paid edition | yes |
+| A consumer takes many messages at once | yes, as many as `Consume` has free workers, with one write, and up to `n` more with `Prefetch(n)` | yes | in the paid edition | yes |
 | Routing, schedules, priorities | no | routing, one message to many queues, priorities | schedules, priorities, rate limits, jobs that wait for other jobs | priorities, schedules |
 | Languages | Go | most | Node, Python, Go and more | Python, Node, Go and more |
 | What you run beside your program | nothing | a broker | a Redis that holds every job in memory | nothing, but its Go binding needs cgo |
