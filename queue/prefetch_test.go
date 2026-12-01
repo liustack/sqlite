@@ -188,35 +188,87 @@ func TestPrefetchResults(t *testing.T) {
 }
 
 // When ctx ends, the messages taken ahead go back at once, the take not
-// counted, as do those of the handlers that stop.
+// counted, while the handler that runs still has its time to return.
 func TestPrefetchShutdown(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	for i := range 6 {
 		publish(t, q, fmt.Sprint(i))
 	}
-	started := make(chan struct{}, 6)
+	started := make(chan string, 6)
+	release := make(chan struct{})
 	r := consume(t, q, func(ctx context.Context, m *Message) error {
-		started <- struct{}{}
-		<-ctx.Done()
-		return ctx.Err()
-	}, Workers(1), Prefetch(3), timed(func(t *timing) { t.shutdown, t.cancelled = 100*time.Millisecond, time.Second }))
+		started <- string(m.Body)
+		<-release
+		return nil
+	}, Workers(1), Prefetch(3), timed(func(t *timing) { t.shutdown = 20 * time.Second }))
 	recv(t, started, "a handler runs")
 	eventually(t, 5*time.Second, "4 messages held", func() bool { return len(heldBodies(t, q)) == 4 })
-	stop := time.Now()
-	if err := r.stop(t, 5*time.Second); err != nil {
+	r.cancel()
+	eventually(t, 5*time.Second, "the messages taken ahead back, not counted", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 5
+	})
+	if got := heldBodies(t, q); !slices.Equal(got, []string{"0"}) {
+		t.Fatalf("held as the handler runs: %q, want only its message", got)
+	}
+	close(release)
+	if err := r.wait(t, 5*time.Second); err != nil {
 		t.Fatalf("Consume: %v", err)
 	}
-	if took := time.Since(stop); took > 500*time.Millisecond {
-		t.Fatalf("Consume returned %v after its context ended, want 100ms", took)
-	}
-	for _, row := range rowsOf(t, db, defaultTable, "1") {
-		if row.state != stateWaiting || row.attempt != 0 || time.UnixMilli(row.runAt).After(time.Now()) {
-			t.Fatalf("after shutdown: %+v, want each message waiting now, never taken", row)
-		}
+	if got := column(t, db, `SELECT CAST(body AS TEXT) FROM `+defaultTable+` WHERE state = ? AND attempt = 0 ORDER BY id`, stateWaiting); !slices.Equal(got, []string{"1", "2", "3", "4", "5"}) {
+		t.Fatalf("waiting once Consume returned: %q, want 1 to 5, never taken", got)
 	}
 	if len(started) != 0 {
 		t.Fatalf("%d more handlers started, want only one", len(started))
+	}
+}
+
+// When ctx ends, many messages taken ahead go back at once, with one
+// write. Prefetch takes at most 1000.
+func TestPrefetchShutdownMany(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for range 1100 {
+		publish(t, q, "x")
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	}, Workers(1), Prefetch(maxPrefetch), timed(func(t *timing) { t.shutdown = 20 * time.Second }))
+	recv(t, started, "a handler runs")
+	eventually(t, 5*time.Second, "1001 messages held", func() bool { return len(heldBodies(t, q)) == 1+maxPrefetch })
+	r.cancel()
+	eventually(t, 5*time.Second, "the messages taken ahead back", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 1099
+	})
+	close(release)
+	if err := r.wait(t, 5*time.Second); err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+}
+
+// When every worker is stuck past MaxRun, Consume returns and gives back
+// the messages taken ahead, the take not counted.
+func TestPrefetchStuckGivesBack(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "a")
+	publish(t, q, "b")
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	err := q.Consume(t.Context(), func(ctx context.Context, m *Message) error {
+		<-block
+		return nil
+	}, Workers(1), Prefetch(1), MaxRun(100*time.Millisecond), timed(func(t *timing) { t.stuck = 100 * time.Millisecond }))
+	if err == nil || !strings.Contains(err.Error(), "MaxRun") {
+		t.Fatalf("Consume: %v, want the error of workers stuck past MaxRun", err)
+	}
+	rows := rowsOf(t, db, defaultTable, "1")
+	if len(rows) != 2 || string(rows[0].body) != "a" || rows[0].state != stateTaken || string(rows[1].body) != "b" || rows[1].state != stateWaiting || rows[1].attempt != 0 {
+		t.Fatalf("after Consume returned stuck: %+v, want a held and b, taken ahead, waiting and not counted", rows)
 	}
 }
 
@@ -269,51 +321,47 @@ func TestPrefetchRenew(t *testing.T) {
 
 // A message taken ahead whose hold cannot be renewed goes back before the
 // hold ends, the take not counted, as the handler that runs has its
-// context cancelled.
+// context cancelled. While renewals fail, Consume takes nothing ahead: it
+// could not hold it.
 func TestPrefetchHoldNotRenewed(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	for _, b := range []string{"a", "b", "c"} {
 		publish(t, q, b)
 	}
-	type call struct {
-		body    string
-		attempt int
-		cause   error
-	}
-	calls := make(chan call, 6)
 	started := make(chan struct{}, 1)
+	cause := make(chan error, 1)
+	release := make(chan struct{})
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		if string(m.Body) == "a" {
 			started <- struct{}{}
 			<-ctx.Done()
+			cause <- context.Cause(ctx)
+			<-release // keeps the worker
 		}
-		calls <- call{string(m.Body), m.Attempt, context.Cause(ctx)}
-		return ctx.Err()
-	}, Workers(1), Prefetch(2), shortHold, timed(func(t *timing) { t.backoff = func(int) time.Duration { return time.Hour } }))
+		return nil
+	}, Workers(1), Prefetch(2), shortHold)
+	defer close(release)
 	recv(t, started, "a runs")
 	if got := heldBodies(t, q); !slices.Equal(got, []string{"a", "b", "c"}) {
 		t.Fatalf("held: %q, want a, b and c", got)
 	}
 	refuseRenewals(t)
-	got := map[string]call{}
-	for range 3 {
-		c := recv(t, calls, "a message is handled")
-		got[c.body] = c
+	if err := recv(t, cause, "the context of a ends"); !errors.Is(err, errHoldNotRenewed) {
+		t.Fatalf("the context of a ended with %v, want %v", err, errHoldNotRenewed)
 	}
-	if !errors.Is(got["a"].cause, errHoldNotRenewed) {
-		t.Fatalf("the handler of a: %+v, want its context ended with %v", got["a"], errHoldNotRenewed)
+	back := func() bool {
+		return slices.Equal(column(t, db, `SELECT CAST(body AS TEXT) FROM `+defaultTable+` WHERE state = ? AND attempt = 0 ORDER BY id`, stateWaiting), []string{"b", "c"})
 	}
-	// Given back and taken again, not dropped: once a hold ends, its take
-	// counts.
-	if got["b"].attempt != 1 || got["c"].attempt != 1 {
-		t.Fatalf("b and c: %+v, %+v, want each at attempt 1", got["b"], got["c"])
+	eventually(t, 5*time.Second, "b and c back, not counted, as a still runs", back)
+	time.Sleep(500 * time.Millisecond) // five renewals that fail
+	if !back() {
+		t.Fatalf("b and c: %+v, want them still waiting: nothing is taken ahead while renewals fail", rowsOf(t, db, defaultTable, "id > 1"))
 	}
 }
 
 // The messages taken ahead hold at most 16 MiB of bodies: with bodies of
 // the longest length, 1 MiB, a worker that runs and Prefetch(100) hold 17.
-// Each worker that is free still gets a message.
 func TestPrefetchBytes(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -342,9 +390,32 @@ func TestPrefetchBytes(t *testing.T) {
 	}
 }
 
+// Each worker that is free gets a message, also when its body alone is
+// past the bytes left to the messages taken ahead.
+func TestPrefetchBytesFree(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	body := strings.Repeat("x", maxBody)
+	for range 4 {
+		publish(t, q, body)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		<-release
+		return nil
+	}, Workers(2), Prefetch(10), consumeFunc(func(c *consumeConfig) { c.aheadBytes = maxBody / 2 }))
+	eventually(t, 5*time.Second, "2 messages held", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ?`, stateTaken) == 2
+	})
+	time.Sleep(300 * time.Millisecond)
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ?`, stateTaken); n != 2 {
+		t.Fatalf("%d messages held, want 2, one for each worker", n)
+	}
+}
+
 // A dead message taken ahead by a Consume with Dead and deleted while it
-// waits for a worker is not handed out: the renewal that finds it gone
-// forgets it.
+// waits for a worker is not handed out once a renewal found it gone.
 func TestPrefetchDeleted(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "orders")
@@ -369,7 +440,13 @@ func TestPrefetchDeleted(t *testing.T) {
 	if n, err := q.Delete(t.Context(), b); err != nil || n != 1 {
 		t.Fatalf("deleted %d: %v, want 1", n, err)
 	}
-	time.Sleep(300 * time.Millisecond) // a renewal
+	// The hook runs as a renewal starts: the second after the Delete starts
+	// once the first, which ran after it, is done.
+	var renewals atomic.Int32
+	f := func() error { renewals.Add(1); return nil }
+	renewHook.Store(&f)
+	t.Cleanup(func() { renewHook.Store(nil) })
+	eventually(t, 5*time.Second, "two renewals", func() bool { return renewals.Load() >= 2 })
 	close(release)
 	select {
 	case got := <-started:
@@ -378,5 +455,40 @@ func TestPrefetchDeleted(t *testing.T) {
 	}
 	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 0 {
 		t.Fatalf("%d rows left, want none", n)
+	}
+}
+
+// A renewal that forgets a message taken ahead, as it was deleted, while
+// the timer that watches its hold already fired and waits for the lock:
+// the timer then does nothing, neither cancels a handler that never ran nor
+// watches again.
+func TestPrefetchForgetRace(t *testing.T) {
+	c := &consumer{
+		cfg:   consumeConfig{workers: 1, prefetch: 1, aheadBytes: 1 << 20, t: timing{renew: 100 * time.Millisecond}},
+		held:  map[holdKey]*job{},
+		freed: make(chan struct{}, 1),
+		busy:  1,
+	}
+	// Without and with a renewal that extended the hold before.
+	for _, renewed := range []bool{false, true} {
+		j := &job{token: 1, holdEnds: time.Now().Add(130 * time.Millisecond)}
+		j.m.ID = 7
+		c.mu.Lock()
+		c.hold(j)
+		c.mu.Unlock()
+		c.mu.Lock()
+		time.Sleep(60 * time.Millisecond) // the timer fires, at 30ms, and waits
+		if renewed {
+			j.holdEnds = time.Now().Add(time.Second)
+		}
+		c.forget(j)
+		c.mu.Unlock()
+		time.Sleep(50 * time.Millisecond) // watchHold runs
+		if j.watch.Stop() {
+			t.Fatalf("renewed %v: the timer of a message forgotten is set again", renewed)
+		}
+		if len(c.held) != 0 || len(c.ahead) != 0 || c.aheadBytes != 0 {
+			t.Fatalf("held %d, ahead %d, %d bytes, want none", len(c.held), len(c.ahead), c.aheadBytes)
+		}
 	}
 }

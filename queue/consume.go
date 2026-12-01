@@ -177,8 +177,9 @@ func Workers(n int) ConsumeOption { return consumeFunc(func(c *consumeConfig) { 
 // again. While they wait in this process, no other Consume takes them, also
 // when its workers are free, and they may wait behind a slow handler. When
 // ctx ends, those taken ahead go back at once, the take not counted, and
-// Consume returns once the results are written. 100 is a good start for a
-// large backlog of fast handlers: below 10 it gains little.
+// Consume waits for the results being written as for the handlers that
+// run. 100 is a good start for a large backlog of fast handlers: below 10
+// it gains little.
 func Prefetch(n int) ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.prefetch = n }) }
 
 // MaxAttempts is how many times a message may be taken: 20 if not given.
@@ -441,7 +442,7 @@ const nowMS = `CAST(round(unixepoch('subsec') * 1000) AS INTEGER)`
 
 // consumeSQL is the statements of Consume.
 type consumeSQL struct {
-	next, take, takeAhead, fetch, release, died, renew, done, keep, retry, again, dead string
+	next, take, takeAhead, fetch, release, giveBack, died, renew, done, keep, retry, again, dead string
 }
 
 // consumeSQL gives the statements of a Consume of the live messages, or of
@@ -556,6 +557,10 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// not taken.
 		release: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
 			WHERE queue = ?1 AND sub = ?2 AND state = ` + held + ` AND token = ?3`,
+		// Gives back the messages of ?1, a JSON array of [id, token], still
+		// held for their tokens, as if they were not taken.
+		giveBack: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
+			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?1))`,
 		// The messages the take with token ?3 made gone.
 		died: `SELECT id, ` + attempt + `, error` + in + `3 AND token = ?3` + givenUp + ` ORDER BY run_at, id`,
 		// Holds for ?1 ms from when it runs the messages of ?2, a JSON
@@ -604,6 +609,10 @@ type consumer struct {
 	// stopping is set once Consume stops: no handler starts, and ahead
 	// stays empty.
 	stopping bool
+	// unrenewed is set while the renewals of the holds fail: Consume takes
+	// no message ahead, which it could not keep held, but only for the
+	// workers that are free.
+	unrenewed bool
 	// freed gets a value when a message leaves held, or its worker.
 	freed chan struct{}
 	// failing is when the database began to fail, zero while it works,
@@ -628,9 +637,15 @@ type job struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	stop   context.CancelFunc // ends ctx, and its timer of MaxRun
-	// ahead says it was taken ahead and waits for a worker, worker that it
-	// holds one, and returned that its handler returned, or that it goes
-	// back unhandled. ctx is set as it gets a worker, or just before.
+	// A job goes from ahead, taken ahead and waiting for a worker, to
+	// running, its handler run by a worker, to returned. One taken for a
+	// free worker starts running, and one that waited ahead may go to
+	// returned without a worker: given back, or forgotten (unahead).
+	// ahead says it waits, worker that it holds a worker, and returned
+	// that its handler returned, or that it left ahead without one: then
+	// neither watchHold nor renew act on it but to renew its hold until its
+	// result is written. ctx and cancel are set as it gets a worker, or
+	// just before: a job that is neither ahead nor returned has them.
 	ahead, worker, returned bool
 	// holdEnds is when the hold of the message ends at the earliest, by
 	// the clock of Go: a hold counted from just before the take or the
@@ -816,13 +831,13 @@ func past(t time.Time) bool { return !t.IsZero() && !time.Now().Before(t) }
 // for them, and, when no worker is free, when all of them count as stuck
 // if none returns before. Without Prefetch, ahead is 0. With it, ahead is
 // how many more Consume may hold, once that is at least half of Prefetch,
-// or a worker is free, and while the messages taken ahead leave room for
-// the longest body.
+// or a worker is free, while the messages taken ahead leave room for the
+// longest body, and while the renewals work.
 func (c *consumer) slots() (free, ahead int, stuck time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	free = c.cfg.workers - c.busy
-	if room := c.cfg.prefetch - (len(c.held) - c.busy); room > 0 &&
+	if room := c.cfg.prefetch - (len(c.held) - c.busy); room > 0 && !c.unrenewed &&
 		(free > 0 || room >= (c.cfg.prefetch+1)/2) && c.aheadBytes+maxBody <= c.cfg.aheadBytes {
 		ahead = room
 	}
@@ -1007,12 +1022,27 @@ func (c *consumer) spawn(run []*job) {
 }
 
 // unahead takes j, taken ahead, out of the messages that wait for a
-// worker. c.mu is held.
+// worker, for good: it goes to returned without a worker, and its hold is
+// no longer watched. c.mu is held.
 func (c *consumer) unahead(j *job) {
 	i := slices.Index(c.ahead, j)
 	c.ahead = slices.Delete(c.ahead, i, i+1)
+	c.leave(j)
+}
+
+// leave marks j, out of ahead, as returned without a worker. Its timer may
+// have fired already: watchHold then finds it returned. c.mu is held.
+func (c *consumer) leave(j *job) {
 	c.aheadBytes -= len(j.m.Body)
-	j.ahead = false
+	j.ahead, j.returned = false, true
+	j.watch.Stop()
+}
+
+// forget takes j, taken ahead, out of the messages held, as its message is
+// no longer held for it. c.mu is held, and the caller calls wake.
+func (c *consumer) forget(j *job) {
+	c.unahead(j)
+	c.drop(j)
 }
 
 // took is what a take did: how many messages it took or made dead, those
@@ -1222,31 +1252,45 @@ func (c *consumer) watchHold(j *job) {
 	}
 	if j.ahead {
 		c.unahead(j)
-		c.giveBack(j)
+		if c.closed {
+			c.drop(j)
+			return
+		}
+		c.writing.Add(1)
+		go func() {
+			defer c.writing.Done()
+			c.giveBack([]*job{j})
+		}()
 		return
 	}
 	j.cancel(errHoldNotRenewed)
 }
 
-// giveBack gives back j, taken ahead and no longer waiting for a worker,
-// as if it was not taken, in a goroutine of its own. c.mu is held.
-func (c *consumer) giveBack(j *job) {
-	j.returned = true
-	j.watch.Stop()
-	if c.closed {
-		c.drop(j)
-		c.wake()
-		return
+// giveBack gives back with one write the messages of js, taken ahead and
+// out of ahead (unahead), as if they were not taken, and drops them. If
+// the write fails, they come again once their hold ends, the take counted,
+// and the error is a *notGivenBack. The write is tried once: the renewals
+// failed, or Consume stops. A success does not count as the database
+// working (worked), so that renewals that fail still do.
+func (c *consumer) giveBack(js []*job) error {
+	pairs := make([][2]int64, len(js))
+	for i, j := range js {
+		pairs[i] = [2]int64{j.m.ID, j.token}
 	}
-	c.writing.Add(1)
-	go func() {
-		c.writeResult(j, result{kind: again, at: time.Now()})
-		c.writing.Done()
-		c.mu.Lock()
+	list, err := json.Marshal(pairs)
+	if err == nil {
+		_, err = c.q.write(c.bg, c.sql.giveBack, string(list), queuehook.Wake{})
+	}
+	c.mu.Lock()
+	for _, j := range js {
 		c.drop(j)
-		c.mu.Unlock()
-		c.wake()
-	}()
+	}
+	c.mu.Unlock()
+	c.wake()
+	if err != nil {
+		return &notGivenBack{err}
+	}
+	return nil
 }
 
 // drop takes j out of the messages held. If it held a worker, it gives the
@@ -1602,14 +1646,19 @@ func (c *consumer) cancelAt(after time.Time) time.Time {
 // subscriptions come due as the hold renewed last ends, after this
 // renewal: a handler that stops when its context is cancelled does not
 // run at once with theirs, as one past MaxRun does not with the next take.
-func (c *consumer) renew() error {
+func (c *consumer) renew() (err error) {
+	defer func() {
+		c.mu.Lock()
+		c.unrenewed = err != nil
+		c.mu.Unlock()
+	}()
 	var held [][2]int64
 	c.mu.Lock()
 	// Nothing once Consume stops (stop sets closed, then quit): a message
 	// whose result it gave up on stays held until its hold ends, not for
 	// a hold more.
 	for _, j := range c.held {
-		if !c.closed && (j.ahead || j.returned || j.ctx.Err() == nil) {
+		if !c.closed && j.renewing() {
 			held = append(held, [2]int64{j.m.ID, j.token})
 		}
 	}
@@ -1662,9 +1711,7 @@ func (c *consumer) renew() error {
 		case renewed[k]:
 			j.holdEnds = holdEnds
 		case j.ahead:
-			c.unahead(j)
-			j.watch.Stop()
-			c.drop(j)
+			c.forget(j)
 			c.wake()
 		case !j.returned:
 			j.cancel(errNotHeld)
@@ -1678,11 +1725,17 @@ func (c *consumer) renew() error {
 	return nil
 }
 
+// renewing says whether renew renews the hold of j: taken ahead, a
+// handler that runs with its context not ended, or one that returned with
+// its result not yet written. j.ctx is nil while j waits ahead. c.mu is
+// held.
+func (j *job) renewing() bool { return j.ahead || j.returned || j.ctx.Err() == nil }
+
 // shutdown ends Consume once ctx ended, or the database failed for too
 // long (err): it waits for the handlers, cancels those that do not return,
 // and waits a little more for them, so that their messages are given back.
 func (c *consumer) shutdown(err error) error {
-	c.halt()
+	err = errors.Join(err, c.halt(true))
 	c.waitHeld(c.cfg.t.shutdown)
 	c.cancel(errShutdown)
 	c.waitHeld(c.cfg.t.cancelled)
@@ -1690,16 +1743,31 @@ func (c *consumer) shutdown(err error) error {
 }
 
 // halt starts no more handlers, and gives back at once the messages taken
-// ahead, the take not counted.
-func (c *consumer) halt() {
+// ahead, the take not counted, with one write unless write is false (the
+// database is closed): then they come again once their hold ends, the take
+// counted. It gives the error of the write, a *notGivenBack.
+func (c *consumer) halt(write bool) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.stopping = true
-	for len(c.ahead) > 0 {
-		j := c.ahead[0]
-		c.unahead(j)
-		c.giveBack(j)
+	back := c.ahead
+	c.ahead = nil
+	for _, j := range back {
+		c.leave(j)
 	}
+	c.mu.Unlock()
+	if len(back) == 0 {
+		return nil
+	}
+	if !write {
+		c.mu.Lock()
+		for _, j := range back {
+			c.drop(j)
+		}
+		c.mu.Unlock()
+		c.wake()
+		return nil
+	}
+	return c.giveBack(back)
 }
 
 // cancel cancels the contexts of the handlers that run.
@@ -1727,11 +1795,12 @@ func (c *consumer) waitHeld(d time.Duration) {
 	}
 }
 
-// stop ends Consume with err, first cancelling the handlers that run when
-// cause is not nil. It waits for the results being written, and those that
-// come later are not written.
+// stop ends Consume with err, first giving back the messages taken ahead
+// (halt), and cancelling the handlers that run when cause is not nil. It
+// waits for the results being written, and those that come later are not
+// written.
 func (c *consumer) stop(err, cause error) error {
-	c.halt()
+	err = errors.Join(err, c.halt(cause != errClosed))
 	if cause != nil {
 		c.cancel(cause)
 	}
