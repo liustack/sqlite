@@ -106,6 +106,9 @@ type Queue struct {
 	// on a connection would be found first.
 	table, subs string
 	sig         *queuehook.Signal
+	// reg is the queue as the signal of its file holds it, for sqlite.Stats:
+	// each round of cleanup gives it the messages it counted (count).
+	reg *queuehook.Queue
 	// fromV02 says the queue is on the default table, the one the messages
 	// of the table of v0.2 (oldTable) move to.
 	fromV02 bool
@@ -287,6 +290,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	// SQLite does not tell apart names of tables in other cases of ASCII
 	// letters, and the name has no other letters (validTable).
 	q.cl = cleanerOf(db, strings.ToLower(c.table), name, c.lim.every)
+	q.reg = q.sig.Queue(c.table, name)
 	q.startClean()
 	return q, nil
 }
