@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -72,6 +73,17 @@ type conn struct {
 	// bad says the connection is in a state it cannot leave (a transaction
 	// that would not roll back): database/sql must drop it.
 	bad bool
+
+	// What Stats counts (stats.go). heldChanges and heldRollbacks are the
+	// rows the connection changed and the transactions it rolled back, as
+	// it took the write lock or last counted a commit, and runTime the time
+	// of its last statement that may have committed. hits and misses count
+	// its queries and writes that found their statement kept, and those
+	// that prepared it: Stats reads them as they run.
+	heldChanges   int64
+	heldRollbacks uint32
+	runTime       time.Duration
+	hits, misses  atomic.Int64
 }
 
 var (
@@ -96,7 +108,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	}
 	s, sql, err := c.prepareOne(ctx, query)
 	if err != nil {
-		return nil, err
+		return nil, c.noteErr(err)
 	}
 	return newStmt(c, s, sql, false), nil
 }
@@ -227,12 +239,12 @@ func (c *conn) Close() error {
 		c.wl.release(nil)
 	}
 	if c.wl != nil {
-		closeWriteLock(c.wl)
+		closeWriteLock(c.wl, c)
 	}
 	c.forgetLocks()
 	// Once the files are closed: until then they are open.
 	for _, a := range c.attached {
-		closeWriteLock(a.l)
+		closeWriteLock(a.l, nil)
 	}
 	return err
 }
@@ -242,6 +254,11 @@ func (c *conn) Begin() (driver.Tx, error) {
 }
 
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	t, err := c.beginTx(ctx, opts)
+	return t, c.noteErr(err)
+}
+
+func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -326,7 +343,9 @@ func (t *tx) end(sql string) error {
 		}
 		return err
 	}
+	start := time.Now()
 	err := c.c.Exec(sql)
+	c.runTime = time.Since(start)
 	if !c.c.AutoCommit() {
 		if rerr := c.c.Exec("ROLLBACK"); rerr != nil || !c.c.AutoCommit() {
 			c.bad = true
@@ -368,9 +387,9 @@ func (t *tx) restore() error {
 	return nil
 }
 
-func (t *tx) Commit() error { return t.end("COMMIT") }
+func (t *tx) Commit() error { return t.c.noteErr(t.end("COMMIT")) }
 
-func (t *tx) Rollback() error { return t.end("ROLLBACK") }
+func (t *tx) Rollback() error { return t.c.noteErr(t.end("ROLLBACK")) }
 
 // errExecCut is the error of a statement of an Exec, after its first, that
 // its connection no longer runs (retired, or the batch it led would not roll
@@ -383,6 +402,11 @@ var errExecCut = errors.New("sqlite: the connection can no longer be used: the s
 // A statement that fails ends it: the statements before it stay done.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	defer c.unmark()
+	r, err := c.execAll(ctx, query, args)
+	return r, c.noteErr(err)
+}
+
+func (c *conn) execAll(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	var res result
 	whole := query
 	for first := true; ; first = false {
@@ -404,8 +428,12 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		}
 		if first && !c.private() {
 			if s := c.writes[whole]; s != nil {
+				c.hits.Add(1)
 				return c.execKept(ctx, whole, s, args)
 			}
+		}
+		if first {
+			c.misses.Add(1)
 		}
 		s, tail, err := c.prepare(ctx, query)
 		if err != nil {
@@ -456,7 +484,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	defer c.unmark()
 	st, err := c.queryStmt(ctx, query)
 	if err != nil {
-		return nil, err
+		return nil, c.noteErr(err)
 	}
 	r, err := st.query(ctx, args)
 	if err != nil {
@@ -465,7 +493,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		} else {
 			st.Close()
 		}
-		return nil, err
+		return nil, c.noteErr(err)
 	}
 	return r, nil
 }

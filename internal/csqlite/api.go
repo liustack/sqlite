@@ -515,8 +515,16 @@ func (c *Conn) rollbacks() uint32 { return *(*uint32)(at(c.st.base + rollbackOff
 // I/O error, a full disk, a panic in a Go collation), or ROLLBACK ran.
 var ErrRolledBack = errors.New("sqlite: the transaction of the statement was rolled back while it ran: what it wrote is gone")
 
+// Rollbacks is how many transactions SQLite has rolled back on the
+// connection, for a count that only grows (it wraps at 2^32).
+func (c *Conn) Rollbacks() uint32 { return c.rollbacks() }
+
 // Changes is the number of rows the last statement changed.
 func (c *Conn) Changes() int64 { return int64(sqlite3_changes64(c.sp, c.db)) }
+
+// TotalChanges is the number of rows the statements of the connection
+// changed since it opened (sqlite3_total_changes64).
+func (c *Conn) TotalChanges() int64 { return int64(sqlite3_total_changes64(c.sp, c.db)) }
 
 // LastInsertRowID is the rowid of the last row inserted.
 func (c *Conn) LastInsertRowID() int64 { return int64(sqlite3_last_insert_rowid(c.sp, c.db)) }

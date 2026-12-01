@@ -10,7 +10,11 @@ package queuehook
 
 import (
 	"context"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Wake, given as the last argument of a statement, is not bound: it tells
@@ -33,11 +37,81 @@ type Wake struct{}
 // a queue holds the Signal or a connection to the file is open. Once neither
 // is the case the driver lets go of it, and the file gets a new one when a
 // queue next asks.
+//
+// A Signal also holds the queues the process opened on the file (Queue), for
+// sqlite.Stats.
 type Signal struct {
 	n       atomic.Uint64
 	waiting atomic.Bool
 	ch      atomic.Pointer[chan struct{}]
+
+	mu     sync.Mutex
+	queues []*Queue // sorted by table and then name
 }
+
+// A Queue is a queue that the process opened on the file of a Signal. Its
+// rounds of cleanup give it the messages they count (Count), and the driver
+// reports the last count in sqlite.Stats.
+type Queue struct {
+	Table, Name string
+	counted     atomic.Pointer[Counted]
+}
+
+// Counted is how the messages of each subscription of a queue stood when a
+// round of cleanup counted them, at At.
+type Counted struct {
+	At   time.Time
+	Subs []Backlog
+}
+
+// Backlog is how the messages of a subscription stand, as queue.SubStats
+// has it.
+type Backlog struct {
+	Sub                          string
+	Waiting, Delayed, Held, Dead int
+	OldestWait                   time.Duration
+}
+
+// Queue gives the Queue of the queue name in table, made the first time it
+// is asked for. SQLite does not tell apart the names of tables in other
+// cases of ASCII letters, and neither does Queue: the table keeps the name
+// it was first given.
+func (s *Signal) Queue(table, name string) *Queue {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i, found := slices.BinarySearchFunc(s.queues, [2]string{table, name}, compareQueue)
+	if found {
+		return s.queues[i]
+	}
+	q := &Queue{Table: table, Name: name}
+	s.queues = slices.Insert(s.queues, i, q)
+	return q
+}
+
+// compareQueue orders the queues by table, in any case of ASCII letters, and
+// then by name.
+func compareQueue(q *Queue, key [2]string) int {
+	if c := strings.Compare(strings.ToLower(q.Table), strings.ToLower(key[0])); c != 0 {
+		return c
+	}
+	return strings.Compare(q.Name, key[1])
+}
+
+// Queues gives the queues of the file, sorted by table and then name.
+func (s *Signal) Queues() []*Queue {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.queues)
+}
+
+// Count records how the messages of the queue stood at at: subs, which the
+// Queue keeps.
+func (q *Queue) Count(at time.Time, subs []Backlog) {
+	q.counted.Store(&Counted{At: at, Subs: subs})
+}
+
+// Counted is what the last Count recorded, nil before the first.
+func (q *Queue) Counted() *Counted { return q.counted.Load() }
 
 // Wait gives the count of the signal and a channel that is closed when it
 // next fires. Whoever reads the file after Wait and finds nothing can sleep

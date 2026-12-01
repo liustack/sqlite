@@ -252,10 +252,10 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 		cc.Close()
 		conn.forgetLocks()
 		if conn.wl != nil {
-			closeWriteLock(conn.wl)
+			closeWriteLock(conn.wl, conn)
 		}
 		for _, a := range conn.attached {
-			closeWriteLock(a.l)
+			closeWriteLock(a.l, nil)
 		}
 		return nil, err
 	}
@@ -268,7 +268,7 @@ func (c *Connector) setUp(conn *conn) error {
 	var attached bool
 	if path := cc.Filename("main"); path != "" {
 		var err error
-		if conn.wl, attached, err = openWriteLock(path); err != nil {
+		if conn.wl, attached, err = openWriteLock(path, conn); err != nil {
 			return err
 		}
 		cc.SetBusy(conn.busyWait, conn.noteLock)
@@ -311,6 +311,14 @@ func (c *Connector) setUp(conn *conn) error {
 	conn.changed()
 	if err := c.choose(conn); err != nil {
 		return err
+	}
+	if conn.wl != nil && conn.wl.n.pageSize.Load() == 0 {
+		// For the length of the WAL that Stats gives: the page size of a
+		// file does not change in WAL mode. It is no reason to fail the
+		// open: when it cannot be read, the next connection reads it.
+		if size, err := pragmaInt(cc, "page_size"); err == nil {
+			conn.wl.n.pageSize.Store(size)
+		}
 	}
 	// A connection SQLite opened read-only, as when the file is, runs
 	// differently from the others of its key. So does one the DSN gave
