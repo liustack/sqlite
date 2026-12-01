@@ -1240,18 +1240,34 @@ func (tr *takeTrace) option() ConsumeOption {
 	})
 }
 
-// lastTake gives when the last statement of a take that started before t
-// started, or the zero time.
+// lastTake gives when the last statement of a take that started before t,
+// or at the same reading of the clock, started, or the zero time.
 func (tr *takeTrace) lastTake(t time.Time) time.Time {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	var last time.Time
 	for _, s := range tr.steps {
-		if s.step == "take" && s.start.Before(t) && s.start.After(last) {
+		if s.step == "take" && !s.start.After(t) && s.start.After(last) {
 			last = s.start
 		}
 	}
 	return last
+}
+
+// A take whose start reads the same clock as the call of its handler still
+// counts: on windows the clock moves in steps, and a take and its read can
+// run within one.
+func TestLastTakeSameTime(t *testing.T) {
+	at := time.Now()
+	tr := &takeTrace{steps: []traceStep{
+		{"take", at.Add(-time.Second), 0},
+		{"fetch", at, 0},
+		{"take", at, 0},
+		{"take", at.Add(time.Millisecond), 0},
+	}}
+	if got := tr.lastTake(at); !got.Equal(at) {
+		t.Fatalf("lastTake: %v, want the take that started at %v", got, at)
+	}
 }
 
 func (tr *takeTrace) String() string {
