@@ -830,6 +830,16 @@ func TestStoppedSubscription(t *testing.T) {
 	q := newQueue(t, db, "jobs", Subscriptions("live", "stopped"), limited(func(l *limits) {
 		l.stale, l.deadFor, l.every = stale, deadFor, every
 	}))
+	for _, s := range []string{
+		`CREATE TABLE counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT`,
+		`INSERT INTO counts VALUES ('probe', 0)`,
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := commitTime(t, db)
+	rt := traceRounds(t, db, q)
 	r := consume(t, q, func(context.Context, *Message) error { return nil }, Sub("live"))
 	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(int64) []PublishOption { return nil })
 	const gone = -1
@@ -887,6 +897,8 @@ func TestStoppedSubscription(t *testing.T) {
 	// Where a commit is slow, fewer messages come in the run: enough of
 	// them for the check of their states.
 	eventually(t, time.Minute, "40 messages published", func() bool { return published.Load() >= 40 })
+	// The slower of a commit before the run and one under its load.
+	commit = max(commit, commitTime(t, db))
 	stopPub()
 	mu.Lock()
 	inRun := len(points) // the points of the run, for the checks of rows and pages
@@ -910,7 +922,15 @@ func TestStoppedSubscription(t *testing.T) {
 	r.alive(t)
 	points, sizes = points[:inRun], sizes[:inRun]
 	warm := points[0].at.Add(warmUp)
-	steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, nil)
+	// Cleanup cannot run while the process gets no CPU: the window is
+	// longer by each time that happened within it, measured in this run.
+	// A failure says how long a commit took, before the run and in it, and
+	// what each round of cleanup did.
+	starved := rt.starved()
+	t.Logf("a commit takes %v, and %d times the process got no CPU", commit, len(starved))
+	if at := steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, starved); !at.IsZero() {
+		rt.log(t, points, at)
+	}
 	// The messages first seen after the first point: seen from their start.
 	rank := map[int]int{stateWaiting: 0, stateDead: 1, gone: 2}
 	var eligible, whole int
