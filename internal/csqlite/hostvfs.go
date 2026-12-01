@@ -115,18 +115,28 @@ var busyDelays = [...]time.Duration{1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100
 // lock to be tried again. sleep is how long SQLite's own handler would
 // sleep now: it waits no longer, and less when it knows the lock is gone.
 // late says the connection has waited half its busy timeout. A token on
-// interrupted ends the wait. It returns false to give up: the connection
-// gets SQLITE_BUSY.
-type BusyFunc func(sleep time.Duration, late bool, interrupted <-chan struct{}) bool
+// interrupted ends the wait. again is false to give up: the connection gets
+// SQLITE_BUSY. polled says it slept less than sleep for a lock it cannot
+// know the end of, as one another process holds, and looks again soon: the
+// busy timeout then counts the time on the clock (host_busy).
+type BusyFunc func(sleep time.Duration, late bool, interrupted <-chan struct{}) (again, polled bool)
 
 // host_busy is the busy handler of the connection on the stack of sp
 // (goBusy in engine/os.c): it waits and gives 1 for the lock to be tried
 // again, or 0 when the waits since the first of this row have taken the
-// busy timeout, ms. SQLite's own handler counts the sleeps it asked for and
-// not the time they took. So does this one, for a wait that lasted as long
-// as its sleep or longer: a goroutine that woke late does not give up
-// sooner than SQLite would. A wait that ended early counts the time it
-// took.
+// busy timeout, ms.
+//
+// A wait counts as SQLite's own handler counts: the sleep it asked for, not
+// the time it took. A goroutine that woke late, as with every core busy,
+// does not give up after fewer tries than SQLite would. A wait that ended
+// early counts the time it took.
+//
+// A wait that polled counts the time on the clock instead, the try of the
+// lock after the wait before it too. Its tries come each millisecond, and
+// what they take beside the sleeps would otherwise let the wait last
+// several times its busy timeout: on windows a try for SQLite's SHARED lock
+// sleeps 2 ms while another process commits, and a goroutine back from a
+// lock call can wait for a core.
 func host_busy(sp, ms, count uintptr) (ret uintptr) {
 	defer failWith(sp, &ret, 0)
 	v, ok := stacks.Load(stackBase(sp))
@@ -134,19 +144,24 @@ func host_busy(sp, ms, count uintptr) (ret uintptr) {
 		return 0
 	}
 	st := v.(*stack)
+	start := time.Now()
 	n := int(i32(count))
 	if n <= 0 {
 		n, st.busyWaited = 0, 0
+	} else if st.busyPolled {
+		st.busyWaited += start.Sub(st.busyEnd)
 	}
+	st.busyPolled = false
 	timeout := time.Duration(i32(ms)) * time.Millisecond
 	left := timeout - st.busyWaited
 	if left <= 0 {
 		return 0
 	}
 	sleep := min(busyDelays[min(n, len(busyDelays)-1)]*time.Millisecond, left)
-	start := time.Now()
+	polled := false
 	if st.busy != nil {
-		if !st.busy(sleep, left <= timeout/2, st.interrupted) {
+		var again bool
+		if again, polled = st.busy(sleep, left <= timeout/2, st.interrupted); !again {
 			return 0
 		}
 	} else {
@@ -157,7 +172,13 @@ func host_busy(sp, ms, count uintptr) (ret uintptr) {
 			t.Stop()
 		}
 	}
-	st.busyWaited += min(time.Since(start), sleep)
+	end := time.Now()
+	if polled {
+		st.busyWaited += end.Sub(start)
+	} else {
+		st.busyWaited += min(end.Sub(start), sleep)
+	}
+	st.busyPolled, st.busyEnd = polled, end
 	return 1
 }
 

@@ -93,6 +93,17 @@ type writeLock struct {
 	walAt          int64
 	walSalt        uint32
 	walCheckpoints atomic.Int64
+	// otherWrote says another process wrote since the last of those
+	// checkpoints began, as far as this one saw: the WAL grew while it
+	// ran, or a writer of this process was kept out by another
+	// (busyWait). walAgain says checkpointAgain ran since. walLast and
+	// walLastSalt are the length and the salt of the WAL as the last
+	// writer that gave the lock back saw it. Only the holder of the lock
+	// reads and writes them.
+	otherWrote  atomic.Bool
+	walAgain    bool
+	walLast     int64
+	walLastSalt uint32
 	// signal is what the queue waits on (queuehook.Of), nil while no queue
 	// asked for the file's. Set while writeLocks is held.
 	signal atomic.Pointer[queuehook.Signal]
@@ -371,6 +382,12 @@ func (l *writeLock) release(c *conn) {
 			c.checkpoint(l, int64(frames))
 			l.mu.Lock()
 		}
+		if c.walMissed(l, int64(frames), salt) {
+			l.mu.Unlock()
+			c.checkpointAgain(l)
+			l.mu.Lock()
+		}
+		l.walLast, l.walLastSalt = int64(frames), salt
 	}
 	// The connections the writer kept out of the file try again now,
 	// beside the next writer: which of them runs first is the
@@ -684,6 +701,8 @@ func (c *conn) endWrite() {
 // a failure ends the whole transaction (an IO error, an interrupt, ON
 // CONFLICT ROLLBACK), the statements that had run are gone with it.
 func (c *conn) runBatch(batch []*request) (back []*request) {
+	c.leading = true
+	defer func() { c.leading = false }()
 	// The statements set c's last_insert_rowid, which is c's own.
 	own := c.c.LastInsertRowID()
 	defer c.c.SetLastInsertRowID(own)

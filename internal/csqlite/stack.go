@@ -87,10 +87,14 @@ type stack struct {
 	open []uintptr
 	// busy is how the connection of the stack waits when it finds a file
 	// locked (Conn.SetBusy), nil to sleep as SQLite's own handler does.
-	// busyWaited is how long the wait running now has taken so far. Only
-	// the goroutine that runs the C touches them.
+	// busyWaited is how much of its busy timeout the wait running now has
+	// taken so far, busyPolled says its last sleep polled and busyEnd is
+	// when that sleep ended (host_busy). Only the goroutine that runs the C
+	// touches them.
 	busy       BusyFunc
 	busyWaited time.Duration
+	busyPolled bool
+	busyEnd    time.Time
 	// lockNote is told when a file of the connection starts or stops
 	// holding a lock (Conn.SetBusy). It runs on the goroutine that runs
 	// the C.

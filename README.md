@@ -140,7 +140,7 @@ The driver puts the file in WAL mode, where readers and the writer do not wait f
   ```
 
   SQLite on its own starts a transaction as a reader, and its first write fails at once with `database is locked` when another connection holds the write lock or has committed since it read. A longer timeout does not help. `_txlock=deferred` in the name of the database gives that back.
-- **Tip: mark a transaction that only reads.** `db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})` takes no write lock and waits for no writer. Reads outside a transaction (`db.Query`) need nothing. A plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads: until it ends, every writer waits for it, and so does every other transaction started that way. A long one, as a report, makes them fail with `database is locked` once they have waited 5 seconds.
+- **Tip: mark a transaction that only reads.** `db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})` takes no write lock and waits for no writer. Reads outside a transaction (`db.Query`) need nothing. A plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads: until it ends, every writer waits for it, and so does every other transaction started that way. A long one, as a report, makes them fail with `database is locked` once they have waited `busy_timeout` (5 s by default).
 
 When it can still come, and what to do then: [database is locked](docs/database-is-locked.md).
 
@@ -242,7 +242,7 @@ db, err := sqlite.Open("app.db")
 
 - **WAL mode**, so readers and the writer do not wait for each other. The mode stays in the file, and the latest commits are in `app.db-wal` beside it: a copy of `app.db` alone can miss them, so back up with `VACUUM INTO` or the [backup built in](#real-time-backup-to-s3). A file that cannot be converted, as one in a directory that cannot be written, opens in the mode it has. Every program that opens the file must run on the same machine, so WAL is not for a file on a network disk: `_pragma=journal_mode(delete)` keeps SQLite's rollback journal.
 - **`BEGIN IMMEDIATE`**, so a transaction waits its turn for the write lock (see [Concurrent writes without `database is locked`](#concurrent-writes-without-database-is-locked)). Start a transaction that only reads with `sql.TxOptions{ReadOnly: true}`.
-- **5 seconds** of waiting for a lock before `database is locked`.
+- **A `busy_timeout` of 5 seconds**: how long a call waits for a lock before `database is locked`. `_pragma=busy_timeout(10000)` makes it 10 s.
 - **`synchronous=FULL`**, SQLite's own setting: a commit is synced to the disk before the call returns. On macOS a sync does not make the drive write out its cache, which `_pragma=fullfsync(1)` does.
 - **A pool of up to 128 connections**, kept when idle and closed after 5 idle minutes. `database/sql` on its own keeps 2 and has no limit, so with more goroutines it closes and opens connections all the time, and a burst of requests opens a connection each, with a page cache of up to 2 MB each.
 

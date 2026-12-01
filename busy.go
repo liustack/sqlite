@@ -9,15 +9,18 @@ package sqlite
 
 import "time"
 
+// pollOther is how long a connection that another process keeps out sleeps
+// before it looks again (busyWait).
+const pollOther = time.Millisecond
+
 // busyWait is how the connection waits when SQLite finds a file locked
 // (csqlite.BusyFunc), in the place of SQLite's own busy handler, which
-// sleeps 1, 2, 5 and up to 100 ms and looks again. It sleeps as long, and
+// sleeps 1, 2, 5 and up to 100 ms and looks again. It sleeps no longer, and
 // SQLite then tries its lock again, as before. Two things end the sleep
-// early.
+// early, and one makes it shorter.
 //
-// The first is the lock going. Against a lock held by another connection of
-// this process the sleep is blind, and both cases come with a rollback
-// journal:
+// The first is the lock going, when another connection of this process
+// holds it. Both cases come with a rollback journal:
 //
 //   - A writer keeps every other connection out for its whole commit, and the
 //     next writer is in before the sleep ends. So a connection kept out is
@@ -38,9 +41,32 @@ import "time"
 // connection's main database. Then it is woken for nothing or not woken,
 // and the sleep is the one SQLite would take.
 //
-// The second is the context of the call, when it is done: the connection
+// The second is another process. A connection that holds the write lock of
+// its process (writing, or leading a batch), and does not wait for readers
+// of the process, is kept out by another process, which gives no sign when
+// it lets go. A sleep of up to 100 ms mostly ends while that process holds
+// the lock again: beside one that commits a short transaction after the
+// other, or one that writes from many goroutines, the wait could run out.
+// So the connection looks again each millisecond (pollOther), and catches
+// the gaps between the other's commits and its checkpoints. Its busy
+// timeout counts the time on the clock, the tries between the sleeps too
+// (host_busy): it gives up when the timeout has passed, not later and not
+// sooner.
+// When the other process runs this driver, its writers that this process
+// keeps out do the same. A writer that gets in while the other process
+// checkpoints leaves frames the checkpoint did not copy, and that process
+// checkpoints once more, so that its WAL still starts over (walMissed in
+// checkpoint.go): a connection kept out by another process marks its write
+// lock for that (otherWrote).
+// What keeps such a connection out can also be in its own process and out
+// of the driver's sight: the readers that PRAGMA wal_checkpoint(FULL),
+// RESTART or TRUNCATE waits for, or a connection that attached the file.
+// It looks again each millisecond then too, and marks otherWrote for
+// nothing, which costs at most one more checkpoint after an automatic one.
+//
+// The third is the context of the call, when it is done: the connection
 // gives up and gets SQLITE_BUSY, which ctxErr makes the error of the context.
-func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struct{}) bool {
+func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struct{}) (again, polled bool) {
 	var done, freed <-chan struct{}
 	if c.waitCtx != nil {
 		done = c.waitCtx.Done()
@@ -62,15 +88,21 @@ func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struc
 			default:
 			}
 			if l.shared.Load() <= c.shared {
-				return true
+				return true, false
 			}
 			freed = l.freed
 		case l.keepOut.Load() > 0:
 			// A writer of the process keeps it out.
 			if waited, ok := l.gapWait(sleep, late, interrupted, done); waited {
-				return ok
+				return ok, false
 			}
 		}
+	}
+	if freed == nil && (c.writing || c.leading) {
+		// Another process holds the lock.
+		polled = true
+		sleep = min(sleep, pollOther)
+		c.wl.otherWrote.Store(true)
 	}
 	t := time.NewTimer(sleep)
 	defer t.Stop()
@@ -84,9 +116,9 @@ func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struc
 		case <-interrupted:
 			// SQLite says whether the interrupt is of this statement.
 		case <-done:
-			return false
+			return false, polled
 		}
-		return true
+		return true, polled
 	}
 }
 
