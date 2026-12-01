@@ -137,6 +137,10 @@ func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (*result, err
 	if err := c.txEnded(); err != nil {
 		return nil, err
 	}
+	if s.rows != nil {
+		// Stepped under its rows and reset, it would start them again.
+		return nil, errors.New("sqlite: the rows of the statement are still open")
+	}
 	if err := s.prepareAgain(); err != nil {
 		return nil, err
 	}

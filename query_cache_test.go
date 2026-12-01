@@ -535,3 +535,30 @@ func TestStmtLetsGoOfTextBoundOver(t *testing.T) {
 		t.Errorf("%d bytes held after a number took the place of the text, %d before", after, before)
 	}
 }
+
+// Exec of a statement whose rows are open is refused, as a second Query of
+// it is: it would step the statement under its rows and reset it, and the
+// rows would start again from the first.
+func TestStmtExecWhileRowsOpen(t *testing.T) {
+	c := memConn(t)
+	mustExec(t, c, `CREATE TABLE t(v); INSERT INTO t VALUES (1), (2), (3)`)
+	s := prepStmt(t, c, `SELECT v FROM t ORDER BY v`)
+	dr, err := s.QueryContext(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := dr.(*rows)
+	defer r.Close()
+	row := make([]driver.Value, 1)
+	if err := r.Next(row); err != nil {
+		t.Fatal(err)
+	}
+	got := []driver.Value{row[0]}
+	if _, err := s.ExecContext(context.Background(), nil); err == nil {
+		t.Error("Exec ran while the rows of its statement were open")
+	}
+	got = append(got, drain(t, r)...)
+	if fmt.Sprint(got) != "[1 2 3]" {
+		t.Errorf("rows %v", got)
+	}
+}
