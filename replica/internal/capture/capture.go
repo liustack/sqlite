@@ -207,6 +207,10 @@ type Capturer struct {
 	sizeMu  sync.Mutex
 	acked   ltx.TXID     // the last TXID uploaded
 	pending []stagedSize // the files staged after acked, in TXID order
+	// pendingBytes is the size of pending, written with sizeMu held and
+	// read without it (Pending): a writer holds sizeMu as it commits, and
+	// sqlite.Stats waits for no writer.
+	pendingBytes atomic.Int64
 }
 
 // Open starts staging the changes of the database name, before the driver
@@ -1344,6 +1348,7 @@ func (c *Capturer) addPending(txid ltx.TXID, size int64, full bool) {
 	defer c.sizeMu.Unlock()
 	if txid > c.acked {
 		c.pending = append(c.pending, stagedSize{txid, size, full})
+		c.pendingBytes.Add(size)
 	}
 }
 
@@ -1355,6 +1360,7 @@ func (c *Capturer) countPending() error {
 		return err
 	}
 	var pending []stagedSize
+	var bytes int64
 	for _, e := range entries { // in TXID order: the names are zero-padded hex
 		_, max, err := ltx.ParseFilename(e.Name())
 		if err != nil || max <= c.opt.Uploaded {
@@ -1369,10 +1375,12 @@ func (c *Capturer) countPending() error {
 			return err
 		}
 		pending = append(pending, stagedSize{max, info.Size(), full})
+		bytes += info.Size()
 	}
 	c.sizeMu.Lock()
 	defer c.sizeMu.Unlock()
 	c.acked, c.pending = c.opt.Uploaded, pending
+	c.pendingBytes.Store(bytes)
 	return nil
 }
 
@@ -1403,15 +1411,7 @@ func (c *Capturer) pendingCount() int {
 }
 
 // Pending is the size of the staged files not uploaded yet.
-func (c *Capturer) Pending() int64 {
-	c.sizeMu.Lock()
-	defer c.sizeMu.Unlock()
-	var n int64
-	for _, s := range c.pending {
-		n += s.size
-	}
-	return n
-}
+func (c *Capturer) Pending() int64 { return c.pendingBytes.Load() }
 
 // Done records that the staged files up to txid are uploaded, or never
 // will be, and removes them but the last staged file, which the capturer
@@ -1423,6 +1423,7 @@ func (c *Capturer) Done(txid ltx.TXID) error {
 		c.acked = txid
 		i := 0
 		for i < len(c.pending) && c.pending[i].txid <= txid {
+			c.pendingBytes.Add(-c.pending[i].size)
 			i++
 		}
 		c.pending = slices.Delete(c.pending, 0, i)
