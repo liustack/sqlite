@@ -8,6 +8,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -424,6 +425,16 @@ func TestStatsMemory(t *testing.T) {
 	if m.InUseBytes <= 0 || m.HighWaterBytes < m.InUseBytes || m.HighWaterBytes < 1000000 {
 		t.Fatalf("memory %+v, after a row of a megabyte", m)
 	}
+	// A large block SQLite frees leaves InUseBytes, not HighWaterBytes.
+	const big = 16 << 20
+	mExec(t, db, `SELECT length(randomblob(?))`, big)
+	after := Stats().Memory
+	if after.HighWaterBytes < m.InUseBytes+big {
+		t.Errorf("the most SQLite held is %d, it held %d and then a blob of %d", after.HighWaterBytes, m.InUseBytes, big)
+	}
+	if after.InUseBytes > m.InUseBytes+big/2 {
+		t.Errorf("SQLite holds %d, it held %d before a blob of %d it freed", after.InUseBytes, m.InUseBytes, big)
+	}
 }
 
 // The queues of a file are those registered on its signal, with no numbers
@@ -749,5 +760,129 @@ func TestStatsPageSize(t *testing.T) {
 	}
 	if n := fileReport(t, path).WAL.SizeBytes; n <= 0 || n%(8192+24) != 0 {
 		t.Errorf("the WAL is %d bytes, want frames of 8192+24 bytes", n)
+	}
+}
+
+// A merged write waits until a batch takes it, not until the batch ends.
+func TestStatsMergedWaitEnds(t *testing.T) {
+	const slow = `INSERT INTO t SELECT count(*) FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i < ?) SELECT i FROM r)`
+	const rows = 3000000
+	path := mPath(t)
+	db := mOpen(t, path)
+	db.SetMaxOpenConns(4)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	start := time.Now()
+	mExec(t, db, slow, rows)
+	run := time.Since(start)
+	w0 := fileReport(t, path).Writes
+
+	release := holdWrites(t, db)
+	errs := make(chan error, 2)
+	go func() {
+		_, err := db.Exec(`INSERT INTO t VALUES (1)`)
+		errs <- err
+	}()
+	go func() {
+		_, err := db.Exec(slow, rows)
+		errs <- err
+	}()
+	release(2)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := fileReport(t, path).Writes
+	if d := w.Merged - w0.Merged; d != 2 {
+		t.Fatalf("%d merged, want 2", d)
+	}
+	if d := w.LockWaitTime - w0.LockWaitTime; d >= run {
+		t.Errorf("the two writes waited %v in all, and the slow one runs for %v: a wait went on while the batch ran", d, run)
+	}
+}
+
+// A request handed the lock leads the batch of the others: one commit.
+func TestStatsLead(t *testing.T) {
+	path := mPath(t)
+	holder := mOpen(t, "file:"+path+"?_pragma=busy_timeout(5001)") // another key: its release runs no batch
+	db := mOpen(t, path)
+	const n = 4
+	db.SetMaxOpenConns(n + 1)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	w0 := fileReport(t, path).Writes
+	release := holdWrites(t, holder)
+	errs := make(chan error, n)
+	for i := range n {
+		go func() {
+			_, err := db.Exec(`INSERT INTO t VALUES (?)`, i)
+			errs <- err
+		}()
+	}
+	release(n)
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := fileReport(t, path).Writes
+	if d := w.Commits - w0.Commits; d != 1 {
+		t.Errorf("%d commits, want the one of the batch", d)
+	}
+	if d := w.Merged - w0.Merged; d != n {
+		t.Errorf("%d merged, want %d: the one that led ran in the batch too", d, n)
+	}
+}
+
+// A call whose context ends returns the error of the context, which is not
+// an error of SQLite: it is not counted.
+func TestStatsCanceled(t *testing.T) {
+	const long = `SELECT count(*) FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i < 1000000000) SELECT i FROM r)`
+	path := mPath(t)
+	db := mOpen(t, path)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	e0 := fileReport(t, path).Errors
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, long); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Exec: %v, want the end of the context", err)
+	}
+	ctx, cancel = context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, long)
+	if err == nil {
+		for rows.Next() {
+		}
+		err = rows.Err()
+		rows.Close()
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Query: %v, want the end of the context", err)
+	}
+	e := fileReport(t, path).Errors
+	if e.Other != e0.Other || len(e.OtherCodes) != len(e0.OtherCodes) {
+		t.Errorf("errors %+v, was %+v", e, e0)
+	}
+}
+
+// Once the driver started the WAL over past _wal_limit, the WAL is 0 bytes
+// long until the next write, and the checkpoint that did it is counted.
+func TestStatsWALRestart(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=wal_autocheckpoint(0)&_wal_limit=200000")
+	mExec(t, db, `CREATE TABLE t (x)`)
+	l := walLock(t, db)
+	f0 := fileReport(t, path)
+	for i := 0; l.walRestarts.Load() == 0; i++ {
+		if i == 100 {
+			t.Fatal("the WAL never started over")
+		}
+		mExec(t, db, `INSERT INTO t VALUES (randomblob(20000))`)
+	}
+	f := fileReport(t, path)
+	if f.WAL.SizeBytes != 0 {
+		t.Errorf("the WAL is %d bytes once it started over", f.WAL.SizeBytes)
+	}
+	if d := f.WAL.Checkpoints - f0.WAL.Checkpoints; d != l.walTries.Load() {
+		t.Errorf("%d checkpoints, the driver tried %d times to start the WAL over", d, l.walTries.Load())
 	}
 }
