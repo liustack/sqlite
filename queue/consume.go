@@ -178,8 +178,8 @@ func Workers(n int) ConsumeOption { return consumeFunc(func(c *consumeConfig) { 
 // when its workers are free, and they may wait behind a slow handler. When
 // ctx ends, those taken ahead go back at once, the take not counted, and
 // Consume waits for the results being written as for the handlers that
-// run. 100 is a good start for a large backlog of fast handlers: below 10
-// it gains little.
+// run. 100 is a good start for a large backlog of fast handlers: the gain
+// is largest with few workers.
 func Prefetch(n int) ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.prefetch = n }) }
 
 // MaxAttempts is how many times a message may be taken: 20 if not given.

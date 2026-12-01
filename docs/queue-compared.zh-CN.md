@@ -5,7 +5,7 @@ read_when:
   - 被问到这个队列和 RabbitMQ、BullMQ、honker 或别的队列比怎么样
   - 改队列时可能动到这些数字，或者要重新发布它们
 audience: users
-translatedFrom: 7be05c7b05d5
+translatedFrom: 85ab701b51b7
 ---
 
 # 队列和 RabbitMQ、BullMQ、honker 放在一起比
@@ -100,7 +100,7 @@ translatedFrom: 7be05c7b05d5
 | RabbitMQ quorum 队列，prefetch 1 | 588 / 5,298 / 16,091 | 357 / 4,523 / 10,674 |
 | RabbitMQ quorum 队列，prefetch 100 | 25,718 / 77,344 / 92,570 | 358 / 5,009 / 11,224 |
 
-prefetch 为 100、64 个消费者时，RabbitMQ 清积压的速度差不多是 prefetch 为 1 时的六倍，是这个队列的五倍。单独一个消费者是 44 倍。和第一张表一样，RabbitMQ 的消费者把确认发出去，不逐个等应答。持续的流量快不了多少：那时候卡在推上。代价是：一个消费者手上最多放着 100 条消息。消费者死了它们不会丢，会重新发出去，但是别的消费者闲着的时候，它们得排在一个慢的处理函数后面等，被处理两次的消息也更多。`Prefetch(100)` 让一个 `Consume` 付同样的代价，在同型号的机器上，1、16、64 个 worker 时清积压的速度分别是不加设置时的 16 倍、4 倍和 1.5 倍，每个结果写完了照样在盘上（[Prefetch](queue.zh-CN.md#prefetch)）。
+prefetch 为 100、64 个消费者时，RabbitMQ 清积压的速度差不多是 prefetch 为 1 时的六倍，是这个队列的五倍。单独一个消费者是 44 倍。和第一张表一样，RabbitMQ 的消费者把确认发出去，不逐个等应答。持续的流量快不了多少：那时候卡在推上。代价是：一个消费者手上最多放着 100 条消息。消费者死了它们不会丢，会重新发出去，但是别的消费者闲着的时候，它们得排在一个慢的处理函数后面等，被处理两次的消息也更多。`Prefetch(100)` 让一个 `Consume` 付同样的代价，在同型号的机器上，1、16、64 个 worker 时清积压的速度分别是不加设置时的 15 倍、3.9 倍和 1.6 倍，每个结果写完了照样在盘上（[Prefetch](queue.zh-CN.md#prefetch)）。
 
 **classic 队列。** RabbitMQ 的文档说 [classic 队列](https://www.rabbitmq.com/docs/classic-queues)适合数据安全不是首要考虑的场合。一个生产者每秒拿到了 3,059 个确认，而这块盘上一次刷盘至少 0.37 ms，也就是每秒最多刷 2,700 次。所以这些确认并不是每个都等了一次刷盘，这些数字不在第 1 档：
 

@@ -205,19 +205,20 @@ Messages a second to drain a backlog whose handler does nothing (`BenchmarkConsu
 
 | Workers | Without `Prefetch` | `Prefetch(10)` | `Prefetch(100)` | `Prefetch(1000)` |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 859 | 3,557 | 13,405 | 20,987 |
-| 16 | 5,960 | 9,114 | 23,669 | 33,632 |
-| 64 | 18,776 | 19,883 | 28,754 | 34,682 |
+| 1 | 849 | 3,500 | 13,100 | 20,396 |
+| 16 | 6,017 | 9,096 | 23,338 | 32,781 |
+| 64 | 18,414 | 19,808 | 28,947 | 33,935 |
 
 What it costs:
 
 - **More messages come again after a crash.** When the process dies, the messages taken ahead and those whose result was not yet written come again once their hold ends, within 30 seconds, as the message of a handler that ran does. Each of them counts as a take. Those whose handler had returned run a second time. So up to `n` more messages come again than without `Prefetch`, and up to `n` more run twice.
 - **Other processes cannot help.** While messages wait in one process, idle workers of another process cannot take them.
 - **A slow handler holds others up.** Messages taken ahead wait behind the handlers that run.
+- **A message that crashes the process takes more down with it.** Each crash counts a take of every message the process held, also of those taken ahead, which never ran. With a message that crashes the process each time it is handled, those taken with it can come back with it each time, and after 20 crashes up to `n` more die with it than without `Prefetch`.
 
 [`Stats`](#stats) counts these messages in `Held`. A message deleted with `Delete`, removed with its subscription or handed to the subscriptions the queue got while it waits ahead can still go to a handler, up to the next renewal of the holds, within 10 seconds. The context of that handler then ends, and what it returns is not written, as for a handler that runs when its message goes ([What happens to a message](#what-happens-to-a-message)).
 
-Use it to drain a large backlog when handlers take well under a millisecond. `Prefetch(100)` is a good start: below 10 it gains little, and with few workers 1000 gains more, at the price of up to 1000 messages that come again after a crash. When handlers take milliseconds, the commits are a small part of their time, and more `Workers` do more.
+Use it to drain a large backlog when handlers take well under a millisecond. `Prefetch(100)` is a good start. The gain is largest with few workers: with one, `Prefetch(10)` already drains 4 times as fast, while with 64 it gains little below 100. 1000, the most, gains more still, at the price of up to 1000 messages that come again after a crash. When handlers take milliseconds, the commits are a small part of their time, and more `Workers` do more.
 
 ## When the program stops
 
