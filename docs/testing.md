@@ -19,91 +19,144 @@ audience: developers
 make check
 ```
 
-It runs, in order: `engine/vendor.sh --verify` and `engine/libc/vendor.sh --verify` (the vendored C is the pinned release), `scripts/check-files.sh` (no file git tracks or would add is binary or larger than 1 MiB, but the amalgamation and the images of `assets/`: larger test data is downloaded, pinned by its hash), `go build ./...`, `gofmt -l -s` over the Go files git knows or would add (prints nothing, and leaves out `.build/`), `go vet -asmdecl=false ./...`, `scripts/docs-list.sh --check` (every doc has a summary and an audience, and each doc for users has a Chinese version translated from the English as it is now), `go test -count=1 ./...`, and the tests of the driver, the VFS, the C API and the replicator again under the race detector. With `SQLITE3` set to a sqlite3 shell, `TestInteropShell` has it write the same database as the driver at the same time. CI sets it on every target. On Windows CI keeps the tests' temporary files and the Go caches on D: where the runner has one, as amd64 does ([.github/actions/windows-disk](../.github/actions/windows-disk/action.yml)), and runs the packages one at a time (`-p 1`): on the system disk of those runners a flush has waited more than five seconds, and the tests with many writers then ran past their busy timeout. The `-asmdecl=false` leaves out the check of the declarations of generated assembly, which the generator's own checks cover.
+It runs these steps in order:
 
-CI runs `make check`'s tests on the six targets (darwin/amd64 on an Intel Mac: Rosetta on the arm64 runners now and then gets a result wrong, with no driver code in the process) with the lowest supported Go and with Go 1.27. `scripts/go-versions.sh` runs them with each Go release the module supports, and the weekly workflow `go-latest` runs it on every target (see [upstream.md](upstream.md#moving-to-a-new-go)).
+1. `engine/vendor.sh --verify` and `engine/libc/vendor.sh --verify`: check that the vendored C matches the pinned release.
+2. `scripts/check-files.sh`: check that no file git tracks or would add is binary or larger than 1 MiB, except the amalgamation and the images in `assets/`. Larger test data is downloaded and pinned by its hash.
+3. `go build ./...`
+4. `gofmt -l -s` on the Go files git knows or would add, leaving out `.build/`: must print nothing.
+5. `go vet -asmdecl=false ./...`: `-asmdecl=false` skips checking generated assembly declarations, which the generator's own checks cover.
+6. `scripts/docs-list.sh --check`: check that every doc has a summary and an audience, and each doc for users has a Chinese version matching the current English.
+7. `go test -count=1 ./...`
+8. A second test run under the race detector for the driver, the VFS, the C API and the replicator.
 
-The weekly workflow `weekly` runs the checks too long for each push: all the fuzz cases on Windows, every fault point (`FAULT_POINTS=0`) on linux/amd64, linux/arm64 and windows/amd64, `TestSoak` for 30 minutes under the race detector, and, with LLVM 22.1.8 from the LLVM project's release (`scripts/llvm-get.sh`), `make check-gen`, `make test-gen` with `GEN_LLD` on linux/amd64 and `TestDiffC` on linux/amd64 and linux/arm64. Run it on a branch before merging a change to the generator, `engine/` or the Windows VFS: `gh workflow run weekly.yml --ref <branch>`.
+With `SQLITE3` set to a sqlite3 shell, `TestInteropShell` has it write the same database as the driver at the same time. CI sets it on every target.
+
+On Windows, CI puts test temporary files and Go caches on D: where the runner has one, as amd64 does ([.github/actions/windows-disk](../.github/actions/windows-disk/action.yml)), and runs packages one at a time (`-p 1`). On the system disk of those runners, a flush has waited more than five seconds, making tests with many writers run past their busy timeout.
+
+CI runs the `make check` tests on all six targets using both the lowest supported Go and Go 1.27. It runs darwin/amd64 on an Intel Mac because Rosetta on arm64 runners now and then gets a result wrong, with no driver code in the process. `scripts/go-versions.sh` runs the tests with every Go release the module supports, and the weekly `go-latest` workflow runs it on every target (see [upstream.md](upstream.md#moving-to-a-new-go)).
+
+The `weekly` workflow runs checks that take too long for every push:
+
+- All fuzz cases on Windows.
+- Every fault point (`FAULT_POINTS=0`) on linux/amd64, linux/arm64 and windows/amd64.
+- `TestSoak` for 30 minutes under the race detector.
+- With LLVM 22.1.8 from the LLVM project's release (`scripts/llvm-get.sh`): `make check-gen`, `make test-gen` with `GEN_LLD` on linux/amd64, and `TestDiffC` on linux/amd64 and linux/arm64.
+
+Run `gh workflow run weekly.yml --ref <branch>` on a branch before merging a change to the generator, `engine/` or the Windows VFS.
 
 ## Power loss
 
-`TestCrash` kills a process, which loses nothing the process wrote. `TestPowerLoss` and `TestPowerLossGroupCommit` (`powerloss_test.go`, with the disk of `internal/powerloss`) check that each sync comes where SQLite needs it. They keep a log of everything the VFS does to the files of a database while a program writes (`vfs.SetTrace`): each file made or deleted, each write, cut and sync. Then, at many moments of the log, they build the files a power loss at that moment could leave and open them. What was synced is there. Of what was not, nothing arrived, or all of it, or what was done before some moment, or any part: of each write all its sectors, none, the first ones or any of them, a file longer than the data that arrived with anything in the rest, and a name that changed since its directory was synced with its old file, its new one or none.
+`TestCrash` kills a process, which loses nothing the process wrote. `TestPowerLoss` and `TestPowerLossGroupCommit` (`powerloss_test.go`, with the disk in `internal/powerloss`) check that each sync happens where SQLite needs it.
 
-Each database must pass `integrity_check`. In `TestPowerLoss` it must hold the transactions up to some number, each whole with the bytes it wrote, and that number is at least the last commit that returned, less what the case may lose. In `TestPowerLossGroupCommit` each row must have the bytes it wrote, no row of a goroutine may be there without the ones that goroutine inserted before it, and where commits are durable every row whose merged insert returned must be there. The cases are WAL with `synchronous` FULL and NORMAL, WAL started over by `_wal_limit`, and the rollback journal as DELETE (EXTRA, FULL, NORMAL), TRUNCATE and PERSIST. Three of them hold less, as SQLite documents:
+While a program writes, these tests log every VFS operation on the database files (`vfs.SetTrace`): each file created or deleted, and each write, cut and sync. At many moments in the log, they build the files a power loss at that moment could leave and open them. Everything that was synced is there. Of what was not synced, the disk may have none of it, all of it, everything done before some moment, or any part:
 
-- DELETE with FULL deletes the journal and does not sync its directory, so a power loss can bring back the database of before the last commit, and no older one. EXTRA syncs it.
-- WAL with NORMAL syncs the WAL at a checkpoint, so the commits since the last one can be lost.
-- DELETE with NORMAL writes the number of records into the header of the journal before it syncs them, and the checksum of a record looks at one byte in 200. A power loss that keeps the header and a part of a record can damage the database. The test found this within 50,000 power losses, so in this case the writes arrive in the order they were made, each whole.
+- For each write: all its sectors, none, the first ones or any of them.
+- A file longer than the data that arrived, with anything in the rest.
+- A name changed since its directory was synced, pointing to its old file, its new file or none.
 
-On Windows there is no directory to sync, so the tests take a file made or deleted as on disk at once: they check the syncs of the files there, not what the file system does with names.
+Every database must pass `integrity_check`. In `TestPowerLoss`, the database must hold all transactions up to some number, each whole with the bytes it wrote, and that number must be at least the last commit that returned minus what the case may lose. In `TestPowerLossGroupCommit`, each row must have the bytes it wrote, no row of a goroutine may appear without the rows that goroutine inserted before it, and where commits are durable every row whose merged insert returned must be there.
 
-`POWERLOSS_POINTS` sets the number of moments (300, 60 with `-short`, and 30 on Windows, where writing and opening the files of each power loss is slow), and `POWERLOSS_KEEP` names a directory that gets the files of a power loss that fails, as they were before they were opened. A change to how the VFS writes or syncs must keep these tests red for a sync left out: taking out the sync of the WAL, of the database, of the journal, of the directory of a new journal, or of the directory after a delete each fails them with 60 moments. The sync of the header of a WAL that starts over is needed only for some orders of arrival: 300 or 500 moments found it missing in 14 runs of 16.
+The cases cover WAL with `synchronous` FULL and NORMAL, WAL started over by `_wal_limit`, and the rollback journal as DELETE (EXTRA, FULL, NORMAL), TRUNCATE and PERSIST. Three cases promise less, as SQLite documents:
+
+- DELETE with FULL deletes the journal without syncing its directory, so a power loss can bring back the database from before the last commit, and no earlier. EXTRA syncs the directory.
+- WAL with NORMAL syncs the WAL at a checkpoint, so commits since the last checkpoint can be lost.
+- DELETE with NORMAL writes the record count into the journal header before syncing the records, and each record checksum checks one byte in 200. A power loss that keeps the header and part of a record can damage the database. The test hit this within 50,000 power losses, so in this case writes arrive whole and in the order they were made.
+
+On Windows there is no directory to sync, so the tests treat a created or deleted file as on disk immediately. On Windows they check file syncs, not what the file system does with names.
+
+`POWERLOSS_POINTS` sets how many moments to test: 300 by default, 60 with `-short`, and 30 on Windows (where writing and opening files for each power loss is slow). `POWERLOSS_KEEP` names a directory that saves the files of a failing power loss, as they were before opening.
+
+A change to how the VFS writes or syncs must keep these tests failing when a sync is left out. Removing the sync of the WAL, the database, the journal, the directory of a new journal, or the directory after a delete each fails the tests with 60 moments. The header sync of a WAL that starts over is needed only for some arrival orders: 300 or 500 moments caught it missing in 14 of 16 runs.
 
 ### A machine that replicates
 
-`TestPowerLoss` of `replica` (`replica/powerloss_test.go`, which needs a store, see [below](#the-s3-client-and-the-replica)) plays a power loss on a machine that replicates its database. Its log also holds what the replicator does to its staged files (`capture.SetTrace`: each file made, written, synced, renamed and removed, and each sync of the folder), and each upload and delete the store got and answered, which a proxy writes down. A power loss leaves the files of the database and the staged files as above. The store has what it answered for, and each upload and delete under way arrived or did not. Then:
+`replica`'s `TestPowerLoss` (`replica/powerloss_test.go`, which needs a store, see [below](#the-s3-client-and-the-replica)) plays a power loss on a machine that replicates its database. Beyond the database VFS log, it records what the replicator does to its staged files (`capture.SetTrace`: each file created, written, synced, renamed and removed, plus each folder sync), and a proxy records every upload and delete the store received and answered. A power loss leaves the database files and staged files in the states described above. The store holds everything it answered for, and each upload or delete in flight either arrived or did not. Then:
 
-- The replica alone must restore a database that is sound and at a commit, with every commit a `Sync` returned after.
-- `New` must go on from what is there with no error. The database must hold every commit that returned (with `synchronous=FULL`), one more commit and a `Sync` must succeed, and the replica must then restore the database as it is.
-- With `synchronous=FULL` no full copy may follow: the database is never behind the staged files. With NORMAL the commits since the last checkpoint can be lost, and a full copy brings the replica back to the database.
+- The replica alone must restore a sound database at a commit, including every commit after which a `Sync` returned.
+- `New` must continue from what is on disk with no error. With `synchronous=FULL`, the database must hold every commit that returned. One more commit and a `Sync` must succeed, and the replica must then restore the database as it is.
+- With `synchronous=FULL`, no full copy may follow because the database is never behind the staged files. With NORMAL, commits since the last checkpoint can be lost, and a full copy brings the replica back to the database.
 
-The cases are `synchronous` FULL and NORMAL, and FULL over two seconds in which the replicator also compacts into levels 1 and 2, takes snapshots and deletes what retention lets go. `POWERLOSS_POINTS` is 15 here (5 with `-short`), each played four ways, and `POWERLOSS_KEEP` works as above. A change to how the replicator stages, uploads or removes a file must keep the test red for a step left out: without the sync of a staged file, without the sync of the folder after a file gets its name, or when the last staged file is removed once it is uploaded, the test fails within its first moments.
+The cases cover `synchronous` FULL, NORMAL, and FULL over two seconds while the replicator also compacts into levels 1 and 2, takes snapshots and deletes what retention lets go. `POWERLOSS_POINTS` defaults to 15 here (5 with `-short`), each played four ways, and `POWERLOSS_KEEP` works as above. A change to how the replicator stages, uploads or removes a file must keep the test failing when a step is left out: without syncing a staged file, without syncing the folder after a file is renamed, or when the last staged file is removed once uploaded, the test fails within its first moments.
 
 ## Out of memory and failed writes
 
-The tests of `oom_test.go` take memory away from SQLite while the driver writes: `csqlite.SetAllocFault` fails the allocations a test picks. Whatever allocation fails, a caller told that its statement committed finds what it wrote, a caller told that it failed finds nothing of it, no statement runs twice, and the file passes `integrity_check`.
+The tests in `oom_test.go` fail SQLite allocations while the driver writes, using `csqlite.SetAllocFault`. No matter which allocation fails, a caller told its statement committed must find what it wrote, a caller told its statement failed must find nothing of it, no statement may run twice, and the file must pass `integrity_check`.
 
-- `TestBatchOutOfMemory` runs one batch of group commit with one of its allocations failing, and with every allocation from that one on failing. `TestExecOutOfMemory` runs a statement alone with one of its allocations failing. `TestQueryOutOfMemory` reads rows that way, from a UTF-8 and a UTF-16 database: a row that comes without an error is the row of the database.
+- `TestBatchOutOfMemory` runs one group commit batch with a single allocation failing, and again with every allocation from that one on failing. `TestExecOutOfMemory` runs a statement alone with one allocation failing. `TestQueryOutOfMemory` reads rows the same way from a UTF-8 and a UTF-16 database: any row returned without an error must match the database.
 - `TestMergeOutOfMemory` has 16 goroutines insert through `database/sql` while one allocation in every few hundred fails.
-- `TestFaultThenFTS5` (`spent_test.go`) has two connections take turns inserting into an FTS5 table while one allocation fails, one write fails, one write finds the disk full or an interrupt arrives, and checks that the index still matches the table. `TestSpentConnection`, `TestSpentInTransaction` and `TestSpentBetweenStatements` check the rule that keeps it so, and `TestCheckpointFailureKeepsConnection` what the rule leaves out (see [architecture.md](architecture.md#after-out-of-memory-an-io-error-or-a-full-disk)).
+- `TestFaultThenFTS5` (`spent_test.go`) has two connections take turns inserting into an FTS5 table while an allocation fails, a write fails, a write hits a full disk or an interrupt arrives, then checks that the index still matches the table. `TestSpentConnection`, `TestSpentInTransaction` and `TestSpentBetweenStatements` test the rule that keeps it so, and `TestCheckpointFailureKeepsConnection` tests what the rule leaves out (see [architecture.md](architecture.md#after-out-of-memory-an-io-error-or-a-full-disk)).
 
-SQLite serves most small allocations of a connection from a pool of its own, which the hook does not see. So these tests also run on a connection that holds 60 prepared statements, which fills the pool: a batch then makes about 400 allocations that can fail instead of 160.
+SQLite serves most small allocations of a connection from its own pool, which the hook does not see. To cover those paths, these tests also run on a connection holding 60 prepared statements to fill the pool, raising the number of allocations that can fail per batch from about 160 to about 400.
 
-A point is one allocation or one write that fails. Each test first counts the points of its work, then tries `FAULT_POINTS` of them, spread evenly from a first one picked at random: 40 when it is not set, 10 with `-short` or on Windows (where a point takes several times longer), and every point with `FAULT_POINTS=0`, which takes about four minutes. A point that fails does so again with `FAULT_POINTS=0`. A change to `runBatch`, to when a connection is dropped or to how a row is read must keep them red with `FAULT_POINTS=0` for each of the faults they found: going on with a batch whose prepare ended the transaction, preparing the empty text after the last statement of an `Exec`, using a connection again after `SQLITE_NOMEM`, `SQLITE_IOERR` or `SQLITE_FULL`, answering `driver.ErrBadConn` for a later statement of an `Exec`, and giving an empty text for one SQLite had no memory to convert.
+A point is one allocation or one write that fails. Each test first counts the points in its work, then runs `FAULT_POINTS` of them, spread evenly from a first one picked at random. The default is 40, or 10 with `-short` or on Windows (where each point takes several times longer). Setting `FAULT_POINTS=0` tests every point and takes about four minutes. Any point that fails does so again with `FAULT_POINTS=0`.
+
+Changes to `runBatch`, when a connection is dropped, or how a row is read must keep these tests failing with `FAULT_POINTS=0` for each fault they caught:
+
+- Continuing a batch whose prepare ended the transaction.
+- Preparing the empty text after the last statement of an `Exec`.
+- Reusing a connection after `SQLITE_NOMEM`, `SQLITE_IOERR` or `SQLITE_FULL`.
+- Returning `driver.ErrBadConn` for a later statement of an `Exec`.
+- Returning empty text for text SQLite had no memory to convert.
 
 ## SQLite's fuzz cases
 
-`TestFuzzData` runs the cases SQLite's `fuzzcheck` runs (`test/fuzzdata*.db` of the SQLite source release, about 46,000) on the engine, with fuzzcheck's limits and settings: SQL scripts on an empty database and on damaged database images, and scripts that carry their own image. A case fails when the process crashes, a statement still runs a minute after an interrupt, or a host callback panics. An SQL error is no failure. The test skips without the cases:
+`TestFuzzData` runs the roughly 46,000 cases from SQLite's `fuzzcheck` (`test/fuzzdata*.db` in the SQLite source release) on the engine with fuzzcheck's limits and settings. These cover SQL scripts on an empty database, SQL scripts on damaged database images, and scripts that carry their own image. A case fails if the process crashes, a statement is still running a minute after an interrupt, or a host callback panics. An SQL error is not a failure. Without the cases, the test skips:
 
 ```sh
 go run scripts/fuzzdata.go     # into .build/fuzzdata, the source zip checked against its SHA3-256
 FUZZDATA=$PWD/.build/fuzzdata go test -run TestFuzzData ./internal/csqlite
 ```
 
-It takes about 20 seconds on an Apple M-series Mac. `make check` runs it once the cases are in `.build/fuzzdata`, and CI runs it on every target (on Windows, where making and deleting a file is slow, a quarter of the cases, another quarter each run, and all of them once a week), where `FUZZDATA_REQUIRED` makes missing cases fail instead of skip. When the process dies, `.build/fuzzdata/running` names the case, and `FUZZDATA_CASE=fuzzdata3.db:1:17` runs that one alone. The engine cannot call a progress handler in Go, so a statement is interrupted after 200 ms (`FUZZDATA_STMT_MS`) where fuzzcheck stops a case after a count of steps. fuzzcheck keeps its files in memory: here they are files of the engine's VFS in a temporary directory, and a file the SQL names elsewhere (`ATTACH '/00'`) goes in that directory too. It keeps no count of memory (`SQLITE_DEFAULT_MEMSTATUS` is 0), so the heap limits and the check for leaks are left out, and so are fuzzcheck's extensions and its checks of query results. The comment of the test lists the rest.
+The run takes about 20 seconds on an Apple M-series Mac. `make check` runs it once the cases are in `.build/fuzzdata`. CI runs it on every target with `FUZZDATA_REQUIRED` set so missing cases fail instead of skipping. On Windows, where creating and deleting files is slow, CI runs a quarter of the cases per run (rotating to another quarter each time) and all of them once a week. If the process dies, `.build/fuzzdata/running` names the case, and `FUZZDATA_CASE=fuzzdata3.db:1:17` runs that case alone.
+
+Some differences from fuzzcheck apply (the test comment lists the rest):
+
+- The engine cannot call a Go progress handler, so a statement is interrupted after 200 ms (`FUZZDATA_STMT_MS`) where fuzzcheck stops a case after a step count.
+- Rather than keeping files in memory, the test stores them through the engine's VFS in a temporary directory, and redirects paths the SQL names elsewhere (`ATTACH '/00'`) into that directory too.
+- Memory counting is off (`SQLITE_DEFAULT_MEMSTATUS` is 0), so heap limits and leak checks are left out, along with fuzzcheck's extensions and query result checks.
 
 ## SQL Logic Test
 
-`TestSQLLogic` runs [SQL Logic Test](https://sqlite.org/sqllogictest), SQLite's suite of 622 SQL scripts with the result of each query, as the suite's own full run uses its C runner: each script twice on a new database file, the second time with the optimizations of the query planner turned off, `PRAGMA integrity_check` after each statement that worked, the values of a query turned to text as the C runner does, sorted and hashed with MD5 as the script says. A statement that fails when it should not, or the other way round, a statement that leaves the database damaged, and a query that gives another result, fail the script. All of it runs, 11 million queries, in about 90 seconds on an Apple M-series Mac. The suite has no release files and its web download is closed to programs, so `scripts/slt.sh` clones it with [fossil](https://fossil-scm.org) at a pinned check-in, which fossil names by the hash of its files:
+`TestSQLLogic` runs [SQL Logic Test](https://sqlite.org/sqllogictest), SQLite's suite of 622 SQL scripts with expected query results (11 million queries in total, taking about 90 seconds on an Apple M-series Mac). It matches the suite's own full run with its C runner: each script runs twice on a fresh database file, the second time with query planner optimizations turned off. It runs `PRAGMA integrity_check` after every statement that succeeded, converts query values to text as the C runner does, and sorts and hashes them with MD5 as the script says. A script fails if a statement fails when it should succeed (or succeeds when it should fail), leaves the database damaged, or returns a different query result.
+
+Because the suite has no release files and its web download is closed to programs, `scripts/slt.sh` clones it with [fossil](https://fossil-scm.org) at a pinned check-in named by the hash of its files:
 
 ```sh
 scripts/slt.sh                 # into .build/slt (FOSSIL names fossil if it is not on PATH)
 SLT=$PWD/.build/slt/src/test go test -run TestSQLLogic ./internal/csqlite
 ```
 
-`make check` runs it once the suite is in `.build/slt`, and CI runs all of it on linux/amd64 and linux/arm64, the two engines, in the job `slt`. `SLT_FILE=index/between` runs the scripts under one folder or one script alone, and `SLT_SLICE=i/n` a share of them.
+`make check` runs `TestSQLLogic` once the suite is in `.build/slt`. CI runs the full suite on both engines (linux/amd64 and linux/arm64) in the `slt` job. Use `SLT_FILE=index/between` to run one folder or a single script, and `SLT_SLICE=i/n` to run a share of the scripts.
 
 ## The same C compiled by clang
 
-`TestDiffC` holds the engine to the same C compiled natively by clang: the C of `engine/`, its libc and its flags, as `make gen` compiles it, linked with the host callbacks of `engine/pgo/host.c`. It runs the SQL of SQLite's fuzz cases on both and fails where a statement gives something else: another result code, other column names, other rows or values (each with its type, a float to the bit), another count of changes or last rowid, another error message. A difference is a fault of the generator, of the Go host or of the Go runtime under the engine, never of SQLite, which is the same C on both sides. `engine/diff/diff.c` is the C side, and its comment says how the cases run: each on a memory database with memdb as the default VFS, so that no file of the machine plays a part, at a fixed time, with a fixed seed for `random()`. It needs LLVM 22.1.8, as `make gen` does:
+`TestDiffC` compares the engine against the same C compiled natively by clang: the C in `engine/`, its libc and its flags as `make gen` compiles them, linked with the host callbacks in `engine/pgo/host.c`. It runs the SQL from SQLite's fuzz cases on both sides and fails on any difference: result code, column names, rows or values (including type, and floats to the bit), change count, last rowid, or error message. Because both sides run the same SQLite C, any difference is a fault in the generator, the Go host or the Go runtime under the engine, never in SQLite.
+
+`engine/diff/diff.c` is the C side, and its comment says how cases run: each uses an in-memory database with memdb as the default VFS (so no file on the machine plays a part), at a fixed time and with a fixed seed for `random()`. It needs LLVM 22.1.8, just like `make gen`:
 
 ```sh
 engine/diff/diff.sh            # builds .build/diff/diff
 DIFFC=$PWD/.build/diff/diff FUZZDATA=$PWD/.build/fuzzdata go test -run TestDiffC ./internal/csqlite
 ```
 
-It compares about 480,000 statements of the 46,000 cases in about 50 seconds on an Apple M-series Mac, each side taking up to about 1.5 GB. A statement either side stops after its time ends the comparison of its case. On a damaged database SQLite may read up to 16 bytes past the end of a page, into the two pointers that start the header after it, so what it gives can depend on where its pages are (`PRAGMA integrity_check` on some images of `fuzzdata3.db` and `fuzzdata7.db` gives `SQLITE_CORRUPT` at one address and rows at another). So both sides give SQLite its page cache at the same address (`SQLITE_CONFIG_PAGECACHE`), and each case starts SQLite again on it. The test shuts SQLite down between cases: run it alone, as above, with no connection of another test open. `EXPLAIN` shows a virtual table by its address, which is left out of the comparison. Build `.build/diff/diff` again after a change to `engine/`, as `make gen` makes the engine again.
+The run compares about 480,000 statements across the 46,000 cases in about 50 seconds on an Apple M-series Mac, taking up to about 1.5 GB per side. If either side stops a statement after its time limit, comparison of that case ends. Rebuild `.build/diff/diff` after any change to `engine/`, just as `make gen` rebuilds the engine.
+
+Two details keep the two sides comparable:
+
+- On a damaged database, SQLite may read up to 16 bytes past the end of a page into the two pointers starting the next header, so results can depend on page addresses (`PRAGMA integrity_check` on some images of `fuzzdata3.db` and `fuzzdata7.db` gives `SQLITE_CORRUPT` at one address and rows at another). Both sides therefore place SQLite's page cache at the same address (`SQLITE_CONFIG_PAGECACHE`) and start SQLite again on it for each case. Because the test shuts SQLite down between cases, run it alone as shown above, with no connection of another test open.
+- `EXPLAIN` shows a virtual table by its address, so that address is left out of the comparison.
 
 ## The S3 client and the replica
 
-The tests of `replica` and `replica/internal/s3` that need a store run against MinIO when `MINIO` names a minio binary, and are skipped otherwise. MinIO no longer publishes binaries, so build the release CI uses:
+Tests in `replica` and `replica/internal/s3` that need a store run against MinIO when `MINIO` names a minio binary, and skip otherwise. Because MinIO no longer publishes binaries, build the release CI uses:
 
 ```sh
 GOBIN=$PWD/.build go install github.com/minio/minio@RELEASE.2025-09-07T16-13-09Z
 MINIO=$PWD/.build/minio go test ./replica/...
 ```
 
-The tests start it on a free port and stop it. `S3_TEST_ENDPOINT` (with `S3_TEST_REGION`, `S3_TEST_BUCKET`, `S3_TEST_ACCESS_KEY`, `S3_TEST_SECRET_KEY`) runs them against a store that runs already, such as R2. The bucket must exist. The tests that count or break requests go through a proxy on this machine, which signs nothing again: they are skipped against a store that refuses a request signed for another host, as R2 and AWS do. On R2 a test that restores many times takes minutes, so give `go test` a longer `-timeout`. With the MinIO image of that release already pulled, run it in Docker:
+The tests start MinIO on a free port and stop it when done. To run against an already running store such as R2, set `S3_TEST_ENDPOINT` along with `S3_TEST_REGION`, `S3_TEST_BUCKET`, `S3_TEST_ACCESS_KEY` and `S3_TEST_SECRET_KEY` (the bucket must already exist). Tests that count or break requests go through a local proxy that does not re-sign requests, so they skip against stores that refuse requests signed for another host, as R2 and AWS do. On R2, a test that restores many times takes minutes, so pass a longer `-timeout` to `go test`. With that release's MinIO image already pulled, you can run it in Docker:
 
 ```sh
 docker run -d --rm --name sqlite-minio -p 127.0.0.1:19000:9000 \
@@ -115,46 +168,157 @@ S3_TEST_ENDPOINT=http://127.0.0.1:19000 S3_TEST_REGION=us-east-1 S3_TEST_BUCKET=
 docker stop sqlite-minio
 ```
 
-`TestCreateBucket` only runs against a MinIO the tests start, so it never makes buckets in another store. CI runs them in the job `s3`, where `S3_TEST_REQUIRED` makes a missing store fail instead of skip. `replica/internal/s3test` starts the store for the tests of other packages.
+`TestCreateBucket` only runs against a MinIO the tests start, so it never creates buckets in another store. CI runs these tests in the `s3` job with `S3_TEST_REQUIRED` set so a missing store fails instead of skipping. `replica/internal/s3test` starts the store for tests in other packages.
 
-The tests of `replica` rebuild the database from the files in the store, checking every checksum. `TestTwoReplicators` has two replicators with the same history write to one replica: the second must stop with `ErrConflict` at its first file, and the replica must hold the first one's database. `TestStaleReplicator` cuts the second off from the store while the first uploads, compacts and deletes the level 0 files the second would write: once back, the second must stop with `ErrConflict` and upload nothing. `TestRecheckLostAnswer` loses the answer of an upload the store took, then moves the clock past the time of that check: the replicator must see the file is its own and go on. `TestCloseHoldsStaging` starts a second replicator of the database while `Close` uploads what it staged: it must fail until that upload is done. `TestCloseEndsSync` closes while the upload of a Sync hangs: when Close returns, the Sync must have ended, and a Sync after Close must fail. `TestDiverged` checks that a replica written from another database is refused, and taken over with `FreshStart`. The tests of `Restore` restore every TXID and the time after each, refuse a replica with a missing, damaged or wrong file (also one cut where ltx's decoder would panic, and one whose checksums all agree but that `integrity_check` fails), and go on replicating from a restored database. `TestRestoreLevels` restores from a snapshot and compacted files, each TXID a file ends at and each time. `TestCompactLeftovers` leaves the files of a killed compaction, in a folder whose name has glob characters: the next New must remove them. `TestCompactDirMode` checks that only the user can read the folder of a compaction. `TestMergeCanceled` merges with an ended context: the merge must stop with its error, as ltx's Compactor does not look at it. `TestCompactLeftoversLink` names the database through a link to its file: the leftovers must go from the folder of the file. `TestRestoreBadTime` puts a later time in the header of the last file, its checksum left as it was: a restore to a time after every state must fail, not give an older one. `TestRestoreBadTimeLevels` has a level 0 file made after that time and a level 1 file whose time was damaged: the restore must check both and fail. `TestRestoreFileGone` deletes a file the restore planned to read just before it reads it: the restore must plan again and give the same state from the files left. `TestRetention` moves a clock over thirteen hours with a retention of three: after each pass of compaction, snapshots and retention, the replica must restore the database as it was a retention ago and every kept point from the oldest kept snapshot on, and hold no file that no restore or compaction needs. `TestIdle` counts the requests through a proxy: at most about one upload of level 0 each `SyncInterval` while the database is busy, and none once it is idle and the due work is done. `TestKill` kills a process that writes and replicates, ten times: after each kill, 2.5 to 4 seconds after the writes start, the replica must restore a whole database with every transaction entirely there or not at all, and the commits made 2 seconds before the kill (not checked against a store set with `S3_TEST_ENDPOINT`, which may be far away). `-short` skips it. `TestOutage` takes the store down for three seconds under writes, answering 503 and then dropping connections: the writes take no longer, the WAL and the staging folder stay bounded, staging stops at `StagingLimit`, the requests back off, and once the store is back a Sync uploads all that is staged and the replica restores to the database. `TestSyncStopped` checks that Sync goes on from a stopped staging at once, without waiting for the uploads in the background. `TestCloseStagingStopped` closes while staging is stopped at `StagingLimit`, the store back up: the replica must restore the database with what was committed while staging was stopped. `TestCloseStagingStoppedFails` has the first upload of that Close fail: Close must give `ErrStagingFull`, and the next replicator must upload the rest. `TestNoSecrets` collects every error and status a program sees from a store that puts the headers of the request in its errors, and finds neither the secret nor the session token. `TestProbeLostAnswer` loses the answer of the first PUT of the check New makes of the store: sent again, it gets 412, and New must go on. In `replica/internal/s3`, `TestErrorScrubsRotatedToken` changes the credentials while a request waits for its answer: its error must not have the old token. `TestErrorScrubsEveryField` has the store copy the token into the code, message and request ID of its error, the request ID header, a Content-Range, an upload ID (also in the URL of a request whose connection it drops, escaped) and the size of a listed object: no error may have it. `TestRetries` has the store answer 5xx and 429 and drop connections a few times: the request must be sent again, the same, up to 3 times in all, a 4xx never, and a wait in between must end with its context, the error giving both. `TestStalled` has the store stop in the middle of an answer, of an error and of an upload it does not read: each request must end with an error once nothing moved for a while, and not be sent again. `TestListRepeatedKey` has a list give the same object twice in a row, as MinIO does at times while objects are written: it must come once, and `TestListChecksPages` checks that a key given again for another object is an error, and so are pages that give only repeats on new tokens. `TestSoak` runs for the time `REPLICA_SOAK` gives (such as `10m`) and is skipped without it: writers, a store that goes down at random, a small staging limit and compaction, snapshots and retention every few seconds, then every point the replica still has must restore. `BenchmarkGroupCommit` runs group commit inserts with replication off and on. For a fair figure, run the store on other cores than the benchmark, as a store on another machine would be. With `LITESTREAM` naming a litestream binary (v0.5.18, `go install github.com/benbjohnson/litestream/cmd/litestream@v0.5.18`), `TestLitestreamRestore` has it restore the replica at every TXID and time, and checks that it gives the same bytes as `Restore`. CI sets it.
+The tests in `replica` rebuild the database from the files in the store and check every checksum:
+
+- `TestTwoReplicators`: two replicators with the same history write to one replica. The second must stop with `ErrConflict` at its first file, and the replica must hold the first replicator's database.
+- `TestStaleReplicator`: cuts the second replicator off from the store while the first uploads, compacts and deletes the level 0 files the second would write. Once back, the second must stop with `ErrConflict` and upload nothing.
+- `TestRecheckLostAnswer`: drops the answer to an upload the store took, then moves the clock past that check window. The replicator must see the file is its own and continue.
+- `TestProbeLostAnswer`: drops the answer to the first PUT of `New`'s store check. Sent again, it gets 412, and `New` must continue.
+- `TestCloseHoldsStaging`: starts a second replicator while `Close` uploads what it staged. It must fail until that upload finishes.
+- `TestCloseEndsSync`: closes while a Sync upload hangs. When Close returns, the Sync must have ended, and a Sync after Close must fail.
+- `TestDiverged`: checks that a replica written from another database is refused, and can be taken over with `FreshStart`.
+- `Restore` tests: restore every TXID and the time after each, refuse a replica with a missing, damaged or wrong file (including one cut where ltx's decoder would panic, and one whose checksums all agree while `integrity_check` fails), and continue replicating from a restored database.
+- `TestRestoreLevels`: restores from a snapshot and compacted files at each TXID where a file ends and at each time.
+- `TestRestoreBadTime`: puts a later time in the last file's header while leaving its checksum as it was. Restoring to a time after every state must fail instead of returning an older one.
+- `TestRestoreBadTimeLevels`: pairs a level 0 file made after that time with a level 1 file whose time was damaged. Restore must check both and fail.
+- `TestRestoreFileGone`: deletes a file the restore planned to read right before it reads it. Restore must plan again and return the same state from the remaining files.
+- `TestCompactLeftovers`: leaves files from a killed compaction in a folder whose name contains glob characters. The next New must remove them.
+- `TestCompactDirMode`: checks that only the user can read the compaction folder.
+- `TestCompactLeftoversLink`: names the database through a link to its file and checks that leftovers are removed from the folder of the file.
+- `TestMergeCanceled`: merges with an ended context and checks that the merge stops with its error, since ltx's Compactor does not look at it.
+- `TestRetention`: moves a clock across 13 hours with a 3-hour retention. After each pass of compaction, snapshots and retention, the replica must restore the database as it was one retention period ago and every kept point from the oldest kept snapshot on, while holding no file that neither a restore nor a compaction needs.
+- `TestIdle`: counts requests through a proxy. While the database is busy, there is at most about one level 0 upload per `SyncInterval`, and none once it is idle and due work is done.
+- `TestKill` (skipped by `-short`): kills a process that writes and replicates, ten times, 2.5 to 4 seconds after writes start. After each kill, the replica must restore a whole database with every transaction entirely there or not at all, including commits made 2 seconds before the kill (not checked against a store set with `S3_TEST_ENDPOINT`, which may be far away).
+- `TestOutage`: takes the store down for three seconds under writes, answering 503 and then dropping connections. Writes take no longer, the WAL and staging folder stay bounded, staging stops at `StagingLimit`, requests back off, and once the store is back, a Sync uploads everything staged and the replica restores to the database.
+- `TestSyncStopped`: checks that Sync resumes from stopped staging at once, without waiting for background uploads.
+- `TestCloseStagingStopped`: closes while staging is stopped at `StagingLimit` with the store back up. The replica must restore the database including what was committed while staging was stopped.
+- `TestCloseStagingStoppedFails`: makes the first upload of that Close fail. Close must return `ErrStagingFull`, and the next replicator must upload the rest.
+- `TestNoSecrets`: collects every error and status a program sees from a store that puts request headers in its errors, and checks that neither the secret nor the session token appears.
+
+In `replica/internal/s3`:
+
+- `TestErrorScrubsRotatedToken`: changes credentials while a request waits for its answer and checks that its error does not contain the old token.
+- `TestErrorScrubsEveryField`: has the store copy the token into the error code, message and request ID, the request ID header, a Content-Range, an upload ID (also escaped in the URL of a request whose connection is dropped) and a listed object's size. No error may contain it.
+- `TestRetries`: has the store answer 5xx and 429 and drop connections a few times. The same request must be sent again, up to 3 times in all, never on 4xx, and any wait between tries must end with its context, with the error reporting both.
+- `TestStalled`: has the store stop in the middle of an answer, an error, and an upload it does not read. Each request must end with an error once nothing moves for a while, and must not be retried.
+- `TestListRepeatedKey`: returns the same object twice in a row (as MinIO sometimes does while objects are written) and checks it is returned once.
+- `TestListChecksPages`: checks that a repeated key for another object is an error, and so are pages that return only repeats on new tokens.
+
+`TestSoak` runs for the duration in `REPLICA_SOAK` (such as `10m`) and skips without it. It combines writers, a store that goes down at random, a small staging limit, and compaction, snapshots and retention every few seconds, then checks that every point the replica still has restores. `BenchmarkGroupCommit` runs group commit inserts with replication off and on. For a fair figure, run the store on other cores than the benchmark, as a store on another machine would be. With `LITESTREAM` naming a litestream binary (v0.5.18, `go install github.com/benbjohnson/litestream/cmd/litestream@v0.5.18`), `TestLitestreamRestore` has it restore the replica at every TXID and time and checks that it gives the same bytes as `Restore`. CI sets it.
 
 ## Capture
 
-The tests of `replica/internal/capture` check that the staged LTX files rebuild the database. `TestKill` kills a process that writes from six goroutines and stages, twelve times: after each kill the staged files must rebuild a whole database with every transaction entirely there or not at all, nothing of a transaction rolled back after it spilled to the WAL, and the commits made 300 ms before the kill, and the next process must go on from them without a full copy. With `SQLITE3` set, `TestOtherProcess` has the sqlite3 shell write and checkpoint the database: what it appends is staged as usual, and a checkpoint it runs must lead to a full copy. `TestCheckpointLost` does the same from a connection of the test that is not the driver's, so it runs without the shell. `TestStagingLimit` uploads nothing until staging stops at `Options.Limit`: the WAL must stay bounded meanwhile, and once all is uploaded a full copy must follow and rebuild the database. `TestStagingLimitLost` has another process checkpoint after each change, so that each step stages a full copy: those count, so staging stops all the same. `TestStagingLimitReopen` closes and opens five times with nothing uploaded, the WAL started over each time: Open must not stage a full copy past the limit, and once all is uploaded one must follow. `TestStagingLimitLarge` opens a database larger than the limit twice, nothing uploaded: its full copy must not stop staging, also after the restart. `TestStagingLimitSyncDir` stops with a staged file whose folder did not sync, and `TestStagingLimitStep` passes the limit at the read of a step: that step must stage no more. `TestSyncDirIdle` has the folder fail to sync and then nothing committed: the next step must make the staged file durable. `TestCheckpointAtCommit` writes with no step: the writes must keep the WAL at about `CheckpointFrames` frames by staging and checkpointing as they commit, and while the staging folder fails to sync they must checkpoint nothing. `TestStagingLimitAtCommitSyncDir` passes the limit at a write while the folder of the last staged file has not synced: the WAL must not start over before it does. `TestCheckpointAtCommitEvery` writes beside a reader that keeps the WAL from starting over: the writes must stage and checkpoint once each `CheckpointFrames` frames, not at each commit, and the WAL must start over once the reader has ended. `TestCheckpointAtCommitStartOver` has the WAL start over and pass its old length in one transaction: the writes must checkpoint it at `CheckpointFrames` frames all the same. `TestWALLimitAtCommit` takes the WAL past `_wal_limit` beside a reader: the checkpoint that waits for the reader must come with that commit, and after it the writes must leave the WAL alone until it has grown by a quarter of the limit, also when a step runs in between. `TestWALLimitUnderCheckpointFrames` sets a limit of fewer frames than `CheckpointFrames`: the WAL must start over at the limit. `TestDueShorterWAL` checks the rule itself: a WAL shorter than at the last checkpoint has started over, and a writer that commits before `Open` has read the page size is not asked to checkpoint. `TestCheckpointAtCommitOldReader` keeps an old snapshot open across those checkpoints, and `TestCloseDuringCommitted` closes while a write is inside the capturer. `TestCloseReportsLater` closes with the error of a write not yet reported: Close must give it to `OnError` with no lock held, as `OnError` here calls the capturer back. `TestReportUnlocked` has `OnError` call the capturer when a step stages a full copy: the step must not wait for it. `TestVerifyTruncated` cuts a staged file at every length: `Verify` must give an error each time, not a panic. `TestOpenSyncsFolders` checks that the first Open syncs each folder it made for staging, up to the database's. `TestOpenStagedElsewhere` holds the lock of the staging as another process would: Open must fail and leave the staging as it is. `TestCloseStagingStopped` closes with staging stopped at the limit, also while a write transaction keeps it from checkpointing: Close must give `ErrStagingFull`. `TestCloseHolds` closes with `Hold`: the staging must stay locked until `Unlock`. `TestCloseDuringSync` closes while a Sync waits for a write transaction: Close must not wait for it. `TestSyncWaitsBounded` has a Sync wait behind that one: it must give up at its deadline. `-short` skips `TestKill`.
+The tests in `replica/internal/capture` check that the staged LTX files rebuild the database.
+
+Crash recovery and external writers:
+
+- `TestKill` (skipped by `-short`): kills a process that writes from six goroutines and stages, twelve times. After each kill, the staged files must rebuild a whole database with every transaction entirely there or not at all, nothing from a transaction rolled back after spilling to the WAL, and the commits made 300 ms before the kill. The next process must continue from them without a full copy.
+- `TestOtherProcess`: with `SQLITE3` set, has the sqlite3 shell write and checkpoint the database. What it appends is staged as usual, and a checkpoint it runs must lead to a full copy.
+- `TestCheckpointLost`: tests the same thing from a non-driver connection of the test, so it runs without the shell.
+
+Staging limits and directory syncs:
+
+- `TestStagingLimit`: uploads nothing until staging stops at `Options.Limit`. The WAL must stay bounded meanwhile, and once everything is uploaded, a full copy must follow and rebuild the database.
+- `TestStagingLimitLost`: has another process checkpoint after each change so each step stages a full copy. Those copies count, so staging still stops.
+- `TestStagingLimitReopen`: closes and opens five times with nothing uploaded and the WAL started over each time. Open must not stage a full copy past the limit, and once everything is uploaded, a full copy must follow.
+- `TestStagingLimitLarge`: opens a database larger than the limit twice with nothing uploaded. Its full copy must not stop staging, even after the restart.
+- `TestStagingLimitSyncDir`: stops with a staged file whose folder did not sync.
+- `TestStagingLimitStep`: passes the limit at the read of a step, and that step must stage no more.
+- `TestSyncDirIdle`: fails the folder sync and then commits nothing. The next step must make the staged file durable.
+
+Checkpoints on commit:
+
+- `TestCheckpointAtCommit`: writes with no step. Writes must keep the WAL at about `CheckpointFrames` frames by staging and checkpointing as they commit, and must checkpoint nothing while the staging folder fails to sync.
+- `TestStagingLimitAtCommitSyncDir`: passes the limit on a write while the last staged file's folder has not synced. The WAL must not start over before it syncs.
+- `TestCheckpointAtCommitEvery`: writes beside a reader that keeps the WAL from starting over. Writes must stage and checkpoint once each `CheckpointFrames` frames (not at every commit), and the WAL must start over once the reader ends.
+- `TestCheckpointAtCommitStartOver`: lets the WAL start over and pass its old length in one transaction. Writes must still checkpoint it at `CheckpointFrames` frames.
+- `TestWALLimitAtCommit`: pushes the WAL past `_wal_limit` beside a reader. The checkpoint that waits for the reader must come with that commit, and afterward writes must leave the WAL alone until it grows by a quarter of the limit, even when a step runs in between.
+- `TestWALLimitUnderCheckpointFrames`: sets a limit smaller than `CheckpointFrames`. The WAL must start over at the limit.
+- `TestDueShorterWAL`: checks the rule itself: a WAL shorter than at the last checkpoint has started over, and a writer that commits before `Open` has read the page size is not asked to checkpoint.
+- `TestCheckpointAtCommitOldReader`: keeps an old snapshot open across those checkpoints.
+
+Closing, errors, locks and verification:
+
+- `TestCloseDuringCommitted`: closes while a write is inside the capturer.
+- `TestCloseReportsLater`: closes with an unreported write error. Close must pass it to `OnError` with no lock held, since `OnError` here calls back into the capturer.
+- `TestReportUnlocked`: has `OnError` call the capturer when a step stages a full copy. The step must not wait for it.
+- `TestVerifyTruncated`: cuts a staged file at every length and checks that `Verify` returns an error each time, not a panic.
+- `TestOpenSyncsFolders`: checks that the first Open syncs each folder it created for staging, up to the database's folder.
+- `TestOpenStagedElsewhere`: holds the staging lock as another process would. Open must fail and leave staging unchanged.
+- `TestCloseStagingStopped`: closes with staging stopped at the limit, including while a write transaction keeps it from checkpointing. Close must return `ErrStagingFull`.
+- `TestCloseHolds`: closes with `Hold`. The staging must stay locked until `Unlock`.
+- `TestCloseDuringSync`: closes while a Sync waits for a write transaction. Close must not wait for it.
+- `TestSyncWaitsBounded`: has a Sync wait behind that one and checks that it gives up at its deadline.
 
 ## The queue
 
-The tests of `queue` hold it to what its docs say it does in the extreme cases, each case in a test of its own: a large backlog (`TestBacklog`), the memory of Consume with messages of 1 MiB (`TestConsumerMemory`), cleanup of the rows kept for keys (`TestCleanupKeepsUp`), the pages of deleted messages used again (`TestFileStopsGrowing`), the rows of keys staying at what `Dedup` keeps (`TestKeysSteady`), 64 subscriptions (`TestManySubscriptions`), a subscription nobody handles (`TestStoppedSubscription`), the dead messages capped while a handler always fails (`TestDeadCapped`), a full disk (`TestConsumeDiskFull`, with `vfs.SetFault`) and the CPU of a Consume with nothing to do (`TestIdleCPU`, not on Windows). The days of the docs are milliseconds there. By default the tests run small. With `QUEUE_STRESS` set they run at the sizes of the docs, a million messages, 2,000 of 1 MiB, 10,000 dead messages and 20 attempts, and the tests below run longer, which takes minutes:
+The `queue` tests check each documented extreme case in its own test, scaling days down to milliseconds:
+
+- `TestBacklog`: a large backlog.
+- `TestConsumerMemory`: memory use of Consume with 1 MiB messages.
+- `TestCleanupKeepsUp`: cleanup of the rows kept for keys.
+- `TestFileStopsGrowing`: reuse of pages from deleted messages.
+- `TestKeysSteady`: rows of keys staying at what `Dedup` keeps.
+- `TestManySubscriptions`: 64 subscriptions.
+- `TestStoppedSubscription`: a subscription nobody handles.
+- `TestDeadCapped`: dead messages staying capped while a handler always fails.
+- `TestConsumeDiskFull`: a full disk (with `vfs.SetFault`).
+- `TestIdleCPU`: CPU use of a Consume with nothing to do (not on Windows).
+
+By default these tests run small. With `QUEUE_STRESS` set, they run at the documented sizes (a million messages, 2,000 of 1 MiB, 10,000 dead messages and 20 attempts), and the tests below run longer, which takes minutes:
 
 ```sh
 QUEUE_STRESS=1 go test -timeout 1h ./queue
 ```
 
-`TestCrashingHandler`, `TestKilledHolder`, `TestKillKeepsPublished` and `TestProcessesNoLocked` run the queue in processes of their own: the test binary, started with `QUEUE_TEST_HELPER` naming what to run. A handler that makes its process exit each time must leave its message dead after `MaxAttempts` takes. A Consume that waits must take the message of a killed process within a second of the end of its hold. A process killed while it publishes and consumes must lose no message whose `Publish` or commit returned. A process that publishes, consumes and writes rows of its own as fast as it can, and three that do it at a normal load on one database, must get no error, so no `database is locked`. Three processes that all write as fast as they can may get it (see [database-is-locked.md](database-is-locked.md)): `TestProcessesFullLoad` runs them when `QUEUE_PROCESSES_FULL` is set. `TestPowerLoss` of `queue` plays a power loss as the tests of the driver do (see [Power loss](#power-loss)), while goroutines publish and a Consume handles messages: each message whose `Publish` or commit returned must be in the database, or a handler got it. `POWERLOSS_POINTS` sets its moments, 60 if not set.
+Four tests run the queue in separate processes by starting the test binary with `QUEUE_TEST_HELPER` naming what to run:
 
-`TestRandom` runs operations picked by a seed, one after the other, while Consumes run: `Publish` and `PublishTx` with keys, delays and rollbacks, Consumes started and stopped (of dead messages too), subscriptions declared and removed, `Requeue`, `Delete`, and the database closed and opened again. The handlers succeed, fail, panic, return `NoRetry` or `RetryIn`, or run past `MaxRun`. At the end each message must be handled by each of its subscriptions, dead, or removed by `Unsubscribe`, `Delete` or a handler of dead messages, and no message that `Dedup` left out or a rollback took back may come. An end counts only for what it did: a handler that returned nil once Consume wrote its result (the log of Consume says when it did not), `Delete` for the IDs it says it deleted, `Unsubscribe` for the messages the subscription had. A Consume may end only as the test made it end. A failure logs its seed, and `QUEUE_SEED=<seed>` runs it again, with the same operations but not the same order of goroutines. A change to how Consume writes a result or how a queue hands messages to its first subscriptions must keep it red when a dead message is deleted instead, or the handover copies nothing (red in about half of the runs).
+- `TestCrashingHandler`: a handler that makes its process exit each time must leave its message dead after `MaxAttempts` tries.
+- `TestKilledHolder`: a waiting Consume must take the message of a killed process within a second of its hold ending.
+- `TestKillKeepsPublished`: a process killed while publishing and consuming must lose no message whose `Publish` or commit returned.
+- `TestProcessesNoLocked`: one process publishing, consuming and writing rows of its own as fast as it can, and three processes doing so at normal load on one database, must get no error, including no `database is locked`.
+
+Three processes all writing as fast as they can may hit `database is locked` (see [database-is-locked.md](database-is-locked.md)): `TestProcessesFullLoad` runs them when `QUEUE_PROCESSES_FULL` is set.
+
+`queue`'s `TestPowerLoss` plays a power loss as the driver tests do (see [Power loss](#power-loss)) while goroutines publish and a Consume handles messages. Every message whose `Publish` or commit returned must either be in the database or have been received by a handler. `POWERLOSS_POINTS` sets its moments (60 by default).
+
+`TestRandom` runs a seeded sequence of operations while Consumes run: `Publish` and `PublishTx` with keys, delays and rollbacks, Consumes started and stopped (including for dead messages), subscriptions declared and removed, `Requeue`, `Delete`, and closing and reopening the database. Handlers succeed, fail, panic, return `NoRetry` or `RetryIn`, or run past `MaxRun`.
+
+At the end, every message must be handled by each of its subscriptions, dead, or removed by `Unsubscribe`, `Delete` or a dead-message handler, and no message left out by `Dedup` or undone by a rollback may appear. An outcome counts only for what it did: a handler that returned nil once Consume wrote its result (Consume's log records when it did not), `Delete` for the IDs it reported deleting, and `Unsubscribe` for the messages the subscription had. A Consume may end only as the test made it end.
+
+A failure logs its seed, and `QUEUE_SEED=<seed>` replays the same operations (though not the same order of goroutines). A change to how Consume writes a result or how a queue hands messages to its first subscriptions must keep `TestRandom` failing if a dead message is deleted instead or if the handover copies nothing (which fails in about half of runs).
 
 ## The generated engine
 
-`internal/csqlite` holds the engine generated from `engine/`. After a change to `engine/` (the profile `engine/pgo/profile.txt` is part of it), the generator or `scripts/gen-engine.sh`, run `make gen ARCH=amd64` and `make gen ARCH=arm64` and commit the files they write with the change. Then:
+`internal/csqlite` holds the engine generated from `engine/`. After changing `engine/` (including `engine/pgo/profile.txt`), the generator or `scripts/gen-engine.sh`, run `make gen ARCH=amd64` and `make gen ARCH=arm64` and commit the files they write with the change. Then run:
 
 ```sh
 make check-gen
 ```
 
-generates both again, fails if `internal/csqlite` differs from what is checked in, and runs the post-link check on a linux binary of the package for each target: every generated function and `engine_rodata` held to llc's object.
+This generates both targets again, fails if `internal/csqlite` differs from what is checked in, and runs the post-link check on a linux binary of the package for each target, holding every generated function and `engine_rodata` to llc's object.
 
-The room for a fault on windows/amd64 (see [architecture.md](architecture.md#the-go-host)) has seven tests. `TestRoomCheck` (`internal/goasm/gen`) checks the check each kind of function gets, and `TestRoomCheckAssembles` that the assembler of windows/amd64 takes it before a long body, which Go before 1.26.11 and 1.27.4 would loop on without the no-op after the branch (golang/go#81792). `TestRoomCall` and `TestRoomWrappers` check that a call of a Go function goes through its wrapper on windows, and the wrapper, and `TestRoomAddressed` that the generator stops when the C takes the address of a Go function, which it would then call without the wrapper. `TestCallsThroughRoom` (`internal/csqlite`) requires every call of a Go function in the generated code to go through its wrapper on windows, and every wrapper to call the function, then `goasm_room`, and return. `TestFaultNearStackBottom` faults in the C at each depth over 48 KiB of fresh goroutine stacks and runs the collector after: on a Windows machine with AMX it would stop the process without the room. It faults in a function called from Go, so the wrappers are held by `TestCallsThroughRoom`, not by a fault. The post-link check reads only linux binaries, so no check holds a windows binary to the room.
+Seven tests cover the room for a fault on windows/amd64 (see [architecture.md](architecture.md#the-go-host)):
+
+- `TestRoomCheck` (`internal/goasm/gen`): verifies the check each kind of function gets.
+- `TestRoomCheckAssembles` (`internal/goasm/gen`): checks that the windows/amd64 assembler accepts it before a long body, which Go before 1.26.11 and 1.27.4 would loop on without the no-op after the branch (golang/go#81792).
+- `TestRoomCall` and `TestRoomWrappers` (`internal/goasm/gen`): check that a call to a Go function goes through its wrapper on windows, and check the wrapper itself.
+- `TestRoomAddressed` (`internal/goasm/gen`): checks that the generator stops when the C takes the address of a Go function, which it would then call without the wrapper.
+- `TestCallsThroughRoom` (`internal/csqlite`): requires every call to a Go function in the generated code to go through its wrapper on windows, and every wrapper to call the function, then `goasm_room`, and return.
+- `TestFaultNearStackBottom` (`internal/csqlite`): faults in C at each depth over 48 KiB of fresh goroutine stacks and runs the garbage collector afterward. On a Windows machine with AMX, it would stop the process without the room. Because it faults in a function called from Go, the wrappers are checked by `TestCallsThroughRoom`, not by a fault.
+
+The post-link check reads only linux binaries, so no check holds a windows binary to the room.
 
 ## The generator
 
-Without LLVM, `go test ./internal/goasm/...` runs only the rule tests of the generator. With LLVM 22.1.8 installed:
+Without LLVM, `go test ./internal/goasm/...` runs only the generator's rule tests. With LLVM 22.1.8 installed (on macOS, `brew install llvm@22`), run:
 
 ```sh
 make test-gen
 ```
 
-builds the pass into `.build/shadow.so` and runs the tests again with `GEN_LLVM` (the LLVM bin folder, from `scripts/llvm-bin.sh`) and `GEN_SHADOW_PASS` (the pass) set. `GEN_LLD` (an `ld.lld`) adds the tests that link and run samples natively. On macOS, LLVM comes from Homebrew (`brew install llvm@22`).
+This builds the pass into `.build/shadow.so` and runs the tests again with `GEN_LLVM` (the LLVM bin folder, from `scripts/llvm-bin.sh`) and `GEN_SHADOW_PASS` (the pass) set. Setting `GEN_LLD` to an `ld.lld` adds the tests that link and run samples natively.
 
-The tests that link and run samples (`TestSampleRuns`, `TestVarargsNative`, `TestNarrowArgs`) need `GEN_LLD` and a linux/amd64 machine, and are skipped anywhere else. CI runs them once a week, on linux/amd64 with `GEN_LLD` set (the workflow `weekly`). So after a change to the generator or its pass, run `make test-gen` on the Mac and that workflow on the branch.
+Those sample tests (`TestSampleRuns`, `TestVarargsNative`, `TestNarrowArgs`) need `GEN_LLD` on a linux/amd64 machine and skip everywhere else. CI runs them once a week on linux/amd64 with `GEN_LLD` set in the `weekly` workflow. After changing the generator or its pass, run `make test-gen` on the Mac and run `weekly` on the branch.
