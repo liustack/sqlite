@@ -326,6 +326,39 @@ func TestRenewTryBeforeCancel(t *testing.T) {
 	checkTryBeforeCancel(t, rw.failed(), runAt.Add(-renew))
 }
 
+// Each handler gets its try before its cancel, also when another handler's
+// cancel is about to come: the second message is taken 500ms after the
+// first. The try 150ms before the first cancel fails, and the next would
+// come a renewal later, past the second cancel: one more comes 150ms
+// before it.
+func TestRenewTryBeforeEachCancel(t *testing.T) {
+	const lease, renew = 3700 * time.Millisecond, time.Second
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	rw := watchRenewals(t, db, lease, func() error { return errors.New("renewal refused") })
+	u := newUntilDone(2)
+	consume(t, q, u.h, Workers(2), rw.option(), timed(func(t *timing) {
+		t.lease, t.renew, t.retryWait = lease, renew, [2]time.Duration{150 * time.Millisecond, 5 * time.Second}
+	}))
+	runAt := func(body string) time.Time {
+		return time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1 AND body = CAST(? AS BLOB)`, body)))
+	}
+	publish(t, q, "a")
+	recv(t, u.started, "the first handler runs")
+	time.Sleep(500 * time.Millisecond)
+	publish(t, q, "b")
+	recv(t, u.started, "the second handler runs")
+	cancels := []time.Time{runAt("a").Add(-renew), runAt("b").Add(-renew)}
+	for range 2 {
+		if e := recv(t, u.ended, "a handler ends"); !errors.Is(e.cause, errHoldNotRenewed) {
+			t.Fatalf("the context of a handler ended with %v, want %v", e.cause, errHoldNotRenewed)
+		}
+	}
+	for _, c := range cancels {
+		checkTryBeforeCancel(t, rw.failed(), c)
+	}
+}
+
 // checkTryBeforeCancel fails the test unless one of tries started shortly
 // before cancel, when watchHold cancels a handler. cancel is read from the
 // table: Go's clock read the start of the hold before the take ran, so the

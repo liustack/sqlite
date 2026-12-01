@@ -1262,11 +1262,17 @@ func (c *consumer) log(level slog.Level, msg string, id int64, attempt int, err 
 // error that comes at once, as on a full disk, does not spin. A try that
 // waited busy_timeout for the write lock already is followed by the next
 // at once. When the next try would come only as watchHold cancels a
-// handler whose hold it renews, or after, one more comes before:
-// retryWait[0] before the cancel, and not sooner than retryWait[0] after
-// the try before it started. The next renewal comes renew after the try
-// that worked started: a try that failed wrote nothing, so a failure costs
-// no write.
+// handler whose hold it renews, or after, one more comes before that
+// cancel: retryWait[0] before it, and not sooner than retryWait[0] after
+// the try before it started. A cancel too close for that is passed over,
+// so that each later one still gets its try. The next renewal comes renew
+// after the try that worked started: a try that failed wrote nothing, so a
+// failure costs no write. No try starts once Consume stops.
+//
+// A try that waits for the write lock past a cancel still renews the hold
+// of the handler cancelled meanwhile, once: its message stays held while
+// the handler may still run, and comes again a hold later. The renewals
+// after leave it out until it returns.
 func (c *consumer) renewLoop() {
 	t := time.NewTimer(c.cfg.t.renew)
 	defer t.Stop()
@@ -1303,13 +1309,12 @@ func (c *consumer) renewLoop() {
 		}
 		c.failed(err)
 		next := start.Add(min(wait, c.cfg.t.renew))
-		if at := c.cancelAt(); !at.IsZero() && !next.Before(at) {
-			last := at.Add(-c.cfg.t.retryWait[0])
-			if soonest := start.Add(c.cfg.t.retryWait[0]); last.Before(soonest) {
-				last = soonest
-			}
-			if last.Before(at) {
-				next = last
+		soonest := start.Add(c.cfg.t.retryWait[0])
+		if at := c.cancelAt(soonest); !at.IsZero() && !next.Before(at) {
+			// Before at, as at is after soonest.
+			next = at.Add(-c.cfg.t.retryWait[0])
+			if next.Before(soonest) {
+				next = soonest
 			}
 		}
 		t.Reset(time.Until(next))
@@ -1317,10 +1322,12 @@ func (c *consumer) renewLoop() {
 	}
 }
 
-// cancelAt gives when watchHold next cancels a handler that runs, unless a
-// renewal extends its hold before: a renewal before the hold ends. It gives
-// the zero time when no handler runs.
-func (c *consumer) cancelAt() time.Time {
+// cancelAt gives the first time after after when watchHold cancels a
+// handler that runs, unless a renewal extends its hold before: a renewal
+// before the hold ends. It gives the zero time when there is none. A cancel
+// at after or before is left out: no try comes before it, and it would
+// hide the cancel of a handler whose hold ends later, which one still can.
+func (c *consumer) cancelAt(after time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var at time.Time
@@ -1328,7 +1335,7 @@ func (c *consumer) cancelAt() time.Time {
 		if j.returned || j.ctx.Err() != nil {
 			continue
 		}
-		if t := j.holdEnds.Add(-c.cfg.t.renew); at.IsZero() || t.Before(at) {
+		if t := j.holdEnds.Add(-c.cfg.t.renew); t.After(after) && (at.IsZero() || t.Before(at)) {
 			at = t
 		}
 	}
