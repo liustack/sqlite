@@ -516,29 +516,75 @@ func TestBusyTimeoutFailedPragma(t *testing.T) {
 	}
 }
 
-// A commit of another process while this one checkpoints leaves frames the
-// checkpoint did not see, so the next writer cannot start the WAL over and
-// adds its frames at the end, as every writer after it does until a later
-// checkpoint. Then each commit writes past the end of the file, and its sync
-// waits longer on some disks: on ext4 a writer that wrote all the time beside
-// another process committed at a third of its speed. So the checkpoint runs
-// once more at once, and copies those frames too.
+// A writer of another process can take the write lock of SQLite while this
+// process checkpoints. What it commits comes after the frames the
+// checkpoint copied, so the next writer cannot start the WAL over, and adds
+// its frames at the end, as every writer after it does until a later
+// checkpoint. Then each commit writes past the end of the file, and its
+// sync waits longer on some disks: on ext4 a writer that wrote all the time
+// beside another process committed at a third of its speed. So the driver
+// checkpoints once more, and the WAL starts over at the next commit.
 func TestCheckpointAfterOtherProcessCommitted(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(50)")
+	walTable(t, db)
+	p := startPeer(t, "driver", path)
+	p.want(`SELECT count(*) FROM t`, "2000")
+	// It commits while the checkpoint runs.
+	checkpointBeside(t, db, func() {
+		p.want(`INSERT INTO t VALUES (2000, randomblob(1000))`, "")
+	})
+	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 0`)
+	if n := walFrames(t, db); n > 10 {
+		t.Errorf("the WAL has %d frames after the commit that followed the checkpoint, want it started over", n)
+	}
+}
+
+// The other process takes the lock while the checkpoint runs and commits
+// after it, while a writer of this process waits for it.
+func TestCheckpointAfterOtherProcessHeldTheLock(t *testing.T) {
 	path := mPath(t)
 	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(50)")
 	walTable(t, db)
 	l := walLock(t, db)
 	p := startPeer(t, "driver", path)
 	p.want(`SELECT count(*) FROM t`, "2000")
+	checkpointBeside(t, db, func() {
+		p.want(`BEGIN IMMEDIATE`, "")
+		p.want(`INSERT INTO t VALUES (2000, randomblob(1000))`, "")
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.Exec(`UPDATE t SET v = randomblob(1000) WHERE k = 0`)
+		done <- err
+	}()
+	for start := time.Now(); !l.otherWrote.Load(); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("the writer of this process was not kept out by the other process")
+		}
+	}
+	p.want(`COMMIT`, "")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 1`)
+	if n := walFrames(t, db); n > 10 {
+		t.Errorf("the WAL has %d frames after two commits that followed the checkpoint, want it started over", n)
+	}
+}
 
-	// The sync of the database file at the end of the next checkpoint waits
-	// until the other process has committed.
+// checkpointBeside writes walTable's table until an automatic checkpoint
+// runs, and runs during while that checkpoint syncs the database file, as
+// the write lock of SQLite is free.
+func checkpointBeside(t *testing.T, db *sql.DB, during func()) {
+	t.Helper()
+	l := walLock(t, db)
 	var armed atomic.Bool
-	syncing, committed := make(chan struct{}), make(chan struct{})
+	syncing, resume := make(chan struct{}), make(chan struct{})
 	vfs.SetFault(func(name string, op vfs.Op) int {
 		if op == vfs.OpSync && strings.HasSuffix(name, "m.db") && armed.CompareAndSwap(true, false) {
 			close(syncing)
-			<-committed
+			<-resume
 		}
 		return vfs.OK
 	})
@@ -564,16 +610,10 @@ func TestCheckpointAfterOtherProcessCommitted(t *testing.T) {
 	case err := <-done:
 		t.Fatalf("no checkpoint synced the database: %v", err)
 	}
-	p.want(`INSERT INTO t VALUES (2000, randomblob(1000))`, "")
-	close(committed)
+	during()
+	close(resume)
 	if err := <-done; err != nil {
 		t.Fatal(err)
-	}
-
-	// The next commit starts the WAL over.
-	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 0`)
-	if n := walFrames(t, db); n > 10 {
-		t.Errorf("the WAL has %d frames after the commit that followed the checkpoint, want it started over", n)
 	}
 }
 

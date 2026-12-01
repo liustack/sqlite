@@ -74,25 +74,49 @@ func (c *conn) walDue(l *writeLock, frames int64, salt uint32) bool {
 // and waits for no one. One that could not run, as when c has a query open
 // or another checkpoint runs, does not count: the next commit tries again,
 // as SQLite does at each commit past wal_autocheckpoint.
-//
-// A writer of another process can commit while it runs, as the write lock
-// of SQLite is free (no writer of this process can: c holds l). The
-// checkpoint copies only the frames it saw, so the next writer cannot start
-// the WAL over, and every commit adds its frames at the end of the file
-// until the next checkpoint, each a write that makes the file longer, whose
-// sync takes longer on some disks: on ext4 with synchronous=FULL a writer
-// committed at a third of its speed. And a writer of another process that
-// waits for the lock gets it in the time of a checkpoint more often than
-// in the gaps between commits. So when the WAL grew while it ran, it runs
-// once more at once, and copies those frames, most often a few.
 func (c *conn) checkpoint(l *writeLock, frames int64) {
+	l.otherWrote.Store(false)
 	saw, _, err := c.c.Checkpoint(csqlite.CheckpointPassive)
 	if err != nil {
 		return
 	}
 	if now, salt, ok := c.c.WALNow(); ok && salt == l.walSalt && int64(now) > int64(saw) {
-		c.c.Checkpoint(csqlite.CheckpointPassive)
+		// No writer of this process could commit while it ran.
+		l.otherWrote.Store(true)
 	}
 	l.walAt = frames
+	l.walAgain = false
 	l.walCheckpoints.Add(1)
+}
+
+// The WAL starts over when a writer begins with every frame copied. While
+// the driver's checkpoint runs, the write lock of SQLite is free, and a
+// writer of another process can take it: one kept out gets in there more
+// often than between two commits. What it commits comes after the frames
+// the checkpoint copies, so the next writer cannot start the WAL over, and
+// each commit adds its frames at the end of the file until the next
+// checkpoint, a write that makes the file longer, whose sync takes longer
+// on some disks: on ext4 with synchronous=FULL a writer committed at a
+// third of its speed. So when another process wrote since the last
+// checkpoint, which then grew the WAL while it ran, or kept a writer of
+// this one out, and the WAL has not started over, the driver checkpoints
+// once more, which copies those few frames.
+
+// walMissed says the WAL has not started over since the last automatic
+// checkpoint, and another process wrote since: checkpointAgain is due, if
+// it has not run since that checkpoint. c holds the write lock l and has
+// just committed, and walDue has looked at the WAL. l.mu is held.
+func (c *conn) walMissed(l *writeLock) bool {
+	if c.walEvery <= 0 || c.walSQLite || c.closed || c.bad {
+		return false
+	}
+	return l.walAt > 0 && !l.walAgain && l.otherWrote.Load()
+}
+
+// checkpointAgain runs the checkpoint walMissed asks for, which counts as
+// no automatic checkpoint. It is called without l.mu.
+func (c *conn) checkpointAgain(l *writeLock) {
+	l.walAgain = true
+	l.otherWrote.Store(false)
+	c.c.Checkpoint(csqlite.CheckpointPassive)
 }

@@ -53,9 +53,10 @@ const pollOther = time.Millisecond
 // make it give up sooner, and only the tries in between are not counted.
 // When the other process runs this driver, its writers that this process
 // keeps out do the same. A writer that gets in while the other process
-// checkpoints leaves frames the checkpoint did not copy, so the WAL of that
-// process cannot start over for as long as this one goes on writing
-// (docs/wal-growth.md).
+// checkpoints leaves frames the checkpoint did not copy, and that process
+// checkpoints once more, so that its WAL still starts over (walMissed in
+// checkpoint.go): a connection kept out by another process marks its write
+// lock for that (otherWrote).
 //
 // The third is the context of the call, when it is done: the connection
 // gives up and gets SQLITE_BUSY, which ctxErr makes the error of the context.
@@ -94,6 +95,7 @@ func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struc
 	if freed == nil && (c.writing || c.leading) {
 		// Another process holds the lock.
 		sleep = min(sleep, pollOther)
+		c.wl.otherWrote.Store(true)
 	}
 	t := time.NewTimer(sleep)
 	defer t.Stop()
