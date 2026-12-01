@@ -9,7 +9,7 @@ audience: users
 translatedFrom: fc733e16efbf
 ---
 
-# 迁移不报 locked 错误
+# 改表结构，写入不报 locked
 
 [English](migrations.md) · 简体中文
 
