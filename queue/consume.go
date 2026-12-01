@@ -103,7 +103,9 @@ type consumeConfig struct {
 	t           timing
 	// trace, when set by a test, gets when each statement of a take
 	// started and how long it ran ("take"), its wait for the write lock
-	// counted, and the same of each read of what it took ("fetch").
+	// counted, and the same of each read of what it took ("fetch"), of
+	// each look for when the next message is due ("next"), and of each
+	// sleep before the next look ("sleep").
 	trace func(step string, start time.Time, d time.Duration)
 }
 
@@ -649,7 +651,11 @@ func (c *consumer) run(ctx context.Context) error {
 		// The signal is read before the table, so that a commit after the
 		// read ends the sleep.
 		_, fired := c.q.sig.Wait()
+		looked := time.Now()
 		until, err := c.next(ctx)
+		if c.cfg.trace != nil {
+			c.cfg.trace("next", looked, time.Since(looked))
+		}
 		if err == nil && until.IsZero() {
 			var taken int64
 			if taken, err = c.take(ctx, free); err == nil && taken == 0 {
@@ -684,7 +690,11 @@ func (c *consumer) run(ctx context.Context) error {
 		wait = c.cfg.t.retryWait[0]
 		c.worked()
 		if !until.IsZero() {
+			slept := time.Now()
 			sleep(time.Until(until), ctx.Done(), fired, nil)
+			if c.cfg.trace != nil {
+				c.cfg.trace("sleep", slept, time.Since(slept))
+			}
 		}
 	}
 }
