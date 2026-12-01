@@ -897,12 +897,14 @@ func TestStoppedSubscription(t *testing.T) {
 	// Where a commit is slow, fewer messages come in the run: enough of
 	// them for the check of their states.
 	eventually(t, time.Minute, "40 messages published", func() bool { return published.Load() >= 40 })
-	// The slower of a commit before the run and one under its load.
-	commit = max(commit, commitTime(t, db))
 	stopPub()
 	mu.Lock()
 	inRun := len(points) // the points of the run, for the checks of rows and pages
 	mu.Unlock()
+	// The slower of a commit before the run and one after it, while cleanup
+	// and the consumer still run. Not within the run: its writes would wait
+	// for the write lock with those of cleanup.
+	commit = max(commit, commitTime(t, db))
 	// Each message of the subscription goes in the end: the sampler goes
 	// on until it saw each go. A message dies and goes at a round of
 	// cleanup after stale and deadFor. Where a commit is slow, a round
@@ -929,7 +931,7 @@ func TestStoppedSubscription(t *testing.T) {
 	starved := rt.starved()
 	t.Logf("a commit takes %v, and %d times the process got no CPU", commit, len(starved))
 	if at := steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, starved); !at.IsZero() {
-		rt.log(t, points, at)
+		rt.log(t, points, at, "rows of the stopped subscription")
 	}
 	// The messages first seen after the first point: seen from their start.
 	rank := map[int]int{stateWaiting: 0, stateDead: 1, gone: 2}
@@ -1081,7 +1083,7 @@ func TestDeadCapped(t *testing.T) {
 	}
 	t.Logf("%d times the process got no CPU, %v in all", len(starved), lost)
 	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10, starved); !at.IsZero() {
-		rt.log(t, points, at)
+		rt.log(t, points, at, "dead over maxDead")
 	}
 }
 
@@ -1226,9 +1228,9 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 
 // log logs the rounds, the ticks and the stalls, by their time from the
 // first point, and the points of the last 500ms up to failed, the time of
-// the point that failed. A tick is due when the ticker's period says, the
-// time it sends.
-func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time) {
+// the point that failed, with rows, what the rows of a point count. A tick
+// is due when the ticker's period says, the time it sends.
+func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time, rows string) {
 	t.Helper()
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -1275,7 +1277,7 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time) {
 	}
 	for _, p := range points {
 		if !p.at.Before(failed.Add(-500*time.Millisecond)) && !p.at.After(failed) {
-			lines = append(lines, line{p.at, fmt.Sprintf("point: %d came, %d dead over maxDead", p.came, p.rows)})
+			lines = append(lines, line{p.at, fmt.Sprintf("point: %d came, %d %s", p.came, p.rows, rows)})
 		}
 	}
 	slices.SortStableFunc(lines, func(a, b line) int { return a.at.Compare(b.at) })
