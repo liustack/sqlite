@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,7 +23,8 @@ import (
 //
 //	go test -run '^$' -bench . -benchtime 3s ./queue
 //
-// QUEUE_BENCH_SYNC is the synchronous setting, full if not set. The
+// QUEUE_BENCH_SYNC is the synchronous setting, full if not set, and
+// QUEUE_BENCH_PREFETCH the Prefetch of each Consume, 0 if not set. The
 // database is opened with sqlite.Open, as the docs do: its pool keeps a
 // connection for each goroutine and worker.
 
@@ -96,6 +98,20 @@ func publishAll(ctx context.Context, b *testing.B, q *Queue, goroutines, n int, 
 	return &wg
 }
 
+// benchPrefetch is the Prefetch that QUEUE_BENCH_PREFETCH gives.
+func benchPrefetch(b *testing.B) int {
+	b.Helper()
+	s := os.Getenv("QUEUE_BENCH_PREFETCH")
+	if s == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return n
+}
+
 // consumeAll runs Consume with the given number of workers until n
 // distinct messages are handled, or ctx ends, and returns once Consume
 // returned: once the results are written.
@@ -110,7 +126,7 @@ func consumeAll(ctx context.Context, b *testing.B, q *Queue, workers, n int) {
 			cancel()
 		}
 		return nil
-	}, Workers(workers))
+	}, Workers(workers), Prefetch(benchPrefetch(b)))
 	if err != nil {
 		b.Fatal(err)
 	}
