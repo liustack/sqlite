@@ -5,7 +5,7 @@ read_when:
   - 被问到这个队列和 RabbitMQ、BullMQ、honker 或别的队列比怎么样
   - 改队列时可能动到这些数字，或者要重新发布它们
 audience: users
-translatedFrom: 6ade6eca3a7f
+translatedFrom: 4ad4c6f2f413
 ---
 
 # 队列和 RabbitMQ、BullMQ、honker 放在一起比
@@ -18,7 +18,7 @@ translatedFrom: 6ade6eca3a7f
 
 - **每条消息都落盘再返回时，一条一条推的话，这个队列每秒推进去的消息是 RabbitMQ quorum 队列或 BullMQ 的两到三倍。** 取出来的和 RabbitMQ 差不多，64 个 goroutine 时是 BullMQ 的两倍多一点。
 - **BullMQ 按平常的跑法，是四家里最不安全的。** 用它的指南推荐的 Redis 设置时，Redis 崩溃可能丢掉它已经收下的任务。这个队列和 honker 在任何设置下，程序崩溃都不丢东西，RabbitMQ 的 quorum 队列也一样。见[下一节](#每种设置有多安全)。
-- **一次拿 100 条，清积压快五倍多，RabbitMQ 和这个队列都是。** RabbitMQ 的文档就是建议这样跑消费者的。在这里是 `PopN` 加 `AckAll`，而且每次确认仍然是落了盘才返回。见[下文](#rabbitmq-平常的跑法)。
+- **一次拿 100 条，清积压快五倍多，RabbitMQ 和这个队列都是。** RabbitMQ 的文档就是建议这样跑消费者的。在 v0.2 里是 `PopN` 加 `AckAll`，每次确认仍然是落了盘才返回。从 v0.3 起，一个 `Consume` 用一次写入领走和空闲 worker 一样多的消息。下面的数字是 v0.2 的。见[下文](#rabbitmq-平常的跑法)。
 - **RabbitMQ 和 BullMQ 能服务很多台机器上的程序。** 这个队列是一台机器上一个文件里的一张表。
 - **放在数据库里的队列，消息能和你自己的写入一起提交。** 这个队列和 honker 都能做到，broker 和 Redis 做不到。
 - **honker 加 goroutine 不会变快**：它的每次写入都要自己付一次提交。64 个 goroutine、用 honker 自己的设置时，这个队列每秒推的消息是它的 10 倍，取的是 40 倍。
@@ -63,7 +63,7 @@ translatedFrom: 6ade6eca3a7f
 ## 第 1 档：每条消息都落盘再返回
 
 - **这个队列**：`synchronous=FULL`，默认值。
-- **RabbitMQ**：[quorum 队列](https://www.rabbitmq.com/docs/quorum-queues)，持久消息，生产者等 broker 的确认。消费者逐条确认，一次只拿一条（prefetch 为 1），和 `Pop` 一样。
+- **RabbitMQ**：[quorum 队列](https://www.rabbitmq.com/docs/quorum-queues)，持久消息，生产者等 broker 的确认。消费者逐条确认，一次只拿一条（prefetch 为 1），和只有一个 worker 的 `Consume` 一样。
 - **BullMQ**：Redis 设成 `appendfsync always`。
 - **honker**：它的绑定把 `synchronous=NORMAL` 写死了，没有选项可以改。为了这张表，把绑定改了一行，让它设成 `FULL`。
 
@@ -84,14 +84,14 @@ translatedFrom: 6ade6eca3a7f
 
 - **一个 goroutine 每发一条消息就要付一次刷盘，而各家的刷盘并不一样。** 这个驱动用 `fdatasync` 刷盘，SQLite 在 Linux 上按常规方式编译时也是这样，而反复使用的 WAL 文件长度不变：这就是 0.37 ms 的那种刷盘。honker 底下的 mattn/go-sqlite3 编出来调的是 `fsync`，它还要写文件的时间戳：这就是 1.1 ms 的那种。Redis 是往一个不断变长的文件后面追加：这就是 1.2 ms 的那种。这几种一样安全，因为读回数据需要的东西 `fdatasync` 都会写下去。
 - **goroutine 多了以后，这个队列、RabbitMQ 和 Redis 都能把很多条消息放进一次刷盘。** 在这里靠的是驱动的[合并提交](group-commit.zh-CN.md)。honker 没有这样的东西，所以 goroutine 越多它的数字越低：大家轮流写，每个还是要付自己的那次刷盘。
-- **取一条消息，这个队列要写两次，两次都落盘了 `Pop` 和 `Ack` 才返回。** RabbitMQ 的消费者把确认发出去就不等了：协议里没有对它的应答。所以 RabbitMQ 的消费者永远不知道自己的确认什么时候算安全，这里的消费者知道。
+- **处理一条消息，这个队列要写两次，一次领走它，一次写它的结果，两次都落盘了才返回。** RabbitMQ 的消费者把确认发出去就不等了：协议里没有对它的应答。所以 RabbitMQ 的消费者永远不知道自己的确认什么时候算安全，这里的消费者知道。
 - **在这一档，一次推 1000 条是四家各自最快的入队方式。** 消息成批来的时候都该这么用。
 
 ## RabbitMQ 平常的跑法
 
 有两件事能让 RabbitMQ 比上面那张表更快，每件都有代价。
 
-**消费者一次拿很多条。** prefetch 为 100 时，broker 会在消费者确认之前先发给它最多 100 条。RabbitMQ 的文档[建议 100 到 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput)。这个队列用 `PopN` 加 `AckAll` 做同样的事（[一次取多条](queue.zh-CN.md#一次取多条)），仍在第 1 档：`AckAll` 等确认落了盘才返回。
+**消费者一次拿很多条。** prefetch 为 100 时，broker 会在消费者确认之前先发给它最多 100 条。RabbitMQ 的文档[建议 100 到 300](https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch-throughput)。这个队列在 v0.2 里用 `PopN` 加 `AckAll` 做同样的事，仍在第 1 档：`AckAll` 等确认落了盘才返回。从 v0.3 起，一个 `Consume` 用一次写入领走和空闲 worker 一样多的消息（[速度](queue.zh-CN.md#有多快)）。
 
 | 每秒消息数，1 / 16 / 64 个消费者 | 一次一条 | 一次 100 条 |
 | --- | ---: | ---: |
@@ -153,9 +153,9 @@ honker 每一轮都没有失败的调用：没有出现 `database is locked`。B
 | 确认返回时确认已在盘上 | 是 | 消费者得不到通知 | 只有 `appendfsync always` 时是 | 断电后不保证 |
 | 消息和你自己的写入一起提交 | 能 | 不能 | 不能 | 能 |
 | 别的机器上的程序 | 不行 | 行 | 行 | 不行 |
-| 同一台机器上别的进程 | 行，等着的 `Pop` 一秒内看到它们的消息 | 行 | 行 | 行，几毫秒内 |
+| 同一台机器上别的进程 | 行，等着的 `Consume` 一秒内看到它们的消息 | 行 | 行 | 行，几毫秒内 |
 | 机器没了队列还在 | 到[副本](replication.zh-CN.md)最后一次上传为止 | 在，要三个或更多节点 | 到副本已经收到的为止：Redis 是先答复再发给副本 | 它自己做不到 |
-| 一个消费者一次取很多条 | 能，`PopN` 一次最多 1000 条 | 能 | 付费版能 | 能 |
+| 一个消费者一次取很多条 | 能，一个 `Consume` 一次写入领走和空闲 worker 一样多的消息 | 能 | 付费版能 | 能 |
 | 路由、定时、优先级 | 没有 | 路由、一条消息发到多个队列、优先级 | 定时、优先级、限速、等别的任务完成再跑的任务 | 优先级、定时 |
 | 语言 | Go | 大多数语言 | Node、Python、Go 等 | Python、Node、Go 等 |
 | 程序旁边还要跑什么 | 什么都不用 | 一个 broker | 一个 Redis，所有任务都放在它的内存里 | 什么都不用，但它的 Go 绑定需要 cgo |
