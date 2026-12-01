@@ -1,0 +1,597 @@
+diff --git a/busy.go b/busy.go
+index 983a990..2c51d60 100644
+--- a/busy.go
++++ b/busy.go
+@@ -7,7 +7,11 @@
+ 
+ package sqlite
+ 
+-import "time"
++import (
++	"time"
++
++	"github.com/liustack/sqlite/internal/xtrace"
++)
+ 
+ // pollOther is how long a connection that another process keeps out sleeps
+ // before it looks again (busyWait).
+@@ -60,6 +64,17 @@ const pollOther = time.Millisecond
+ // The third is the context of the call, when it is done: the connection
+ // gives up and gets SQLITE_BUSY, which ctxErr makes the error of the context.
+ func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struct{}) bool {
++	if xtrace.On {
++		var fl int64
++		if c.writing {
++			fl |= 1
++		}
++		if c.leading {
++			fl |= 2
++		}
++		xtrace.Ev('B', int64(sleep/time.Microsecond), fl)
++		defer xtrace.Ev('b', 0, 0)
++	}
+ 	var done, freed <-chan struct{}
+ 	if c.waitCtx != nil {
+ 		done = c.waitCtx.Done()
+@@ -94,6 +109,7 @@ func (c *conn) busyWait(sleep time.Duration, late bool, interrupted <-chan struc
+ 	if freed == nil && (c.writing || c.leading) {
+ 		// Another process holds the lock.
+ 		sleep = min(sleep, pollOther)
++		xtrace.Ev('P', 0, 0)
+ 	}
+ 	t := time.NewTimer(sleep)
+ 	defer t.Stop()
+diff --git a/checkpoint.go b/checkpoint.go
+index 5e5ff1f..3631740 100644
+--- a/checkpoint.go
++++ b/checkpoint.go
+@@ -7,7 +7,10 @@
+ 
+ package sqlite
+ 
+-import "github.com/liustack/sqlite/internal/csqlite"
++import (
++	"github.com/liustack/sqlite/internal/csqlite"
++	"github.com/liustack/sqlite/internal/xtrace"
++)
+ 
+ // SQLite's automatic checkpoint runs after every commit that leaves the WAL
+ // at wal_autocheckpoint frames or more. With no reader that is once each so
+@@ -75,9 +78,13 @@ func (c *conn) walDue(l *writeLock, frames int64, salt uint32) bool {
+ // or another checkpoint runs, does not count: the next commit tries again,
+ // as SQLite does at each commit past wal_autocheckpoint.
+ func (c *conn) checkpoint(l *writeLock, frames int64) {
+-	if _, _, err := c.c.Checkpoint(csqlite.CheckpointPassive); err != nil {
++	xtrace.Ev('C', frames, 0)
++	nlog, nckpt, err := c.c.Checkpoint(csqlite.CheckpointPassive)
++	if err != nil {
++		xtrace.Ev('c', -1, -1)
+ 		return
+ 	}
++	xtrace.Ev('c', int64(nlog), int64(nckpt))
+ 	l.walAt = frames
+ 	l.walCheckpoints.Add(1)
+ }
+diff --git a/internal/vfs/file.go b/internal/vfs/file.go
+index b3c6976..4da7eed 100644
+--- a/internal/vfs/file.go
++++ b/internal/vfs/file.go
+@@ -44,7 +44,9 @@ import (
+ 	"os"
+ 	"strconv"
+ 	"strings"
++	"time"
+ 
++	"github.com/liustack/sqlite/internal/xtrace"
+ 	"golang.org/x/sys/unix"
+ )
+ 
+@@ -474,9 +476,25 @@ func (f *File) sync(flags int) int {
+ 		return rc
+ 	}
+ 	tell(ChangeSync, f.path, 0, nil)
++	var xt time.Time
++	kind := int64(2)
++	if xtrace.On {
++		if f.wal != nil {
++			kind = 1
++		} else if f.inode != nil {
++			kind = 0
++		}
++		var st unix.Stat_t
++		unix.Fstat(f.fd, &st)
++		xtrace.Ev('S', kind, st.Size)
++		xt = time.Now()
++	}
+ 	if err := fullFsync(f.fd, flags&0x0F == SyncFull); err != nil {
+ 		return IOErrFsync
+ 	}
++	if xtrace.On {
++		xtrace.Ev('s', kind, int64(time.Since(xt)))
++	}
+ 	if f.dirSync {
+ 		// As os_unix, a directory that cannot be opened or synced is
+ 		// not an error: some systems cannot sync a directory.
+diff --git a/internal/vfs/file_windows.go b/internal/vfs/file_windows.go
+index dc78c13..b816d5b 100644
+--- a/internal/vfs/file_windows.go
++++ b/internal/vfs/file_windows.go
+@@ -23,9 +23,11 @@ import (
+ 	"math/rand/v2"
+ 	"os"
+ 	"strconv"
++	"strings"
+ 	"time"
+ 	"unsafe"
+ 
++	"github.com/liustack/sqlite/internal/xtrace"
+ 	"golang.org/x/sys/windows"
+ )
+ 
+@@ -294,9 +296,24 @@ func (f *File) Sync(flags int) int {
+ 		return rc
+ 	}
+ 	tell(ChangeSync, f.path, 0, nil)
++	var xt time.Time
++	kind := int64(2)
++	if xtrace.On {
++		if strings.HasSuffix(f.path, "-wal") {
++			kind = 1
++		} else if !f.noLock {
++			kind = 0
++		}
++		size, _ := f.Size()
++		xtrace.Ev('S', kind, size)
++		xt = time.Now()
++	}
+ 	if err := windows.FlushFileBuffers(f.h); err != nil {
+ 		return IOErrFsync
+ 	}
++	if xtrace.On {
++		xtrace.Ev('s', kind, int64(time.Since(xt)))
++	}
+ 	return OK
+ }
+ 
+diff --git a/internal/vfs/shm.go b/internal/vfs/shm.go
+index 6f7ad8e..1397978 100644
+--- a/internal/vfs/shm.go
++++ b/internal/vfs/shm.go
+@@ -17,6 +17,7 @@ import (
+ 	"time"
+ 	"unsafe"
+ 
++	"github.com/liustack/sqlite/internal/xtrace"
+ 	"golang.org/x/sys/unix"
+ )
+ 
+@@ -428,6 +429,14 @@ func (node *shmNode) lockDMS() int {
+ // and exclusive without unlocking it first. s.shared and s.excl are only
+ // read and written by the connection.
+ func (f *File) ShmLock(offset, n, flags int) int {
++	rc := f.shmLock(offset, n, flags)
++	if xtrace.On && offset <= 1 && flags&ShmShared == 0 {
++		xtrace.Ev('L', int64(offset)|int64(flags)<<8, int64(rc))
++	}
++	return rc
++}
++
++func (f *File) shmLock(offset, n, flags int) int {
+ 	s := f.shm
+ 	if s == nil {
+ 		return IOErrShmLock
+diff --git a/internal/vfs/shm_windows.go b/internal/vfs/shm_windows.go
+index cc514af..a778a5c 100644
+--- a/internal/vfs/shm_windows.go
++++ b/internal/vfs/shm_windows.go
+@@ -14,6 +14,7 @@ import (
+ 	"sync/atomic"
+ 	"unsafe"
+ 
++	"github.com/liustack/sqlite/internal/xtrace"
+ 	"golang.org/x/sys/windows"
+ )
+ 
+@@ -370,6 +371,14 @@ func (node *shmNode) mapRegions(want, size int, extend bool) int {
+ // winShmLock. flags is SQLITE_SHM_LOCK or SQLITE_SHM_UNLOCK with
+ // SQLITE_SHM_SHARED or SQLITE_SHM_EXCLUSIVE. A shared lock is on one slot.
+ func (f *File) ShmLock(offset, n, flags int) int {
++	rc := f.shmLock(offset, n, flags)
++	if xtrace.On && offset <= 1 && flags&ShmShared == 0 {
++		xtrace.Ev('L', int64(offset)|int64(flags)<<8, int64(rc))
++	}
++	return rc
++}
++
++func (f *File) shmLock(offset, n, flags int) int {
+ 	s := f.shm
+ 	if s == nil {
+ 		return IOErrShmLock
+diff --git a/internal/xtrace/xproc/main.go b/internal/xtrace/xproc/main.go
+new file mode 100644
+index 0000000..bd648c0
+--- /dev/null
++++ b/internal/xtrace/xproc/main.go
+@@ -0,0 +1,283 @@
++// Copyright (c) 2026 The liustack/sqlite Authors.
++// SPDX-License-Identifier: MIT
++// Use of this source code is governed by the MIT license in LICENSE at the
++// root of this repository.
++
++// xproc measures how a short command process gets the write lock while a
++// server process writes at full speed, and what a long transaction of the
++// command does to the server. Prototype harness, not for the repository.
++//
++//	xproc -run -g 64 -dur 6s -k 40 -hold 0
++package main
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"flag"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/liustack/sqlite"
++	"github.com/liustack/sqlite/internal/xtrace"
++)
++
++var (
++	run      = flag.Bool("run", false, "orchestrate a server and a command")
++	role     = flag.String("role", "", "server or cmd (children)")
++	path     = flag.String("db", "", "database")
++	g        = flag.Int("g", 64, "server goroutines")
++	dur      = flag.Duration("dur", 6*time.Second, "server run")
++	delay    = flag.Duration("delay", time.Second, "command start after server start")
++	k        = flag.Int("k", 40, "command transactions")
++	gap      = flag.Duration("gap", 20*time.Millisecond, "between command transactions")
++	hold     = flag.Duration("hold", 0, "command holds the lock this long in each transaction")
++	sleep    = flag.Duration("sleep", 0, "server goroutine sleeps between writes (0: full speed)")
++	sync_    = flag.String("sync", "FULL", "synchronous")
++	noCmd    = flag.Bool("nocmd", false, "server alone")
++	srows    = flag.Int("srows", 0, "rows each server statement inserts (0: one, a short transaction)")
++	shold    = flag.Duration("shold", 0, "each server write is a transaction that holds the lock this long (one row: few pages, few checkpoints)")
++	traceDir = flag.String("trace", "", "write the traces of the server and the command in this directory")
++	untilCmd = flag.Bool("untilcmd", false, "the server writes until the command has ended, and -dur at most")
++	cexec    = flag.Int("cexec", 0, "the command runs one autocommit INSERT of this many rows in place of each transaction (0: BEGIN, one row, COMMIT)")
++)
++
++func open() *sql.DB {
++	db, err := sqlite.Open("file:" + *path + "?_pragma=synchronous(" + *sync_ + ")")
++	if err != nil {
++		panic(err)
++	}
++	return db
++}
++
++func pct(d []time.Duration, p float64) time.Duration {
++	if len(d) == 0 {
++		return 0
++	}
++	slices.Sort(d)
++	return d[min(len(d)-1, int(float64(len(d))*p))]
++}
++
++func server() {
++	db := open()
++	defer db.Close()
++	var n, locked, other atomic.Int64
++	var mu sync.Mutex
++	var lat []time.Duration
++	began := time.Now()
++	stop := time.Now().Add(*dur)
++	var stopNow atomic.Bool
++	if *untilCmd {
++		go func() {
++			io.Copy(io.Discard, os.Stdin)
++			stopNow.Store(true)
++		}()
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < *g; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			var mine []time.Duration
++			for time.Now().Before(stop) && !stopNow.Load() {
++				t := time.Now()
++				var err error
++				if *shold > 0 {
++					err = heldWrite(db, i)
++				} else if *srows > 0 {
++					_, err = db.Exec(`INSERT INTO s(x) SELECT ? FROM (WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<?) SELECT i FROM c)`, i, *srows)
++				} else {
++					_, err = db.Exec(`INSERT INTO s(x) VALUES (?)`, i)
++				}
++				d := time.Since(t)
++				mine = append(mine, d)
++				switch {
++				case err == nil:
++					n.Add(1)
++					xtrace.Ev('R', int64(d), 0)
++				case strings.Contains(err.Error(), "locked"):
++					locked.Add(1)
++				default:
++					other.Add(1)
++					fmt.Println("server error:", err)
++				}
++				if *sleep > 0 {
++					time.Sleep(*sleep)
++				}
++			}
++			mu.Lock()
++			lat = append(lat, mine...)
++			mu.Unlock()
++		}()
++	}
++	// throughput per 500 ms
++	go func() {
++		last := int64(0)
++		for time.Now().Before(stop) && !stopNow.Load() {
++			time.Sleep(500 * time.Millisecond)
++			v := n.Load()
++			fmt.Printf("tick %d\n", v-last)
++			last = v
++		}
++	}()
++	wg.Wait()
++	ran := time.Since(began)
++	fmt.Printf("server ran %v, writes=%d (%.0f/s) locked=%d other=%d p50=%v p99=%v max=%v\n",
++		ran.Round(time.Millisecond), n.Load(), float64(n.Load())/ran.Seconds(), locked.Load(), other.Load(), pct(lat, 0.5), pct(lat, 0.99), pct(lat, 1))
++	if s := protoStats(); s != "" {
++		fmt.Println("server proto:", s)
++	}
++	xtrace.Dump()
++}
++
++func command() {
++	db := open()
++	defer db.Close()
++	db.SetMaxOpenConns(1)
++	var waits []time.Duration
++	locked := 0
++	began := time.Now()
++	for i := 0; i < *k; i++ {
++		if *cexec > 0 {
++			t := time.Now()
++			_, err := db.Exec(`INSERT INTO c(x) SELECT i FROM (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<?) SELECT i FROM r)`, *cexec)
++			waits = append(waits, time.Since(t))
++			if err != nil {
++				if strings.Contains(err.Error(), "locked") {
++					locked++
++				} else {
++					fmt.Println("cmd error:", err)
++				}
++			}
++			time.Sleep(*gap)
++			continue
++		}
++		xtrace.Ev('X', int64(i), 0)
++		t := time.Now()
++		tx, err := db.BeginTx(context.Background(), nil)
++		w := time.Since(t)
++		xtrace.Ev('x', int64(i), int64(w))
++		if err != nil {
++			if strings.Contains(err.Error(), "locked") {
++				locked++
++			} else {
++				fmt.Println("cmd error:", err)
++			}
++			waits = append(waits, w)
++			continue
++		}
++		waits = append(waits, w)
++		if _, err := tx.Exec(`INSERT INTO c(x) VALUES (?)`, i); err != nil {
++			fmt.Println("cmd insert:", err)
++		}
++		if *hold > 0 {
++			time.Sleep(*hold)
++		}
++		xtrace.Ev('Y', int64(i), 0)
++		if err := tx.Commit(); err != nil {
++			fmt.Println("cmd commit:", err)
++		}
++		xtrace.Ev('y', int64(i), 0)
++		time.Sleep(*gap)
++	}
++	total := time.Since(began)
++	p50, p90, p99, pmax := pct(waits, 0.5), pct(waits, 0.9), pct(waits, 0.99), pct(waits, 1)
++	if len(waits) > 60 {
++		waits = nil // too many to print
++	}
++	fmt.Printf("cmd txs=%d took=%v locked=%d wait p50=%v p90=%v p99=%v max=%v all=%v\n", *k, total, locked,
++		p50, p90, p99, pmax, waits)
++	if s := protoStats(); s != "" {
++		fmt.Println("cmd proto:", s)
++	}
++	xtrace.Dump()
++}
++
++func orchestrate() {
++	dir, err := os.MkdirTemp("", "xproc")
++	if err != nil {
++		panic(err)
++	}
++	defer os.RemoveAll(dir)
++	*path = filepath.Join(dir, "x.db")
++	db := open()
++	for _, s := range []string{`CREATE TABLE s(id INTEGER PRIMARY KEY, x INTEGER)`, `CREATE TABLE c(id INTEGER PRIMARY KEY, x INTEGER)`} {
++		if _, err := db.Exec(s); err != nil {
++			panic(err)
++		}
++	}
++	db.Close()
++	self, _ := os.Executable()
++	args := func(r string) []string {
++		return []string{"-role", r, "-db", *path, "-g", fmt.Sprint(*g), "-dur", dur.String(), "-k", fmt.Sprint(*k),
++			"-gap", gap.String(), "-hold", hold.String(), "-sync", *sync_, "-sleep", sleep.String(), "-srows", fmt.Sprint(*srows), "-shold", shold.String(), "-cexec", fmt.Sprint(*cexec), "-untilcmd=" + fmt.Sprint(!*noCmd)}
++	}
++	srv := exec.Command(self, args("server")...)
++	srv.Stdout, srv.Stderr = os.Stdout, os.Stderr
++	stopSrv, err := srv.StdinPipe()
++	if err != nil {
++		panic(err)
++	}
++	if *traceDir != "" {
++		srv.Env = append(os.Environ(), "XTRACE="+filepath.Join(*traceDir, "server.trace"))
++	}
++	if err := srv.Start(); err != nil {
++		panic(err)
++	}
++	var cmd *exec.Cmd
++	if !*noCmd {
++		time.Sleep(*delay)
++		cmd = exec.Command(self, args("cmd")...)
++		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
++		if *traceDir != "" {
++			cmd.Env = append(os.Environ(), "XTRACE="+filepath.Join(*traceDir, "cmd.trace"))
++		}
++		if err := cmd.Start(); err != nil {
++			panic(err)
++		}
++	}
++	if cmd != nil {
++		err = cmd.Wait()
++		time.Sleep(200 * time.Millisecond)
++	}
++	stopSrv.Close()
++	err = errors.Join(err, srv.Wait())
++	if err != nil {
++		fmt.Println("child:", err)
++	}
++}
++
++func main() {
++	flag.Parse()
++	switch {
++	case *run:
++		orchestrate()
++	case *role == "server":
++		server()
++	case *role == "cmd":
++		command()
++	}
++}
++
++// heldWrite is a server transaction that writes one row and holds the write
++// lock for shold, as one that works between its statements.
++func heldWrite(db *sql.DB, i int) error {
++	tx, err := db.BeginTx(context.Background(), nil)
++	if err != nil {
++		return err
++	}
++	if _, err := tx.Exec(`INSERT INTO s(x) VALUES (?)`, i); err != nil {
++		tx.Rollback()
++		return err
++	}
++	time.Sleep(*shold)
++	return tx.Commit()
++}
+diff --git a/internal/xtrace/xproc/stats_main.go b/internal/xtrace/xproc/stats_main.go
+new file mode 100644
+index 0000000..49ea987
+--- /dev/null
++++ b/internal/xtrace/xproc/stats_main.go
+@@ -0,0 +1,5 @@
++//go:build !proto
++
++package main
++
++func protoStats() string { return "" }
+diff --git a/internal/xtrace/xtrace.go b/internal/xtrace/xtrace.go
+new file mode 100644
+index 0000000..e50b200
+--- /dev/null
++++ b/internal/xtrace/xtrace.go
+@@ -0,0 +1,62 @@
++// Copyright (c) 2026 The liustack/sqlite Authors.
++// SPDX-License-Identifier: MIT
++// Use of this source code is governed by the MIT license in LICENSE at the
++// root of this repository.
++
++// Package xtrace keeps events with their time for a measurement, when the
++// environment has XTRACE (the file Dump writes). Measurement only, never
++// merged.
++package xtrace
++
++import (
++	"bufio"
++	"fmt"
++	"os"
++	"sync"
++	"time"
++)
++
++// On says events are kept.
++var On = os.Getenv("XTRACE") != ""
++
++type ev struct {
++	t    int64
++	k    byte
++	a, b int64
++}
++
++var (
++	mu  sync.Mutex
++	evs = make([]ev, 0, 1<<20)
++)
++
++// Ev keeps an event of kind k with its two numbers.
++func Ev(k byte, a, b int64) {
++	if !On {
++		return
++	}
++	t := time.Now().UnixNano()
++	mu.Lock()
++	evs = append(evs, ev{t, k, a, b})
++	mu.Unlock()
++}
++
++// Dump writes the events to the file XTRACE names, one per line: the time
++// in ns since the epoch, the kind and the two numbers.
++func Dump() {
++	if !On {
++		return
++	}
++	f, err := os.Create(os.Getenv("XTRACE"))
++	if err != nil {
++		panic(err)
++	}
++	w := bufio.NewWriter(f)
++	mu.Lock()
++	for _, e := range evs {
++		fmt.Fprintf(w, "%d %c %d %d\n", e.t, e.k, e.a, e.b)
++	}
++	mu.Unlock()
++	w.Flush()
++	f.Close()
++}
+diff --git a/writer.go b/writer.go
+index 5f3e7ba..06cd537 100644
+--- a/writer.go
++++ b/writer.go
+@@ -23,6 +23,7 @@ import (
+ 
+ 	"github.com/liustack/sqlite/internal/csqlite"
+ 	"github.com/liustack/sqlite/internal/queuehook"
++	"github.com/liustack/sqlite/internal/xtrace"
+ )
+ 
+ // One database file has one writer inside the driver. A connection takes the
+@@ -353,6 +354,7 @@ func (l *writeLock) release(c *conn) {
+ 	// The WAL as it is now, which c knows once it has read it. A
+ 	// connection that never did wrote nothing there.
+ 	if frames, salt, ok := walNow(c); ok {
++		xtrace.Ev('F', int64(frames), int64(salt))
+ 		if f := l.committed.Load(); f != nil {
+ 			l.mu.Unlock()
+ 			(*f)(frames, salt, c.walLimit)

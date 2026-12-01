@@ -3,9 +3,9 @@
 # Use of this source code is governed by the MIT license in LICENSE at the
 # root of this repository.
 
-# Measurement branch, never merged: how long each phase of an automatic
-# checkpoint takes on the disks of the runners, in TestCleanupKeepsUp with
-# the driver's checkpoints as they run by default.
+# Measurement branch, never merged: where the time goes when another process
+# writes beside a server that writes all the time, traced, with main,
+# fix/busy-poll before its checkpoint fix and with it (measure/).
 
 name: test
 
@@ -17,66 +17,58 @@ permissions:
 
 jobs:
   measure:
-    name: checkpoint phases (${{ matrix.target.name }})
+    name: two processes traced (${{ matrix.target.name }})
     strategy:
       fail-fast: false
       matrix:
         target:
-          - { name: linux/amd64, os: ubuntu-24.04 }
-          - { name: linux/arm64, os: ubuntu-24.04-arm }
-          - { name: darwin/arm64, os: macos-15 }
-          - { name: darwin/amd64, os: macos-15-intel, goarch: amd64 }
           - { name: windows/amd64, os: windows-2025 }
           - { name: windows/arm64, os: windows-11-arm }
+          - { name: linux/amd64, os: ubuntu-24.04 }
     runs-on: ${{ matrix.target.os }}
     env:
       CGO_ENABLED: "0"
-      GOARCH: ${{ matrix.target.goarch }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/windows-disk
+        with:
+          path: m
+      - uses: actions/checkout@v4
+        with:
+          ref: cf73c4b174a7e8ddbc6e9dbaab99ab9ce671627e
+          path: main
+      - uses: actions/checkout@v4
+        with:
+          ref: 5695668dad70a3e637daab8f3bf196ad899900b0
+          path: a0
+      - uses: actions/checkout@v4
+        with:
+          ref: f02fca9e107ca43045641d7af66f2c2c5c703450
+          path: a0fix
+      - uses: ./m/.github/actions/windows-disk
         if: runner.os == 'Windows'
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
-      - run: go version
-      - name: flush probe start
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $script = @'
-          $f = Join-Path $env:TEMP 'flushprobe.bin'
-          $log = Join-Path $env:RUNNER_TEMP 'flushprobe.log'
-          $fs = [System.IO.File]::Open($f, 'Create', 'ReadWrite', 'ReadWrite')
-          $buf = New-Object byte[] 4096
-          $sw = [System.Diagnostics.Stopwatch]::new()
-          while ($true) {
-            $fs.Position = 0
-            $fs.Write($buf, 0, 4096)
-            $sw.Restart()
-            $fs.Flush($true)
-            $ms = $sw.ElapsedMilliseconds
-            "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff')) $ms" | Out-File -Append -Encoding ascii $log
-            Start-Sleep -Milliseconds 100
-          }
-          '@
-          Set-Content -Path "$env:RUNNER_TEMP\flushprobe.ps1" -Value $script
-          Start-Process pwsh -ArgumentList '-NoProfile','-File',"$env:RUNNER_TEMP\flushprobe.ps1" -WindowStyle Hidden
-          "probe writes in $env:TEMP"
-      - name: checkpoint phases
+          go-version-file: m/go.mod
+          cache-dependency-path: m/go.sum
+      - name: build
         shell: bash
-        run: go test -count=3 -timeout 30m -run '^TestCleanupKeepsUp$' -v ./queue
-      # The tests of fix/busy-poll against the code of main, for its numbers
-      # beside the branch's: they fail on main, which is what they show.
-      - name: tests of another process on main
-        continue-on-error: true
-        shell: bash
-        run: go test -count=1 -v -run '^(TestOtherProcessGetsTheLock|TestOtherProcessBackToBack|TestBusyTimeoutWithShortPolls)$' .
-      - name: flush probe results
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
         run: |
-          $l = Get-Content "$env:RUNNER_TEMP\flushprobe.log" | ForEach-Object { $p = $_ -split ' '; [pscustomobject]@{ t = $p[0]; ms = [int]$p[1] } }
-          "samples $($l.Count) from $($l[0].t) to $($l[-1].t) UTC"
-          "100 ms or more: $(($l | Where-Object ms -ge 100).Count), 1 s or more: $(($l | Where-Object ms -ge 1000).Count), 5 s or more: $(($l | Where-Object ms -ge 5000).Count)"
-          $l | Sort-Object ms -Descending | Select-Object -First 20 | Format-Table -AutoSize | Out-String
+          git -C main apply ../m/measure/trace-main.patch
+          git -C a0 apply ../m/measure/trace-a0.patch
+          git -C a0fix apply ../m/measure/trace-a0fix.patch
+          mkdir bin
+          for b in main a0 a0fix; do (cd $b && go build -o ../bin/xproc-$b.exe ./internal/xtrace/xproc); done
+          (cd m/measure/xan && go build -o ../../../bin/xan.exe .)
+      - name: traced runs
+        shell: bash
+        run: sh m/measure/trace-run.sh
+      - name: pack the traces of round 1
+        if: always()
+        shell: bash
+        run: tar czf traces.tgz traces
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: traces-${{ runner.os }}-${{ runner.arch }}
+          path: traces.tgz
+          retention-days: 7
