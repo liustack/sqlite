@@ -123,8 +123,8 @@ func TestPrefetchOrderDue(t *testing.T) {
 // With Prefetch, a worker goes on to its next message while the result of
 // its last one is written, and the messages taken ahead and those whose
 // result is not yet written count together: once they are Prefetch, a
-// worker waits for its write. When ctx ends, Consume returns only once
-// those results are written.
+// worker waits for its write, and Consume takes nothing for it. When ctx
+// ends, Consume returns only once those results are written.
 func TestPrefetchResults(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -134,6 +134,17 @@ func TestPrefetchResults(t *testing.T) {
 	started := make(chan string, 4)
 	var returned sync.Map
 	goA := make(chan struct{})
+	var mu sync.Mutex
+	var takes []time.Time
+	traced := consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, start time.Time, _ time.Duration) {
+			if step == "take" {
+				mu.Lock()
+				takes = append(takes, start)
+				mu.Unlock()
+			}
+		}
+	})
 	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		started <- string(m.Body)
 		if string(m.Body) == "a" {
@@ -141,7 +152,7 @@ func TestPrefetchResults(t *testing.T) {
 		}
 		returned.Store(string(m.Body), true)
 		return nil
-	}, Workers(1), Prefetch(2), timed(func(t *timing) { t.shutdown = 5 * time.Second }))
+	}, Workers(1), Prefetch(2), traced, timed(func(t *timing) { t.shutdown = 5 * time.Second }))
 	if b := recv(t, started, "a starts"); b != "a" {
 		t.Fatalf("%s started first, want a", b)
 	}
@@ -164,11 +175,10 @@ func TestPrefetchResults(t *testing.T) {
 		}
 	}
 	eventually(t, 5*time.Second, "c returns", func() bool { _, ok := returned.Load("c"); return ok })
-	select {
-	case b := <-started:
-		t.Fatalf("%s started with the results of a and b not written, want the worker to wait for that of c", b)
-	case <-time.After(300 * time.Millisecond):
-	}
+	// A worker let go after c would take d, and the take would wait for
+	// the write lock: it would be seen once it ends.
+	time.Sleep(300 * time.Millisecond)
+	cancelled := time.Now()
 	r.cancel()
 	select {
 	case <-r.ended:
@@ -180,6 +190,17 @@ func TestPrefetchResults(t *testing.T) {
 	}
 	if err := r.wait(t, 5*time.Second); err != nil {
 		t.Fatalf("Consume: %v", err)
+	}
+	mu.Lock()
+	n := 0
+	for _, at := range takes {
+		if at.Before(cancelled) {
+			n++
+		}
+	}
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d takes before ctx ended, want 1: with the results of a, b and c not written, the worker waits", n)
 	}
 	left := rowsOf(t, db, defaultTable, "1")
 	if len(left) != 1 || string(left[0].body) != "d" || left[0].state != stateWaiting || left[0].attempt != 0 {
@@ -281,7 +302,6 @@ func TestPrefetchRenew(t *testing.T) {
 	for _, b := range []string{"a", "b", "c"} {
 		publish(t, q, b)
 	}
-	short := timed(func(t *timing) { t.lease, t.renew = 500*time.Millisecond, 100*time.Millisecond })
 	type call struct {
 		who, body string
 		attempt   int
@@ -292,10 +312,10 @@ func TestPrefetchRenew(t *testing.T) {
 		calls <- call{"first", string(m.Body), m.Attempt}
 		if string(m.Body) == "a" {
 			started <- struct{}{}
-			time.Sleep(1500 * time.Millisecond)
+			time.Sleep(2500 * time.Millisecond) // two holds and a half
 		}
 		return nil
-	}, Workers(1), Prefetch(2), short)
+	}, Workers(1), Prefetch(2), shortHold)
 	recv(t, started, "a runs")
 	if got := heldBodies(t, q); !slices.Equal(got, []string{"a", "b", "c"}) {
 		t.Fatalf("held: %q, want a, b and c", got)
@@ -303,7 +323,7 @@ func TestPrefetchRenew(t *testing.T) {
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		calls <- call{"second", string(m.Body), m.Attempt}
 		return nil
-	}, short)
+	}, shortHold)
 	var got []call
 	for range 3 {
 		got = append(got, recv(t, calls, "a message is handled"))

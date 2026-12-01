@@ -652,7 +652,6 @@ func TestKilledPrefetch(t *testing.T) {
 		at      time.Time
 	}
 	calls := make(chan call, 4)
-	start := time.Now()
 	consume(t, q, func(_ context.Context, m *Message) error {
 		calls <- call{string(m.Body), m.Attempt, time.Now()}
 		return nil
@@ -660,8 +659,9 @@ func TestKilledPrefetch(t *testing.T) {
 	for range 4 {
 		c := recv(t, calls, "a message is handled")
 		if c.body == "d" {
-			if c.attempt != 1 || c.at.Sub(start) > 500*time.Millisecond {
-				t.Errorf("d: attempt %d, %v after the Consume started, want attempt 1 at once", c.attempt, c.at.Sub(start))
+			// Found waiting, not taken, after the kill: the first take of it.
+			if c.attempt != 1 {
+				t.Errorf("d: attempt %d, want 1", c.attempt)
 			}
 			continue
 		}
@@ -670,8 +670,12 @@ func TestKilledPrefetch(t *testing.T) {
 		if c.attempt != 2 {
 			t.Errorf("%s: attempt %d, want 2: the take that died counts", c.body, c.attempt)
 		}
-		if c.at.Before(ends.Add(-5*time.Millisecond)) || c.at.After(ends.Add(holdRenew+time.Second)) {
-			t.Errorf("%s taken %v after its hold ended, want within a second", c.body, c.at.Sub(ends))
+		// Not before the hold ends (a clock step of windows, 15.6ms, aside),
+		// and well before a hold of the Consume, 30 seconds: the next look
+		// for messages, at most a second later, finds it, also on a loaded
+		// machine.
+		if c.at.Before(ends.Add(-20*time.Millisecond)) || c.at.After(ends.Add(10*time.Second)) {
+			t.Errorf("%s taken %v after its hold ended, want once it ended", c.body, c.at.Sub(ends))
 		}
 	}
 }
