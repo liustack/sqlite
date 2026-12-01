@@ -118,13 +118,11 @@ type WALStats struct {
 	// waiting meanwhile.
 	CheckpointTime time.Duration
 	// SizeBytes is the length of the WAL as the last write of the process
-	// left it, 0 once the driver started it over. A gauge. It stays 0 until
-	// a connection puts the file in WAL mode or finds it so as it opens,
-	// which each one does unless its DSN names another journal mode or it
-	// cannot write. A checkpoint of the replicator shows at the next write,
-	// and a file that leaves WAL mode keeps its last length. The -wal file
-	// on the disk can be longer: SQLite writes it from the start again once
-	// it starts over.
+	// left it, 0 once the driver started it over, and 0 before the process
+	// first wrote to the file in WAL mode. A gauge. A checkpoint of the
+	// replicator shows at the next write, and a file that leaves WAL mode
+	// keeps its last length. The -wal file on the disk can be longer:
+	// SQLite writes it from the start again once it starts over.
 	SizeBytes int64
 }
 
@@ -310,6 +308,20 @@ func (l *writeLock) report(hits, misses int64, queues []*queuehook.Queues) FileS
 		f.Replica = &ReplicaStats{StagedTXID: s.Staged, UploadedTXID: s.Uploaded, PendingBytes: s.Pending, UploadError: s.Err}
 	}
 	return f
+}
+
+// statsPageSize reads the page size of the file of c, which holds the write
+// lock l and has read the WAL of the file, for the length of the WAL that
+// Stats gives. It does not change in WAL mode, and SQLite has it from the
+// file already, so the read does nothing on the file. It is called without
+// l.mu, and leaves walPage, which the WAL limit reads, to restartWAL.
+func (c *conn) statsPageSize(l *writeLock) {
+	size, err := pragmaInt(c.c, "page_size")
+	if err != nil || size <= 0 {
+		return // the next writer reads it
+	}
+	l.n.pageSize.Store(size)
+	l.pageRead = true
 }
 
 // queueStats is what Stats says of q.

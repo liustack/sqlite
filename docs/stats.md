@@ -74,6 +74,6 @@ A queue's numbers come from its last round of cleanup, which runs at most once a
 - **Other processes.** Only the calls of this process are counted.
 - **Some checkpoints.** Those of a replicated file, which its replicator runs, those SQLite runs for a connection with an attached database, and a program's own `PRAGMA wal_checkpoint` are not counted.
 - **The time of a few commits.** A write run with `Query`, such as `INSERT ... RETURNING` or a `COMMIT`, commits as its rows close: it counts in `Commits` without its time.
-- **The WAL of some files.** `WAL.SizeBytes` stays 0 until a connection puts the file in WAL mode or finds it so as it opens, which each one does unless its DSN names another journal mode or it cannot write. A checkpoint of the replicator shows at the next write, and a file that leaves WAL mode keeps its last length.
+- **The WAL between writes.** `WAL.SizeBytes` is 0 until the process first writes to the file in WAL mode, and then changes only as a write ends: a checkpoint of the replicator shows at the next write, and a file that leaves WAL mode keeps its last length.
 - **Prepared statements.** A `*sql.Stmt` of the program is not in `Statements`: it is prepared once by design.
 - **A file only attached.** A file attached to a connection with `ATTACH` is listed while it is attached, and the writes to it count on the file of the connection.

@@ -83,6 +83,11 @@ type writeLock struct {
 	// last try, 0 before the first. Only the holder of the lock reads and
 	// writes them.
 	walSkip, walPage int64
+	// pageRead says a writer read the page size for Stats (statsPageSize),
+	// which it does once for the file. It is apart from walPage, so that
+	// the WAL limit looks as it would with no Stats. Only the holder of the
+	// lock reads and writes it.
+	pageRead bool
 	// walTries counts the tries to start the WAL over, and walRestarts
 	// those that did.
 	walTries, walRestarts atomic.Int64
@@ -378,6 +383,12 @@ func (l *writeLock) release(c *conn) {
 	// The WAL as it is now, which c knows once it has read it. A
 	// connection that never did wrote nothing there.
 	if frames, salt, ok := walNow(c); ok {
+		if !l.pageRead {
+			// Once for the file, as its WAL is first found.
+			l.mu.Unlock()
+			c.statsPageSize(l)
+			l.mu.Lock()
+		}
 		l.n.walFrames.Store(int64(frames))
 		if f := l.committed.Load(); f != nil {
 			l.mu.Unlock()

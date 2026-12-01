@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
 	"github.com/liustack/sqlite/internal/vfs"
 )
@@ -744,59 +743,39 @@ func TestStatsFailedCheckpoint(t *testing.T) {
 	}
 }
 
-// A connection that cannot write reads nothing of the file as it opens: it
-// does not wait for a lock another connection holds on it.
-func TestStatsReadOnlyOpen(t *testing.T) {
-	path := mPath(t)
-	raw, err := csqlite.Open(path, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	for _, q := range []string{`PRAGMA journal_mode=delete`, `CREATE TABLE t (x)`, `BEGIN EXCLUSIVE`} {
-		if err := raw.Exec(q); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-	defer raw.Exec(`ROLLBACK`)
-	open := func(dsn string) time.Duration {
-		t.Helper()
-		start := time.Now()
-		c, err := mOpen(t, dsn).Conn(t.Context())
-		if err != nil {
-			t.Fatalf("%s: %v", dsn, err)
-		}
-		c.Close()
-		return time.Since(start)
-	}
-	for _, dsn := range []string{"file:" + path + "?mode=ro&_pragma=busy_timeout(1000)", path + "?_pragma=query_only(1)&_pragma=busy_timeout(1000)"} {
-		if d := open(dsn); d > 500*time.Millisecond {
-			t.Errorf("%s: opening took %v while another connection held the file", dsn, d)
-		}
-	}
-	// One that writes reads the file as it opens, and waits.
-	if d := open(path + "?_pragma=busy_timeout(100)"); d < 90*time.Millisecond {
-		t.Errorf("a connection that writes opened in %v: the lock held keeps out no reader", d)
-	}
-}
-
-// The WAL is reckoned in the page size of the file once it is in WAL mode,
-// not in the default a connection that does not write saw as it opened the
-// new file first.
+// The WAL is reckoned in the page size of the file: not in the default a
+// connection that does not write saw as it opened the new file first, and
+// also when no connection set the journal mode, as with a DSN that keeps
+// the mode of the file.
 func TestStatsPageSize(t *testing.T) {
-	path := mPath(t)
-	if err := mOpen(t, path+"?_pragma=query_only(1)").Ping(); err != nil {
-		t.Fatal(err)
-	}
-	db := mOpen(t, path+"?_pragma=page_size(8192)")
-	mExec(t, db, `CREATE TABLE t (x)`)
-	mExec(t, db, `INSERT INTO t VALUES (1)`)
-	var page int64
-	if err := db.QueryRow(`PRAGMA page_size`).Scan(&page); err != nil || page != 8192 {
-		t.Fatalf("page size %d, %v", page, err)
-	}
-	if n := fileReport(t, path).WAL.SizeBytes; n <= 0 || n%(8192+24) != 0 {
-		t.Errorf("the WAL is %d bytes, want frames of 8192+24 bytes", n)
+	t.Run("new file", func(t *testing.T) {
+		path := mPath(t)
+		if err := mOpen(t, path+"?_pragma=query_only(1)").Ping(); err != nil {
+			t.Fatal(err)
+		}
+		db := mOpen(t, path+"?_pragma=page_size(8192)")
+		mExec(t, db, `CREATE TABLE t (x)`)
+		mExec(t, db, `INSERT INTO t VALUES (1)`)
+		var page int64
+		if err := db.QueryRow(`PRAGMA page_size`).Scan(&page); err != nil || page != 8192 {
+			t.Fatalf("page size %d, %v", page, err)
+		}
+		if n := fileReport(t, path).WAL.SizeBytes; n <= 0 || n%(8192+24) != 0 {
+			t.Errorf("the WAL is %d bytes, want frames of 8192+24 bytes", n)
+		}
+	})
+	for _, dsn := range []string{"?_pragma=journal_mode", "?_pragma=temp.journal_mode(memory)"} {
+		t.Run(dsn, func(t *testing.T) {
+			path := mPath(t)
+			db := mOpen(t, path)
+			mExec(t, db, `CREATE TABLE t (x)`)
+			db.Close()
+			db = mOpen(t, path+dsn)
+			mExec(t, db, `INSERT INTO t VALUES (1)`)
+			if n := fileReport(t, path).WAL.SizeBytes; n <= 0 || n%(4096+24) != 0 {
+				t.Errorf("the WAL is %d bytes, want frames of 4096+24 bytes", n)
+			}
+		})
 	}
 }
 
