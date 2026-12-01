@@ -8,7 +8,7 @@ read_when:
   - 升级用了 v0.2 队列（Push、Pop、Ack）的程序
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: a9bf66fff07a
+translatedFrom: 474e5cd48a65
 ---
 
 # 放在数据库里的队列
@@ -204,7 +204,7 @@ ctx 结束时，`Consume` 不再取新消息，给正在跑的处理函数最多
 
 然后 `Consume` 返回 nil。它返回以后，不再往数据库写任何东西：返回得晚的处理函数，它的结果不会写进去，它的消息会再来，这次取走算数。所以 `Consume` 一返回，程序就可以关数据库了。
 
-ctx 结束时，`Consume` 自己正在跑的语句不会被打断：驱动可能把它和别的 goroutine 的写入一起提交，打断它，那些写入也会跟着回滚。ctx 结束时还在等写锁的语句不会再跑，`Consume` 也不等它。ctx 结束时正在跑的取消息会跑完，取到的消息马上还回去，这次取走不算数。还回去这一步写失败的话，`Consume` 返回这个错误，这些消息要等占用到期才会再来，这次取走算数。另外，队列的语句会调用程序的 Go 函数（程序用 `sqlite.WithFunction` 换掉了 SQLite 的时钟时），程序也可能在队列的表上建了触发器，它们跑多久，`Consume` 就等多久。
+ctx 结束时，`Consume` 自己正在跑的语句不会被打断：驱动可能把它和别的 goroutine 的写入一起提交，打断它，那些写入也会跟着回滚。ctx 结束时还在等写锁的语句不会再跑，`Consume` 也不等它。ctx 结束时正在跑的取消息会跑完，取到的消息马上还回去，这次取走不算数。还回去这一步写失败的话，`Consume` 返回这个错误，这些消息要等占用到期才会再来，这次取走算数。另外，队列的语句会调用程序的 Go 函数（程序用 `sqlite.WithFunction` 换掉了 SQLite 的时钟时），它跑多久，`Consume` 就等多久。
 
 ## 死信
 
@@ -377,7 +377,7 @@ func publishEvery(ctx context.Context, q *queue.Queue, name string, period time.
 
 队列把消息存在表 `_liustack_queue` 里，把订阅存在 `_liustack_queue_subs` 里，第一次用的时候由 `New` 建好。一个数据库的所有队列共用它们。`queue.Table("jobs")` 换成别的名字，这里就是 `jobs` 和 `jobs_subs`。名字只能用字母、数字和下划线，不能以数字开头。如果已经有一张同名但列不一样的表，`New` 会失败。
 
-这两张表你想读就读，但只通过队列去改：`Stats`、`Dead`、`Requeue`、`Delete` 和 `Unsubscribe` 就够程序用了。
+这两张表你想读就读，但只通过队列去改：`Stats`、`Dead`、`Requeue`、`Delete` 和 `Unsubscribe` 就够程序用了。不要在这两张表上建触发器：触发器让队列的语句失败时，可能已经改了一些行，队列却当它们没改。触发器要是卡住，队列也跟着等。
 
 ## 有多快
 

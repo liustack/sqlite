@@ -203,7 +203,7 @@ When ctx ends, `Consume` takes no new message and gives the handlers that run up
 
 Then `Consume` returns nil. Once it returned, it writes nothing to the database: what a late handler returns is not written, and its message comes again, the take counted. So the program may close the database as soon as `Consume` returned.
 
-`Consume` does not cut short a statement of its own that runs as ctx ends: the driver may commit it together with the writes of other goroutines, and those would be rolled back with it. A statement that still waits for the write lock as ctx ends does not run, and `Consume` does not wait for it. What a take that ran as ctx ended took goes back at once, the take not counted. If that write fails, `Consume` returns its error, and those messages come again once their hold ends, the take counted. And a Go function of the program that a statement of the queue calls (SQLite's clock, when the program replaced it with `sqlite.WithFunction`), or a trigger of the program on the table of the queue, keeps `Consume` waiting for as long as it runs.
+`Consume` does not cut short a statement of its own that runs as ctx ends: the driver may commit it together with the writes of other goroutines, and those would be rolled back with it. A statement that still waits for the write lock as ctx ends does not run, and `Consume` does not wait for it. What a take that ran as ctx ended took goes back at once, the take not counted. If that write fails, `Consume` returns its error, and those messages come again once their hold ends, the take counted. And a Go function of the program that a statement of the queue calls (SQLite's clock, when the program replaced it with `sqlite.WithFunction`) keeps `Consume` waiting for as long as it runs.
 
 ## Dead messages
 
@@ -378,7 +378,7 @@ All the processes on one machine that open the database can publish and consume 
 
 The queue keeps its messages in the table `_liustack_queue` and its subscriptions in `_liustack_queue_subs`, which `New` makes on first use. All the queues of a database share them. `queue.Table("jobs")` gives other names, here `jobs` and `jobs_subs`. A name has letters, digits and underscores, and does not start with a digit. `New` fails when a table of that name with other columns is already there.
 
-Read the tables if you like, but change them only through the queue: `Stats`, `Dead`, `Requeue`, `Delete` and `Unsubscribe` do what a program needs.
+Read the tables if you like, but change them only through the queue: `Stats`, `Dead`, `Requeue`, `Delete` and `Unsubscribe` do what a program needs. Do not put triggers on them: a trigger that fails a statement of the queue can leave rows changed that the queue counts as not changed, and one that waits keeps the queue waiting.
 
 ## How fast
 
