@@ -695,12 +695,33 @@ func (s *Stmt) lost() bool {
 // touches nothing only its connection has: run on another connection of
 // the same file, it does the same. After SQLite prepared the statement again
 // (a change of the schema can add a trigger or make a table a virtual one),
-// it is sorted again first.
+// it is sorted again first (Sort).
 func (s *Stmt) Mergeable() bool {
-	if p := s.Reprepares(); p != s.sorted {
-		s.kind, s.sorted = s.classify(), p
-	}
+	s.Sort()
 	return s.kind == writesMain
+}
+
+// Sort sorts the statement again when SQLite prepared it again since it was
+// last sorted, and gives the error of the prepare that takes. A statement
+// whose SQL no longer prepares is not mergeable: run on its own connection,
+// it gives its own error. It is sorted again at the next call, as the error
+// may pass (memory that ran out).
+//
+// SQLite runs statements of its own as it prepares one (it reads the
+// schema, and a virtual table reads its tables as it is connected), and
+// when one of them runs out of memory it rolls the transaction back. A
+// caller in a transaction looks at AutoCommit after an error.
+func (s *Stmt) Sort() error {
+	p := s.Reprepares()
+	if p == s.sorted {
+		return nil
+	}
+	kind, err := s.classify()
+	s.kind = kind
+	if err == nil {
+		s.sorted = p
+	}
+	return err
 }
 
 // Reclassify makes the next Mergeable sort the statement again: SQLite
@@ -709,15 +730,17 @@ func (s *Stmt) Reclassify() { s.sorted = -1 }
 
 // classify prepares the SQL of the statement once more and gives what
 // goClassify sees now. SQLite prepares it again in sqlite3_step from the
-// same SQL and the same schema. A statement that no longer prepares is not
-// mergeable: run on its own connection, it gives its own error.
-func (s *Stmt) classify() int32 {
+// same SQL and the same schema. One that does not prepare is private.
+func (s *Stmt) classify() (int32, error) {
 	t, _, err := s.c.Prepare(cstring(sqlite3_sql(s.c.sp, s.p)))
-	if err != nil || t == nil {
-		return private
+	if err != nil {
+		return private, err
+	}
+	if t == nil {
+		return private, nil
 	}
 	defer t.Finalize()
-	return t.kind
+	return t.kind, nil
 }
 
 // ChangesConn says the statement changes the connection itself: a PRAGMA

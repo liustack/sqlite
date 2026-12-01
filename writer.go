@@ -774,6 +774,18 @@ func (c *conn) runOne(r *request) (outcome, error) {
 		}
 		return skipped, nil
 	}
+	if err := s.s.Sort(); err != nil {
+		if c.c.AutoCommit() {
+			// Sorting the statement again prepared its SQL once more, and
+			// that prepare ended the transaction, as the one above can.
+			r.err = err
+			return ended, err
+		}
+		// It runs on its caller's connection. Mergeable would sort it
+		// again, and that prepare too could end the transaction.
+		return notHere, nil
+	}
+	// Sorted: Mergeable prepares nothing.
 	if !s.s.Mergeable() {
 		return notHere, nil
 	}
