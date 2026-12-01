@@ -66,6 +66,12 @@ jobs:
       - name: checkpoint phases
         shell: bash
         run: go test -count=3 -timeout 30m -run '^TestCleanupKeepsUp$' -v ./queue
+      # The tests of fix/busy-poll against the code of main, for its numbers
+      # beside the branch's: they fail on main, which is what they show.
+      - name: tests of another process on main
+        continue-on-error: true
+        shell: bash
+        run: go test -count=1 -v -run '^(TestOtherProcessGetsTheLock|TestOtherProcessBackToBack|TestBusyTimeoutWithShortPolls)$' .
       - name: flush probe results
         if: always() && runner.os == 'Windows'
         shell: pwsh
