@@ -105,7 +105,9 @@ type consumeConfig struct {
 	// started and how long it ran ("take"), its wait for the write lock
 	// counted, and the same of each read of what it took ("fetch"), of
 	// each look for when the next message is due ("next"), and of each
-	// sleep before the next look ("sleep").
+	// sleep before the next look ("sleep"). It also gets each try of a
+	// renewal of the holds, from the time its pace counts from ("renew",
+	// or "renew failed").
 	trace func(step string, start time.Time, d time.Duration)
 }
 
@@ -1252,25 +1254,92 @@ func (c *consumer) log(level slog.Level, msg string, id int64, attempt int, err 
 }
 
 // renewLoop renews the holds of the messages held every renew, until
-// Consume returns.
+// Consume returns. A renewal that fails is tried again soon, not a renew
+// later, when watchHold would already have cancelled the handlers: as when
+// a write transaction of the program holds the write lock past
+// busy_timeout. A try comes retryWait[0] after the one before it started,
+// then twice as long after each, up to retryWait[1] and renew, so that an
+// error that comes at once, as on a full disk, does not spin. A try that
+// waited busy_timeout for the write lock already is followed by the next
+// at once. When the next try would come only as watchHold cancels a
+// handler whose hold it renews, or after, one more comes before that
+// cancel: retryWait[0] before it, and not sooner than retryWait[0] after
+// the try before it started. A cancel too close for that is passed over,
+// so that each later one still gets its try. The next renewal comes renew
+// after the try that worked started: a try that failed wrote nothing, so a
+// failure costs no write. No try starts once Consume stops.
+//
+// A try that waits for the write lock past a cancel still renews the hold
+// of the handler cancelled meanwhile, once: its message stays held while
+// the handler may still run, and comes again a hold later. The renewals
+// after leave it out until it returns.
 func (c *consumer) renewLoop() {
-	t := time.NewTicker(c.cfg.t.renew)
+	t := time.NewTimer(c.cfg.t.renew)
 	defer t.Stop()
+	wait := c.cfg.t.retryWait[0]
 	for {
 		select {
 		case <-c.quit:
 			return
 		case <-t.C:
 		}
-		err := c.renew()
-		switch {
-		case err == nil:
-		case closedDB(err):
+		// The stop goes first when the timer is due too, as after a try that
+		// waited longer than the pace.
+		select {
+		case <-c.quit:
 			return
 		default:
-			c.failed(err)
+		}
+		start := time.Now()
+		err := c.renew()
+		if c.cfg.trace != nil {
+			step := "renew"
+			if err != nil {
+				step = "renew failed"
+			}
+			c.cfg.trace(step, start, time.Since(start))
+		}
+		switch {
+		case err == nil:
+			wait = c.cfg.t.retryWait[0]
+			t.Reset(time.Until(start.Add(c.cfg.t.renew)))
+			continue
+		case closedDB(err):
+			return
+		}
+		c.failed(err)
+		next := start.Add(min(wait, c.cfg.t.renew))
+		soonest := start.Add(c.cfg.t.retryWait[0])
+		if at := c.cancelAt(soonest); !at.IsZero() && !next.Before(at) {
+			// Before at, as at is after soonest.
+			next = at.Add(-c.cfg.t.retryWait[0])
+			if next.Before(soonest) {
+				next = soonest
+			}
+		}
+		t.Reset(time.Until(next))
+		wait = min(2*wait, c.cfg.t.retryWait[1])
+	}
+}
+
+// cancelAt gives the first time after after when watchHold cancels a
+// handler that runs, unless a renewal extends its hold before: a renewal
+// before the hold ends. It gives the zero time when there is none. A cancel
+// at after or before is left out: no try comes before it, and it would
+// hide the cancel of a handler whose hold ends later, which one still can.
+func (c *consumer) cancelAt(after time.Time) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var at time.Time
+	for _, j := range c.held {
+		if j.returned || j.ctx.Err() != nil {
+			continue
+		}
+		if t := j.holdEnds.Add(-c.cfg.t.renew); t.After(after) && (at.IsZero() || t.Before(at)) {
+			at = t
 		}
 	}
+	return at
 }
 
 // renew renews, with one statement, the holds of the messages whose
@@ -1285,8 +1354,11 @@ func (c *consumer) renewLoop() {
 func (c *consumer) renew() error {
 	var held [][2]int64
 	c.mu.Lock()
+	// Nothing once Consume stops (stop sets closed, then quit): a message
+	// whose result it gave up on stays held until its hold ends, not for
+	// a hold more.
 	for _, j := range c.held {
-		if j.returned || j.ctx.Err() == nil {
+		if !c.closed && (j.returned || j.ctx.Err() == nil) {
 			held = append(held, [2]int64{j.m.ID, j.token})
 		}
 	}

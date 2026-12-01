@@ -176,7 +176,7 @@ func notify(ctx context.Context, m *queue.Message) error {
 
 - at `MaxRun`, and when the program stops.
 - within 10 seconds once its message is no longer held for it: the message went to the subscriptions the queue got, its subscription was removed with `Unsubscribe`, or it was deleted with `Delete`. What the handler returns then is not written, and the `Logger` gets a record that says so.
-- 10 seconds before its hold ends, when the hold could not be renewed by then, as while the database fails or is busy.
+- 10 seconds before its hold ends, when the hold could not be renewed by then, as while the database fails or another transaction holds the write lock. A renewal that fails is tried again at once, then less and less often, so a transaction of your program that holds the write lock for less than 10 seconds does not end it. A longer one may, and one of 20 seconds or more does.
 
 Each time, the context ends at least 10 seconds before the hold does, and another handler takes the message only once the hold has ended. So as long as handlers stop when their context ends, no message is run by two handlers at once: give the handler's context to everything it calls.
 

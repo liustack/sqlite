@@ -4,6 +4,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 
 ## Unreleased
 
+- **A long write transaction no longer cancels the handlers of a `Consume`.** When a transaction of the program held the write lock past `busy_timeout` (5 seconds unless the DSN sets one) as `Consume` renewed the holds of its messages, the renewal failed and was tried again only 10 seconds later, as every running handler had its context cancelled already: their messages came again once the holds ended, and ran a second time. A renewal that fails is now tried again at once, then less and less often, so a transaction that holds the write lock for less than 10 seconds no longer cancels a handler. A renewal that fails writes nothing, and the queue writes no more renewals than before.
 - **A queue hears at once of a message its own process published, also after its file was attached to another database.** When a database ATTACHed the file of a queue at a moment the file had no connection of its own, the queue was no longer told of the writes of its process, and looked for new messages only once a second. A program that opens many files, each with a queue, also no longer keeps a little memory for each of them until it exits: the driver lets go of it once the queue and every connection of the file are gone.
 
 ## v0.3.0 (2026-12-02)
