@@ -285,45 +285,89 @@ func TestSchemaRetryIsNotRolledBack(t *testing.T) {
 	}
 }
 
-// TestNoStatement: Prepare gives SQLite no text that holds no statement, and
-// SQLite finds no statement in any text it is not given.
+// TestNoStatement: NoStatement says what SQLite finds: no statement and no
+// error in text it says holds no statement, and a statement or an error in
+// any other.
 func TestNoStatement(t *testing.T) {
 	c := open(t, ":memory:")
 	for sql, want := range map[string]bool{
-		"":                           true,
-		" \t\r\n\f":                  true,
-		";":                          true,
-		" ; ;\n":                     true,
-		"-- a comment":               true,
-		"-- a comment\n":             true,
-		"-- one\n-- two\n ;":         true,
-		"/* a comment */":            true,
-		"/**/":                       true,
-		" /* one */ -- two\n/***/;":  true,
-		"/* a * and a / */ ;":        true,
-		"SELECT 1":                   false,
-		" ; SELECT 1":                false,
-		"-- a comment\nSELECT 1":     false,
-		"/* a comment */ SELECT 1":   false,
-		"-":                          false,
-		"- - a":                      false,
-		"/":                          false,
-		"/ * a */":                   false,
-		"/* never closed":            false,
-		"/*/":                        false,
-		"\v":                         false,
-		"\x00":                       false,
-		"-- a comment\x00\nSELECT 1": false,
+		"":                             true,
+		" \t\r\n\f":                    true,
+		";":                            true,
+		" ; ;\n":                       true,
+		"-- a comment":                 true,
+		"-- a comment\n":               true,
+		"-- one\n-- two\n ;":           true,
+		"/* a comment */":              true,
+		"/**/":                         true,
+		" /* one */ -- two\n/***/;":    true,
+		"/* a * and a / */ ;":          true,
+		"/* never closed":              true,
+		"/*/":                          true,
+		" \v":                          true,
+		"\x00":                         true,
+		"\x00SELECT 1":                 true,
+		"-- a comment\x00\nSELECT 1":   true,
+		"/* a \x00 */ SELECT 1":        true,
+		"\xef\xbb\xbf;":                true,
+		"SELECT 1":                     false,
+		" ; SELECT 1":                  false,
+		"-- a comment\nSELECT 1":       false,
+		"/* a comment */ SELECT 1":     false,
+		"/* never closed\n*/ SELECT 1": false,
+		"-":                            false,
+		"- - a":                        false,
+		"/":                            false,
+		"/*":                           false,
+		"/*\x00":                       false,
+		"/ * a */":                     false,
+		"\v":                           false,
+		"\xef\xbb":                     false,
+		"\xef":                         false,
+		"\xa0":                         false,
 	} {
-		if got := noStatement(sql); got != want {
-			t.Errorf("noStatement(%q) = %v, want %v", sql, got, want)
+		if got := NoStatement(sql); got != want {
+			t.Errorf("NoStatement(%q) = %v, want %v", sql, got, want)
 		}
-		if !want {
-			continue
-		}
-		s, tail, err := c.prepare(sql)
-		if s != nil || err != nil {
-			t.Errorf("SQLite prepares %q: statement %v, tail %q, %v", sql, s != nil, tail, err)
+		if got := sqliteFinds(c, sql); got == want {
+			t.Errorf("SQLite finds a statement or an error in %q: %v, want %v", sql, got, !want)
 		}
 	}
+}
+
+// sqliteFinds says SQLite prepares a statement from sql, or fails.
+func sqliteFinds(c *Conn, sql string) bool {
+	s, _, err := c.prepare(sql)
+	if s != nil {
+		s.Finalize()
+	}
+	return s != nil || err != nil
+}
+
+// TestNoStatementAll: NoStatement agrees with SQLite on every text of up to
+// five bytes of those its rules turn on.
+func TestNoStatementAll(t *testing.T) {
+	c := open(t, ":memory:")
+	const bytes = " \t\v\n;-/*\x00\xef\xbb\xbfx"
+	max := 5
+	if testing.Short() {
+		max = 4
+	}
+	buf := make([]byte, 0, max)
+	var walk func()
+	walk = func() {
+		sql := string(buf)
+		if NoStatement(sql) == sqliteFinds(c, sql) {
+			t.Fatalf("NoStatement(%q) = %v, and SQLite finds a statement or an error: %v", sql, NoStatement(sql), sqliteFinds(c, sql))
+		}
+		if len(buf) == max {
+			return
+		}
+		for i := 0; i < len(bytes); i++ {
+			buf = append(buf, bytes[i])
+			walk()
+			buf = buf[:len(buf)-1]
+		}
+	}
+	walk()
 }

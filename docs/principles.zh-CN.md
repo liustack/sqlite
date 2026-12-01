@@ -4,7 +4,7 @@ read_when:
   - 决定要不要用这个驱动在服务器上跑 SQLite
   - 提一个让驱动更快或更省内存的改动
   - 被问到驱动为什么不做别的驱动做的事（给读让路、等着凑批、让 C 在自己的栈上跑）
-translatedFrom: 102d7202a1f0
+translatedFrom: 9c57de9e8951
 ---
 
 # 原则
@@ -28,7 +28,7 @@ SQLite 只有一个写入者，这一点不会变。变的是谁在等：同一�
 ## 程序可以依赖什么
 
 - **调用返回时已经提交。** 合并提交不拿持久性换速度：合并执行的写和单独执行一样持久，按程序选的 `synchronous` 级别。
-- **合并执行的写和单独执行结果一样。** 每条都在自己的 SAVEPOINT 里跑，有自己的 LastInsertId 和 RowsAffected，一条失败不连累其他。唯一的例外是 `changes()` 和 `total_changes()`（见 [group-commit.zh-CN.md](group-commit.zh-CN.md)）。
+- **合并执行的写和单独执行结果一样。** 每条都在自己的 SAVEPOINT 里跑，有自己的 LastInsertId 和 RowsAffected，一条语句自己失败不连累其他。例外是 `changes()` 和 `total_changes()`，还有结束整个事务的失败，比如别的调用方的写正在执行时它的 context 结束了：在它之前执行过的写拿到 `SQLITE_ABORT_ROLLBACK`（见 [group-commit.zh-CN.md](group-commit.zh-CN.md#五和单独执行的区别)）。
 - **跑过的写不会再跑。** 一次失败结束整批时，已经跑过的写拿到 `SQLITE_ABORT_ROLLBACK`，只有还没进 SQLite 的写回到队列。
 - **事务一开始就拿写锁时，同一个程序的写入者之间不会拿到 `database is locked`。** 驱动就是这样开始事务的，除非数据库是用 `_txlock=deferred` 打开的。 它们按到达顺序等。实测次数见 [benchmarks.zh-CN.md](benchmarks.zh-CN.md#很多写者同时写)。
 - **并发写不会让 WAL 一直涨。** 驱动在持有写锁时做检查点，所以 WAL 上没有读者时，不管多少 goroutine 在写，WAL 默认每 1000 页从头开始写，崩溃后数据库也打开得快（见 [architecture.zh-CN.md](architecture.zh-CN.md#自动检查点)）。读挡着它从头写时，从 64 MiB 起驱动每次最多等 100 ms 让读让开。一个永远不结束的读仍然会让它涨，和 SQLite 一样（见 [architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)），很多短的读事务一个接一个、中间没有空隙时也会。怎么让它保持小，见 [wal-growth.zh-CN.md](wal-growth.zh-CN.md)。
@@ -40,6 +40,7 @@ SQLite 只有一个写入者，这一点不会变。变的是谁在等：同一�
 - 主数据库在 WAL 模式时，一次写了多个附加数据库（`ATTACH`）的提交，在每个文件里是要么全有要么全无，跨文件则不是：断电以后可能一个文件有这次提交，另一个没有。这是 SQLite 对 WAL 定下的规则。需要跨文件原子提交的程序，用 `_pragma=journal_mode(delete)` 打开其中每一个数据库。
 - 另一个进程写同一个文件，不在驱动的队列里。两边在 SQLite 的锁上相遇，和任何驱动一样。
 - 磁盘跟不上就是跟不上。写会等更久，等过 `busy_timeout` 的写会失败：那是过载，不是运气差。
+- 很多 PRAGMA 在 SQLite 读到它时就生效了，不等语句执行，[SQLite 自己的文档](https://sqlite.org/pragma.html)也这么说。所以写错的 PRAGMA 可能报了错，连接却已经改了：带了参数的（PRAGMA 没有参数可绑），后面跟着语法错误的，或者在 Query 里后面还跟着别的语句的（Query 只收一条语句）。改了设置的 `PRAGMA temp_store` 还会清掉这个连接的临时表。交给 `Prepare` 的 PRAGMA，`Prepare` 返回时就已经生效。SQLite 本来就是这样，换哪个驱动都一样。
 
 ## 刻意不做的事
 

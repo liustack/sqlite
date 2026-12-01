@@ -11,7 +11,6 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -98,11 +97,15 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	return newStmt(c, s, sql, false), nil
 }
 
+// errOneStatement is the error of a query or a prepared statement whose text
+// holds more than one statement, or one statement and then something else.
+var errOneStatement = errors.New("sqlite: a prepared statement or a query takes one statement: use Exec for several")
+
 // prepareOne prepares a query of one statement, which may be followed by
 // spaces and comments. It returns the statement's own text.
 func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, string, error) {
 	if c.retired() {
-		return nil, "", driver.ErrBadConn
+		return nil, "", c.refusal()
 	}
 	s, tail, err := c.prepare(ctx, query)
 	if err != nil {
@@ -111,16 +114,11 @@ func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, str
 	if s == nil {
 		return nil, "", errors.New("sqlite: no statement in the query")
 	}
-	if strings.TrimSpace(tail) != "" {
-		next, _, err := c.prepare(ctx, tail)
-		if next != nil {
-			next.Finalize()
-			err = errors.New("sqlite: a prepared statement or a query takes one statement: use Exec for several")
-		}
-		if err != nil {
-			s.Finalize()
-			return nil, "", err
-		}
+	if !csqlite.NoStatement(tail) {
+		// The rest is not prepared to find out: SQLite applies a PRAGMA
+		// that sets something as it prepares it.
+		s.Finalize()
+		return nil, "", errOneStatement
 	}
 	return s, query[:len(query)-len(tail)], nil
 }
@@ -242,7 +240,7 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		return nil, err
 	}
 	if c.retired() {
-		return nil, driver.ErrBadConn
+		return nil, c.refusal()
 	}
 	t := &tx{c: c, readOnly: opts.ReadOnly}
 	begin := c.begin
@@ -304,6 +302,13 @@ func (t *tx) end(sql string) error {
 	if c.closed {
 		// Close rolled the transaction back.
 		return driver.ErrBadConn
+	}
+	if c.bad && sql == "COMMIT" {
+		// A connection gone bad runs nothing more (retired), a COMMIT
+		// neither: the transaction is rolled back, here or as the
+		// connection is closed.
+		t.end("ROLLBACK")
+		return c.refusal()
 	}
 	if c.c.AutoCommit() {
 		// SQLite ended the transaction before: an error rolled it back, or
@@ -367,27 +372,45 @@ func (t *tx) Rollback() error { return t.end("ROLLBACK") }
 var errExecCut = errors.New("sqlite: the connection can no longer be used: the statements of the Exec before this one ran, and this one and those after it did not")
 
 // ExecContext runs every statement of query in turn. The arguments go to the
-// statements in order: each takes as many as it has parameters. A statement
-// that fails ends it: the statements before it stay done.
+// statements in order: each takes as many as it has parameters, and the last
+// every one left, so that arguments that do not fit fail it before it runs.
+// A statement that fails ends it: the statements before it stay done.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	defer c.unmark()
-	if c.retired() {
-		return nil, driver.ErrBadConn
-	}
 	var res result
 	for first := true; ; first = false {
+		if !first && csqlite.NoStatement(query) {
+			// What follows the last statement: the Exec is done, also when
+			// its statements left c retired.
+			break
+		}
+		// A statement before can leave c retired, as it gives the lock back
+		// to a batch that would not roll back. c then prepares nothing
+		// more: SQLite applies a PRAGMA that sets something as it prepares
+		// it, also one that sets something for the whole process
+		// (soft_heap_limit).
+		if c.retired() {
+			if !first {
+				return nil, errExecCut
+			}
+			return nil, c.refusal()
+		}
 		s, tail, err := c.prepare(ctx, query)
 		if err != nil {
 			return nil, err
 		}
 		if s == nil {
-			if len(args) > 0 {
-				return nil, errors.New("sqlite: more arguments than parameters")
-			}
-			return &res, nil
+			break
 		}
 		st := newStmt(c, s, query[:len(query)-len(tail)], false)
 		n := min(st.nparams, len(args))
+		if csqlite.NoStatement(tail) {
+			// The last statement takes every argument left, so that its
+			// bind refuses one too many before it runs, as it refuses one
+			// too few, alone or in a batch. Found after it ran, they would
+			// fail an Exec that committed.
+			n = len(args)
+		}
 		part := make([]driver.NamedValue, n)
 		for i := range part {
 			part[i] = args[i]
@@ -396,7 +419,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		r, err := st.exec(ctx, part)
 		st.Close() // st.s, which prepareAgain may have replaced
 		if err != nil {
-			if !first && errors.Is(err, driver.ErrBadConn) {
+			if !first && (errors.Is(err, driver.ErrBadConn) || errors.Is(err, errConnHeld)) {
 				// database/sql would run the whole Exec again on another
 				// connection, and the statements before this one ran.
 				err = errExecCut
@@ -407,6 +430,10 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		args = args[n:]
 		query = tail
 	}
+	if len(args) > 0 {
+		return nil, errors.New("sqlite: more arguments than parameters")
+	}
+	return &res, nil
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -429,7 +456,7 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 
 func (c *conn) Ping(ctx context.Context) error {
 	if !c.usable() {
-		return driver.ErrBadConn
+		return c.refusal()
 	}
 	return nil
 }
@@ -460,18 +487,55 @@ func (c *conn) usable() bool {
 	return !c.closed && !c.bad && !c.c.Broken() && !c.c.Spent() && !c.stopped()
 }
 
-// retired says c starts nothing more: it is closed or broken, or SQLite ran
-// out of memory, failed an I/O or found the disk full on it
+// retired says c starts nothing more: it is closed, broken or bad, or SQLite
+// ran out of memory, failed an I/O or found the disk full on it
 // (csqlite.Conn.Spent) and it is out of its transaction. database/sql drops such a connection
-// (IsValid), and what reaches it anyway is refused before it runs, so
-// database/sql runs it on another connection.
+// (IsValid), and what reaches it anyway is refused before it runs
+// (refusal), so database/sql runs it on another connection, or closes the
+// sql.Conn or sql.Tx it came by.
+//
+// A bad connection may hold a transaction that only its Close rolls back
+// (abandon): a write run in it would succeed, and then be rolled back. Its
+// transaction of database/sql commits nothing either (tx.end).
 //
 // A transaction the error left open goes on to its end: SQLite then undid
 // the one statement, as for any other error, and a program may make room
 // after SQLITE_FULL and go on. A transaction of database/sql the error ended
 // keeps answering that it ended (txEnded) until database/sql is done with it.
 func (c *conn) retired() bool {
-	return c.closed || c.c.Broken() || c.c.Spent() && c.tx == nil && c.c.AutoCommit()
+	return c.closed || c.bad || c.c.Broken() || c.c.Spent() && c.tx == nil && c.c.AutoCommit()
+}
+
+// errConnHeld is the error of a call a connection refuses (retired) while
+// database/sql still holds it: rows of it are open, or a transaction.
+var errConnHeld = errors.New("sqlite: the connection can no longer be used, and ran nothing: close its rows and end its transaction, then close its sql.Conn")
+
+// refusal is the error of a call c refuses, which ran nothing: it is
+// retired, or a Ping finds it not usable. It is driver.ErrBadConn, on which
+// database/sql runs the call on another connection, or closes the sql.Conn
+// or sql.Tx it came by, unless database/sql still holds c: rows of c are
+// open, or a transaction of database/sql (tx). Then c is the connection of
+// a sql.Conn, or of a sql.Tx that ignores driver.ErrBadConn on its
+// statements. database/sql closes a sql.Conn before the call returns, and
+// the close waits for its rows and its transaction, which the program ends
+// only once the call returned: the call would never return. So then the
+// error is one database/sql hands to the program as it is, and the sql.Conn
+// stays open until the program closes it. A bad connection keeps the write
+// lock until then: every writer of the file waits for that close.
+//
+// The transaction's own Commit or Rollback gives driver.ErrBadConn when no
+// rows are open (tx.end forgets the transaction first): database/sql lets go
+// of the transaction's hold before it closes the sql.Conn.
+func (c *conn) refusal() error {
+	if c.tx != nil {
+		return errConnHeld
+	}
+	for s := c.live; s != nil; s = s.next {
+		if s.rows != nil {
+			return errConnHeld
+		}
+	}
+	return driver.ErrBadConn
 }
 
 // stopped says a failed sync stopped the WAL or the rollback journal of a
