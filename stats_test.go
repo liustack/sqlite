@@ -585,3 +585,36 @@ func TestStatsNoOpBatch(t *testing.T) {
 		t.Errorf("%d merged in a batch that is not a commit, want 0", d)
 	}
 }
+
+// A query on a connection the driver retired runs nothing: it neither finds
+// nor prepares a statement.
+func TestStatsRetiredQuery(t *testing.T) {
+	path := mPath(t)
+	keep, err := mOpen(t, path).Conn(t.Context()) // keeps the file open
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keep.Close()
+	db := mOpen(t, path)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	for _, q := range []string{`SELECT x FROM t`, `SELECT count(*) FROM t`} {
+		c, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := c.QueryContext(t.Context(), `SELECT x FROM t`) // kept
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		s0 := fileReport(t, path).Statements
+		c.Raw(func(dc any) error { dc.(*conn).bad = true; return nil })
+		if _, err := c.QueryContext(t.Context(), q); err == nil {
+			t.Fatalf("%s on a retired connection: no error", q)
+		}
+		c.Close()
+		if s := fileReport(t, path).Statements; s != s0 {
+			t.Errorf("%s on a retired connection: %+v, was %+v", q, s, s0)
+		}
+	}
+}
