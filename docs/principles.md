@@ -40,6 +40,7 @@ A change that is faster but costs anything in the first line is not taken. A cha
 - A commit that writes more than one attached database (`ATTACH`) is all or nothing in each file, and not across the files, when the main database is in WAL mode: after a power loss one file can have it and another not. This is SQLite's rule for WAL. A program that needs it across files opens each of those databases with `_pragma=journal_mode(delete)`.
 - Another process writing the same file is not in the driver's queue. The two meet at SQLite's lock, as with any driver.
 - A disk that cannot keep up stays a disk that cannot keep up. Writes then wait longer, and a write that waits past `busy_timeout` fails: that is overload, not bad luck.
+- Many PRAGMAs take effect as SQLite reads them, before the statement runs, as [SQLite's own docs](https://sqlite.org/pragma.html) say. So a PRAGMA written wrong can fail and still have changed the connection: one given arguments, which a PRAGMA has no parameters for, one followed by a syntax error, or one followed by more statements in a query, which takes one statement. A `PRAGMA temp_store` that changes the setting also drops the temporary tables of the connection. A PRAGMA given to `Prepare` has taken effect when `Prepare` returns. This is how SQLite works, with any driver.
 
 ## What it will not do
 
