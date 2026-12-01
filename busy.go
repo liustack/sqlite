@@ -58,6 +58,11 @@ const pollOther = time.Millisecond
 // checkpoints once more, so that its WAL still starts over (walMissed in
 // checkpoint.go): a connection kept out by another process marks its write
 // lock for that (otherWrote).
+// What keeps such a connection out can also be in its own process and out
+// of the driver's sight: the readers that PRAGMA wal_checkpoint(FULL),
+// RESTART or TRUNCATE waits for, or a connection that attached the file.
+// It looks again each millisecond then too, and marks otherWrote for
+// nothing, which costs at most one more checkpoint after an automatic one.
 //
 // The third is the context of the call, when it is done: the connection
 // gives up and gets SQLITE_BUSY, which ctxErr makes the error of the context.
