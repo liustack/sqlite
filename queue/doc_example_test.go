@@ -558,9 +558,17 @@ func TestDocPublishEvery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.db")
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
-	first := time.Now().UTC().Truncate(period)
-	for range 3 {
-		q := newApp(t, openAt(t, path), "jobs")
+	apps := make([]*queue.Queue, 3)
+	for i := range apps {
+		apps[i] = newApp(t, openAt(t, path), "jobs")
+	}
+	// The publishers start 5ms into a period, so that the first Publish of
+	// each runs in it, and that period is the first with a message. The 5ms
+	// keep a sleep that ends a little early by the wall clock out of the
+	// period before.
+	first := time.Now().UTC().Truncate(period).Add(period)
+	time.Sleep(time.Until(first) + 5*time.Millisecond)
+	for _, q := range apps {
 		wg.Go(func() { publishEvery(ctx, q, "report", period) })
 	}
 	time.Sleep(4 * period)
@@ -590,20 +598,15 @@ func TestDocPublishEvery(t *testing.T) {
 		t.Fatal("no message published")
 	}
 	slices.SortFunc(starts, time.Time.Compare)
-	// The clock may pass into the next period between first, read above,
-	// and the first Publish, which publishes for the period it runs in.
-	if !starts[0].Equal(first) && !starts[0].Equal(first.Add(period)) {
-		t.Fatalf("periods %v, want them to start at %v or the period after", starts, first)
-	}
 	for i, at := range starts {
-		if want := starts[0].Add(time.Duration(i) * period); !at.Equal(want) {
-			t.Fatalf("periods %v, want one for each period from %v on", starts, starts[0])
+		if want := first.Add(time.Duration(i) * period); !at.Equal(want) {
+			t.Fatalf("periods %v, want one for each period from %v on", starts, first)
 		}
 	}
 	// The ticker looks 60 times a period: the last period may have begun
 	// after the last look.
-	if want := int(last.Sub(starts[0])/period) + 1; n != want && n != want-1 {
-		t.Fatalf("%d messages from %v to %v, want one for each period", n, starts[0], last)
+	if want := int(last.Sub(first)/period) + 1; n != want && n != want-1 {
+		t.Fatalf("%d messages from %v to %v, want one for each period", n, first, last)
 	}
 }
 
