@@ -547,3 +547,41 @@ func TestStatsCodeNames(t *testing.T) {
 		}
 	}
 }
+
+// A batch whose writes changed no row commits nothing: it is neither a
+// commit nor merged writes, as Merged counts the writes of the batches that
+// Commits counts.
+func TestStatsNoOpBatch(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, path)
+	const n = 3
+	db.SetMaxOpenConns(n + 2)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	l := walLock(t, db)
+	w0, ran0 := fileReport(t, path).Writes, l.stats.merged.Load()
+
+	release := holdWrites(t, db)
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			_, err := db.Exec(`UPDATE t SET x = 1 WHERE x = 99`)
+			errs <- err
+		}()
+	}
+	release(n)
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d := l.stats.merged.Load() - ran0; d != n {
+		t.Fatalf("%d writes ran in a batch, want %d", d, n)
+	}
+	w := fileReport(t, path).Writes
+	if d := w.Commits - w0.Commits; d != 0 {
+		t.Errorf("%d commits of writes that changed no row", d)
+	}
+	if d := w.Merged - w0.Merged; d != 0 {
+		t.Errorf("%d merged in a batch that is not a commit, want 0", d)
+	}
+}

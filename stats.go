@@ -219,8 +219,9 @@ func Stats() Report {
 // Each is written atomically where it moves.
 type counters struct {
 	// commits counts the transactions that changed rows and committed
-	// (countCommit, runBatch), and commitTime is their time in nanoseconds.
-	commits, commitTime atomic.Int64
+	// (countCommit, runBatch), commitTime is their time in nanoseconds, and
+	// merged counts the writes of the batches among them.
+	commits, commitTime, merged atomic.Int64
 	// lockWaits counts the waits for the write lock, and lockWaitTime is
 	// their time in nanoseconds (acquire, submit).
 	lockWaits, lockWaitTime atomic.Int64
@@ -249,7 +250,7 @@ func (l *writeLock) report(hits, misses int64) FileStats {
 		Path: l.path,
 		Writes: WriteStats{
 			Commits:      n.commits.Load(),
-			Merged:       l.stats.merged.Load(),
+			Merged:       n.merged.Load(),
 			CommitTime:   time.Duration(n.commitTime.Load()),
 			LockWaits:    n.lockWaits.Load(),
 			LockWaitTime: time.Duration(n.lockWaitTime.Load()),

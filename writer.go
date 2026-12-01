@@ -800,10 +800,6 @@ func (c *conn) runBatch(batch []*request) (back []*request) {
 	commit := time.Since(start)
 	c.wl.stats.commits.Add(1)
 	c.wl.stats.commitTime.Add(int64(commit))
-	if c.c.TotalChanges() != changes {
-		c.wl.n.commits.Add(1)
-		c.wl.n.commitTime.Add(int64(commit))
-	}
 	var merged int64
 	for _, r := range ran {
 		if r.err == nil {
@@ -811,6 +807,11 @@ func (c *conn) runBatch(batch []*request) (back []*request) {
 		}
 	}
 	c.wl.stats.merged.Add(merged)
+	if c.c.TotalChanges() != changes {
+		c.wl.n.commits.Add(1)
+		c.wl.n.commitTime.Add(int64(commit))
+		c.wl.n.merged.Add(merged)
+	}
 	answer(ran, nil)
 	return back
 }
