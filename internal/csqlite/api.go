@@ -677,6 +677,8 @@ type Stmt struct {
 	writes    bool
 	paused    bool
 	rollbacks uint32
+	// again says Reprepares was seen above zero (PreparedAgain).
+	again bool
 }
 
 // lost says whether a statement that writes lost its transaction while it
@@ -741,8 +743,21 @@ func (c *Conn) ChangedItself() bool { return c.changed }
 func (c *Conn) JustChanged() bool { return c.justChanged }
 
 // Reprepares is how many times SQLite prepared the statement again, after a
-// change of the schema.
-func (s *Stmt) Reprepares() int { return int(int32(sqlite3_stmt_status(s.c.sp, s.p, 5, 0))) } // SQLITE_STMTSTATUS_REPREPARE
+// change of the schema or for the value of an argument, counted modulo 2^32
+// as SQLite counts it: never negative, so never the -1 of Reclassify.
+func (s *Stmt) Reprepares() int { return int(uint32(sqlite3_stmt_status(s.c.sp, s.p, 5, 0))) } // SQLITE_STMTSTATUS_REPREPARE
+
+// PreparedAgain says SQLite prepared the statement again at least once, as
+// far as the calls of PreparedAgain saw. Once true it stays true: the count
+// of Reprepares comes back to zero after 2^32. Between two runs SQLite
+// prepares a statement again a few times at most, so a caller that asks
+// before each run sees it.
+func (s *Stmt) PreparedAgain() bool {
+	if !s.again && s.Reprepares() != 0 {
+		s.again = true
+	}
+	return s.again
+}
 
 // MemUsed is about how many bytes the statement holds, the values of its
 // parameters included.

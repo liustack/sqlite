@@ -325,7 +325,7 @@ func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (*rows, erro
 // mark would run the plan made for the old value. Clearing makes SQLite
 // prepare it again for the new values, as it did before.
 func (s *stmt) bind(args []driver.NamedValue) error {
-	if s.s.Reprepares() > 0 {
+	if s.s.PreparedAgain() {
 		if err := s.s.ClearBindings(); err != nil {
 			return err
 		}

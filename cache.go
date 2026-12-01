@@ -144,7 +144,7 @@ const (
 // looks at an argument is (LIMIT ?, a partial index): bind clears such a
 // statement before each run, and so a kept write is one bind never clears.
 func (c *conn) keepsWrite(s *stmt) bool {
-	return !c.private() && !s.explain && !s.changesConn && s.s.Reprepares() == 0 && s.s.Mergeable()
+	return !c.private() && !s.explain && !s.changesConn && !s.s.PreparedAgain() && s.s.Mergeable()
 }
 
 // keepWrite keeps s, which ran once, for query, with its text and BLOB
