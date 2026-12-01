@@ -8,7 +8,10 @@
 // as it is initialized.
 package queuehook
 
-import "sync/atomic"
+import (
+	"context"
+	"sync/atomic"
+)
 
 // Wake, given as the last argument of a statement, is not bound: it tells
 // the driver that what the statement writes is something a queue waits
@@ -72,3 +75,28 @@ func (s *Signal) Fire() {
 // driver, as sql.Conn.Raw hands it over. It fails for anything else, and
 // for a database that has no file.
 var Of func(driverConn any) (*Signal, error)
+
+// noInterrupt is the key of the mark of NoInterrupt.
+type noInterrupt struct{}
+
+// NoInterrupt gives ctx with a mark that tells the driver not to interrupt
+// a statement run with it once the statement started. ctx still ends the
+// wait for a connection of the pool, for the write lock, and for the turn
+// of the statement in a batch of group commit: a statement whose ctx ended
+// before it started does not run, and its caller gets the error of ctx.
+// Once it started, it runs to its end, and its caller gets what it did.
+//
+// An interrupt of a statement in a batch would roll back the whole batch,
+// the writes of other callers with it. A statement of the queue is short,
+// unless it calls a Go function of the program that does not return.
+//
+// database/sql still closes the rows of a query once ctx ends, and rolls
+// back a transaction begun with it.
+func NoInterrupt(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noInterrupt{}, true)
+}
+
+// Uninterrupted says ctx has the mark of NoInterrupt.
+func Uninterrupted(ctx context.Context) bool {
+	return ctx.Value(noInterrupt{}) != nil
+}

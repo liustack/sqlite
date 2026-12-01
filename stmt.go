@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/queuehook"
 )
 
 type stmt struct {
@@ -401,12 +402,18 @@ func (s *stmt) paramIndex(name string) int {
 // not step: SQLite forgets an interrupt that comes before a statement starts.
 // A cancel that comes while the step starts may still let the statement
 // finish, as sqlite3_interrupt says.
+//
+// A ctx with the mark of queuehook.NoInterrupt (a statement of the queue)
+// still stops the statement before it starts, and nothing after.
 func (c *conn) watch(ctx context.Context) (func(), error) {
 	if ctx.Done() == nil {
 		return func() {}, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if queuehook.Uninterrupted(ctx) {
+		return func() {}, nil
 	}
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
