@@ -855,6 +855,15 @@ func TestDeadCapped(t *testing.T) {
 	pause := 20 * every / time.Duration(n/10)
 	db := openDB(t)
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.maxDead, l.every = maxDead, every }))
+	for _, s := range []string{
+		`CREATE TABLE counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT`,
+		`INSERT INTO counts VALUES ('probe', 0)`,
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := commitTime(t, db)
 	consume(t, q, func(context.Context, *Message) error { return errors.New("always fails") }, MaxAttempts(1), Workers(8))
 	dead := func() int { return look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dead_at IS NOT NULL`) }
 	var mu sync.Mutex
@@ -866,6 +875,7 @@ func TestDeadCapped(t *testing.T) {
 	// same time.
 	var pubMu sync.Mutex
 	published := 0
+	var commits timings
 	stopSample := sample(t, 20*time.Millisecond, func() {
 		p := point{at: time.Now()}
 		var alive int
@@ -895,9 +905,11 @@ func TestDeadCapped(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			start := time.Now()
 			if err := tx.Commit(); err != nil {
 				t.Fatal(err)
 			}
+			commits = append(commits, time.Since(start))
 			published += 10
 		}()
 		time.Sleep(pause)
@@ -907,12 +919,25 @@ func TestDeadCapped(t *testing.T) {
 	})
 	eventually(t, 10*time.Second, fmt.Sprintf("%d dead messages are left", maxDead), func() bool { return dead() == maxDead })
 	stopSample()
-	// Those that died since the last round, which may wait a little for
-	// the write lock, are over maxDead.
+	// The dead messages over maxDead are those that died since a round of
+	// cleanup last dropped them. One that dies just after the over
+	// statement of a round waits for the rest of that round (sweep), for
+	// the next round, which starts up to every later, and for its
+	// statements up to over (stale twice, and expired): 5 writes. Each
+	// waits for the write lock behind at most one batch of the handlers'
+	// writes, which commits once, and then commits: 10 commits, and 12 with
+	// the reads of the round. So the window is every and 12 commits, and no
+	// less than the 6 every that a fast disk needs. A commit is as long as
+	// it takes in this run, on this disk and under the load of the other
+	// tests: the slower of the median of 30 timed before the messages
+	// come, and the median of those that publish them.
+	commit = max(commit, commits.at(0.5))
+	window := max(6*every, every+12*commit)
+	t.Logf("a commit takes %v: a window of %v", commit, window)
 	for i := range points {
 		points[i].rows -= maxDead
 	}
-	steady(t, "dead messages over maxDead", points, points[0].at, 6*every, 10)
+	steady(t, "dead messages over maxDead", points, points[0].at, window, 10)
 }
 
 // When the disk is full, Consume tries again and returns the error once it
