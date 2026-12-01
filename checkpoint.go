@@ -98,25 +98,31 @@ func (c *conn) checkpoint(l *writeLock, frames int64) {
 // checkpoint, a write that makes the file longer, whose sync takes longer
 // on some disks: on ext4 with synchronous=FULL a writer committed at a
 // third of its speed. So when another process wrote since the last
-// checkpoint, which then grew the WAL while it ran, or kept a writer of
-// this one out, and the WAL has not started over, the driver checkpoints
-// once more, which copies those few frames.
+// checkpoint began, which then grew the WAL while it ran, or kept a writer
+// of this one out, and the WAL has not started over, the driver checkpoints
+// once more, which copies those few frames. It waits for a commit after the
+// other process's: until then nothing of it is in the WAL, as when a writer
+// of this process gave up while the other held the lock.
 
-// walMissed says the WAL has not started over since the last automatic
-// checkpoint, and another process wrote since: checkpointAgain is due, if
-// it has not run since that checkpoint. c holds the write lock l and has
-// just committed, and walDue has looked at the WAL. l.mu is held.
-func (c *conn) walMissed(l *writeLock) bool {
+// walMissed says checkpointAgain is due. The last automatic checkpoint did
+// not start the WAL over, another process wrote since it began, the WAL is
+// not as the last writer of this process left it, frames and salt now
+// against walLast, and checkpointAgain has not run since that checkpoint.
+// c holds the write lock l and has given up SQLite's, and walDue has looked
+// at the WAL. l.mu is held.
+func (c *conn) walMissed(l *writeLock, frames int64, salt uint32) bool {
 	if c.walEvery <= 0 || c.walSQLite || c.closed || c.bad {
 		return false
 	}
-	return l.walAt > 0 && !l.walAgain && l.otherWrote.Load()
+	moved := frames != l.walLast || salt != l.walLastSalt
+	return moved && l.walAt > 0 && !l.walAgain && l.otherWrote.Load()
 }
 
 // checkpointAgain runs the checkpoint walMissed asks for, which counts as
-// no automatic checkpoint. It is called without l.mu.
+// no automatic checkpoint. One that could not run is tried again at the
+// next commit, as the automatic one. It is called without l.mu.
 func (c *conn) checkpointAgain(l *writeLock) {
-	l.walAgain = true
-	l.otherWrote.Store(false)
-	c.c.Checkpoint(csqlite.CheckpointPassive)
+	if _, _, err := c.c.Checkpoint(csqlite.CheckpointPassive); err == nil {
+		l.walAgain = true
+	}
 }

@@ -94,12 +94,16 @@ type writeLock struct {
 	walSalt        uint32
 	walCheckpoints atomic.Int64
 	// otherWrote says another process wrote since the last of those
-	// checkpoints, as far as this one saw: the WAL grew while it ran, or
-	// a writer of this process was kept out by another (busyWait).
-	// walAgain says checkpointAgain ran since. Only the holder of the
-	// lock reads and writes walAgain.
-	otherWrote atomic.Bool
-	walAgain   bool
+	// checkpoints began, as far as this one saw: the WAL grew while it
+	// ran, or a writer of this process was kept out by another
+	// (busyWait). walAgain says checkpointAgain ran since. walLast and
+	// walLastSalt are the length and the salt of the WAL as the last
+	// writer that gave the lock back saw it. Only the holder of the lock
+	// reads and writes them.
+	otherWrote  atomic.Bool
+	walAgain    bool
+	walLast     int64
+	walLastSalt uint32
 	// signal is what the queue waits on (queuehook.Of), nil while no queue
 	// asked for the file's. Set while writeLocks is held.
 	signal atomic.Pointer[queuehook.Signal]
@@ -378,11 +382,12 @@ func (l *writeLock) release(c *conn) {
 			c.checkpoint(l, int64(frames))
 			l.mu.Lock()
 		}
-		if c.walMissed(l) {
+		if c.walMissed(l, int64(frames), salt) {
 			l.mu.Unlock()
 			c.checkpointAgain(l)
 			l.mu.Lock()
 		}
+		l.walLast, l.walLastSalt = int64(frames), salt
 	}
 	// The connections the writer kept out of the file try again now,
 	// beside the next writer: which of them runs first is the

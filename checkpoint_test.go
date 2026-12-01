@@ -633,3 +633,95 @@ func walFrames(t *testing.T, db *sql.DB) uint32 {
 	}
 	return n
 }
+
+// A writer that gives up while the other process holds the lock leaves the
+// second checkpoint for later: nothing of the other process is in the WAL
+// yet. It runs after the next commit, which comes after the other's.
+func TestCheckpointAgainAfterTheOtherCommitted(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(50)")
+	walTable(t, db)
+	p := startPeer(t, "driver", path)
+	p.want(`SELECT count(*) FROM t`, "2000")
+	checkpointBeside(t, db, func() {
+		p.want(`BEGIN IMMEDIATE`, "")
+		p.want(`INSERT INTO t VALUES (2000, randomblob(1000))`, "")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, err := db.ExecContext(ctx, `UPDATE t SET v = randomblob(1000) WHERE k = 0`)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a write while the other process held the lock: %v, want the deadline", err)
+	}
+	p.want(`COMMIT`, "")
+	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 1`)
+	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 2`)
+	if n := walFrames(t, db); n > 10 {
+		t.Errorf("the WAL has %d frames after two commits that followed the other's, want it started over", n)
+	}
+}
+
+// A second checkpoint that cannot run, here as its connection has a query
+// open, is tried again at the next commit, as the first is.
+func TestCheckpointAgainFailedTry(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(50)")
+	walTable(t, db)
+	l := walLock(t, db)
+	p := startPeer(t, "driver", path)
+	p.want(`SELECT count(*) FROM t`, "2000")
+	checkpointBeside(t, db, func() {
+		p.want(`BEGIN IMMEDIATE`, "")
+		p.want(`INSERT INTO t VALUES (2000, randomblob(1000))`, "")
+	})
+	p.want(`COMMIT`, "")
+	// As a writer of this process would have marked it, kept out.
+	l.otherWrote.Store(true)
+	ctx := context.Background()
+	w, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	rows, err := w.QueryContext(ctx, `SELECT k FROM t`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatal("no row")
+	}
+	mExec(t, w, `UPDATE t SET v = randomblob(1000) WHERE k = 0`)
+	rows.Close()
+	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 1`)
+	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 2`)
+	if n := walFrames(t, db); n > 10 {
+		t.Errorf("the WAL has %d frames after the commits that followed the other's, want it started over", n)
+	}
+}
+
+// The second checkpoint runs once after each automatic one, however often
+// another process keeps a writer of this one out: here readers keep the WAL
+// from starting over, and each commit would otherwise sync the WAL.
+func TestCheckpointAgainOnce(t *testing.T) {
+	db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(50)")
+	db.SetMaxOpenConns(3)
+	walTable(t, db)
+	l := walLock(t, db)
+	syncs := countSyncs(t, "m.db-wal")
+	ran0 := l.walCheckpoints.Load()
+	const writes = 600
+	reader := walReader(t, db)
+	for k := range writes {
+		l.otherWrote.Store(true)
+		mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = ?`, k%2000)
+		next := walReader(t, db)
+		reader.Rollback()
+		reader = next
+	}
+	reader.Rollback()
+	ran := l.walCheckpoints.Load() - ran0
+	t.Logf("%d syncs of the WAL, %d automatic checkpoints", syncs.Load(), ran)
+	if n := syncs.Load(); n > 2*ran+5 {
+		t.Errorf("the WAL was synced %d times in %d writes, with %d automatic checkpoints, want at most two syncs each", n, writes, ran)
+	}
+}
