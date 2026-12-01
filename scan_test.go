@@ -34,21 +34,19 @@ func TestScanNumbersDoNotAllocate(t *testing.T) {
 		b    float64
 		sum  int64
 	)
-	// Every allocation goes in the memory profile, so that a failure shows
-	// where the allocations were made, by this goroutine or another.
+	// Every allocation goes in the memory profile. Only those made on this
+	// goroutine count: the timers of the tests before can allocate on
+	// another at any time (trimIdle in internal/csqlite).
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
 	sites := allocSites()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
 	for rows.Next() {
 		if err := rows.Scan(&a, &b, &c); err != nil {
 			t.Fatal(err)
 		}
 		sum += a
 	}
-	runtime.ReadMemStats(&after)
-	allocs := after.Mallocs - before.Mallocs
+	allocs, where := allocSitesSince(sites, "github.com/liustack/sqlite_test.TestScanNumbersDoNotAllocate")
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +54,7 @@ func TestScanNumbersDoNotAllocate(t *testing.T) {
 		t.Errorf("sum %d", sum)
 	}
 	if allocs > 10 { // for 1000 rows
-		t.Errorf("%d allocations for 1000 rows, made at:\n%s", allocs, allocSitesSince(sites))
+		t.Errorf("%d allocations for 1000 rows, made at:\n%s", allocs, where)
 	}
 }
 
@@ -84,8 +82,9 @@ func allocSites() map[[32]uintptr]int64 {
 }
 
 // allocSitesSince is the stacks that allocated since allocSites gave
-// before, with how many objects each.
-func allocSitesSince(before map[[32]uintptr]int64) string {
+// before, with how many objects each. mine is the objects of the stacks that
+// go through the function test, leaving out those of allocSites itself.
+func allocSitesSince(before map[[32]uintptr]int64, test string) (mine int64, where string) {
 	var b strings.Builder
 	for stack, n := range allocSites() {
 		if n -= before[stack]; n <= 0 {
@@ -100,15 +99,25 @@ func allocSitesSince(before map[[32]uintptr]int64) string {
 			}
 		}
 		frames := runtime.CallersFrames(pcs)
+		inTest, inHelper := false, false
 		for {
 			f, more := frames.Next()
 			if f.Function != "" {
 				fmt.Fprintf(&b, "\t%s %s:%d\n", f.Function, f.File, f.Line)
 			}
+			switch f.Function {
+			case test:
+				inTest = true
+			case "github.com/liustack/sqlite_test.allocSites", "github.com/liustack/sqlite_test.allocSitesSince":
+				inHelper = true
+			}
 			if !more {
 				break
 			}
 		}
+		if inTest && !inHelper {
+			mine += n
+		}
 	}
-	return b.String()
+	return mine, b.String()
 }
