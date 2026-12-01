@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 func execArgs(t *testing.T, c *conn, sql string, args ...any) (*result, error) {
@@ -359,5 +360,30 @@ func TestExecWriteCacheNotOnBrokenConn(t *testing.T) {
 	c.c.BreakForTest("test: a host callback panicked")
 	if c.keepsWrite(st) {
 		t.Error("kept on a broken connection")
+	}
+}
+
+// The caches find a statement by a copy of its SQL, so that a key cut from
+// a long string of the caller's does not keep that string alive.
+func TestKeptSQLIsCopied(t *testing.T) {
+	c := fileConn(t, filepath.Join(t.TempDir(), "w.db"))
+	mustExec(t, c, `CREATE TABLE t(x)`)
+	long := strings.Repeat(" ", 1<<20) + `INSERT INTO t VALUES (?)` + `SELECT x FROM t WHERE x = ?`
+	w := long[1<<20 : 1<<20+len(`INSERT INTO t VALUES (?)`)]
+	q := long[1<<20+len(w):]
+	mustExecArgs(t, c, w, int64(1))
+	queryOne(t, c, q, int64(1))
+	if c.writes[w] == nil || c.queries[q] == nil {
+		t.Fatal("not kept")
+	}
+	for k := range c.writes {
+		if unsafe.StringData(k) == unsafe.StringData(w) {
+			t.Error("the write cache keeps the caller's string")
+		}
+	}
+	for k, s := range c.queries {
+		if unsafe.StringData(k) == unsafe.StringData(q) || unsafe.StringData(s.kept) == unsafe.StringData(q) {
+			t.Error("the query cache keeps the caller's string")
+		}
 	}
 }

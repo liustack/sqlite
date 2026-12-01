@@ -10,6 +10,7 @@ package sqlite
 import (
 	"context"
 	"database/sql/driver"
+	"strings"
 )
 
 // maxQueries is the most statements a connection keeps for QueryContext.
@@ -55,6 +56,8 @@ func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 	if c.queries == nil {
 		c.queries = map[string]*stmt{}
 	}
+	// A copy: query may be cut from a longer string of the caller's.
+	query = strings.Clone(query)
 	s.once, s.kept, s.used, s.keptAt, s.size = false, query, c.queryTick, p.Reprepares(), size
 	c.queries[query] = s
 	c.queryBytes += size
@@ -192,7 +195,7 @@ func (c *conn) keepWrite(query string, s *stmt) {
 	}
 	c.writeTick++
 	s.used, s.keptAt, s.size = c.writeTick, s.s.Reprepares(), size
-	c.writes[query] = s
+	c.writes[strings.Clone(query)] = s // query may be cut from a longer string
 	c.writeBytes += size
 }
 
