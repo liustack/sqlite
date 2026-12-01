@@ -36,11 +36,14 @@ type stmt struct {
 	// once is a statement of conn.QueryContext, or one closed with its rows
 	// open: its rows finalize it.
 	once bool
-	// kept is the query a statement of conn.QueryContext is cached for, used
-	// when it last ran, and keptAt its Reprepares when it was kept (cache.go).
+	// kept is the query a statement of conn.QueryContext is cached for. used
+	// is when a statement of the query or write cache last ran, and keptAt
+	// its Reprepares when it was kept (cache.go).
 	kept   string
 	used   uint64
 	keptAt int
+	// size is what a kept write holds, its SQL counted (cache.go).
+	size int
 	// rows are the open rows of the statement, nil when it has none.
 	rows *rows
 	// prev and next link the statements of the connection that are not

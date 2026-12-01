@@ -7,7 +7,10 @@
 
 package sqlite
 
-import "context"
+import (
+	"context"
+	"database/sql/driver"
+)
 
 // maxQueries is the most statements a connection keeps for QueryContext.
 const maxQueries = 64
@@ -18,14 +21,10 @@ const maxQueries = 64
 // Private, not EXPLAIN) and the cache has room or a statement no rows use to
 // let go. Otherwise its rows finalize it.
 //
-// A write is never kept: SQLite codes some settings of the connection into a
-// write as it prepares it, such as foreign_keys and defer_foreign_keys, and
-// does not always make it prepare again when they change (a PRAGMA prepared
-// and never run, defer_foreign_keys turned off at the end of a transaction).
-// Then a kept write would skip a foreign key check. A PRAGMA is not kept
-// either, as SQLite prepares one again each time it runs. And conn.prepare
-// empties the cache when the connection prepares a statement that changes
-// it.
+// Writes are not kept here: they have rules of their own (keepsWrite). A
+// PRAGMA is not kept either, as SQLite prepares one again each time it runs.
+// And conn.prepare empties the cache when the connection prepares a
+// statement that changes it.
 func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 	c.queryTick++
 	if s := c.queries[query]; s != nil && s.rows == nil {
@@ -119,4 +118,98 @@ func (c *conn) dropQueries() {
 		}
 		c.dropQuery(s)
 	}
+}
+
+// maxWrites is the most writes a connection keeps for ExecContext, and
+// maxKeptBytes the most bytes they hold, their SQL counted. A write of more
+// than maxKeptBytes/8 is not kept, as one of many rows given in its SQL:
+// preparing it costs little beside running it.
+const (
+	maxWrites    = 64
+	maxKeptBytes = 512 << 10
+)
+
+// keepsWrite says s, run by an Exec of that one statement, may be kept for
+// its SQL: it writes the main database and touches nothing only its
+// connection has (Mergeable), it is no EXPLAIN, and c never changed itself.
+// SQLite codes settings of the connection, such as foreign_keys and
+// defer_foreign_keys, into a write as it prepares it, and does not always
+// prepare it again when they change. On a connection that never changed
+// itself those settings are the DSN's from the start and stay so, and one
+// whose DSN turns defer_foreign_keys on, which SQLite turns off at the end
+// of each transaction, is alone. It is the rule of the batch cache, whose
+// statements are run for connections of the same key.
+//
+// A write SQLite prepared again as it ran is not kept, as one whose plan
+// looks at an argument is (LIMIT ?, a partial index): bind clears such a
+// statement before each run, and so a kept write is one bind never clears.
+func (c *conn) keepsWrite(s *stmt) bool {
+	return !c.private() && !s.explain && !s.changesConn && s.s.Reprepares() == 0 && s.s.Mergeable()
+}
+
+// keepWrite keeps s, which ran once, for query, with its text and BLOB
+// arguments let go. While the cache is full, in count or in bytes, the write
+// used longest ago goes.
+func (c *conn) keepWrite(query string, s *stmt) {
+	if s.letGo() != nil {
+		s.Close()
+		return
+	}
+	size := s.s.MemUsed() + len(query)
+	if size > maxKeptBytes/8 {
+		s.Close()
+		return
+	}
+	if c.writes == nil {
+		c.writes = map[string]*stmt{}
+	}
+	for len(c.writes) > 0 && (len(c.writes) >= maxWrites || c.writeBytes+size > maxKeptBytes) {
+		var old *stmt
+		var oldKey string
+		for k, w := range c.writes {
+			if old == nil || w.used < old.used {
+				old, oldKey = w, k
+			}
+		}
+		c.dropWrite(oldKey)
+	}
+	c.writeTick++
+	s.used, s.keptAt, s.size = c.writeTick, s.s.Reprepares(), size
+	c.writes[query] = s
+	c.writeBytes += size
+}
+
+// execKept runs s, the write kept for query, with args. It lets s go when it
+// failed, so that the next Exec prepares from nothing, and when SQLite
+// prepared it again (the schema changed), so that the next one is sorted
+// again. Otherwise its text and BLOB arguments go.
+func (c *conn) execKept(ctx context.Context, query string, s *stmt, args []driver.NamedValue) (driver.Result, error) {
+	c.writeTick++
+	s.used = c.writeTick
+	r, err := s.exec(ctx, args)
+	if err != nil || s.s.Reprepares() != s.keptAt || s.letGo() != nil {
+		c.dropWrite(query)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// dropWrite lets go of the write kept for query.
+func (c *conn) dropWrite(query string) {
+	if s := c.writes[query]; s != nil {
+		delete(c.writes, query)
+		c.writeBytes -= s.size
+		s.Close()
+	}
+}
+
+// dropWrites lets go of every write kept: as the connection closes, or when
+// it prepared a statement that changes it.
+func (c *conn) dropWrites() {
+	for _, s := range c.writes {
+		s.Close()
+	}
+	c.writes, c.writeBytes = nil, 0
 }
