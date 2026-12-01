@@ -11,6 +11,8 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -188,4 +190,79 @@ func TestCloseAsTakeRuns(t *testing.T) {
 	if cause := recv(t, cancelled, "the handler is cancelled"); !errors.Is(cause, errClosed) {
 		t.Fatalf("the handler was cancelled by %v", cause)
 	}
+}
+
+// A take logs the messages it made dead once the handlers of those it holds
+// started: a Logger slower than the hold does not let the hold of the others
+// end, and another Consume does not take them while they are handled.
+func TestSlowLoggerKeepsHold(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	short := timed(func(t *timing) {
+		t.lease, t.renew, t.poll = 300*time.Millisecond, 50*time.Millisecond, 20*time.Millisecond
+	})
+	insert(t, db, "jobs", stateTaken, 3, time.Now().Add(-time.Millisecond), "last")
+	publish(t, q, "m")
+	release := make(chan struct{})
+	defer close(release)
+	var calls atomic.Int32
+	h := func(ctx context.Context, m *Message) error {
+		calls.Add(1)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	}
+	logging, logged := make(chan struct{}), make(chan struct{})
+	var first sync.Once
+	consume(t, q, h, MaxAttempts(3), Workers(2), short, Logger(slog.New(logFunc(func(context.Context, slog.Record) error {
+		first.Do(func() {
+			close(logging)
+			time.Sleep(600 * time.Millisecond) // twice the hold
+			close(logged)
+		})
+		return nil
+	}))))
+	recv(t, logging, "the message taken for the last time is logged")
+	consume(t, q, h, short)
+	recv(t, logged, "the record is written")
+	time.Sleep(300 * time.Millisecond)
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("the message went to %d handlers, want 1", n)
+	}
+}
+
+// A handler does not start when the hold of its message would end before a
+// renewal could extend it, as when the take took most of the hold: its
+// message goes back, the take not counted, and is taken again.
+func TestNoStartOnHoldEnding(t *testing.T) {
+	db, b := blockingDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "m")
+	takingBlocks(t, db)
+	type call struct {
+		attempt int
+		cause   error
+	}
+	calls := make(chan call, 4)
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		select {
+		case <-ctx.Done():
+			calls <- call{m.Attempt, context.Cause(ctx)}
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+			calls <- call{m.Attempt, nil}
+			return nil
+		}
+	}, timed(func(t *timing) { t.lease, t.renew = 300*time.Millisecond, 50*time.Millisecond }))
+	recv(t, b.in, "the take runs")
+	time.Sleep(300 * time.Millisecond) // the hold ends as the take runs
+	close(b.release)
+	if c := recv(t, calls, "the message is handled"); c.attempt != 1 || c.cause != nil {
+		t.Fatalf("the handler ran at attempt %d, its context ended by %v, want attempt 1 run to its end", c.attempt, c.cause)
+	}
+	eventually(t, 5*time.Second, "the message is done", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+	})
 }

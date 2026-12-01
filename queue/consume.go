@@ -775,25 +775,20 @@ func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 			// and onConn may run it on another connection.
 			return err
 		}
-		t = c.afterTake(ctx, bg, conn, token, res)
+		t = c.afterTake(ctx, bg, conn, token, holdEnds, res)
 		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
-	c.logGone(t.died)
-	if t.err != nil || len(t.jobs) == 0 {
-		return t.n, t.err
-	}
-	if ctx.Err() != nil {
-		// ctx ended as the messages gone were logged: they are not handled.
-		return t.n, c.release(c.q.db, token)
-	}
 	for _, j := range t.jobs {
 		j.holdEnds = holdEnds
 		c.start(j)
 	}
-	return t.n, nil
+	// Once their handlers started, so that their holds are renewed while
+	// the Logger runs.
+	c.logGone(t.died)
+	return t.n, t.err
 }
 
 // took is what a take did: how many messages it took or made dead, those
@@ -807,10 +802,10 @@ type took struct {
 }
 
 // afterTake does on conn what follows the take for token, whose result is
-// res: it reads the messages the take holds, or gives them back when ctx
-// ended or the read failed, and reads those it made dead or gave up. bg
-// never ends.
-func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int64, res sql.Result) took {
+// res and whose hold ends at holdEnds: it reads the messages the take
+// made dead or gave up, and those it holds, or gives these back. bg never
+// ends.
+func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int64, holdEnds time.Time, res sql.Result) took {
 	n, err := res.RowsAffected()
 	if err != nil || n == 0 {
 		return took{err: err}
@@ -820,25 +815,25 @@ func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int6
 		t.jobs, t.err = c.fetch(bg, conn, token)
 	}
 	// Some are gone, or may be: those not read.
-	gone := ctx.Err() != nil || t.err != nil || int(n) > len(t.jobs)
-	if ctx.Err() != nil || t.err != nil {
-		// Not handled: they go back at once, the take not counted. Those the
-		// take made dead stay dead.
+	if ctx.Err() != nil || t.err != nil || int(n) > len(t.jobs) {
+		if !c.cfg.dead {
+			// The take committed: they read the messages that died.
+			c.q.sig.Fire()
+		}
+		if c.cfg.logger != nil {
+			// Read now, and logged once the connection went back to the
+			// pool: a Logger may write to the database, and its panic
+			// leaves no connection taken.
+			t.died, _ = c.died(bg, conn, token)
+		}
+	}
+	// Not handled when ctx ended, the read failed, or the hold would end
+	// before a renewal could extend it, as when the take ran for most of
+	// it: watchHold would cancel the handlers at once. They go back at once,
+	// the take not counted. Those the take made dead stay dead.
+	if ctx.Err() != nil || t.err != nil || time.Until(holdEnds) <= c.cfg.t.renew {
 		t.jobs = nil
 		t.err = errors.Join(t.err, c.release(conn, token))
-	}
-	if !gone {
-		return t
-	}
-	if !c.cfg.dead {
-		// The take committed: they read the messages that died.
-		c.q.sig.Fire()
-	}
-	if c.cfg.logger != nil {
-		// Read now, and logged once the connection went back to the pool:
-		// a Logger may write to the database, and its panic leaves no
-		// connection taken.
-		t.died, _ = c.died(bg, conn, token)
 	}
 	return t
 }
