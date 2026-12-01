@@ -521,6 +521,50 @@ func TestExecArgsNotFit(t *testing.T) {
 	}
 }
 
+// A query or a prepared statement takes one statement, and a text of more
+// is refused without the statements after the first being prepared: SQLite
+// applies a PRAGMA that sets something as it prepares it.
+func TestOneStatementPreparesNoOther(t *testing.T) {
+	ctx := context.Background()
+	db := mOpen(t, "file:"+mPath(t))
+	sc, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	mExec(t, sc, `PRAGMA temp_store=FILE; CREATE TEMP TABLE tt(x); INSERT INTO tt VALUES (1)`)
+	for _, call := range []struct {
+		name string
+		do   func(q string) error
+	}{
+		{"Query", func(q string) error {
+			rows, err := sc.QueryContext(ctx, q)
+			if err == nil {
+				rows.Close()
+			}
+			return err
+		}},
+		{"Prepare", func(q string) error {
+			st, err := sc.PrepareContext(ctx, q)
+			if err == nil {
+				st.Close()
+			}
+			return err
+		}},
+	} {
+		if err := call.do(`SELECT 1; PRAGMA temp_store=MEMORY`); err == nil {
+			t.Errorf("%s of two statements succeeded", call.name)
+		}
+		var n int
+		if err := sc.QueryRowContext(ctx, `SELECT count(*) FROM tt`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("after the %s the temporary table has %d rows, %v: the PRAGMA after the first statement took effect", call.name, n, err)
+		}
+		if err := call.do(`SELECT 1; -- one statement`); err != nil {
+			t.Errorf("%s of one statement and a comment: %v", call.name, err)
+		}
+	}
+}
+
 func TestMissingArgument(t *testing.T) {
 	db := mOpen(t, "file:"+mPath(t))
 	mExec(t, db, `CREATE TABLE a(x, y)`)

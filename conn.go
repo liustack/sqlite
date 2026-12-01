@@ -11,7 +11,6 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -98,6 +97,10 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	return newStmt(c, s, sql, false), nil
 }
 
+// errOneStatement is the error of a query or a prepared statement whose text
+// holds more than one statement, or one statement and then something else.
+var errOneStatement = errors.New("sqlite: a prepared statement or a query takes one statement: use Exec for several")
+
 // prepareOne prepares a query of one statement, which may be followed by
 // spaces and comments. It returns the statement's own text.
 func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, string, error) {
@@ -111,16 +114,11 @@ func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, str
 	if s == nil {
 		return nil, "", errors.New("sqlite: no statement in the query")
 	}
-	if strings.TrimSpace(tail) != "" {
-		next, _, err := c.prepare(ctx, tail)
-		if next != nil {
-			next.Finalize()
-			err = errors.New("sqlite: a prepared statement or a query takes one statement: use Exec for several")
-		}
-		if err != nil {
-			s.Finalize()
-			return nil, "", err
-		}
+	if !csqlite.NoStatement(tail) {
+		// The rest is not prepared to find out: SQLite applies a PRAGMA
+		// that sets something as it prepares it.
+		s.Finalize()
+		return nil, "", errOneStatement
 	}
 	return s, query[:len(query)-len(tail)], nil
 }
