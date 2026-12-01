@@ -230,7 +230,10 @@ func New(ctx context.Context, name string, cfg Config) (*Replica, error) {
 	}
 	// sqlite.Stats reports Status while the file is attached.
 	if err := replhook.SetStats(r.c.Path(), r.stats); err != nil {
+		// Held (Options.Hold): the staging folder stays locked until
+		// Unlock.
 		r.c.Close()
+		r.c.Unlock()
 		return nil, err
 	}
 	r.stop, r.cancel = context.WithCancel(context.Background())

@@ -6,11 +6,13 @@
 package replica
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // reported is what sqlite.Stats says of the file path, nil when it does not
@@ -61,5 +63,26 @@ func TestReportReplica(t *testing.T) {
 	}
 	if f := reported(t, name); f == nil || f.Replica != nil {
 		t.Fatalf("sqlite.Stats after Close: %+v", f)
+	}
+}
+
+// A New that fails once it attached the file lets go of all it took: the
+// next New of the file works.
+func TestReportNewFails(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	cfg := testConfig(t)
+	set := replhook.SetStats
+	replhook.SetStats = func(string, func() replhook.Stats) error { return errors.New("no stats") }
+	_, err := New(t.Context(), name, cfg)
+	replhook.SetStats = set
+	if err == nil {
+		t.Fatal("New with no stats: no error")
+	}
+	r, err := New(t.Context(), name, cfg)
+	if err != nil {
+		t.Fatalf("New after a New that failed: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
