@@ -196,9 +196,9 @@ On an Apple M4 (WAL, `synchronous=NORMAL`, one autocommit `INSERT` per call, `be
 
 | Writers | mattn (cgo) | this driver |
 | --- | --- | --- |
-| 1 | 6.0 µs | 6.1 µs |
-| 8 | 6.9 µs | 3.0 µs |
-| 64 | 9.7 µs | 1.2 µs |
+| 1 | 6.1 µs | 6.2 µs |
+| 8 | 6.7 µs | 3.1 µs |
+| 64 | 9.6 µs | 1.2 µs |
 
 More drivers and linux are in [benchmarks.md](benchmarks.md).
 
@@ -250,7 +250,7 @@ The `queue` package keeps a queue of messages in tables of the database. How to 
 
 ## Making the engine faster
 
-The engine is slower than the same C built by clang: on an Apple M4, work inside the engine takes up to 1.43 times as long, and 1.20 times in the geometric mean (see [benchmarks.md](benchmarks.md#against-sqlite-in-c)). Part of it is the price of the route itself. liustack/beastjs, which compiles its C the same way, measured 11 to 13% for the same C with the same options, from arguments and results passed on the Go stack, address-taken locals on the shadow stack, and a few more instructions per call. Work to win some of it back follows what beastjs learned from the many routes it tried and left:
+The engine is slower than the same C built by clang: on an Apple M4, work inside the engine takes up to 1.47 times as long, and 1.21 times in the geometric mean (see [benchmarks.md](benchmarks.md#against-sqlite-in-c)). Part of it is the price of the route itself. liustack/beastjs, which compiles its C the same way, measured 11 to 13% for the same C with the same options, from arguments and results passed on the Go stack, address-taken locals on the shadow stack, and a few more instructions per call. Work to win some of it back follows what beastjs learned from the many routes it tried and left:
 
 - **Nothing private to Go.** No `go:linkname` into the runtime, no reliance on how Go uses a register, nothing the Go team may change in a release. Each Go version would have to be checked again, and one could break the driver.
 - **The engine stays on the goroutine stack.** Running it on a stack of its own, as cgo, wazero and purego do, would turn a fault in the C into the end of the whole process instead of a panic of one call.

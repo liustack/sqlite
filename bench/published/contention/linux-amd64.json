@@ -3,11 +3,11 @@
   "meta": [
     {
       "k": "date",
-      "v": "2026-11-29"
+      "v": "2026-12-01"
     },
     {
       "k": "commit",
-      "v": "0d24c63"
+      "v": "d75c3b2"
     },
     {
       "k": "go",
@@ -43,11 +43,11 @@
     },
     {
       "k": "load_before",
-      "v": "2.55 2.14 1.44"
+      "v": "7.15 5.13 4.10"
     },
     {
       "k": "load_after",
-      "v": "3.00 2.40 1.95"
+      "v": "3.52 2.81 3.05"
     }
   ],
   "drivers": [
@@ -61,309 +61,309 @@
       "case": "insert-autocommit-NORMAL-g64-hold0s",
       "driver": "liustack",
       "seconds": 30,
-      "done": 8915685,
+      "done": 9235108,
       "locked": 0,
-      "p50_ns": 162390,
-      "p99_ns": 603160,
-      "max_ns": 13399127,
+      "p50_ns": 163460,
+      "p99_ns": 381671,
+      "max_ns": 21068094,
       "max_wal_bytes": 4144752
     },
     {
       "case": "transfer-deferred-NORMAL-g64-hold0s",
       "driver": "liustack",
       "seconds": 30,
-      "done": 158946,
-      "locked": 5955730,
-      "p50_ns": 36450,
-      "p99_ns": 87500,
-      "max_ns": 1887390507,
-      "max_wal_bytes": 117444752
+      "done": 146427,
+      "locked": 6140177,
+      "p50_ns": 30849,
+      "p99_ns": 78620,
+      "max_ns": 525456015,
+      "max_wal_bytes": 201327952
     },
     {
       "case": "transfer-immediate-NORMAL-g64-hold0s",
       "driver": "liustack",
       "seconds": 30,
-      "done": 463449,
+      "done": 538526,
       "locked": 0,
-      "p50_ns": 3233480,
-      "p99_ns": 12395467,
-      "max_ns": 27353414,
+      "p50_ns": 2668720,
+      "p99_ns": 11940586,
+      "max_ns": 26170412,
       "max_wal_bytes": 4124152
     },
     {
       "case": "transfer-immediate-NORMAL-g64-hold2ms",
       "driver": "liustack",
       "seconds": 30,
-      "done": 12908,
+      "done": 12862,
       "locked": 0,
-      "p50_ns": 148071172,
-      "p99_ns": 162568940,
-      "max_ns": 163553329,
+      "p50_ns": 148789999,
+      "p99_ns": 163330824,
+      "max_ns": 164460374,
       "max_wal_bytes": 4124152
     },
     {
       "case": "writefirst-deferred-NORMAL-g64-hold2ms",
       "driver": "liustack",
       "seconds": 30,
-      "done": 12798,
+      "done": 12790,
       "locked": 0,
-      "p50_ns": 149296573,
-      "p99_ns": 162075749,
-      "max_ns": 163442599,
+      "p50_ns": 149123688,
+      "p99_ns": 161920026,
+      "max_ns": 179866460,
       "max_wal_bytes": 4128272
     },
     {
       "case": "transfer-immediate-FULL-g64-hold0s",
       "driver": "liustack",
       "seconds": 30,
-      "done": 50437,
+      "done": 51997,
       "locked": 0,
-      "p50_ns": 37427560,
-      "p99_ns": 93261146,
-      "max_ns": 101340284,
+      "p50_ns": 36170530,
+      "p99_ns": 92353434,
+      "max_ns": 103801692,
       "max_wal_bytes": 4124152
     },
     {
       "case": "transfer-immediate-NORMAL-g256-hold1ms",
       "driver": "liustack",
       "seconds": 30,
-      "done": 25107,
+      "done": 25307,
       "locked": 0,
-      "p50_ns": 307465383,
-      "p99_ns": 321837499,
-      "max_ns": 329836877,
+      "p50_ns": 303794916,
+      "p99_ns": 323462641,
+      "max_ns": 336071197,
       "max_wal_bytes": 4124152
     },
     {
       "case": "insert-autocommit-NORMAL-g64-hold0s",
       "driver": "mattn",
       "seconds": 30,
-      "done": 1423739,
+      "done": 1321255,
       "locked": 0,
-      "p50_ns": 16820,
-      "p99_ns": 8389578,
-      "max_ns": 3833085650,
-      "max_wal_bytes": 5918829112
+      "p50_ns": 17180,
+      "p99_ns": 18396665,
+      "max_ns": 3432623073,
+      "max_wal_bytes": 5492759312
     },
     {
       "case": "transfer-deferred-NORMAL-g64-hold0s",
       "driver": "mattn",
       "seconds": 30,
-      "done": 72719,
-      "locked": 3623021,
-      "p50_ns": 74360,
-      "p99_ns": 47191130,
-      "max_ns": 978790517,
-      "max_wal_bytes": 482274872
+      "done": 110737,
+      "locked": 3264623,
+      "p50_ns": 75630,
+      "p99_ns": 39618799,
+      "max_ns": 839779589,
+      "max_wal_bytes": 729874512
     },
     {
       "case": "transfer-immediate-NORMAL-g64-hold0s",
       "driver": "mattn",
       "seconds": 30,
-      "done": 412769,
+      "done": 398310,
       "locked": 0,
-      "p50_ns": 57430,
-      "p99_ns": 53610267,
-      "max_ns": 4932507290,
-      "max_wal_bytes": 2741975392
+      "p50_ns": 59200,
+      "p99_ns": 53614295,
+      "max_ns": 4932897500,
+      "max_wal_bytes": 2648228912
     },
     {
       "case": "transfer-immediate-NORMAL-g64-hold2ms",
       "driver": "mattn",
       "seconds": 30,
-      "done": 11102,
-      "locked": 35,
-      "p50_ns": 6225619,
-      "p99_ns": 2737521168,
-      "max_ns": 5014573291,
-      "max_wal_bytes": 49678992
+      "done": 10729,
+      "locked": 45,
+      "p50_ns": 6330228,
+      "p99_ns": 2736748585,
+      "max_ns": 4939369008,
+      "max_wal_bytes": 52459992
     },
     {
       "case": "writefirst-deferred-NORMAL-g64-hold2ms",
       "driver": "mattn",
       "seconds": 30,
-      "done": 11344,
-      "locked": 56,
-      "p50_ns": 5951429,
-      "p99_ns": 2633375742,
-      "max_ns": 4937684728,
-      "max_wal_bytes": 64329712
+      "done": 10438,
+      "locked": 23,
+      "p50_ns": 7138878,
+      "p99_ns": 2733451156,
+      "max_ns": 5016780088,
+      "max_wal_bytes": 113015752
     },
     {
       "case": "transfer-immediate-FULL-g64-hold0s",
       "driver": "mattn",
       "seconds": 30,
-      "done": 23215,
-      "locked": 266,
-      "p50_ns": 1270850,
-      "p99_ns": 231767027,
-      "max_ns": 5006273512,
-      "max_wal_bytes": 4585592
+      "done": 20973,
+      "locked": 231,
+      "p50_ns": 1410100,
+      "p99_ns": 1432753605,
+      "max_ns": 5007075820,
+      "max_wal_bytes": 4861632
     },
     {
       "case": "transfer-immediate-NORMAL-g256-hold1ms",
       "driver": "mattn",
       "seconds": 30,
-      "done": 20983,
-      "locked": 273,
-      "p50_ns": 3713019,
-      "p99_ns": 4033085103,
-      "max_ns": 5008018261,
-      "max_wal_bytes": 137294912
+      "done": 20364,
+      "locked": 272,
+      "p50_ns": 3837809,
+      "p99_ns": 4036283467,
+      "max_ns": 5009250740,
+      "max_wal_bytes": 136343192
     },
     {
       "case": "insert-autocommit-NORMAL-g64-hold0s",
       "driver": "modernc",
       "seconds": 30,
-      "done": 978727,
+      "done": 954473,
       "locked": 0,
-      "p50_ns": 22980,
-      "p99_ns": 21407415,
-      "max_ns": 2831547506,
-      "max_wal_bytes": 4068681312
+      "p50_ns": 23020,
+      "p99_ns": 33507850,
+      "max_ns": 2932711122,
+      "max_wal_bytes": 3967901992
     },
     {
       "case": "transfer-deferred-NORMAL-g64-hold0s",
       "driver": "modernc",
       "seconds": 30,
-      "done": 49694,
-      "locked": 1932841,
-      "p50_ns": 109030,
-      "p99_ns": 14707787,
-      "max_ns": 56202167,
-      "max_wal_bytes": 329307512
+      "done": 47729,
+      "locked": 1476792,
+      "p50_ns": 151389,
+      "p99_ns": 10595128,
+      "max_ns": 38496379,
+      "max_wal_bytes": 318278272
     },
     {
       "case": "transfer-immediate-NORMAL-g64-hold0s",
       "driver": "modernc",
       "seconds": 30,
-      "done": 279670,
+      "done": 275197,
       "locked": 0,
-      "p50_ns": 83200,
-      "p99_ns": 129059921,
-      "max_ns": 4433494972,
-      "max_wal_bytes": 1864757352
+      "p50_ns": 83250,
+      "p99_ns": 129152014,
+      "max_ns": 4834339268,
+      "max_wal_bytes": 1836774312
     },
     {
       "case": "transfer-immediate-NORMAL-g64-hold2ms",
       "driver": "modernc",
       "seconds": 30,
-      "done": 10783,
-      "locked": 19,
-      "p50_ns": 6745688,
-      "p99_ns": 2735929878,
-      "max_ns": 5011087021,
-      "max_wal_bytes": 72491432
+      "done": 10742,
+      "locked": 40,
+      "p50_ns": 6320588,
+      "p99_ns": 2737992305,
+      "max_ns": 5011826478,
+      "max_wal_bytes": 36383752
     },
     {
       "case": "writefirst-deferred-NORMAL-g64-hold2ms",
       "driver": "modernc",
       "seconds": 30,
-      "done": 10859,
-      "locked": 28,
-      "p50_ns": 6787618,
-      "p99_ns": 2938970592,
-      "max_ns": 5011569691,
-      "max_wal_bytes": 109130592
+      "done": 10661,
+      "locked": 33,
+      "p50_ns": 6522708,
+      "p99_ns": 2733809747,
+      "max_ns": 5011807517,
+      "max_wal_bytes": 98377392
     },
     {
       "case": "transfer-immediate-FULL-g64-hold0s",
       "driver": "modernc",
       "seconds": 30,
-      "done": 22254,
-      "locked": 252,
-      "p50_ns": 1324270,
-      "p99_ns": 631109786,
-      "max_ns": 5007651841,
-      "max_wal_bytes": 4935792
+      "done": 21061,
+      "locked": 227,
+      "p50_ns": 1399050,
+      "p99_ns": 1431362944,
+      "max_ns": 5008957418,
+      "max_wal_bytes": 5471392
     },
     {
       "case": "transfer-immediate-NORMAL-g256-hold1ms",
       "driver": "modernc",
       "seconds": 30,
-      "done": 21597,
-      "locked": 244,
-      "p50_ns": 3818239,
-      "p99_ns": 3932896226,
-      "max_ns": 5018062619,
-      "max_wal_bytes": 145580232
+      "done": 21207,
+      "locked": 219,
+      "p50_ns": 3919619,
+      "p99_ns": 4033385571,
+      "max_ns": 5104964446,
+      "max_wal_bytes": 142881632
     },
     {
       "case": "insert-autocommit-NORMAL-g64-hold0s",
       "driver": "ncruces",
       "seconds": 30,
-      "done": 905918,
+      "done": 799703,
       "locked": 0,
-      "p50_ns": 27460,
-      "p99_ns": 21405995,
-      "max_ns": 77607592,
-      "max_wal_bytes": 3766034352
+      "p50_ns": 31010,
+      "p99_ns": 21434505,
+      "max_ns": 72077704,
+      "max_wal_bytes": 3324477472
     },
     {
       "case": "transfer-deferred-NORMAL-g64-hold0s",
       "driver": "ncruces",
       "seconds": 30,
-      "done": 45935,
-      "locked": 2464977,
-      "p50_ns": 94040,
-      "p99_ns": 67997314,
-      "max_ns": 1649029485,
-      "max_wal_bytes": 294683032
+      "done": 45605,
+      "locked": 2453680,
+      "p50_ns": 96630,
+      "p99_ns": 99431848,
+      "max_ns": 1380353956,
+      "max_wal_bytes": 292190432
     },
     {
       "case": "transfer-immediate-NORMAL-g64-hold0s",
       "driver": "ncruces",
       "seconds": 30,
-      "done": 259505,
+      "done": 254670,
       "locked": 0,
-      "p50_ns": 1529390,
-      "p99_ns": 54765878,
-      "max_ns": 197248335,
-      "max_wal_bytes": 1732422952
+      "p50_ns": 1691859,
+      "p99_ns": 54852847,
+      "max_ns": 161085503,
+      "max_wal_bytes": 1701399352
     },
     {
       "case": "transfer-immediate-NORMAL-g64-hold2ms",
       "driver": "ncruces",
       "seconds": 30,
-      "done": 10732,
+      "done": 10816,
       "locked": 0,
-      "p50_ns": 123479081,
-      "p99_ns": 832250061,
-      "max_ns": 1517643686,
-      "max_wal_bytes": 72458472
+      "p50_ns": 122819011,
+      "p99_ns": 844058959,
+      "max_ns": 1613608436,
+      "max_wal_bytes": 73039392
     },
     {
       "case": "writefirst-deferred-NORMAL-g64-hold2ms",
       "driver": "ncruces",
       "seconds": 30,
-      "done": 10536,
+      "done": 10656,
       "locked": 0,
-      "p50_ns": 128014161,
-      "p99_ns": 827282122,
-      "max_ns": 1660837753,
-      "max_wal_bytes": 114713192
+      "p50_ns": 126029980,
+      "p99_ns": 808284918,
+      "max_ns": 1592002131,
+      "max_wal_bytes": 116081032
     },
     {
       "case": "transfer-immediate-FULL-g64-hold0s",
       "driver": "ncruces",
       "seconds": 30,
-      "done": 51660,
+      "done": 50368,
       "locked": 0,
-      "p50_ns": 559840,
-      "p99_ns": 863850094,
-      "max_ns": 3722438094,
-      "max_wal_bytes": 4181832
+      "p50_ns": 575180,
+      "p99_ns": 889210378,
+      "max_ns": 3574095360,
+      "max_wal_bytes": 4247752
     },
     {
       "case": "transfer-immediate-NORMAL-g256-hold1ms",
       "driver": "ncruces",
       "seconds": 30,
-      "done": 18646,
-      "locked": 0,
-      "p50_ns": 274373918,
-      "p99_ns": 2044574495,
-      "max_ns": 4852733367,
-      "max_wal_bytes": 126076152
+      "done": 16150,
+      "locked": 3,
+      "p50_ns": 321510294,
+      "p99_ns": 2312786330,
+      "max_ns": 4937676356,
+      "max_wal_bytes": 108788632
     }
   ]
 }
