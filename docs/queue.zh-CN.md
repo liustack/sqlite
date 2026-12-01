@@ -8,7 +8,7 @@ read_when:
   - 升级用了 v0.2 队列（Push、Pop、Ack）的程序
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 88ab75c54cea
+translatedFrom: bdd4a1a3ecd4
 ---
 
 # 放在数据库里的队列
@@ -204,7 +204,7 @@ ctx 结束时，`Consume` 不再取新消息，给正在跑的处理函数最多
 
 然后 `Consume` 返回 nil。它返回以后，不再往数据库写任何东西：返回得晚的处理函数，它的结果不会写进去，它的消息会再来，这次取走算数。所以 `Consume` 一返回，程序就可以关数据库了。
 
-ctx 结束时，`Consume` 自己正在跑的语句不会被打断：驱动可能把它和别的 goroutine 的写入一起提交，打断它，那些写入也会跟着回滚。ctx 结束时正在等写锁的取消息，会接着等，最多等到 busy timeout，取到的消息马上还回去，这次取走不算数。所以程序的事务占着写锁时，`Consume` 最多会晚一个 busy timeout 返回。另外，队列的语句会调用程序的 Go 函数（程序用 `sqlite.WithFunction` 换掉了 SQLite 的时钟时），程序也可能在队列的表上建了触发器，它们跑多久，`Consume` 就等多久。
+ctx 结束时，`Consume` 自己正在跑的语句不会被打断：驱动可能把它和别的 goroutine 的写入一起提交，打断它，那些写入也会跟着回滚。ctx 结束时还在等写锁的语句不会再跑，`Consume` 也不等它。ctx 结束时正在跑的取消息会跑完，取到的消息马上还回去，这次取走不算数。另外，队列的语句会调用程序的 Go 函数（程序用 `sqlite.WithFunction` 换掉了 SQLite 的时钟时），程序也可能在队列的表上建了触发器，它们跑多久，`Consume` 就等多久。
 
 ## 死信
 

@@ -226,12 +226,12 @@ func (q *Queue) clean(ctx context.Context) error {
 
 // batches runs a statement of cleanup again until it changes less than a
 // batch of rows. Each run is a write of its own (q.write), which waits for
-// a connection and the write lock as Publish does. It stops before a run
-// once ctx ended, but nothing interrupts a run: the driver may run it in
-// one transaction with the writes of other callers (group commit), and an
-// interrupt would roll back the whole transaction, the others failing with
-// SQLITE_ABORT_ROLLBACK. A run changes up to a batch of rows, so the round
-// ends little later for that.
+// a connection and the write lock as Publish does. It stops once ctx
+// ended: a run that waits then does not run. But nothing interrupts a run
+// that started: the driver may run it in one transaction with the writes
+// of other callers (group commit), and an interrupt would roll back the
+// whole transaction, the others failing with SQLITE_ABORT_ROLLBACK. A run
+// changes up to a batch of rows, so the round ends little later for that.
 func (q *Queue) batches(ctx context.Context, query string, args ...any) error {
 	for {
 		if err := ctx.Err(); err != nil {

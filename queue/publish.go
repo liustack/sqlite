@@ -197,32 +197,37 @@ func (q *Queue) execOn(ctx context.Context, ex execer, query string, args ...any
 	return q.rerun(ctx, ex, query, args...)
 }
 
-// write runs a statement of the queue's own that writes, as exec does, on
-// a connection that it waits for up to q.wait, or until ctx ends. Once it
-// has one, nothing ends the statement: not ctx, not a deadline. The driver
-// may run it in one transaction with the writes of other callers (group
-// commit), and an interrupt of it would roll back the whole transaction,
-// the others failing with SQLITE_ABORT_ROLLBACK. The wait for the write
-// lock is the driver's, up to the busy timeout, and it fails before the
-// statement starts. A statement of the queue is short. But once it starts
-// nothing stops it: a Go function of the program it calls (SQLite's clock
-// replaced with sqlite.WithFunction) or a trigger of the program on the
-// table that does not return keeps it waiting, and Consume, which waits
-// for its writes as it stops, with it.
-func (q *Queue) write(ctx context.Context, query string, args ...any) (res sql.Result, err error) {
-	err = q.onConn(ctx, func(ctx context.Context, c *sql.Conn) error {
-		res, err = q.execOn(ctx, c, query, args...)
-		return err
-	})
-	return res, err
+// write runs a statement of the queue's own that writes, as exec does,
+// with the context of stmtCtx.
+func (q *Queue) write(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	sctx, cancel := q.stmtCtx(ctx)
+	defer cancel()
+	return q.execOn(sctx, q.db, query, args...)
+}
+
+// stmtCtx is the context of a statement of the queue that writes. It waits
+// for a connection, the write lock and its turn in a batch of group commit
+// up to q.wait, and until ctx ends: then the statement does not run, and
+// fails. Once the statement started, nothing ends it, not ctx, not q.wait
+// (queuehook.NoInterrupt): the driver may run it in one transaction with
+// the writes of other callers, and an interrupt of it would roll back the
+// whole transaction, the others failing with SQLITE_ABORT_ROLLBACK. A
+// statement of the queue is short. But a Go function of the program that
+// it calls (SQLite's clock replaced with sqlite.WithFunction), and that
+// does not return, keeps it waiting, and Consume, which waits for its
+// writes as it stops, with it.
+func (q *Queue) stmtCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(ctx, q.wait)
+	return queuehook.NoInterrupt(ctx), cancel
 }
 
 // maxBadConn is how many connections onConn tries, as database/sql does.
 const maxBadConn = 3
 
-// onConn calls f with a connection of the pool and a context that never
-// ends, as write runs a statement. It waits for the connection up to
-// q.wait, or until ctx ends. When f fails with driver.ErrBadConn, which
+// onConn calls f with a connection of the pool, which it waits for up to
+// q.wait, or until ctx ends, and a context that never ends: database/sql
+// closes the rows of a query once its context ends, and a renewal reads
+// the rows of what it wrote. When f fails with driver.ErrBadConn, which
 // the driver gives only for a statement that did not run, f runs again on
 // another connection, up to maxBadConn in all: what database/sql does for
 // a statement on the database, and not for one on a connection.

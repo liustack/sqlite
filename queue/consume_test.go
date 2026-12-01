@@ -1657,55 +1657,91 @@ func TestConsumeStartFails(t *testing.T) {
 	}
 }
 
-// A take that waits for the write lock as ctx ends goes on waiting, so
-// that it is never cut short once it runs (TestStopDoesNotInterruptTake).
-// When it gets the lock, what it took goes back at once, not handled, its
-// take not counted, and Consume returns. With a busy timeout that runs out
-// first, it takes nothing.
+// A take that waits for the write lock as ctx ends does not run, and
+// Consume does not wait for it: it returns at once, while a transaction of
+// the program holds the lock for longer. The message was never taken.
 func TestConsumeEndsTaking(t *testing.T) {
-	for _, free := range []bool{true, false} {
-		t.Run(fmt.Sprint("free=", free), func(t *testing.T) {
-			db := openDB(t, "_pragma=busy_timeout(1000)")
-			q := newQueue(t, db, "jobs")
-			publish(t, q, "x")
-			tx, err := db.Begin() // holds the write lock
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			r := consume(t, q, func(context.Context, *Message) error {
-				t.Error("a message was handled after Consume stopped")
-				return nil
-			})
-			time.Sleep(300 * time.Millisecond) // the take waits for the lock
-			r.cancel()
-			time.Sleep(100 * time.Millisecond)
-			select {
-			case <-r.ended:
-				t.Fatal("Consume returned while its take waited for the write lock")
-			default:
-			}
-			if free {
-				if err := tx.Commit(); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := r.wait(t, 5*time.Second); err != nil {
-				t.Fatal(err)
-			}
-			if !free {
-				if err := tx.Commit(); err != nil {
-					t.Fatal(err)
-				}
-			}
-			var state, attempt int
-			if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
-				t.Fatal(err)
-			}
-			if state != stateWaiting || attempt != 0 {
-				t.Fatalf("the message is in state %d, attempt %d, want waiting (0), never taken", state, attempt)
-			}
-		})
+	db := openDB(t, "_pragma=busy_timeout(10000)")
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	tx, err := db.Begin() // holds the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	r := consume(t, q, func(context.Context, *Message) error {
+		t.Error("a message was handled after Consume stopped")
+		return nil
+	})
+	time.Sleep(300 * time.Millisecond) // the take waits for the lock
+	start := time.Now()
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("Consume returned %v after its context ended, with its take waiting for the write lock", took)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var state, attempt int
+	if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if state != stateWaiting || attempt != 0 {
+		t.Fatalf("the message is in state %d, attempt %d, want waiting (0), never taken", state, attempt)
+	}
+}
+
+// A take that waits in a batch of group commit as ctx ends, behind a write
+// of the program that calls a Go function that does not return, does not
+// run, and Consume returns at once. The write of the program commits once
+// the function returns, and the message was never taken.
+func TestStopLeavesTakeInBatch(t *testing.T) {
+	db, b := blockingDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "m")
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS counts (n INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin() // holds the write lock
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := db.Exec(`INSERT INTO counts VALUES (ifnull(block(), 1))`)
+		wrote <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // the write of the program waits first
+	r := consume(t, q, func(context.Context, *Message) error {
+		t.Error("a message was handled after Consume stopped")
+		return nil
+	})
+	time.Sleep(200 * time.Millisecond) // the take waits behind it
+	committed := make(chan error, 1)
+	go func() { committed <- tx.Commit() }() // runs the batch
+	recv(t, b.in, "the write of the program runs")
+	start := time.Now()
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("Consume returned %v after its context ended, with its take waiting behind a Go function", took)
+	}
+	close(b.release)
+	if err := recv(t, wrote, "the write of the program returns"); err != nil {
+		t.Fatalf("the write of the program: %v", err)
+	}
+	if err := recv(t, committed, "the transaction commits"); err != nil {
+		t.Fatal(err)
+	}
+	var state, attempt int
+	if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if state != stateWaiting || attempt != 0 {
+		t.Fatalf("the message is in state %d, attempt %d, want waiting (0), never taken", state, attempt)
 	}
 }
 

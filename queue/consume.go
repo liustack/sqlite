@@ -534,8 +534,8 @@ func (j *job) key() holdKey { return holdKey{j.m.ID, j.token} }
 // The statements of Consume that write run with q.write, or q.onConn: a
 // wait for a connection or the write lock that ends is a failure of the
 // database, and once a statement runs, nothing ends it. The results are
-// written after the caller's context ended, and the take that runs as it
-// ends runs to its end.
+// written after the caller's context ended. A take that waits as it ends
+// does not run, and one that runs then runs to its end.
 
 // lookCtx is the context of a statement that looks for messages: a read,
 // which no other caller's write waits on. It waits for a connection up to
@@ -748,8 +748,8 @@ func (c *consumer) take(ctx context.Context, n int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
 	// The hold counts from when the statement runs, after this.
 	holdEnds := time.Now().Add(c.cfg.t.lease)
-	// Once it has a connection, the end of ctx does not interrupt it
-	// (q.write): it may then still wait for the write lock and run.
+	// When ctx ends as it waits for the write lock, it does not run. Once
+	// it runs, the end of ctx does not interrupt it (q.stmtCtx).
 	res, err := c.q.write(ctx, c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), n, c.cfg.maxAttempts)...)
 	if err != nil {
 		// The take committed nothing, so there is nothing to give back.
