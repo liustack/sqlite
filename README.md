@@ -21,7 +21,7 @@
 
 It is for Go programs that keep their data in SQLite and want to stay plain Go: one static binary, cross-compiled from any machine, no C compiler in the build or in the container. Until now that meant giving up speed. Here the cgo driver is the one that falls behind.
 
-> liustack/sqlite is at v0.1. The APIs may still change before v1.
+> liustack/sqlite is at v0.3. The APIs may still change before v1.
 
 ## What stops you from running SQLite on a server?
 
@@ -30,6 +30,7 @@ It is for Go programs that keep their data in SQLite and want to stay plain Go: 
 | `database is locked` | 256 goroutines writing for 30 s: 0 locked, mattn 272 ([how](docs/database-is-locked.md)) |
 | One writer at a time | 64 goroutines, `synchronous=FULL`: 54,149 writes/s, mattn 804 ([group commit](docs/group-commit.md)) |
 | Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and a bad deploy rewinds to the second before it ([replication](docs/replication.md)) |
+| Background jobs need Redis or RabbitMQ | Every message on the disk before the call returns: 64 goroutines publish 33,578 a second, a RabbitMQ quorum queue 16,370, and take about as many as it ([queue](docs/queue-compared.md)) |
 | cgo | No cgo, no C compiler, and reading one row by key takes 3.82 µs, mattn (cgo) 7.41 µs ([benchmarks](#benchmarks)) |
 
 Measured on linux/amd64, AMD EPYC 7B13, 4 cores. What is left is your app.
@@ -192,6 +193,34 @@ txid, err := replica.Restore(ctx, "app.db", cfg, replica.RestoreOptions{})
 - **`r.Sync(ctx)` waits until what you committed is in the store**, for the writes that must be safe before you go on.
 
 Settings, how far behind the copy is, and its limits: [Replication](docs/replication.md).
+
+## Background jobs in your SQLite file
+
+Send the email and call the webhook after the request has returned, try again when they fail, and lose none when the process dies. The messages are rows in your database, so there is no Redis or RabbitMQ to run, and they are in the same backup and the same replica as your data.
+
+```go
+q, err := queue.New(ctx, db, "emails")
+if err != nil {
+	return err
+}
+
+// In a request:
+if err := q.Publish(ctx, []byte("ada@example.com")); err != nil {
+	return err
+}
+
+// For the life of the program, in a goroutine of its own:
+err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
+	return send(ctx, string(m.Body)) // nil: handled. An error or a panic: again later
+})
+```
+
+- **Published with your own write.** `q.PublishTx(ctx, tx, body)` commits the message in your transaction: the order and its email are both there, or neither is. A broker cannot do that.
+- **A crash loses nothing.** A published message is as durable as any commit. A handler that fails or panics runs again later, and after 20 tries the message is kept as dead, for `Dead` to list and `Requeue` to give back. When a process dies, the next one picks up its messages within 30 seconds.
+- **RabbitMQ's speed at the same safety, not faster everywhere.** More single publishes, about as many takes, and RabbitMQ empties a backlog five times as fast when each consumer holds 100 messages ([compared](docs/queue-compared.md)).
+- **One machine.** The queue is a table in one file. Programs on many machines need a broker.
+
+Subscriptions, dead messages, what the queue keeps and its limits: [A queue in the database](docs/queue.md).
 
 ## Install
 
