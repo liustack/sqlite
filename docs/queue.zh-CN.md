@@ -8,7 +8,7 @@ read_when:
   - 升级用了 v0.2 队列（Push、Pop、Ack）的程序
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 474e5cd48a65
+translatedFrom: 53e0d8f7cf98
 ---
 
 # 放在数据库里的队列
@@ -177,7 +177,7 @@ func notify(ctx context.Context, m *queue.Message) error {
 
 - 到了 `MaxRun`，还有程序要停下的时候。
 - 它的消息不再为它占着之后 10 秒之内，也就是消息交给了队列新有的订阅，它的订阅被 `Unsubscribe` 删了，或者它被 `Delete` 删了。这时处理函数返回什么都不会写进去，`Logger` 会收到一条记录说明这件事。
-- 占用到期前 10 秒，如果到那时占用还没能续上，比如数据库出错或者忙的时候。
+- 占用到期前 10 秒，如果到那时占用还没能续上，比如数据库出错，或者别的事务占着写锁的时候。续占用失败了会马上再试，之后隔得越来越久，所以程序里占着写锁不到 10 秒的事务不会让它结束。更长的可能会，20 秒以上的一定会。
 
 不管哪种，context 都比占用至少早 10 秒结束，而别的处理函数要等占用到期才会取走这条消息。所以只要处理函数在 context 结束时停下，一条消息就不会被两个处理函数同时处理：把处理函数的 context 传给它调用的每样东西。
 

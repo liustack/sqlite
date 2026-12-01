@@ -1252,25 +1252,71 @@ func (c *consumer) log(level slog.Level, msg string, id int64, attempt int, err 
 }
 
 // renewLoop renews the holds of the messages held every renew, until
-// Consume returns.
+// Consume returns. A renewal that fails is tried again soon, not a renew
+// later, when watchHold would already have cancelled the handlers: as when
+// a write transaction of the program holds the write lock past
+// busy_timeout. A try comes retryWait[0] after the one before it started,
+// then twice as long after each, up to retryWait[1] and renew, so that an
+// error that comes at once, as on a full disk, does not spin. A try that
+// waited busy_timeout for the write lock already is followed by the next
+// at once. When the next try would come only as watchHold cancels a
+// handler whose hold it renews, or after, one more comes before:
+// retryWait[0] before the cancel, and not sooner than retryWait[0] after
+// the try before it started. The next renewal comes renew after the try
+// that worked started: a try that failed wrote nothing, so a failure costs
+// no write.
 func (c *consumer) renewLoop() {
-	t := time.NewTicker(c.cfg.t.renew)
+	t := time.NewTimer(c.cfg.t.renew)
 	defer t.Stop()
+	wait := c.cfg.t.retryWait[0]
 	for {
 		select {
 		case <-c.quit:
 			return
 		case <-t.C:
 		}
+		start := time.Now()
 		err := c.renew()
 		switch {
 		case err == nil:
+			wait = c.cfg.t.retryWait[0]
+			t.Reset(time.Until(start.Add(c.cfg.t.renew)))
+			continue
 		case closedDB(err):
 			return
-		default:
-			c.failed(err)
+		}
+		c.failed(err)
+		next := start.Add(min(wait, c.cfg.t.renew))
+		if at := c.cancelAt(); !at.IsZero() && !next.Before(at) {
+			last := at.Add(-c.cfg.t.retryWait[0])
+			if soonest := start.Add(c.cfg.t.retryWait[0]); last.Before(soonest) {
+				last = soonest
+			}
+			if last.Before(at) {
+				next = last
+			}
+		}
+		t.Reset(time.Until(next))
+		wait = min(2*wait, c.cfg.t.retryWait[1])
+	}
+}
+
+// cancelAt gives when watchHold next cancels a handler that runs, unless a
+// renewal extends its hold before: a renewal before the hold ends. It gives
+// the zero time when no handler runs.
+func (c *consumer) cancelAt() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var at time.Time
+	for _, j := range c.held {
+		if j.returned || j.ctx.Err() != nil {
+			continue
+		}
+		if t := j.holdEnds.Add(-c.cfg.t.renew); at.IsZero() || t.Before(at) {
+			at = t
 		}
 	}
+	return at
 }
 
 // renew renews, with one statement, the holds of the messages whose
