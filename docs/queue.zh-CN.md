@@ -9,7 +9,7 @@ read_when:
   - 升级用了 v0.2 队列（Push、Pop、Ack）的程序
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 974a876050fc
+translatedFrom: bbb5c1aae4a1
 ---
 
 # 放在数据库里的队列
@@ -200,7 +200,7 @@ func notify(ctx context.Context, m *queue.Message) error {
 
 默认情况下，一个 worker 要等上一条消息的结果落盘了才取下一条，`Consume` 也只替空着的 worker 取消息。所以一个 worker 处理两条消息之间要等两次提交，每次提交都要等一次刷盘。处理函数不花时间的时候，积压清得多快，就看磁盘有多快。
 
-`queue.Prefetch(n)` 让 `Consume` 在 worker 正在处理的消息之外，最多再多拿 `n` 条，`n` 最大 1000：先拿着等 worker 的消息，和处理函数已经返回、结果还没写的消息，两种加起来算。这样 worker 不等上一条的结果写完就去处理下一条，而下一条已经替它取好了。先拿着的消息，消息体加起来最多 16 MiB，它们的占用和正在处理的消息一样会续上。
+`queue.Prefetch(n)` 让 `Consume` 在 worker 正在处理的消息之外，最多再多拿 `n` 条，`n` 最大 1000：先拿着等 worker 的消息（按到期的先后排队），和处理函数已经返回、结果还没写的消息，两种加起来算。这样 worker 不等上一条的结果写完就去处理下一条，而下一条已经替它取好了。先拿着的消息，消息体加起来最多 16 MiB，它们的占用和正在处理的消息一样会续上。
 
 清一批积压、处理函数什么都不做时，每秒处理的消息数（`queue/` 里的 `BenchmarkConsume`），机器是[对比](queue-compared.zh-CN.md)用的那台：Google Cloud 上 4 核的虚拟机，刷一次盘 0.37 ms。每个数是轮流跑的 10 次里居中的那次：
 

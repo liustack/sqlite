@@ -61,9 +61,10 @@ func TestPrefetchHolds(t *testing.T) {
 	}
 }
 
-// The messages taken ahead start in the order they came due, before those
-// taken after them. With one worker, the handlers run in that order. (With
-// more, two handlers that start at once run in the order Go gives them.)
+// The messages taken ahead start in the order they came due, after those
+// taken for the free workers. With one worker, the handlers run in that
+// order. (With more, two handlers that start at once run in the order Go
+// gives them.)
 func TestPrefetchOrder(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -85,6 +86,37 @@ func TestPrefetchOrder(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(order, want) {
 		t.Fatalf("handled in the order %q, want %q", order, want)
+	}
+}
+
+// The order is that of when the messages came due, not of their IDs: one
+// published with a delay comes after those that came due before it, with
+// Prefetch as without.
+func TestPrefetchOrderDue(t *testing.T) {
+	for _, p := range []int{0, 3} {
+		t.Run(fmt.Sprint("prefetch=", p), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "jobs")
+			publish(t, q, "late1", Delay(400*time.Millisecond))
+			publish(t, q, "late2", Delay(200*time.Millisecond))
+			publish(t, q, "early1")
+			publish(t, q, "early2")
+			eventually(t, 5*time.Second, "all four due", func() bool {
+				return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE run_at <= ?`, time.Now().UnixMilli()) == 4
+			})
+			order := make(chan string, 4)
+			consume(t, q, func(ctx context.Context, m *Message) error {
+				order <- string(m.Body)
+				return nil
+			}, Workers(1), Prefetch(p))
+			var got []string
+			for range 4 {
+				got = append(got, recv(t, order, "a message is handled"))
+			}
+			if want := []string{"early1", "early2", "late2", "late1"}; !slices.Equal(got, want) {
+				t.Fatalf("handled %q, want %q, the order they came due", got, want)
+			}
+		})
 	}
 }
 

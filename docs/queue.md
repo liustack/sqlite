@@ -199,7 +199,7 @@ Give every `Consume` of one subscription the same `MaxAttempts`.
 
 By default a worker takes its next message only once the result of its last one is on the disk, and `Consume` takes a message only for a worker that is free. So between two messages a worker waits for two commits, and each commit waits for a sync of the disk. When the handler takes no time, a backlog drains at the speed of the disk.
 
-`queue.Prefetch(n)` lets `Consume` hold up to `n` messages more than its workers run, 1000 at most: messages taken ahead, which wait for a worker, and messages whose handler returned and whose result is not yet written, together. A worker then goes on to its next message while the result of its last one is written, and finds that message already taken. The messages taken ahead hold at most 16 MiB of bodies, and their holds are renewed like those of the messages handled.
+`queue.Prefetch(n)` lets `Consume` hold up to `n` messages more than its workers run, 1000 at most: messages taken ahead, which wait for a worker in the order they came due, and messages whose handler returned and whose result is not yet written, together. A worker then goes on to its next message while the result of its last one is written, and finds that message already taken. The messages taken ahead hold at most 16 MiB of bodies, and their holds are renewed like those of the messages handled.
 
 Messages a second to drain a backlog whose handler does nothing (`BenchmarkConsume` in `queue/`), on the machine of the [comparison](queue-compared.md): a Google Cloud VM with 4 cores, where a sync of the disk takes 0.37 ms. Each is the middle of 10 runs, taken in turns:
 

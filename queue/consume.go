@@ -36,7 +36,9 @@ const (
 	defaultAheadBytes = 16 << 20
 	// maxPrefetch is the most Prefetch may be. Past 1000 a backlog drains
 	// little faster, and more messages come again after a crash. Each
-	// message held is a timer and a row of each renewal.
+	// message held is a timer and a row of each renewal, and the holds of
+	// the messages taken ahead end up to Prefetch milliseconds early
+	// (takeAhead).
 	maxPrefetch = 1000
 )
 
@@ -162,11 +164,12 @@ func Workers(n int) ConsumeOption { return consumeFunc(func(c *consumeConfig) { 
 
 // Prefetch lets Consume hold up to n messages more than its workers run: 0
 // if not given, at most 1000. They are messages taken ahead, which wait for
-// a worker, and messages whose handler returned and whose result is not yet
-// written: the worker goes on to the next message while the result is
-// written. The messages taken ahead hold at most 16 MiB of bodies. It
-// drains a backlog faster when handlers take less than a millisecond or so,
-// as each worker no longer waits for a write before its next message.
+// a worker in the order they came due, and messages whose handler returned
+// and whose result is not yet written: the worker goes on to the next
+// message while the result is written. The messages taken ahead hold at
+// most 16 MiB of bodies. It drains a backlog faster when handlers take less
+// than a millisecond or so, as each worker no longer waits for a write
+// before its next message.
 //
 // The cost is in what a crash does. When the process dies, these messages
 // come again once their hold ends, within 30 seconds, as those of the
@@ -486,9 +489,9 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	// and handled in between, they would never get.
 	open := `?2 <> '' OR NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`
 	// What a take does to the messages it picks, with the error of a hold
-	// that ended in parameter errAt: holds them for ?4 ms from when it runs,
-	// for token ?3, or makes those taken ?6 times gone.
-	set := func(errAt int) string {
+	// that ended in parameter errAt: holds them until holdEnds, for token
+	// ?3, or makes those taken ?6 times gone.
+	set := func(errAt int, holdEnds string) string {
 		e := takeErr
 		if e != "" {
 			e = fmt.Sprintf(e, errAt)
@@ -497,7 +500,7 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 				state = CASE WHEN ` + last + ` THEN 3 ELSE ` + held + ` END,
 				` + attempt + ` = CASE WHEN ` + last + ` THEN ` + attempt + ` ELSE ` + attempt + ` + 1 END,
 				token = ?3,
-				run_at = CASE WHEN ` + last + ` THEN ` + goneRunAt + ` ELSE ` + nowMS + ` + ?4 END,
+				run_at = CASE WHEN ` + last + ` THEN ` + goneRunAt + ` ELSE ` + holdEnds + ` END,
 				dead_at = CASE WHEN ` + last + ` THEN ` + goneDeadAt + ` ELSE dead_at END` + e
 	}
 	// The messages that came due and those whose hold ended, up to ?5 of
@@ -523,7 +526,7 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// picked. The limit is +?5, not ?5: SQLite plans a LIMIT ? for the
 		// value bound and compiles the statement again for each new value,
 		// which would double what a take costs.
-		take: set(7) + `
+		take: set(7, nowMS+` + ?4`) + `
 			WHERE id IN (SELECT id FROM (
 				` + due(`id, run_at`, `id, run_at`) + `
 				) WHERE ` + open + ` ORDER BY run_at, id LIMIT +?5)`,
@@ -532,15 +535,22 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// them while the bodies of all the messages up to them hold ?8 bytes
 		// at most, for the messages taken ahead. ?9 is the error of a hold
 		// that ended. length(body) reads the length of a body, not the body.
-		takeAhead: set(9) + `
-			WHERE id IN (SELECT id FROM (
+		// The messages taken ahead wait in the order the take picked them,
+		// the order they came due, and fetch gives them in the order of
+		// run_at: so the hold of each ends a millisecond after that of the one
+		// before it. The last ends ?4 ms from when the statement runs, and
+		// those of the free workers ?5 - ?7 ms before.
+		takeAhead: set(9, nowMS+` + ?4 - ?5 + max(s.k, ?7)`) + `
+			FROM (SELECT id AS sid, k FROM (
 				SELECT id, row_number() OVER w AS k, sum(size) OVER w AS upto FROM (
 					` + due(`id, run_at, length(body) AS size`, `id, run_at, size`) + `
 					) WHERE ` + open + `
 				WINDOW w AS (ORDER BY run_at, id ROWS UNBOUNDED PRECEDING)
-				) WHERE k <= ?5 AND (k <= ?7 OR upto <= ?8))`,
-		// The messages still held for token ?3. A take holds all of its
-		// messages until the same time, so they come in the order of id.
+				) WHERE k <= ?5 AND (k <= ?7 OR upto <= ?8)) AS s
+			WHERE id = s.sid`,
+		// The messages still held for token ?3, in the order of the end of
+		// their holds, then of id: takeAhead ends them in the order it picked
+		// the messages, and take all at the same time.
 		fetch: `SELECT id, body, ` + attempt + `, published_at, dedup_key IS NOT NULL, coalesce(error, ''), dead_at` + in + held + ` AND token = ?3 ORDER BY run_at, id`,
 		// Gives back the messages still held for token ?3, as if they were
 		// not taken.
@@ -899,9 +909,13 @@ func (c *consumer) take(ctx context.Context, free, ahead int) (int64, error) {
 		c.mu.Unlock()
 		query, args = c.sql.takeAhead, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free+ahead, c.cfg.maxAttempts, free, left)
 	}
-	// The hold counts from when the statement runs, after this.
+	// The hold counts from when the statement runs, after this. That of a
+	// message taken ahead ends up to ahead milliseconds earlier (takeAhead).
 	start := time.Now()
 	holdEnds := start.Add(c.cfg.t.lease)
+	if c.cfg.prefetch > 0 {
+		holdEnds = holdEnds.Add(-time.Duration(ahead) * time.Millisecond)
+	}
 	var t took
 	err := c.q.onConn(ctx, func(bg context.Context, conn *sql.Conn) error {
 		// When ctx ends as it waits for the write lock, it does not run. Once
