@@ -618,3 +618,56 @@ func TestStatsRetiredQuery(t *testing.T) {
 		}
 	}
 }
+
+// A transaction that commits as rows close is a commit without its time:
+// the time of a statement before it is not that of the commit.
+func TestStatsCommitAsRowsClose(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, path)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	c, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	w0 := fileReport(t, path).Writes
+	mExec(t, c, `BEGIN`)
+	mExec(t, c, `INSERT INTO t VALUES (randomblob(100000))`)
+	rows, err := c.QueryContext(t.Context(), `COMMIT`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w := fileReport(t, path).Writes
+	if d := w.Commits - w0.Commits; d != 1 {
+		t.Errorf("%d commits, want 1", d)
+	}
+	if d := w.CommitTime - w0.CommitTime; d != 0 {
+		t.Errorf("commit time %v for a commit as rows close, want none", d)
+	}
+}
+
+// The COMMIT of a sql.Tx is the time of its commit.
+func TestStatsTxCommitTime(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, path)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	w0 := fileReport(t, path).Writes
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, tx, `INSERT INTO t VALUES (1)`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	w := fileReport(t, path).Writes
+	if d := w.Commits - w0.Commits; d != 1 {
+		t.Errorf("%d commits, want 1", d)
+	}
+	if d := w.CommitTime - w0.CommitTime; d <= 0 {
+		t.Errorf("commit time %v of a transaction", d)
+	}
+}

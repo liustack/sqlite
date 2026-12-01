@@ -706,6 +706,10 @@ func (c *conn) beginWrite(ctx context.Context, readOnly bool) error {
 // no write transaction: keepOut counts it, and the lock is kept.
 func (c *conn) endWrite() {
 	if !c.writing || c.c.InWrite() || c.keepOut > 0 {
+		// The time of the call that just ran is a commit's only when the
+		// lock goes back after it (countCommit): a commit that comes
+		// later, as rows close, has no time.
+		c.runTime = 0
 		return
 	}
 	c.writing = false
@@ -717,6 +721,7 @@ func (c *conn) endWrite() {
 	// lock, as a commit would have ended the transaction. So there is no
 	// commit to report (replhook.Attach), no batch to run on it and no
 	// WAL of its own to look at: its snapshot would stop a checkpoint.
+	c.runTime = 0
 	c.wl.release(nil)
 }
 

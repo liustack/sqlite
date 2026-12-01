@@ -77,7 +77,8 @@ type conn struct {
 	// What Stats counts (stats.go). heldChanges and heldRollbacks are the
 	// rows the connection changed and the transactions it rolled back, as
 	// it took the write lock or last counted a commit, and runTime the time
-	// of its last statement that may have committed. hits and misses count
+	// of the call that just ran when it may have committed, until endWrite
+	// (a statement, a COMMIT). hits and misses count
 	// its queries and writes that found their statement kept, and those
 	// that prepared it: Stats reads them as they run.
 	heldChanges   int64
