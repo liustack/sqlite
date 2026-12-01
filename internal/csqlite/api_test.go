@@ -371,3 +371,37 @@ func TestNoStatementAll(t *testing.T) {
 	}
 	walk()
 }
+
+// PreparedAgain stays true once SQLite prepared the statement again, also
+// when the count of Reprepares comes back to zero, as it does after 2^32
+// (here reset by sqlite3_stmt_status).
+func TestPreparedAgainStays(t *testing.T) {
+	c := open(t, ":memory:")
+	if err := c.Exec("CREATE TABLE t(x)"); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.Prepare("SELECT x FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finalize()
+	if s.PreparedAgain() {
+		t.Fatal("prepared again before it ran")
+	}
+	if err := c.Exec("CREATE TABLE u(x)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Step(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.Reprepares(); n != 1 || !s.PreparedAgain() {
+		t.Fatalf("%d reprepares, PreparedAgain %v", n, s.PreparedAgain())
+	}
+	sqlite3_stmt_status(c.sp, s.p, 5, 1) // SQLITE_STMTSTATUS_REPREPARE, reset
+	if n := s.Reprepares(); n != 0 || !s.PreparedAgain() {
+		t.Errorf("%d reprepares, PreparedAgain %v", n, s.PreparedAgain())
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -307,6 +308,205 @@ func batchOutOfMemory(t *testing.T, dsn string, hold, first int, n int64, after 
 		t.Errorf("integrity_check: %v", s)
 	}
 	return calls
+}
+
+// TestBatchOutOfMemorySortingAgain: a statement the batch keeps is sorted
+// again (Mergeable) once SQLite prepared it again, by preparing its SQL once
+// more. After a change of the schema made on another connection, that
+// prepare connects the virtual table of the statement again, which reads its
+// tables: memory that runs out there rolls the transaction of the batch
+// back. The batch ends then, and no statement after it commits alone by its
+// RELEASE (sortAgainBatch). One point of the allocations alone shows it, so
+// the test tries them all.
+func TestBatchOutOfMemorySortingAgain(t *testing.T) {
+	root := t.TempDir()
+	total, _ := sortAgainBatch(t, root, func(int64) bool { return false })
+	sorts := 0
+	for n := int64(1); n <= total; n++ {
+		sortAgainBatch(t, root, func(k int64) bool {
+			if k != n {
+				return false
+			}
+			if inSort() {
+				sorts++
+			}
+			return true
+		})
+		if t.Failed() {
+			t.Fatalf("point %d of %d", n, total)
+		}
+	}
+	if sorts == 0 {
+		t.Fatal("no allocation that failed was one of a sort")
+	}
+}
+
+// TestBatchOutOfMemorySortingTwice: when sorting the statement again fails
+// and leaves the transaction open, the statement goes back to the queue at
+// once. Sorting it a second time in the same batch would prepare it once
+// more, and memory that runs out as that connects the table would roll the
+// transaction back unseen. The first allocation of the first sort (the
+// FTS5 write's) fails, then in turn each allocation of the sorts after it in
+// the batch: a second sort of that write, or the sort of the last write,
+// which SQLite too prepared again.
+func TestBatchOutOfMemorySortingTwice(t *testing.T) {
+	root := t.TempDir()
+	var each atomic.Int64
+	sortAgainBatch(t, root, func(int64) bool {
+		if inSort() {
+			each.Add(1)
+		}
+		return false
+	})
+	if each.Load() == 0 {
+		t.Fatal("the batch sorted nothing again")
+	}
+	for j := int64(1); j <= each.Load(); j++ {
+		var k atomic.Int64
+		_, back := sortAgainBatch(t, root, func(int64) bool {
+			if !inSort() {
+				return false
+			}
+			n := k.Add(1)
+			return n == 1 || n == 1+j
+		})
+		if !back {
+			t.Errorf("the write whose sort failed did not come back from the batch")
+		}
+		if t.Failed() {
+			t.Fatalf("allocation %d of the sorts after the first", j)
+		}
+	}
+}
+
+// inSort says the allocation being made is one of Stmt.classify, which sorts
+// a statement again.
+func inSort() bool {
+	pc := make([]uintptr, 128)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(3, pc)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, "csqlite.(*Stmt).classify") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// sortAgainBatch runs a batch of three writes on a new database, the second
+// a write of an FTS5 table that SQLite prepared again and whose table was
+// changed since by another connection, with the allocations fail says
+// failing. Then it runs again what the batch sent back, and checks that a
+// caller told that its statement committed finds it and a caller told that
+// it failed finds nothing of it. It gives how many allocations the batch
+// made, and whether the FTS5 write came back from the batch.
+func sortAgainBatch(t *testing.T, root string, fail func(k int64) bool) (calls int64, sentBack bool) {
+	t.Helper()
+	const qLog, qFTS = `INSERT INTO log VALUES (?)`, `INSERT INTO f(body) VALUES (?)`
+	req := func(q string, v any) *request {
+		r := batchReq(q)
+		r.args = []driver.NamedValue{{Ordinal: 1, Value: v}}
+		return r
+	}
+	dir, err := os.MkdirTemp(root, "n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsn := "file:" + filepath.Join(dir, "b.db")
+	other := oomConn(t, dsn)
+	defer other.Close()
+	if err := other.c.Exec(`CREATE TABLE log(id INTEGER); CREATE VIRTUAL TABLE f USING fts5(body)`); err != nil {
+		t.Fatal(err)
+	}
+	c := oomConn(t, dsn)
+	// Statements held fill the pool of small allocations of c, as on a busy
+	// connection: the statements SQLite runs as it connects the table then
+	// ask the system for memory.
+	var held []*csqlite.Stmt
+	closeConn := func() {
+		for _, s := range held {
+			s.Finalize()
+		}
+		held = nil
+		c.Close()
+	}
+	defer func() { closeConn() }()
+	for i := range 60 {
+		s, _, err := c.c.Prepare(fmt.Sprintf("SELECT %d FROM log WHERE id = ?", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, s)
+	}
+	one := func(r *request) {
+		if back := c.runBatch([]*request{r}); len(back) != 0 || r.err != nil {
+			t.Fatalf("back %d, %v", len(back), r.err)
+		}
+	}
+	// The batch keeps qFTS, and SQLite prepares it again as it runs after a
+	// change of the schema.
+	one(req(qFTS, "first"))
+	if err := other.c.Exec(`CREATE TABLE a(x)`); err != nil {
+		t.Fatal(err)
+	}
+	one(req(qFTS, "second"))
+	if c.cache[qFTS].s.Reprepares() == 0 {
+		t.Fatal("SQLite did not prepare the statement again")
+	}
+	if err := other.c.Exec(`CREATE TABLE b(x)`); err != nil {
+		t.Fatal(err)
+	}
+
+	reqs := []*request{req(qLog, int64(1)), req(qFTS, "third"), req(qLog, int64(3))}
+	applied := []string{
+		`SELECT count(*) FROM log WHERE id = 1`,
+		`SELECT count(*) FROM f WHERE f MATCH 'third'`,
+		`SELECT count(*) FROM log WHERE id = 3`,
+	}
+	var seen atomic.Int64
+	csqlite.SetAllocFault(func(uintptr) bool { return fail(seen.Add(1)) })
+	t.Cleanup(allocOK)
+	back := c.runBatch(reqs)
+	allocOK()
+	calls = seen.Load()
+	sentBack = slices.Contains(back, reqs[1])
+	if !c.bad && !c.c.Broken() && !c.c.AutoCommit() {
+		t.Errorf("the batch left its transaction open")
+	}
+	for round := 0; len(back) > 0; round++ {
+		if round == 3 {
+			t.Fatalf("%d statements still wait after 3 batches", len(back))
+		}
+		if c.bad || c.c.Broken() {
+			closeConn()
+			c = oomConn(t, dsn)
+		}
+		back = c.runBatch(back)
+	}
+
+	v := oomConn(t, dsn)
+	defer v.Close()
+	for i, r := range reqs {
+		select {
+		case <-r.done:
+		default:
+			t.Errorf("%d: not answered", i)
+			continue
+		}
+		got := batchCount(t, v, applied[i])
+		switch {
+		case r.err == nil && got != 1:
+			t.Errorf("%d: told committed, and the database holds it %d times", i, got)
+		case r.err != nil && got != 0:
+			t.Errorf("%d: told %v, and the database holds it", i, r.err)
+		}
+		if r.err != nil && !oomError(r.err) {
+			t.Errorf("%d: %v, which does not say that memory ran out", i, r.err)
+		}
+	}
+	return calls, sentBack
 }
 
 // isCode says whether err is SQLite's error of the extended code.

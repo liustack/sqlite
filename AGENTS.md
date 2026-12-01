@@ -49,7 +49,7 @@ The driver runs on linux, darwin and windows, amd64 and arm64. Other targets sto
    - [docs/database-is-locked.md](docs/database-is-locked.md): why SQLite says database is locked, how to write transactions that do not get it, and when it can still come
    - [docs/wal-growth.md](docs/wal-growth.md): why the WAL file can grow large, what the driver does about it, when it still grows, and how a program keeps it small
    - [docs/group-commit.md](docs/group-commit.md): the rules of group commit: what merges, how a batch runs, who gets what error when it fails
-   - [docs/query-cache.md](docs/query-cache.md): the rules of the statements the driver keeps: which, until when, and why writes are not kept
+   - [docs/query-cache.md](docs/query-cache.md): the rules of the statements the driver keeps: which, until when, and which writes are kept and why only those
    - [docs/testing.md](docs/testing.md): the checks before a commit and the tests of the generator
    - [docs/commit.md](docs/commit.md): commit rules
    - [docs/upstream.md](docs/upstream.md): where the code comes from and how to move to a new SQLite

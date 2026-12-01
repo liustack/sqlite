@@ -48,6 +48,10 @@ type conn struct {
 	live        *stmt            // the first of its statements that are not finalized (stmt.next)
 	queries     map[string]*stmt // statements of QueryContext (cache.go)
 	queryTick   uint64           // counts the calls of queryStmt
+	queryBytes  int              // what the kept queries hold (stmt.size)
+	writes      map[string]*stmt // writes of ExecContext, while the connection never changed itself (cache.go)
+	writeTick   uint64           // counts the runs of kept writes
+	writeBytes  int              // what the kept writes hold (stmt.size)
 
 	// key is the connector's key: group commit merges only between
 	// connections of one key (writer.go).
@@ -127,8 +131,8 @@ func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, str
 // sets something as it prepares it, whether the statement runs, or even
 // prepares without an error, or not. So after a statement that changes the
 // connection, the driver reads its settings again (changed), and the
-// statements kept for queries go: they were prepared with the settings of
-// before.
+// statements kept for queries and writes go: they were prepared with the
+// settings of before. The connection keeps no write after that (keepsWrite).
 //
 // Preparing reads the schema the first time, and after it changed, and
 // that waits for a lock: a ctx that is done ends the wait (busyWait).
@@ -145,6 +149,7 @@ func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string
 	if c.c.JustChanged() {
 		c.changed()
 		c.dropQueries()
+		c.dropWrites()
 	}
 	return s, tail, err
 }
@@ -189,6 +194,7 @@ func (c *conn) Close() error {
 	// close a connection that has a statement. A write with rows open
 	// commits as its rows end, and the write lock goes back then (endWrite).
 	c.dropQueries()
+	c.dropWrites()
 	for s := c.live; s != nil; s = c.live {
 		if s.rows != nil {
 			s.rows.Close()
@@ -378,6 +384,7 @@ var errExecCut = errors.New("sqlite: the connection can no longer be used: the s
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	defer c.unmark()
 	var res result
+	whole := query
 	for first := true; ; first = false {
 		if !first && csqlite.NoStatement(query) {
 			// What follows the last statement: the Exec is done, also when
@@ -394,6 +401,11 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 				return nil, errExecCut
 			}
 			return nil, c.refusal()
+		}
+		if first && !c.private() {
+			if s := c.writes[whole]; s != nil {
+				return c.execKept(ctx, whole, s, args)
+			}
 		}
 		s, tail, err := c.prepare(ctx, query)
 		if err != nil {
@@ -417,7 +429,11 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 			part[i].Ordinal = i + 1 // its place in this statement
 		}
 		r, err := st.exec(ctx, part)
-		st.Close() // st.s, which prepareAgain may have replaced
+		if first && err == nil && csqlite.NoStatement(tail) && c.keepsWrite(st) {
+			c.keepWrite(whole, st)
+		} else {
+			st.Close() // st.s, which prepareAgain may have replaced
+		}
 		if err != nil {
 			if !first && (errors.Is(err, driver.ErrBadConn) || errors.Is(err, errConnHeld)) {
 				// database/sql would run the whole Exec again on another

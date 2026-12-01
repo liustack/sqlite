@@ -612,6 +612,60 @@ func TestMissingArgument(t *testing.T) {
 	}
 }
 
+// A statement that ran with all its arguments, and was kept by the driver
+// or by the program, refuses a call that leaves one out: the driver clears
+// no argument between runs, so it must never run with a value of the call
+// before.
+func TestMissingArgumentAfterRun(t *testing.T) {
+	db := mOpen(t, "file:"+mPath(t))
+	db.SetMaxOpenConns(1) // one connection: the statements it keeps are the ones run again
+	mExec(t, db, `CREATE TABLE a(x, y)`)
+	ins := `INSERT INTO a VALUES (?, ?)`
+	insNamed := `INSERT INTO a VALUES (:x, :y)`
+	sel := `SELECT count(*) FROM a WHERE x = ? AND y = ? ORDER BY x`
+	selNamed := `SELECT count(*) FROM a WHERE x = :x AND y = :y ORDER BY x`
+	stmt, err := db.Prepare(ins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for _, c := range []struct {
+		name       string
+		full, part func() error
+	}{
+		{"Exec",
+			func() error { _, err := db.Exec(ins, "secret", 1); return err },
+			func() error { _, err := db.Exec(ins, "mine"); return err }},
+		{"Exec named",
+			func() error { _, err := db.Exec(insNamed, sql.Named("x", "secret"), sql.Named("y", 1)); return err },
+			func() error { _, err := db.Exec(insNamed, sql.Named("x", "mine")); return err }},
+		{"Stmt",
+			func() error { _, err := stmt.Exec("secret", 1); return err },
+			func() error { _, err := stmt.Exec("mine"); return err }},
+		{"Query",
+			func() error { var n int; return db.QueryRow(sel, "secret", 1).Scan(&n) },
+			func() error { var n int; return db.QueryRow(sel, "mine").Scan(&n) }},
+		{"Query named",
+			func() error {
+				var n int
+				return db.QueryRow(selNamed, sql.Named("x", "secret"), sql.Named("y", 1)).Scan(&n)
+			},
+			func() error { var n int; return db.QueryRow(selNamed, sql.Named("x", "mine")).Scan(&n) }},
+	} {
+		for range 2 {
+			if err := c.full(); err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+		}
+		if err := c.part(); err == nil {
+			t.Errorf("%s: a statement ran with an argument of the call before", c.name)
+		}
+	}
+	if n := mCount(t, db, `SELECT count(*) FROM a WHERE x = 'mine'`); n != 0 {
+		t.Fatalf("%d rows written with an argument of the call before", n)
+	}
+}
+
 func TestMergeLastInsertRowid(t *testing.T) {
 	p := mPath(t)
 	db := mOpen(t, "file:"+p+"?_pragma=journal_mode(WAL)")
