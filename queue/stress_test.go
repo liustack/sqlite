@@ -253,10 +253,12 @@ func TestConsumerMemory(t *testing.T) {
 
 // Cleanup keeps up with the messages handled with a key: 300,000 rows
 // whose keys are no longer kept (a million with QUEUE_STRESS) are deleted
-// a batch at a time, while Publish waits no longer than for a batch. Each
-// Publish, before and during the round, has a key of its own and writes a
-// row. The round is long enough that one statement over much of it would
-// make a Publish wait well past the 100ms the bound leaves for the disk.
+// a batch at a time, and a Publish waits for at most two statements of
+// cleanup: the one that holds the write lock as it comes, and the next,
+// which may run in one batch with it. Each Publish, before and during the
+// round, has a key of its own and writes a row. The test counts the
+// statements and the rows each changed. How long they take follows the
+// disk, and is logged, not checked.
 func TestCleanupKeepsUp(t *testing.T) {
 	n := sized(300_000, 1_000_000)
 	// The driver checkpoints while it holds the write lock, each time the
@@ -265,8 +267,8 @@ func TestCleanupKeepsUp(t *testing.T) {
 	// runs copies up to a thousand pages to the database file: tens of
 	// milliseconds on a fast disk, seconds on one that writes a few hundred
 	// pages a second. That wait is the driver's, the same for any write of
-	// as many pages. The test measures what the queue holds the lock for,
-	// so the WAL is not checkpointed while it runs.
+	// as many pages. The times the test logs are those the queue holds the
+	// lock for, so the WAL is not checkpointed while it runs.
 	db := openDB(t, "_pragma=wal_autocheckpoint(0)", "_wal_limit=0")
 	q := newQueue(t, db, "jobs")
 	now := ms(time.Now())
@@ -280,22 +282,36 @@ func TestCleanupKeepsUp(t *testing.T) {
 	}
 	checkpoint(t, db)
 	body := make([]byte, 100)
-	timeKeyed := func(key string) time.Duration {
+	// span is when a Publish or a statement of cleanup ran.
+	type span struct {
+		from, to time.Time
+		rows     int64
+	}
+	timeKeyed := func(key string) span {
 		start := time.Now()
 		if err := q.Publish(t.Context(), body, Dedup(key)); err != nil {
 			t.Fatal(err)
 		}
-		return time.Since(start)
+		return span{from: start, to: time.Now()}
 	}
 	var before timings
 	for i := range 300 {
-		before = append(before, timeKeyed(fmt.Sprint("before", i)))
+		s := timeKeyed(fmt.Sprint("before", i))
+		before = append(before, s.to.Sub(s.from))
 	}
 
 	q.cl.wait()
+	var mu sync.Mutex
+	var runs []span
+	q.cleanRun = func(start time.Time, d time.Duration, rows int64) {
+		mu.Lock()
+		runs = append(runs, span{start, start.Add(d), rows})
+		mu.Unlock()
+	}
 	cleaned := make(chan error, 1)
 	start := time.Now()
 	go func() { cleaned <- q.clean(context.Background()) }()
+	var publishes []span
 	var during timings
 	var took time.Duration
 	t.Cleanup(func() {
@@ -304,7 +320,9 @@ func TestCleanupKeepsUp(t *testing.T) {
 		}
 	})
 	for took == 0 {
-		during = append(during, timeKeyed(fmt.Sprint("during", len(during))))
+		s := timeKeyed(fmt.Sprint("during", len(publishes)))
+		publishes = append(publishes, s)
+		during = append(during, s.to.Sub(s.from))
 		select {
 		case err := <-cleaned:
 			took = time.Since(start)
@@ -321,21 +339,38 @@ func TestCleanupKeepsUp(t *testing.T) {
 		t.Fatalf("%d messages waiting, want the %d published", got, want)
 	}
 	rate := float64(n) / took.Seconds()
-	batch := took / time.Duration((n+q.lim.batch-1)/q.lim.batch)
-	t.Logf("%d rows deleted in %v, %.0f a second, %v a batch. Publish before: %v median, %v at 99%%, %v at most. During: %d, %v, %v, %v",
-		n, took, rate, batch, before.at(0.5), before.at(0.99), before.at(1), len(during), during.at(0.5), during.at(0.99), during.at(1))
+	mu.Lock()
+	defer mu.Unlock()
+	var stmts timings
+	for _, r := range runs {
+		stmts = append(stmts, r.to.Sub(r.from))
+	}
+	t.Logf("%d rows deleted in %v, %.0f a second, in %d statements: %v median, %v at 99%%, %v at most. Publish before: %v median, %v at 99%%, %v at most. During: %d, %v, %v, %v",
+		n, took, rate, len(runs), stmts.at(0.5), stmts.at(0.99), stmts.at(1),
+		before.at(0.5), before.at(0.99), before.at(1), len(during), during.at(0.5), during.at(0.99), during.at(1))
 	// A queue that handles messages as fast as Consume can makes a few
 	// tens of thousands of rows a second at most: cleanup goes faster.
 	if rate < 10_000 {
 		t.Errorf("cleanup deleted %.0f rows a second, want more than 10,000", rate)
 	}
-	if during.at(0.99) > before.at(0.99)+100*time.Millisecond {
-		t.Errorf("Publish took %v at 99%% while cleanup ran, %v before", during.at(0.99), before.at(0.99))
+	for _, r := range runs {
+		if r.rows > int64(q.lim.batch) {
+			t.Fatalf("a statement of cleanup changed %d rows, want at most a batch (%d)", r.rows, q.lim.batch)
+		}
 	}
-	// No Publish waits for more than a few batches: one statement of
-	// cleanup, and the commits on either side of it.
-	if limit := before.at(1) + 4*batch + 100*time.Millisecond; during.at(1) > limit {
-		t.Errorf("a Publish took %v while cleanup ran, want at most %v: %v before, and %v a batch", during.at(1), limit, before.at(1), batch)
+	// The statements a Publish waited behind are those that ended while it
+	// ran. One that starts to wait as the Publish returns did not keep it
+	// waiting.
+	for _, p := range publishes {
+		behind := 0
+		for _, r := range runs {
+			if r.to.After(p.from) && !r.to.After(p.to) {
+				behind++
+			}
+		}
+		if behind > 2 {
+			t.Fatalf("a Publish of %v waited behind %d statements of cleanup, want at most 2", p.to.Sub(p.from), behind)
+		}
 	}
 }
 

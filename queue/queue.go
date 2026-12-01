@@ -119,6 +119,10 @@ type Queue struct {
 
 	lim limits
 	cl  *cleaner
+	// cleanRun, when set by a test, gets each run of a statement of cleanup
+	// that writes: when it began to wait for a connection, how long it ran
+	// and how many rows it changed.
+	cleanRun func(start time.Time, d time.Duration, rows int64)
 }
 
 // limits is how long the queue keeps what, and how it cleans up. Tests make

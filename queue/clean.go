@@ -237,11 +237,15 @@ func (q *Queue) batches(ctx context.Context, query string, args ...any) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		start := time.Now()
 		res, err := q.write(ctx, query, args...)
-		if err != nil {
-			return err
+		var n int64
+		if err == nil {
+			n, err = res.RowsAffected()
 		}
-		n, err := res.RowsAffected()
+		if q.cleanRun != nil {
+			q.cleanRun(start, time.Since(start), n)
+		}
 		if err != nil {
 			return err
 		}
