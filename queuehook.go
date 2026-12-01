@@ -35,13 +35,11 @@ func signalOfConn(driverConn any) (*queuehook.Signal, error) {
 // signalOfFile is the signal of file, made when first asked for and given to
 // the write lock the file has now. writeLocks is held.
 func signalOfFile(file os.FileInfo) *queuehook.Signal {
-	for _, fs := range writeLocks.signals {
-		if os.SameFile(fs.file, file) {
-			return fs.s
-		}
+	if s := findSignal(file); s != nil {
+		return s
 	}
 	s := &queuehook.Signal{}
-	writeLocks.signals = append(writeLocks.signals, fileSignal{file, s})
+	addSignal(file, s)
 	if l := findWriteLock(file); l != nil {
 		l.signal.Store(s)
 	}
