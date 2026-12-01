@@ -201,6 +201,43 @@ func TestConsumeDeadHoldEnded(t *testing.T) {
 	}
 }
 
+// A Consume of the dead messages that stops while its take runs gives back
+// what it took, and logs none of it as given up: the message is handed out
+// again, its take not counted. One the take gave up is logged.
+func TestConsumeDeadStopGivesBack(t *testing.T) {
+	db, b := blockingDB(t)
+	q := newQueue(t, db, "jobs")
+	now := time.Now()
+	back := insertDead(t, db, "jobs", "", now.Add(-time.Hour), "back", "")
+	last := insertDead(t, db, "jobs", "", now.Add(-time.Hour), "last", "")
+	holdDead(t, db, last, 3, now.Add(-time.Millisecond))
+	if _, err := db.Exec(`CREATE TRIGGER taking AFTER UPDATE ON ` + defaultTable + `
+		WHEN OLD.state = 3 AND NEW.state = 4 BEGIN SELECT block(); END`); err != nil {
+		t.Fatal(err)
+	}
+	rs := &records{}
+	r := consume(t, q, func(context.Context, *Message) error {
+		t.Error("a message was handled after Consume stopped")
+		return nil
+	}, Dead(), MaxAttempts(3), Logger(slog.New(rs)))
+	recv(t, b.in, "the take runs")
+	r.cancel()
+	close(b.release)
+	if err := r.wait(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if r := deadRowOf(t, db, back); r.state != stateDead || r.deadAttempt != 0 || r.runAt == never {
+		t.Fatalf("the message taken as Consume stopped: %+v, want it dead again, its take not counted", r)
+	}
+	if r := deadRowOf(t, db, last); r.state != stateDead || r.runAt != never {
+		t.Fatalf("the message taken for the last time: %+v, want it given up", r)
+	}
+	want := fmt.Sprintf(`ERROR queue: dead message given up queue=jobs sub= id=%d attempt=3 error=%q`, last, deadTakenOut)
+	if l := rs.lines(); len(l) != 1 || l[0] != want {
+		t.Fatalf("records: %q, want only %q", l, want)
+	}
+}
+
 // RetryIn gives a dead message back until then, and the take does not
 // count. At shutdown, a handler cancelled gives its message back at once.
 func TestConsumeDeadRetryIn(t *testing.T) {

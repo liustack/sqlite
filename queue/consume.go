@@ -407,12 +407,17 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	// The errors of a hold that ended (take), of a handler that failed
 	// (retry) and of one that failed for the last time (dead).
 	takeErr, retryErr, deadErr := `, error = CASE WHEN state = 1 THEN ?7 ELSE error END`, `, error = ?4`, `, error = ?3`
+	// What tells a message gone from one given back, of the same token.
+	givenUp := ""
 	if dead {
 		waiting, held, attempt = "3", "4", "dead_attempt"
 		goneRunAt, goneDeadAt = strconv.FormatInt(never, 10), "dead_at"
 		keep = keepRow
 		// A dead message keeps why it died as its error (errArgs).
 		takeErr, retryErr, deadErr = "", "", ""
+		// A dead message given back keeps its token and is in state 3,
+		// as one given up is: only that one is due never.
+		givenUp = ` AND run_at = ` + goneRunAt
 	}
 	t := q.table
 	in := ` FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = `
@@ -461,7 +466,7 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		release: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
 			WHERE queue = ?1 AND sub = ?2 AND state = ` + held + ` AND token = ?3`,
 		// The messages the take with token ?3 made gone.
-		died: `SELECT id, ` + attempt + `, error` + in + `3 AND token = ?3 ORDER BY run_at, id`,
+		died: `SELECT id, ` + attempt + `, error` + in + `3 AND token = ?3` + givenUp + ` ORDER BY run_at, id`,
 		// Holds for ?1 ms from when it runs the messages of ?2, a JSON
 		// array of [id, token], and gives those still held.
 		renew: `UPDATE ` + t + ` SET run_at = ` + nowMS + ` + ?1
