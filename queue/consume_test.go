@@ -1216,35 +1216,63 @@ func TestRenewWaits(t *testing.T) {
 	}
 }
 
+// takeTrace keeps how long each take of a Consume ran, and each read of
+// what it took, for the message of a test that fails on a wait.
+type takeTrace struct {
+	mu    sync.Mutex
+	steps []string
+}
+
+// option gives the ConsumeOption that has a Consume tell tr.
+func (tr *takeTrace) option() ConsumeOption {
+	return consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, d time.Duration) {
+			tr.mu.Lock()
+			tr.steps = append(tr.steps, fmt.Sprintf("%s %v", step, d.Round(10*time.Microsecond)))
+			tr.mu.Unlock()
+		}
+	})
+}
+
+func (tr *takeTrace) String() string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return strings.Join(tr.steps, ", ")
+}
+
 // Past MaxRun, the context of a handler ends, the attempt is a failure, and
 // the hold is not renewed: a handler that ignores its context keeps its
-// worker, and its message is taken again once the hold ends.
+// worker, and its message is taken again once the hold ends. The hold of
+// the first part is long, so that only MaxRun ends the contexts: with one
+// of 300ms, a take and its read that ran more than 150ms would leave the
+// handler less than MaxRun before watchHold cancels it. A failure says how
+// long each take and each read ran.
 func TestMaxRun(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	short := timed(func(t *timing) {
-		t.lease, t.renew = 300*time.Millisecond, 50*time.Millisecond
-		t.backoff = func(int) time.Duration { return 200 * time.Millisecond }
-	})
+	backoff := func(int) time.Duration { return 200 * time.Millisecond }
+	long := timed(func(t *timing) { t.lease, t.renew, t.backoff = 10*time.Second, time.Second, backoff })
+	short := timed(func(t *timing) { t.lease, t.renew, t.backoff = 300*time.Millisecond, 50*time.Millisecond, backoff })
 	publish(t, q, "obeys")
 	var mu sync.Mutex
 	var causes []error
+	tr := &takeTrace{}
 	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		<-ctx.Done()
 		mu.Lock()
 		causes = append(causes, context.Cause(ctx))
 		mu.Unlock()
 		return ctx.Err()
-	}, MaxRun(100*time.Millisecond), MaxAttempts(2), short)
+	}, MaxRun(100*time.Millisecond), MaxAttempts(2), long, tr.option())
 	eventually(t, 5*time.Second, "the message is dead", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 3 AND attempt = 2`) == 1
 	})
 	if e := rowsOf(t, db, defaultTable, "1")[0].err.String; e != "queue: the handler ran past MaxRun (100ms): context deadline exceeded" {
-		t.Fatalf("the error: %q", e)
+		t.Fatalf("the error: %q. Takes: %v", e, tr)
 	}
 	mu.Lock()
 	if len(causes) != 2 || !errors.Is(causes[0], errMaxRun) {
-		t.Fatalf("the causes of the end of the contexts: %v", causes)
+		t.Fatalf("the causes of the end of the contexts: %v. Takes: %v", causes, tr)
 	}
 	mu.Unlock()
 	if err := r.stop(t, 5*time.Second); err != nil {
@@ -1264,6 +1292,7 @@ func TestMaxRun(t *testing.T) {
 	}
 	calls := make(chan call, 2)
 	var running, most atomic.Int32
+	tr = &takeTrace{}
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		n := running.Add(1)
 		defer running.Add(-1)
@@ -1275,12 +1304,12 @@ func TestMaxRun(t *testing.T) {
 			<-release
 		}
 		return nil
-	}, MaxRun(100*time.Millisecond), Workers(2), short)
+	}, MaxRun(100*time.Millisecond), Workers(2), short, tr.option())
 	first := recv(t, calls, "the message is taken")
 	second := recv(t, calls, "the message is taken again")
 	// The hold was renewed until MaxRun, and ended up to 300ms after.
 	if d := second.at.Sub(first.at); second.m.Attempt != 2 || d < 300*time.Millisecond || d > 800*time.Millisecond {
-		t.Fatalf("taken again at attempt %d %v after, want attempt 2 after MaxRun and the hold", second.m.Attempt, d)
+		t.Fatalf("taken again at attempt %d %v after, want attempt 2 after MaxRun and the hold. Takes: %v", second.m.Attempt, d, tr)
 	}
 	eventually(t, 5*time.Second, "the message is handled", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
 	if running.Load() != 1 || most.Load() != 2 {
