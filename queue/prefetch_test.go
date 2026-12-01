@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -377,6 +378,111 @@ func TestPrefetchHoldNotRenewed(t *testing.T) {
 	time.Sleep(500 * time.Millisecond) // five renewals that fail
 	if !back() {
 		t.Fatalf("b and c: %+v, want them still waiting: nothing is taken ahead while renewals fail", rowsOf(t, db, defaultTable, "id > 1"))
+	}
+}
+
+// A renewal that fails and is tried again in time keeps the holds of the
+// messages taken ahead, as of the handler that runs: none goes back, the
+// handler keeps its context, and each message is handled once, at its
+// first take. The first two tries, at 1s and 1.15s, fail, and the third,
+// at 1.45s, works, well before the holds would go at 2.7s. Past the end of
+// the first holds, at 3.7s, the same takes still hold the three messages.
+func TestPrefetchRenewRetry(t *testing.T) {
+	const lease, renew = 3700 * time.Millisecond, time.Second
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for _, b := range []string{"a", "b", "c"} {
+		publish(t, q, b)
+	}
+	var tries atomic.Int32
+	rw := watchRenewals(t, db, lease, func() error {
+		if tries.Add(1) <= 2 {
+			return errors.New("renewal refused")
+		}
+		return nil
+	})
+	type call struct {
+		body    string
+		attempt int
+	}
+	started := make(chan struct{}, 1)
+	cause := make(chan error, 1)
+	release := make(chan struct{})
+	calls := make(chan call, 4)
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		if string(m.Body) == "a" {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				cause <- context.Cause(ctx)
+				<-release // keeps the worker
+			case <-release:
+			}
+		}
+		calls <- call{string(m.Body), m.Attempt}
+		return nil
+	}, Workers(1), Prefetch(2), rw.option(), timed(func(t *timing) {
+		t.lease, t.renew, t.retryWait = lease, renew, [2]time.Duration{150 * time.Millisecond, 5 * time.Second}
+	}))
+	recv(t, started, "a runs")
+	taken := time.Now()
+	holds := func() []string {
+		return column(t, db, `SELECT CAST(body AS TEXT) || ' ' || token || ' ' || attempt FROM `+defaultTable+` WHERE state = ? ORDER BY id`, stateTaken)
+	}
+	before := holds()
+	if len(before) != 3 {
+		t.Fatalf("held: %q, want a, b and c", before)
+	}
+	time.Sleep(time.Until(taken.Add(lease + 500*time.Millisecond)))
+	select {
+	case err := <-cause:
+		t.Fatalf("the context of a ended with %v, want it to run on", err)
+	default:
+	}
+	if after := holds(); !slices.Equal(after, before) {
+		t.Fatalf("held past the first holds: %q, want the same takes as at first, %q", after, before)
+	}
+	var failed, worked int
+	for _, try := range rw.all() {
+		if try.failed {
+			failed++
+		} else {
+			worked++
+		}
+	}
+	if failed != 2 || worked == 0 {
+		t.Fatalf("%d tries failed and %d worked, want 2 that failed, then tries that work", failed, worked)
+	}
+	close(release)
+	got := map[string]int{}
+	for range 3 {
+		c := recv(t, calls, "a message is handled")
+		got[c.body] = c.attempt
+	}
+	if want := map[string]int{"a": 1, "b": 1, "c": 1}; !maps.Equal(got, want) {
+		t.Fatalf("handled at attempts %v, want %v", got, want)
+	}
+}
+
+// cancelAt counts a message taken ahead, which has no context yet:
+// watchHold gives it back a renewal before its hold ends, so a renewal
+// that failed is tried again before then, also when no handler would be
+// cancelled by that time. It leaves out a handler whose context ended, as
+// at MaxRun, and one that returned.
+func TestPrefetchCancelAt(t *testing.T) {
+	const renew = time.Second
+	now := time.Now()
+	ended, cancel := context.WithCancelCause(context.Background())
+	cancel(nil)
+	ahead := &job{ahead: true, token: 1, holdEnds: now.Add(5 * time.Second)}
+	running := &job{worker: true, token: 2, ctx: ended, cancel: cancel, holdEnds: now.Add(3 * time.Second)}
+	returned := &job{returned: true, token: 3, holdEnds: now.Add(2 * time.Second)}
+	c := &consumer{cfg: consumeConfig{t: timing{renew: renew}}, held: map[holdKey]*job{}}
+	for _, j := range []*job{ahead, running, returned} {
+		c.held[j.key()] = j
+	}
+	if at, want := c.cancelAt(now), ahead.holdEnds.Add(-renew); !at.Equal(want) {
+		t.Fatalf("cancelAt: %v after now, want %v, when the message taken ahead would go back", at.Sub(now), want.Sub(now))
 	}
 }
 
