@@ -233,18 +233,24 @@ const maxBadConn = 3
 // a statement on the database, and not for one on a connection.
 func (q *Queue) onConn(ctx context.Context, f func(context.Context, *sql.Conn) error) error {
 	for try := 1; ; try++ {
-		wctx, cancel := context.WithTimeout(ctx, q.wait)
-		c, err := q.db.Conn(wctx)
-		cancel()
-		if err != nil {
-			return err
-		}
-		err = f(context.WithoutCancel(ctx), c)
-		c.Close()
+		err := q.withConn(ctx, f)
 		if !errors.Is(err, driver.ErrBadConn) || try == maxBadConn {
 			return err
 		}
 	}
+}
+
+// withConn calls f with a connection of the pool, as onConn does, once. The
+// connection goes back to the pool also when f panics.
+func (q *Queue) withConn(ctx context.Context, f func(context.Context, *sql.Conn) error) error {
+	wctx, cancel := context.WithTimeout(ctx, q.wait)
+	c, err := q.db.Conn(wctx)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return f(context.WithoutCancel(ctx), c)
 }
 
 // rerunHook, when set by a test, is called with the transaction of a

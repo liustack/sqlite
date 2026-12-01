@@ -840,25 +840,45 @@ func (c *consumer) gone(token int64) {
 	if c.cfg.logger == nil {
 		return
 	}
+	var died []goneRow
 	c.q.onConn(c.bg, func(ctx context.Context, conn *sql.Conn) error {
-		rows, err := conn.QueryContext(ctx, c.sql.died, c.q.name, c.cfg.sub, token)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id int64
-			var attempt int
-			var text string
-			if rows.Scan(&id, &attempt, &text) == nil {
-				if c.cfg.dead {
-					text = deadTakenOut // the row keeps why it died
-				}
-				c.log(slog.LevelError, c.goneMsg(), id, attempt, text)
-			}
-		}
-		return rows.Err()
+		var err error
+		died, err = c.died(ctx, conn, token)
+		return err
 	})
+	// Once the connection went back to the pool: a Logger may write to the
+	// database, and its panic leaves no connection taken.
+	for _, g := range died {
+		c.log(slog.LevelError, c.goneMsg(), g.id, g.attempt, g.err)
+	}
+}
+
+// A goneRow is a message that a take made dead, or gave up.
+type goneRow struct {
+	id      int64
+	attempt int
+	err     string
+}
+
+// died reads on conn the messages that the take for token made dead, or
+// gave up, up to an error.
+func (c *consumer) died(ctx context.Context, conn *sql.Conn, token int64) ([]goneRow, error) {
+	rows, err := conn.QueryContext(ctx, c.sql.died, c.q.name, c.cfg.sub, token)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var died []goneRow
+	for rows.Next() {
+		var g goneRow
+		if rows.Scan(&g.id, &g.attempt, &g.err) == nil {
+			if c.cfg.dead {
+				g.err = deadTakenOut // the row keeps why it died
+			}
+			died = append(died, g)
+		}
+	}
+	return died, rows.Err()
 }
 
 // deadTakenOut is what the record of a dead message given up as it is
