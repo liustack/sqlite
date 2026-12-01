@@ -8,6 +8,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"slices"
@@ -218,5 +219,78 @@ func TestBusyTimeoutWithShortPolls(t *testing.T) {
 				t.Errorf("database is locked after %v, want 1s to 1.1s", d)
 			}
 		})
+	}
+}
+
+// The connection that runs a batch of the queue holds the write lock of its
+// process as a writer does, and looks again each millisecond while another
+// process holds SQLite's (leading). Here the batch comes after a write that
+// gave up, and begins while the other process still holds the lock.
+func TestBatchPollsOtherProcess(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?"+normalSync)
+	mExec(t, db, `CREATE TABLE s(x INTEGER)`)
+	l := walLock(t, db)
+	ctx := context.Background()
+	w, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var batchPolls atomic.Int64
+	w.Raw(func(dc any) error {
+		c := dc.(*conn)
+		c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+			writing := c.writing
+			again, polled := c.busyWait(sleep, late, interrupted)
+			if polled && !writing {
+				batchPolls.Add(1)
+			}
+			return again, polled
+		}, c.noteLock)
+		return nil
+	})
+	p := startPeer(t, "driver", path)
+	p.want(`BEGIN IMMEDIATE`, "")
+	gaveUp := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancel()
+		_, err := w.ExecContext(ctx, `INSERT INTO s VALUES (1)`)
+		gaveUp <- err
+	}()
+	// Two writes join the queue while that write waits.
+	for start := time.Now(); !l.otherWrote.Load(); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("the write was not kept out by the other process")
+		}
+	}
+	queued := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := db.Exec(`INSERT INTO s VALUES (2)`)
+			queued <- err
+		}()
+	}
+	for waiting() < 2 {
+		if len(gaveUp) > 0 {
+			t.Fatal("the write gave up before two writes joined the queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for start := time.Now(); batchPolls.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			p.want(`COMMIT`, "")
+			t.Fatal("the batch did not look again each millisecond while the other process held the lock")
+		}
+	}
+	p.want(`COMMIT`, "")
+	if err := <-gaveUp; !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the write that gave up: %v, want the deadline", err)
+	}
+	for range 2 {
+		if err := <-queued; err != nil {
+			t.Errorf("a write of the batch: %v", err)
+		}
 	}
 }
