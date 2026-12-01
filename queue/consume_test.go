@@ -686,10 +686,11 @@ func TestHoldEnded(t *testing.T) {
 	}
 	calls := make(chan call, 4)
 	rs := &records{}
+	tr := &takeTrace{}
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		calls <- call{*m, time.Now()}
 		return nil
-	}, MaxAttempts(3), Logger(slog.New(rs)))
+	}, MaxAttempts(3), Logger(slog.New(rs)), tr.option())
 	c := recv(t, calls, "a message is handled")
 	if c.m.ID != ended || c.m.Attempt != 2 {
 		t.Fatalf("first handled: %+v, want message %d at attempt 2", c.m, ended)
@@ -699,7 +700,7 @@ func TestHoldEnded(t *testing.T) {
 	// before now+300ms, as the millisecond is rounded down.
 	ends := time.UnixMilli(ms(now.Add(300 * time.Millisecond)))
 	if c.m.ID != held || c.m.Attempt != 2 || c.at.Before(ends) || c.at.After(now.Add(600*time.Millisecond)) {
-		t.Fatalf("then handled: %+v %v after, want message %d at attempt 2 300ms after", c.m, c.at.Sub(now), held)
+		t.Fatalf("then handled: %+v %v after, want message %d at attempt 2 300ms after. Each step, from when it started: %s", c.m, c.at.Sub(now), held, tr.since(now))
 	}
 	r := rowOf(t, db, last)
 	if r.state != stateDead || r.attempt != 3 || r.err.String != leaseEnded {
@@ -1268,6 +1269,17 @@ func TestLastTakeSameTime(t *testing.T) {
 	if got := tr.lastTake(at); !got.Equal(at) {
 		t.Fatalf("lastTake: %v, want the take that started at %v", got, at)
 	}
+}
+
+// since gives each step, when it started after t and how long it ran.
+func (tr *takeTrace) since(t time.Time) string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	var out []string
+	for _, s := range tr.steps {
+		out = append(out, fmt.Sprintf("%s at %v for %v", s.step, s.start.Sub(t).Round(100*time.Microsecond), s.d.Round(100*time.Microsecond)))
+	}
+	return strings.Join(out, ", ")
 }
 
 func (tr *takeTrace) String() string {

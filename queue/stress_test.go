@@ -830,6 +830,16 @@ func TestStoppedSubscription(t *testing.T) {
 	q := newQueue(t, db, "jobs", Subscriptions("live", "stopped"), limited(func(l *limits) {
 		l.stale, l.deadFor, l.every = stale, deadFor, every
 	}))
+	for _, s := range []string{
+		`CREATE TABLE counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT`,
+		`INSERT INTO counts VALUES ('probe', 0)`,
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := commitTime(t, db)
+	rt := traceRounds(t, db, q)
 	r := consume(t, q, func(context.Context, *Message) error { return nil }, Sub("live"))
 	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(int64) []PublishOption { return nil })
 	const gone = -1
@@ -891,6 +901,10 @@ func TestStoppedSubscription(t *testing.T) {
 	mu.Lock()
 	inRun := len(points) // the points of the run, for the checks of rows and pages
 	mu.Unlock()
+	// The slower of a commit before the run and one after it, while cleanup
+	// and the consumer still run. Not within the run: its writes would wait
+	// for the write lock with those of cleanup.
+	commit = max(commit, commitTime(t, db))
 	// Each message of the subscription goes in the end: the sampler goes
 	// on until it saw each go. A message dies and goes at a round of
 	// cleanup after stale and deadFor. Where a commit is slow, a round
@@ -910,7 +924,15 @@ func TestStoppedSubscription(t *testing.T) {
 	r.alive(t)
 	points, sizes = points[:inRun], sizes[:inRun]
 	warm := points[0].at.Add(warmUp)
-	steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, nil)
+	// Cleanup cannot run while the process gets no CPU: the window is
+	// longer by each time that happened within it, measured in this run.
+	// A failure says how long a commit took, before the run and in it, and
+	// what each round of cleanup did.
+	starved := rt.starved()
+	t.Logf("a commit takes %v, and %d times the process got no CPU", commit, len(starved))
+	if at := steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, starved); !at.IsZero() {
+		rt.log(t, points, at, "rows of the stopped subscription")
+	}
 	// The messages first seen after the first point: seen from their start.
 	rank := map[int]int{stateWaiting: 0, stateDead: 1, gone: 2}
 	var eligible, whole int
@@ -1061,7 +1083,7 @@ func TestDeadCapped(t *testing.T) {
 	}
 	t.Logf("%d times the process got no CPU, %v in all", len(starved), lost)
 	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10, starved); !at.IsZero() {
-		rt.log(t, points, at)
+		rt.log(t, points, at, "dead over maxDead")
 	}
 }
 
@@ -1125,14 +1147,19 @@ func (rt *roundTrace) starved() []stallRec {
 	return out
 }
 
-// traceRounds has the cleanup of q told to a roundTrace, and runs its
-// heartbeat until t ends. It counts the dead messages as each round
-// begins, on db.
-func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
-	s := q.cleanSQL()
-	rt := &roundTrace{every: q.lim.every, names: map[string]string{
-		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
-	}}
+// beat runs the heartbeat of rt until t ends: it is due each 1ms, and a
+// time it did not run for more than 10ms is a stall. The clock of Go moves
+// a step at a time: two readings a step apart may be a step longer apart
+// than they say, or a step shorter. So a stall is more than 10ms and a
+// step between two readings, and is a step shorter than they say: it is
+// never longer than the time the heartbeat did not run. On windows the
+// step is a tick of the system's timer, which any process may change
+// while the test runs: the longest tick there is, 15.625ms.
+func (rt *roundTrace) beat(t *testing.T) {
+	step := 15625 * time.Microsecond
+	if runtime.GOOS != "windows" {
+		step = clockStep()
+	}
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -1151,8 +1178,8 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 			case <-time.After(time.Millisecond):
 			}
 			now, used := time.Now(), cpu()
-			if now.Sub(last) > 10*time.Millisecond {
-				r := stallRec{from: last, to: now, cpu: -1, procs: runtime.GOMAXPROCS(0)}
+			if now.Sub(last) > 10*time.Millisecond+step {
+				r := stallRec{from: last.Add(step), to: now, cpu: -1, procs: runtime.GOMAXPROCS(0)}
 				if used >= 0 && lastCPU >= 0 {
 					r.cpu = used - lastCPU
 				}
@@ -1167,6 +1194,39 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 		close(stop)
 		<-stopped
 	})
+}
+
+// A heartbeat that runs as due has no stall in which the process got no
+// CPU, on windows too, where the clock of Go moves a tick of the system's
+// timer at a time: a heartbeat of an idle process sees it move 15.6ms at
+// once, in which the process used no CPU. Half the time of the test lets
+// a real stall or two be.
+func TestBeatSteps(t *testing.T) {
+	rt := &roundTrace{}
+	rt.beat(t)
+	const run = 500 * time.Millisecond
+	time.Sleep(run)
+	var lost time.Duration
+	for _, s := range rt.starved() {
+		lost += s.to.Sub(s.from)
+	}
+	if lost > run/2 {
+		t.Errorf("the process got no CPU for %v of %v, by %d stalls of the heartbeat", lost, run, len(rt.starved()))
+	}
+}
+
+// traceRounds has the cleanup of q told to a roundTrace, and runs its
+// heartbeat until t ends. It counts the dead messages as each round
+// begins, on db.
+func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
+	s := q.cleanSQL()
+	rt := &roundTrace{every: q.lim.every, names: map[string]string{
+		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
+	}}
+	rt.beat(t)
+	// New may have started a round, if every passed within it: it reads
+	// the hook.
+	q.cl.wait()
 	q.hook = &cleanHook{
 		tick: func(due, got time.Time, started bool) {
 			rt.mu.Lock()
@@ -1206,9 +1266,9 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 
 // log logs the rounds, the ticks and the stalls, by their time from the
 // first point, and the points of the last 500ms up to failed, the time of
-// the point that failed. A tick is due when the ticker's period says, the
-// time it sends.
-func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time) {
+// the point that failed, with rows, what the rows of a point count. A tick
+// is due when the ticker's period says, the time it sends.
+func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time, rows string) {
 	t.Helper()
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -1255,7 +1315,7 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time) {
 	}
 	for _, p := range points {
 		if !p.at.Before(failed.Add(-500*time.Millisecond)) && !p.at.After(failed) {
-			lines = append(lines, line{p.at, fmt.Sprintf("point: %d came, %d dead over maxDead", p.came, p.rows)})
+			lines = append(lines, line{p.at, fmt.Sprintf("point: %d came, %d %s", p.came, p.rows, rows)})
 		}
 	}
 	slices.SortStableFunc(lines, func(a, b line) int { return a.at.Compare(b.at) })

@@ -558,9 +558,17 @@ func TestDocPublishEvery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.db")
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
-	first := time.Now().UTC().Truncate(period)
-	for range 3 {
-		q := newApp(t, openAt(t, path), "jobs")
+	apps := make([]*queue.Queue, 3)
+	for i := range apps {
+		apps[i] = newApp(t, openAt(t, path), "jobs")
+	}
+	// The publishers start 5ms into a period, so that the first Publish of
+	// each runs in it, and that period is the first with a message. The 5ms
+	// keep a sleep that ends a little early by the wall clock out of the
+	// period before.
+	first := time.Now().UTC().Truncate(period).Add(period)
+	time.Sleep(time.Until(first) + 5*time.Millisecond)
+	for _, q := range apps {
 		wg.Go(func() { publishEvery(ctx, q, "report", period) })
 	}
 	time.Sleep(4 * period)
@@ -586,6 +594,9 @@ func TestDocPublishEvery(t *testing.T) {
 		defer mu.Unlock()
 		return len(starts) == n
 	})
+	if n == 0 {
+		t.Fatal("no message published")
+	}
 	slices.SortFunc(starts, time.Time.Compare)
 	for i, at := range starts {
 		if want := first.Add(time.Duration(i) * period); !at.Equal(want) {
