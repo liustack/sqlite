@@ -29,6 +29,7 @@ It runs these steps in order:
 6. `scripts/docs-list.sh --check`: check that every doc has a summary and an audience, and each doc for users has a Chinese version matching the current English.
 7. `go test -count=1 ./...`
 8. A second test run under the race detector for the driver, the VFS, the C API and the replicator.
+9. In `bench/`: `go vet` with the tags `liustack` and `turso`, the check that the tables in the docs are what `bench/published` gives, and the tests of `bench/positions` (the layouts of [measuring.md](measuring.md) and their check after linking).
 
 With `SQLITE3` set to a sqlite3 shell, `TestInteropShell` has it write the same database as the driver at the same time. CI sets it on every target.
 
@@ -310,6 +311,8 @@ Seven tests cover the room for a fault on windows/amd64 (see [architecture.md](a
 - `TestFaultNearStackBottom` (`internal/csqlite`): faults in C at each depth over 48 KiB of fresh goroutine stacks and runs the garbage collector afterward. On a Windows machine with AMX, it would stop the process without the room. Because it faults in a function called from Go, the wrappers are checked by `TestCallsThroughRoom`, not by a fault.
 
 The post-link check reads only linux binaries, so no check holds a windows binary to the room.
+
+The layouts of [measuring.md](measuring.md) put no-ops after the `RET` that ends a function and after the `PCALIGN` at the start of the body of `sqlite3VdbeExec`. `TestTheGeneratedEngineTakesTheOps` (`bench/positions`) checks that the checked-in engine still has that shape, so a change to the generator that breaks the layouts fails `make check`.
 
 ## The generator
 

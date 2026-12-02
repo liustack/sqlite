@@ -40,6 +40,10 @@ cd .. && make bench-docs
 
 `publish` keeps the median of each benchmark and its 95% confidence interval (as benchstat computes them) and what `meta.json` says about the run. `-set key=value` adds to it, for example `-set note="on a busy machine"` (and `note_zh` for the Chinese side). A table in a doc sits between `<!-- bench:NAME -->` and `<!-- /bench:NAME -->`, where NAME is a set, or `readme-<platform>` for the short README table whose rows `cmd/benchrun/docs.go` lists. `make check` fails when a table is not what `published/` gives.
 
+## Judging a change for speed
+
+The tables above compare drivers. To time a change to this driver or its engine against the code before it, use `cmd/positions`, which builds these benchmarks at 16 layouts of the code and judges the change over them ([docs/measuring.md](../docs/measuring.md)). A change of a few percent timed on one build can be only where the code landed.
+
 ## Same settings everywhere
 
 Every connection gets `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000` and foreign keys off, through each driver's own DSN parameters. `TestPragmas` reads them back from three pooled connections, so a DSN that silently does nothing fails the test:
