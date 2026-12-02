@@ -2,6 +2,11 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **A write that reads `pragma_data_version` now stores its own connection's value.** A write such as `INSERT INTO t SELECT data_version FROM pragma_data_version` could be merged into the transaction of another connection, and then stored that connection's `data_version`, not the one its caller would read. A write that reads a table whose name starts with `pragma_` now always runs on its own connection. A table of your own with such a name loses group commit too, so its writes are a little slower when many goroutines write at once. A pragma table named only in `JOIN ... USING` or `NATURAL JOIN` is still not seen (see [group-commit.md](docs/group-commit.md#1-which-statements-merge)).
+- **`SELECT * FROM pragma_optimize` no longer fails with `database is locked` while another goroutine writes.** It runs ANALYZE, and now waits for the write lock first, as `PRAGMA optimize` already did.
+
 ## v0.4.0 (2026-12-02)
 
 - **Breaking: the queue no longer moves messages from the table of v0.2.** `queue.New` does not look for the v0.2 table `liustack_queue`, does not move its messages, and does not put triggers on it. A program still running on that table must finish its messages before it upgrades. IDs of the queue start from 1.

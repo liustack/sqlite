@@ -577,6 +577,15 @@ go_attached
 # Counter Values:
 0
 
+go_busy_install
+# Func Hash:
+2737297
+# Num Counters:
+2
+# Counter Values:
+0
+0
+
 go_busy_timeout
 # Func Hash:
 24
@@ -666,6 +675,28 @@ go_page_count
 # Num Counters:
 2
 # Counter Values:
+0
+0
+
+go_query_only
+# Func Hash:
+530496380353752586
+# Num Counters:
+15
+# Counter Values:
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
 0
 0
 
@@ -2349,7 +2380,7 @@ sqlite.c:balance_nonroot
 166742
 167479
 166742
-166583
+166741
 166581
 227
 0
@@ -2360,7 +2391,7 @@ sqlite.c:balance_nonroot
 0
 453089
 0
-280519
+221862
 0
 0
 831401
@@ -14095,6 +14126,16 @@ sqlite.c:goAccess
 # Counter Values:
 18214
 
+sqlite.c:goBusy
+# Func Hash:
+881454447553149393
+# Num Counters:
+3
+# Counter Values:
+0
+0
+0
+
 sqlite.c:goCheckReservedLock
 # Func Hash:
 24
@@ -14105,10 +14146,17 @@ sqlite.c:goCheckReservedLock
 
 sqlite.c:goClassify
 # Func Hash:
-575774694134401480
+572592556013314819
 # Num Counters:
-57
+64
 # Counter Values:
+0
+0
+0
+0
+0
+0
+0
 0
 0
 0
@@ -15621,7 +15669,7 @@ sqlite.c:isLookaside
 3
 # Counter Values:
 137923
-67826
+83805
 67759
 
 sqlite.c:isMain
@@ -19628,7 +19676,7 @@ sqlite.c:pageFreeArray
 214847
 2238799
 2185051
-2190206
+2191317
 2185051
 4057658
 1718688
@@ -19656,7 +19704,7 @@ sqlite.c:pageInsertArray
 1250198
 14129
 0
-44270
+56177
 0
 299105
 84548
@@ -21903,11 +21951,11 @@ sqlite.c:rebuildPage
 15156
 1215517
 1160120
-1176389
+1176706
 1160120
 0
 0
-5962
+6234
 0
 0
 33993
@@ -27610,7 +27658,7 @@ sqlite.c:sqlite3DbFreeNN
 # Counter Values:
 10268395
 10100027
-10057877
+9861676
 8387312
 828340
 0
@@ -27659,7 +27707,7 @@ sqlite.c:sqlite3DbMallocSize
 # Counter Values:
 74671929
 74329442
-74329358
+73776719
 71408007
 834612
 
@@ -27679,7 +27727,7 @@ sqlite.c:sqlite3DbNNFreeNN
 5
 # Counter Values:
 136223229
-136185034
+134291218
 65118078
 64666459
 0
@@ -27702,7 +27750,7 @@ sqlite.c:sqlite3DbRealloc
 # Counter Values:
 3297593
 2392107
-905419
+889440
 757075
 692748
 78247

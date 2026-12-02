@@ -383,8 +383,9 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    statement is prepared, it sorts it into *flags: GO_WRITES_MAIN when it
    changes a table of the main database, GO_PRIVATE when it is not plain DML
    or touches something only its own connection has (another schema such as
-   temp, a write of a trigger, which may be a temporary one, or a function
-   that reads the connection's state). The driver merges a statement into another
+   temp, a write of a trigger, which may be a temporary one, a table of
+   SQLite's pragma module, or a function that reads the connection's
+   state). The driver merges a statement into another
    connection's transaction only with GO_WRITES_MAIN and no GO_PRIVATE.
    GO_STATE marks a statement that changes the connection itself (a PRAGMA
    that sets something, ATTACH, DETACH, a temporary table, index, view or
@@ -410,9 +411,11 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
 /* GO_WRITES: the statement may write though sqlite3_stmt_readonly says it
    does not. PRAGMA optimize runs ANALYZE through OP_SqlExec, which SQLite
    does not count as a write: when it picks one table, it opens no write
-   transaction of its own first. The host takes the write lock for it as for
-   any write, so that the ANALYZE does not meet a writer of the process
-   after the statement started to read (it would get SQLITE_BUSY at once). */
+   transaction of its own first, and neither does a read of the table
+   pragma_optimize, which runs that PRAGMA as it steps. The host takes the
+   write lock for it as for any write, so that the ANALYZE does not meet a
+   writer of the process after the statement started to read (it would get
+   SQLITE_BUSY at once). */
 #define GO_WRITES 32
 
 static int isMain(const char *db) { return db && strcmp(db, "main") == 0; }
@@ -518,6 +521,21 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
        every schema then: one that is also a Go table's only costs a
        merge. */
     if (db ? !isMain(db) || goReadsGoTable(w->db, a, db) : goReadsGoTable(w->db, a, 0)) *flags |= GO_PRIVATE;
+    /* A table whose name starts with pragma_ may be one of SQLite's pragma
+       module (pragma_data_version and the like). It runs its PRAGMA on the
+       connection that steps the statement, and some give a value of that
+       connection (data_version). These tables are in no schema: SQLite
+       makes one when a statement names it, so the name is what tells. A
+       table of the program with such a name only costs a merge.
+       pragma_optimize runs ANALYZE, as PRAGMA optimize does, in whatever
+       schema it is named. Two reads are not seen: a table named only in
+       JOIN ... USING or NATURAL JOIN (SQLite asks about no column compared
+       there), and one an FTS5 table with external content reads, which
+       FTS5 prepares only as the statement steps. */
+    if (a && sqlite3_strnicmp(a, "pragma_", 7) == 0) {
+      *flags |= GO_PRIVATE;
+      if (sqlite3_stricmp(a, "pragma_optimize") == 0) *flags |= GO_WRITES;
+    }
     break;
   case SQLITE_SELECT:
   case SQLITE_RECURSIVE:

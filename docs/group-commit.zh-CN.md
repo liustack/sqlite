@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: b56bf1554812
+translatedFrom: cf323c1d325d
 ---
 
 # 合并提交的规则
@@ -25,8 +25,9 @@ translatedFrom: b56bf1554812
    - 不经触发器写表（触发器可能是临时的）。只在触发器里读或调用函数的，不受这条限制
    - 不写也不读 Go 虚表（Go 状态 SQLite 撤不回来，每个连接的表实例也可能不同）
    - 不调用 `last_insert_rowid()`、`changes()`、`total_changes()`（它们读的是连接自己的计数）
+   - 不读名字以 `pragma_` 开头的表，比如 `pragma_data_version`。SQLite 的 pragma 表在跑这条语句的连接上执行它的 PRAGMA，而两个连接的 `data_version` 不一样。`pragma_optimize` 会跑 ANALYZE，所以它也和 `PRAGMA optimize` 一样先等写锁。你自己建的表叫这种名字，也不合并
 
-   SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表会被漏掉。Go 虚表由 Go 模块的 `xBestIndex` 补报，SQLite 给每张要读的虚表做计划时都会调用它，重新准备时也一样。temp 库和 attach 进来的库在那里仍会漏掉，但用到它们的连接已经改过自己（第 6 条），永远不合并。
+   SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表会被漏掉。Go 虚表由 Go 模块的 `xBestIndex` 补报，SQLite 给每张要读的虚表做计划时都会调用它，重新准备时也一样。temp 库和 attach 进来的库在那里仍会漏掉，但用到它们的连接已经改过自己（第 6 条），永远不合并。只在那里出现的 pragma 表会漏掉，外部内容 FTS5 表读的 pragma 表也会漏掉，因为 FTS5 要到语句执行时才去读它。pragma 表里只有 `pragma_data_version`（值是连接自己的）和 `pragma_optimize`（它会写）这时可能给出不同的结果。
 
    SQLite 在准备期间嵌套准备的语句（比如 R*Tree 第一次被连接用到时准备的影子表语句）也会经过这个回调。它们可以让外层语句不能合并，但永远不会让外层语句变成「写 main 库」。
 4. **schema 变了，语句可能变得不能合并。** SQLite 会在 `sqlite3_step` 开头重新准备它，这时它还什么都没做。如果这发生在替别人跑批的连接上，而语句已经不能合并，`goClassify` 让这次准备失败，语句回到调用方自己的连接执行并重新分类。拒绝如果落在准备期间嵌套准备的语句上（比如虚表连接时准备的语句），会记在外层语句的 Parse 上，让外层的准备也失败。不这样的话，虚表可能吞掉嵌套语句的错误继续执行（带辅助列的 R*Tree 就会），让被拒的语句真的跑起来。
