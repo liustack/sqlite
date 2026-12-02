@@ -59,6 +59,7 @@ import (
 
 	"github.com/superfly/ltx"
 
+	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
@@ -227,9 +228,27 @@ func New(ctx context.Context, name string, cfg Config) (*Replica, error) {
 	if err != nil {
 		return nil, err
 	}
+	// sqlite.Stats reports Status while the file is attached.
+	if err := replhook.SetStats(r.c.Path(), r.stats); err != nil {
+		// Held (Options.Hold): the staging folder stays locked until
+		// Unlock.
+		r.c.Close()
+		r.c.Unlock()
+		return nil, err
+	}
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	go r.run(r.stop)
 	return r, nil
+}
+
+// stats is Status for sqlite.Stats.
+func (r *Replica) stats() replhook.Stats {
+	s := r.Status()
+	out := replhook.Stats{Staged: s.Staged, Uploaded: s.Uploaded, Pending: s.Pending}
+	if s.Err != nil {
+		out.Err = s.Err.Error()
+	}
+	return out
 }
 
 // startFrom decides how the staged files go on from the replica's end.

@@ -22,6 +22,7 @@ func init() {
 	replhook.Attach = attach
 	replhook.Lock = lockFile
 	replhook.TryLock = tryLockFile
+	replhook.SetStats = setReplicaStats
 }
 
 // attach is replhook.Attach.
@@ -38,7 +39,7 @@ func attach(path string, committed func(frames, salt uint32, limit int64)) (deta
 	case l != nil:
 		return nil, errors.New("sqlite: " + path + " is open: replication starts before the database is opened")
 	}
-	l := newWriteLock(file)
+	l := newWriteLock(file, path)
 	l.refs, l.attached = 1, true
 	if committed != nil {
 		l.committed.Store(&committed)
@@ -47,8 +48,9 @@ func attach(path string, committed func(frames, salt uint32, limit int64)) (deta
 		writeLocks.Lock()
 		l.attached = false
 		l.committed.Store(nil)
+		l.n.replica.Store(nil)
 		writeLocks.Unlock()
-		closeWriteLock(l)
+		closeWriteLock(l, nil)
 	}, nil
 }
 
@@ -105,7 +107,7 @@ func (c *conn) syncAttached() error {
 			case l != nil && l.attached:
 				err = fmt.Errorf("sqlite: %s is replicated: only a connection that opens it can write to it, ATTACH cannot", names[i])
 			case l == nil:
-				l = newWriteLock(file)
+				l = newWriteLock(file, names[i])
 				fallthrough
 			default:
 				l.refs++
@@ -119,7 +121,7 @@ func (c *conn) syncAttached() error {
 		}
 	}
 	for _, a := range drop {
-		closeWriteLock(a.l)
+		closeWriteLock(a.l, nil)
 	}
 	c.attached = kept
 	for _, schema := range detach {

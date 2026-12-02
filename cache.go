@@ -36,11 +36,16 @@ const maxKeptBytes = 512 << 10
 // statement that changes it. A connection a host callback broke keeps
 // nothing (keepsWrite).
 func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
+	if c.retired() {
+		return nil, c.refusal() // before Stats counts a statement found or prepared
+	}
 	c.queryTick++
 	if s := c.queries[query]; s != nil && s.rows == nil {
 		s.used = c.queryTick
+		c.hits.Add(1)
 		return s, nil
 	}
+	c.misses.Add(1)
 	p, sql, err := c.prepareOne(ctx, query)
 	if err != nil {
 		return nil, err

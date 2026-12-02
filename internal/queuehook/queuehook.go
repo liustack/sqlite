@@ -10,7 +10,11 @@ package queuehook
 
 import (
 	"context"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Wake, given as the last argument of a statement, is not bound: it tells
@@ -38,6 +42,81 @@ type Signal struct {
 	waiting atomic.Bool
 	ch      atomic.Pointer[chan struct{}]
 }
+
+// Queues holds the queues opened through one connector of the driver, one
+// sql.DB, all on its main database file. sqlite.Stats lists them while that
+// sql.DB has a connection to the file: a queue goes with its database.
+type Queues struct {
+	mu   sync.Mutex
+	list []*Queue // sorted by table and then name
+}
+
+// A Queue is a queue of a Queues. Its rounds of cleanup give it the messages
+// they count (Count), and the driver reports the last count in sqlite.Stats.
+type Queue struct {
+	Table, Name string
+	counted     atomic.Pointer[Counted]
+}
+
+// Counted is how the messages of each subscription of a queue stood when a
+// round of cleanup counted them, at At.
+type Counted struct {
+	At   time.Time
+	Subs []Backlog
+}
+
+// Backlog is how the messages of a subscription stand, as queue.SubStats
+// has it.
+type Backlog struct {
+	Sub                          string
+	Waiting, Delayed, Held, Dead int
+	OldestWait                   time.Duration
+}
+
+// Of gives the Queue of the queue name in table, made the first time it is
+// asked for. SQLite does not tell apart the names of tables in other cases
+// of ASCII letters, and neither does Of: the table keeps the name it was
+// first given.
+func (r *Queues) Of(table, name string) *Queue {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	i, found := slices.BinarySearchFunc(r.list, [2]string{table, name}, compareQueue)
+	if found {
+		return r.list[i]
+	}
+	q := &Queue{Table: table, Name: name}
+	r.list = slices.Insert(r.list, i, q)
+	return q
+}
+
+// compareQueue orders the queues by table, in any case of ASCII letters, and
+// then by name.
+func compareQueue(q *Queue, key [2]string) int {
+	if c := strings.Compare(strings.ToLower(q.Table), strings.ToLower(key[0])); c != 0 {
+		return c
+	}
+	return strings.Compare(q.Name, key[1])
+}
+
+// All gives the queues, sorted by table and then name.
+func (r *Queues) All() []*Queue {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.list)
+}
+
+// CompareQueues orders queues as All does: by table, in any case of ASCII
+// letters, and then by name.
+func CompareQueues(a, b *Queue) int { return compareQueue(a, [2]string{b.Table, b.Name}) }
+
+// Count records how the messages of the queue stood at at: subs, which the
+// Queue keeps.
+func (q *Queue) Count(at time.Time, subs []Backlog) {
+	q.counted.Store(&Counted{At: at, Subs: subs})
+}
+
+// Counted is what the last Count recorded, nil before the first.
+func (q *Queue) Counted() *Counted { return q.counted.Load() }
 
 // Wait gives the count of the signal and a channel that is closed when it
 // next fires. Whoever reads the file after Wait and finds nothing can sleep
@@ -77,6 +156,11 @@ func (s *Signal) Fire() {
 // driver, as sql.Conn.Raw hands it over. It fails for anything else, and
 // for a database that has no file.
 var Of func(driverConn any) (*Signal, error)
+
+// Register gives the Queue of the queue name in table, of the main database
+// file of a connection of the driver, as sql.Conn.Raw hands it over: in the
+// Queues of the connector of the connection (Queues.Of).
+var Register func(driverConn any, table, name string) (*Queue, error)
 
 // noInterrupt is the key of the mark of NoInterrupt.
 type noInterrupt struct{}

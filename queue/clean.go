@@ -186,10 +186,33 @@ func (q *Queue) round(ctx context.Context, by string) error {
 		h.begin(by)
 	}
 	err := q.clean(ctx)
+	// Also after a round that failed: the numbers still tell how the
+	// messages stand.
+	if cerr := q.count(ctx); err == nil {
+		err = cerr
+	}
 	if h != nil && h.end != nil {
 		h.end(by, err)
 	}
 	return err
+}
+
+// count counts the messages of each subscription, as Stats does, for
+// sqlite.Stats to report.
+func (q *Queue) count(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, q.wait)
+	defer cancel()
+	at := time.Now()
+	subs, err := q.Stats(ctx)
+	if err != nil {
+		return err
+	}
+	counted := make([]queuehook.Backlog, len(subs))
+	for i, s := range subs {
+		counted[i] = queuehook.Backlog(s)
+	}
+	q.reg.Count(at, counted)
+	return nil
 }
 
 // clean runs a round of cleanup of the queue. It moves the messages of

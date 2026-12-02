@@ -111,6 +111,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/queuehook"
 )
 
 func init() {
@@ -156,6 +157,9 @@ type Connector struct {
 	// key is the same for connectors that open a file the same way: group
 	// commit merges statements only between connections of one key.
 	key string
+	// queues are the queues opened on the database of the connector, for
+	// Stats (queuehook.Register).
+	queues queuehook.Queues
 }
 
 // NewConnector parses dsn, for sql.OpenDB. Its connections get what
@@ -242,7 +246,7 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn := &conn{c: cc, begin: c.begin, key: c.key, walLimit: c.walLimit, sharedMemory: c.sharedMemory()}
+	conn := &conn{c: cc, begin: c.begin, key: c.key, walLimit: c.walLimit, sharedMemory: c.sharedMemory(), queues: &c.queues}
 	// A PRAGMA of the DSN may wait for a lock.
 	conn.waitCtx = ctx
 	err = c.setUp(conn)
@@ -252,10 +256,10 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 		cc.Close()
 		conn.forgetLocks()
 		if conn.wl != nil {
-			closeWriteLock(conn.wl)
+			closeWriteLock(conn.wl, conn)
 		}
 		for _, a := range conn.attached {
-			closeWriteLock(a.l)
+			closeWriteLock(a.l, nil)
 		}
 		return nil, err
 	}
@@ -268,7 +272,7 @@ func (c *Connector) setUp(conn *conn) error {
 	var attached bool
 	if path := cc.Filename("main"); path != "" {
 		var err error
-		if conn.wl, attached, err = openWriteLock(path); err != nil {
+		if conn.wl, attached, err = openWriteLock(path, conn); err != nil {
 			return err
 		}
 		cc.SetBusy(conn.busyWait, conn.noteLock)

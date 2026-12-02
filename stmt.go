@@ -127,7 +127,11 @@ func named(args []driver.Value) []driver.NamedValue {
 
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	defer s.c.unmark()
-	return s.exec(ctx, args)
+	r, err := s.exec(ctx, args)
+	if err != nil {
+		return nil, s.c.noteErr(err)
+	}
+	return r, nil
 }
 
 func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (*result, error) {
@@ -153,10 +157,21 @@ func (s *stmt) exec(ctx context.Context, args []driver.NamedValue) (*result, err
 	if c.wl != nil && !c.writing && !c.private() && c.c.AutoCommit() && !c.c.InTx() && s.s.Mergeable() {
 		return c.wl.submit(ctx, c, s, args)
 	}
+	// The time of a statement that may commit, for Stats: a write that takes
+	// the write lock itself, and a COMMIT run while the connection holds it
+	// (countCommit). The writes of a transaction are not timed.
+	timed := c.wl != nil && (!c.writing && !s.readOnly || c.writing && s.readOnly)
 	if err := c.beginWrite(ctx, s.readOnly); err != nil {
 		return nil, err
 	}
+	var start time.Time
+	if timed {
+		start = time.Now()
+	}
 	r, err := s.run(ctx, args)
+	if timed {
+		c.runTime = time.Since(start)
+	}
 	c.endWrite()
 	if s.changesConn {
 		// DETACH changes the connection too: settings are read after it.
@@ -241,7 +256,11 @@ func (s *stmt) step(ctx context.Context) (res *result, stepped bool, err error) 
 
 func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
 	defer s.c.unmark()
-	return s.query(ctx, args)
+	r, err := s.query(ctx, args)
+	if err != nil {
+		return nil, s.c.noteErr(err)
+	}
+	return r, nil
 }
 
 // query runs the statement to its first row, so that its columns are the
@@ -549,7 +568,7 @@ func (r *rows) Close() error {
 	if r.done {
 		return nil // Next already gave the error of the statement
 	}
-	return err
+	return r.s.c.noteErr(err)
 }
 
 // NextRow steps to the next row.
@@ -570,7 +589,7 @@ func (r *rows) NextRow() error {
 	row, err := r.s.s.Step()
 	if err != nil {
 		r.end()
-		return ctxErr(r.ctx, err)
+		return r.s.c.noteErr(ctxErr(r.ctx, err))
 	}
 	if !row {
 		r.end()
@@ -614,7 +633,7 @@ func (r *rows) value(i int) (driver.Value, error) {
 	case csqlite.TypeText:
 		v, err := s.ColumnText(i)
 		if err != nil {
-			return nil, err
+			return nil, r.s.c.noteErr(err)
 		}
 		if r.isTime(i) {
 			if t, ok := parseTime(v); ok {
@@ -625,7 +644,7 @@ func (r *rows) value(i int) (driver.Value, error) {
 	case csqlite.TypeBlob:
 		b, err := s.ColumnBlob(i)
 		if err != nil {
-			return nil, err
+			return nil, r.s.c.noteErr(err)
 		}
 		if b == nil {
 			b = []byte{}

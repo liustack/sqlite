@@ -7,7 +7,11 @@
 
 package sqlite
 
-import "github.com/liustack/sqlite/internal/csqlite"
+import (
+	"time"
+
+	"github.com/liustack/sqlite/internal/csqlite"
+)
 
 // SQLite's automatic checkpoint runs after every commit that leaves the WAL
 // at wal_autocheckpoint frames or more. With no reader that is once each so
@@ -72,11 +76,15 @@ func (c *conn) walDue(l *writeLock, frames int64, salt uint32) bool {
 // l and is out of any write transaction, on a WAL of frames frames. It is
 // called without l.mu. As SQLite's own, it copies what the readers let it
 // and waits for no one. One that could not run, as when c has a query open
-// or another checkpoint runs, does not count: the next commit tries again,
-// as SQLite does at each commit past wal_autocheckpoint.
+// or another checkpoint runs, does not move walAt: the next commit tries
+// again, as SQLite does at each commit past wal_autocheckpoint. Stats counts
+// it and its time all the same.
 func (c *conn) checkpoint(l *writeLock, frames int64) {
 	l.otherWrote.Store(false)
+	start := time.Now()
 	saw, _, err := c.c.Checkpoint(csqlite.CheckpointPassive)
+	l.n.checkpoints.Add(1)
+	l.n.checkpointTime.Add(int64(time.Since(start)))
 	if err != nil {
 		return
 	}

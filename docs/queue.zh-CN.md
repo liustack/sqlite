@@ -8,7 +8,7 @@ read_when:
   - 升级用了 v0.2 队列（Push、Pop、Ack）的程序
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 53e0d8f7cf98
+translatedFrom: bf4ab917a0eb
 ---
 
 # 放在数据库里的队列
@@ -328,6 +328,8 @@ func check(ctx context.Context, q *queue.Queue) error {
 | `OldestWait` | 最先到点的那条消息，等着被取走等了多久。它一直变大，说明没有 `Consume` 处理这个订阅，或者处理得没有消息来得快。 |
 
 它在同一时刻读出所有订阅。队列里每条消息它都要读一个索引条目，所以积压很多时会慢一些：一分钟调一次，不要每个请求都调。
+
+每一轮清理（见下文）也会数一遍，`sqlite.Stats()` 给出最近一轮数到的结果，自己不再查询。它只列 `*sql.DB` 此刻还连着这个文件的队列，两个 `*sql.DB` 都打开了的同一个队列只列一次（[stats.zh-CN.md](stats.zh-CN.md)）。
 
 ## 队列留什么，留多久
 

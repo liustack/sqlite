@@ -6,6 +6,7 @@
 package queuehook
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -70,5 +71,38 @@ func TestSignalCount(t *testing.T) {
 	s.Fire() // with no one waiting since the last Wait but this one
 	if n2, _ := s.Wait(); n2 == n1 {
 		t.Fatal("the count did not move")
+	}
+}
+
+// A queue is registered once, whatever case of letters its table is named
+// in, and the queues come sorted by table and then name.
+func TestQueues(t *testing.T) {
+	var s Queues
+	if q := s.All(); len(q) != 0 {
+		t.Fatalf("%d queues at first", len(q))
+	}
+	b := s.Of("jobs", "b")
+	a := s.Of("jobs", "a")
+	s.Of("_liustack_queue", "x")
+	if s.Of("JOBS", "b") != b {
+		t.Fatal("the table in other cases of letters made another queue")
+	}
+	if s.Of("jobs", "B") == b {
+		t.Fatal("a name in other cases of letters is the same queue")
+	}
+	var got []string
+	for _, q := range s.All() {
+		got = append(got, q.Table+"/"+q.Name)
+	}
+	if want := "_liustack_queue/x jobs/B jobs/a jobs/b"; strings.Join(got, " ") != want {
+		t.Fatalf("queues %v, want %s", got, want)
+	}
+	if a.Counted() != nil {
+		t.Fatal("counted before any Count")
+	}
+	at := time.Now()
+	a.Count(at, []Backlog{{Sub: "", Waiting: 3}})
+	if c := a.Counted(); c == nil || !c.At.Equal(at) || len(c.Subs) != 1 || c.Subs[0].Waiting != 3 {
+		t.Fatalf("counted %+v", c)
 	}
 }
