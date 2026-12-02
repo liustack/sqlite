@@ -10,6 +10,8 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -218,5 +220,215 @@ func TestOptimizeTableWaitsForWriteLock(t *testing.T) {
 				t.Fatalf("sqlite_stat1 has %d rows for t, want 1", n)
 			}
 		})
+	}
+}
+
+// A PRAGMA with an argument makes the connection leave group commit for
+// good (ChangedItself), except the ones that only read, optimize, and
+// wal_checkpoint and table_list on the main database. Without an argument
+// a PRAGMA reads, and the connection keeps merging.
+func TestPragmaChangesConn(t *testing.T) {
+	cases := []struct {
+		q       string
+		changes bool
+	}{
+		{`PRAGMA wal_checkpoint`, false},
+		{`PRAGMA incremental_vacuum`, false},
+		{`PRAGMA table_list`, false},
+		{`PRAGMA user_version`, false},
+		{`PRAGMA application_id`, false},
+		{`PRAGMA data_version`, false},
+		{`PRAGMA freelist_count`, false},
+		{`PRAGMA page_count`, false},
+		{`PRAGMA shrink_memory`, false},
+		{`PRAGMA journal_mode`, false},
+		{`PRAGMA optimize`, false},
+		{`PRAGMA foreign_keys`, false},
+		{`PRAGMA synchronous`, false},
+		{`PRAGMA busy_timeout`, false},
+		{`PRAGMA cache_size`, false},
+		{`PRAGMA wal_autocheckpoint`, false},
+		{`PRAGMA nosuch`, false},
+
+		{`PRAGMA table_info(t)`, false},
+		{`PRAGMA table_xinfo(t)`, false},
+		{`PRAGMA index_info(tx)`, false},
+		{`PRAGMA index_xinfo(tx)`, false},
+		{`PRAGMA index_list(t)`, false},
+		{`PRAGMA foreign_key_list(t)`, false},
+		{`PRAGMA foreign_key_check(t)`, false},
+		{`PRAGMA integrity_check(5)`, false},
+		{`PRAGMA quick_check(t)`, false},
+		{`PRAGMA optimize=0x10002`, false},
+		{`PRAGMA wal_checkpoint(TRUNCATE)`, false},
+		{`PRAGMA wal_checkpoint(PASSIVE)`, false},
+		{`PRAGMA main.wal_checkpoint(FULL)`, false},
+		{`PRAGMA wal_checkpoint=RESTART`, false},
+		{`PRAGMA table_list(t)`, false},
+		{`PRAGMA main.table_list(t)`, false},
+
+		// Another schema: temp opens the temp database of the connection.
+		{`PRAGMA temp.wal_checkpoint(TRUNCATE)`, true},
+		{`PRAGMA temp.table_list(t)`, true},
+
+		{`PRAGMA incremental_vacuum(1)`, true},
+		{`PRAGMA user_version=7`, true},
+		{`PRAGMA application_id=7`, true},
+		{`PRAGMA data_version=1`, true},
+		{`PRAGMA freelist_count=1`, true},
+		{`PRAGMA page_count=1`, true},
+		{`PRAGMA shrink_memory=1`, true},
+		{`PRAGMA journal_mode=WAL`, true},
+		{`PRAGMA journal_mode=w`, true},
+		{`PRAGMA journal_mode=truncate`, true},
+		{`PRAGMA journal_mode=delete`, true},
+		{`PRAGMA journal_mode=nosuch`, true},
+		{`PRAGMA wal_autocheckpoint=100`, true},
+		{`PRAGMA foreign_keys=OFF`, true},
+		{`PRAGMA defer_foreign_keys=ON`, true},
+		{`PRAGMA recursive_triggers=ON`, true},
+		{`PRAGMA case_sensitive_like=ON`, true},
+		{`PRAGMA synchronous=OFF`, true},
+		{`PRAGMA busy_timeout=100`, true},
+		{`PRAGMA cache_size=100`, true},
+		{`PRAGMA locking_mode=NORMAL`, true},
+		{`PRAGMA query_only=ON`, true},
+		{`PRAGMA secure_delete=ON`, true},
+		{`PRAGMA mmap_size=0`, true},
+		{`PRAGMA temp_store=MEMORY`, true},
+		{`PRAGMA max_page_count=100000`, true},
+		{`PRAGMA analysis_limit=10`, true},
+		{`PRAGMA nosuch=1`, true},
+	}
+	for _, tc := range cases {
+		c := fileConn(t, mPath(t))
+		mustExec(t, c, `CREATE TABLE t(x); CREATE INDEX tx ON t(x)`)
+		if c.c.ChangedItself() {
+			t.Fatal("a new connection changed itself")
+		}
+		if _, err := c.ExecContext(context.Background(), tc.q, nil); err != nil {
+			t.Errorf("%s: %v", tc.q, err)
+		}
+		if got := c.c.ChangedItself(); got != tc.changes {
+			t.Errorf("%s: changed itself %v, want %v", tc.q, got, tc.changes)
+		}
+	}
+}
+
+// A connection that ran one of these PRAGMAs still runs the writes of
+// others, or no longer does.
+func TestMergeAfterPragma(t *testing.T) {
+	cases := []struct {
+		q      string
+		merges bool
+	}{
+		{`PRAGMA wal_checkpoint`, true},
+		{`PRAGMA wal_checkpoint(TRUNCATE)`, true},
+		{`PRAGMA main.wal_checkpoint(TRUNCATE)`, true},
+		{`PRAGMA table_list(t)`, true},
+		{`PRAGMA temp.wal_checkpoint(TRUNCATE)`, false},
+		{`PRAGMA user_version=3`, false},
+		{`PRAGMA journal_mode=WAL`, false},
+		{`PRAGMA cache_size=100`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.q, func(t *testing.T) {
+			db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode(WAL)")
+			mExec(t, db, schemaH)
+			mExec(t, db, `CREATE TABLE t(x)`)
+			ctx := context.Background()
+			holder, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Close()
+			mExec(t, holder, tc.q)
+			var before, after int
+			if err := holder.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			if err := behind(t, holder, func() error {
+				_, err := db.Exec(`INSERT INTO t VALUES (1)`)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := holder.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&after); err != nil {
+				t.Fatal(err)
+			}
+			// The holder's own row is 1. A merged insert ran on it too.
+			if got := after-before == 2; got != tc.merges {
+				t.Fatalf("the holder ran the insert of another caller: %v, want %v", got, tc.merges)
+			}
+		})
+	}
+}
+
+// The statements a connection keeps for queries and writes stay after
+// wal_checkpoint or table_list, and go after a PRAGMA that changes it.
+func TestPragmaKeepsCaches(t *testing.T) {
+	cases := []struct {
+		q     string
+		keeps bool
+	}{
+		{`PRAGMA wal_checkpoint(TRUNCATE)`, true},
+		{`PRAGMA main.wal_checkpoint(PASSIVE)`, true},
+		{`PRAGMA table_list(t)`, true},
+		{`PRAGMA temp.table_list(t)`, false},
+		{`PRAGMA user_version=3`, false},
+		{`PRAGMA cache_size=100`, false},
+	}
+	const read, write = `SELECT count(*) FROM t`, `INSERT INTO t VALUES (1)`
+	for _, tc := range cases {
+		c := fileConn(t, mPath(t))
+		mustExec(t, c, `CREATE TABLE t(x)`)
+		queryOne(t, c, read)
+		mustExec(t, c, write)
+		if c.queries[read] == nil || c.writes[write] == nil {
+			t.Fatal("the query or the write was not kept")
+		}
+		mustExec(t, c, tc.q)
+		q, w := c.queries[read] != nil, c.writes[write] != nil
+		if q != tc.keeps || w != tc.keeps {
+			t.Errorf("%s: query kept %v, write kept %v, want %v", tc.q, q, w, tc.keeps)
+		}
+	}
+}
+
+// After wal_checkpoint or table_list with an argument, the connection has
+// the settings of a connection just opened, as the driver reads them and
+// as SQLite gives them.
+func TestPragmaLeavesSettings(t *testing.T) {
+	settings := func(c *conn) string {
+		t.Helper()
+		var b strings.Builder
+		for _, p := range []string{
+			"analysis_limit", "automatic_index", "busy_timeout", "cache_size", "cache_spill",
+			"cell_size_check", "defer_foreign_keys", "foreign_keys", "full_column_names",
+			"ignore_check_constraints", "journal_mode", "journal_size_limit", "legacy_alter_table",
+			"locking_mode", "max_page_count", "mmap_size", "query_only", "recursive_triggers",
+			"reverse_unordered_selects", "secure_delete", "short_column_names", "synchronous",
+			"temp_store", "threads", "trusted_schema", "wal_autocheckpoint", "writable_schema",
+		} {
+			fmt.Fprintf(&b, "%s=%v ", p, queryOne(t, c, "PRAGMA "+p))
+		}
+		fmt.Fprintf(&b, "databases=%v ", queryOne(t, c, "SELECT name FROM pragma_database_list"))
+		fmt.Fprintf(&b, "driver: busy %v, checkpoint every %d, by SQLite %v", c.busyTimeout, c.walEvery, c.walSQLite)
+		return b.String()
+	}
+	for _, q := range []string{
+		`PRAGMA wal_checkpoint(TRUNCATE)`,
+		`PRAGMA main.wal_checkpoint(RESTART)`,
+		`PRAGMA table_list(t)`,
+		`PRAGMA main.table_list(t)`,
+	} {
+		p := mPath(t)
+		c := fileConn(t, p)
+		mustExec(t, c, `CREATE TABLE t(x)`)
+		mustExec(t, c, `INSERT INTO t VALUES (1)`)
+		mustExec(t, c, q)
+		if got, want := settings(c), settings(fileConn(t, p)); got != want {
+			t.Errorf("after %s:\n%s\na new connection:\n%s", q, got, want)
+		}
 	}
 }

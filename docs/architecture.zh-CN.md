@@ -1,4 +1,4 @@
-<!-- translatedFrom: 4fa4cd4299f9 -->
+<!-- translatedFrom: 3bdc3f80c7c6 -->
 # 架构
 
 [English](architecture.md) · 简体中文
@@ -70,7 +70,7 @@ SQLite 有 33 个可写的全局变量：它的配置、分配器和页缓存的
 
 ## 查询的语句留着复用
 
-不经过 `*sql.Stmt` 的查询（`Query`、`QueryRow`）会把它编译好的语句留在自己的连接上，每条连接最多 64 条。同一条连接上再来同样的 SQL，就直接再跑这条语句，不再编译（`cache.go`）。语句的结果集还开着时不共用：这时同样的 SQL 另外编译一条。只留只读主库的语句。只有一条写主库语句的 `Exec` 也这样留，但只在从没改过自己的连接上留，和合并提交是同一条规则：SQLite 编译写语句时会把 `foreign_keys`、`defer_foreign_keys` 这类设置编进去，设置变了也不一定让它重新编译，跨过这种变化留着的写语句就可能跳过外键检查。PRAGMA、`ATTACH`、`EXPLAIN`、DDL、用到其他 schema 的语句每次都重新编译。连接一旦编译了会改变自己的语句（设置某项的 PRAGMA、`ATTACH`、临时对象），不管执行没有，留着的语句全部丢掉。schema 变了以后，SQLite 会自己重新编译留着的语句。全部规则见 [query-cache.zh-CN.md](query-cache.zh-CN.md)。
+不经过 `*sql.Stmt` 的查询（`Query`、`QueryRow`）会把它编译好的语句留在自己的连接上，每条连接最多 64 条。同一条连接上再来同样的 SQL，就直接再跑这条语句，不再编译（`cache.go`）。语句的结果集还开着时不共用：这时同样的 SQL 另外编译一条。只留只读主库的语句。只有一条写主库语句的 `Exec` 也这样留，但只在从没改过自己的连接上留，和合并提交是同一条规则：SQLite 编译写语句时会把 `foreign_keys`、`defer_foreign_keys` 这类设置编进去，设置变了也不一定让它重新编译，跨过这种变化留着的写语句就可能跳过外键检查。PRAGMA、`ATTACH`、`EXPLAIN`、DDL、用到其他 schema 的语句每次都重新编译。连接一旦编译了会改变自己的语句（带参数的 PRAGMA，几个什么都不设的除外，以及 `ATTACH`、临时对象），不管执行没有，留着的语句全部丢掉。schema 变了以后，SQLite 会自己重新编译留着的语句。全部规则见 [query-cache.zh-CN.md](query-cache.zh-CN.md)。
 
 很多读者能跑快靠的就是这个。`*sql.Stmt` 每次查询都要拿它所属 `*sql.DB` 的互斥锁，在 `*sql.Conn` 上编译的也一样，读者一多，限住速度的就是这把锁，不是 SQLite。在 `*sql.Conn` 上不用 `Stmt` 查询，不碰读者之间共用的锁，语句又留着，也不用再编译。
 
@@ -183,7 +183,7 @@ sequenceDiagram
 
 哪些语句可以加入：驱动在 C 里装了一个 authorizer（`engine/os.c` 里的 `goClassify`），语句在准备时它就能看到。只有同时满足这些条件，语句才能加入：它写的是主数据库的表，且不碰只属于自己这个连接的东西。具体是：不涉及其他 schema（temp、attached），不由触发器写入（那可能是临时触发器），不写可写 Go 模块的表，不读任何 Go 模块的表，也不读名字以 `pragma_` 开头的表（SQLite 的 pragma 表在跑这条语句的连接上执行它的 PRAGMA），不用 `last_insert_rowid()`、`changes()` 或 `total_changes()`，也不是非 DML 的语句。只有 `Exec` 会合并。事务里的语句从不合并。表结构变了，准备好的语句可能不再能合并（加了触发器，或者表变成了 Go 表），SQLite 会在 `sqlite3_step` 里、语句做任何事之前重新准备它。在跑批次的连接上，如果新程序不能合并，authorizer 就拒绝它：语句什么都没做就失败，退回调用者自己的连接执行。被 SQLite 重新准备过的语句，下次要合并之前会重新分类。
 
-哪些连接可以互相执行对方的语句：只有同一个 connector 的连接（同一个 DSN，所以 `_pragma` 设置相同），而且双方打开之后都没有改过自己。改自己指的是执行设置值的 PRAGMA、`ATTACH`、`DETACH`，或者建临时表、视图、索引、触发器，authorizer 在语句准备时就会标记这个连接。只读打开的连接、DSN 打开了 `defer_foreign_keys` 的连接（SQLite 在每个事务结束时把它关掉，同一个 DSN 的连接因此会不一样），以及处在只读事务里的连接，也都不合并。还有读表的查询没读完的连接也不合并：它还拿着读到的那个快照，别的连接没有。从那以后这个连接只自己写，照旧拿文件的写锁。只要连接上还有语句没跑完，哪怕是不读表的查询（比如 `SELECT 1`），它就不替别人跑语句：这些结果集的 context 一结束就会打断这个连接，而 SQLite 要等这个连接上没有语句在跑才清掉中断，在那之前它会打断这一批里别人的语句。Go 写的函数、聚合函数、排序规则和虚拟表模块属于 connector：带自己选项创建的 connector（`NewConnector(dsn, opts...)`）有一个别的 connector 都不共用的 key，同一批 `Register` 之后创建的 connector 共用一个。所以执行合并语句的连接，一定有调用方连接上的那些函数。
+哪些连接可以互相执行对方的语句：只有同一个 connector 的连接（同一个 DSN，所以 `_pragma` 设置相同），而且双方打开之后都没有改过自己。改自己指的是执行带参数的 PRAGMA、`ATTACH`、`DETACH`，或者建临时表、视图、索引、触发器，authorizer 在语句准备时就会标记这个连接。几个带参数却什么都不设的 PRAGMA 不算（只读表或索引的那些、`optimize`，以及 main 库上的 `wal_checkpoint` 和 `table_list`）。所以设置要写在 DSN 里（`_pragma`），池里每个连接都会带上，也都能一直合并。只读打开的连接、DSN 打开了 `defer_foreign_keys` 的连接（SQLite 在每个事务结束时把它关掉，同一个 DSN 的连接因此会不一样），以及处在只读事务里的连接，也都不合并。还有读表的查询没读完的连接也不合并：它还拿着读到的那个快照，别的连接没有。从那以后这个连接只自己写，照旧拿文件的写锁。只要连接上还有语句没跑完，哪怕是不读表的查询（比如 `SELECT 1`），它就不替别人跑语句：这些结果集的 context 一结束就会打断这个连接，而 SQLite 要等这个连接上没有语句在跑才清掉中断，在那之前它会打断这一批里别人的语句。Go 写的函数、聚合函数、排序规则和虚拟表模块属于 connector：带自己选项创建的 connector（`NewConnector(dsn, opts...)`）有一个别的 connector 都不共用的 key，同一批 `Register` 之后创建的 connector 共用一个。所以执行合并语句的连接，一定有调用方连接上的那些函数。
 
 和单独执行相比有一处不同：合并的语句是在别的连接上跑的，所以调用者连接上的 `changes()` 和 `total_changes()` 不算它，而是算在执行它的那个连接上。`LastInsertId` 和 `RowsAffected` 是对的，调用者连接上的 `last_insert_rowid()` 也是对的。
 

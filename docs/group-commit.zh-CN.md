@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: cf323c1d325d
+translatedFrom: 5917eebc7534
 ---
 
 # 合并提交的规则
@@ -15,6 +15,13 @@ translatedFrom: cf323c1d325d
 很多 goroutine 各自用自动提交写一行时，每一行都要付一次提交的代价，SQLite 同一时刻又只有一个写入者，大家只能排队。驱动把这些写入放进同一个事务，只提交一次。
 
 这是驱动替调用方做的决定，调用方并不知道自己被合并了。下面的规则守住两件事：一条语句执行过就不再执行第二次，被合并的语句除了第五节列出的不同，结果和它单独执行时一样。改这部分代码之前，先把这份文档读完。
+
+## 让写入一直能合并
+
+- **设置写在 DSN 里**，比如 `sqlite.Open("app.db?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)")`。池里每个连接打开时都会带上它们，也都能一直合并。`db.Exec("PRAGMA foreign_keys=ON")` 只改池里执行它的那一个连接：之后恰好拿到这个连接的调用带着这个设置，别的连接没有。这个连接也不再合并，直到池把它关掉。`sqlite.Open` 会关掉空闲满 5 分钟的连接，需要时再按 DSN 开新的。
+- **不用自己跑 `PRAGMA wal_checkpoint` 或 `PRAGMA journal_mode=WAL`。** DSN 没写日志模式时，驱动打开文件就把它设成 WAL，检查点也由驱动自己跑（[wal-growth.zh-CN.md](wal-growth.zh-CN.md)）。跑过 `wal_checkpoint` 的连接仍能合并，跑过 `journal_mode=WAL` 的就不能了。
+- **会改连接的事，放在单独的 `sql.Conn` 上做，做完把它移出连接池。** 比如要 `PRAGMA foreign_keys=OFF` 的迁移、临时表、`ATTACH`。`conn.Close()` 会把连接原样还回池里。最后改调 `conn.Raw(func(any) error { return driver.ErrBadConn })`，它会关掉这个连接（例子见 [migrations.zh-CN.md](migrations.zh-CN.md)）。
+- **离开合并的连接付出什么：** 它的写入一条一条单独提交，不和别人一起提交，很多 goroutine 同时写时会慢一些。别的都不变：它的写入照样排队等写锁，和别的写入一样安全。
 
 ## 一、哪些语句能合并
 
@@ -36,7 +43,7 @@ translatedFrom: cf323c1d325d
 
 5. **只有同一个文件、同一个合并 key 的连接才会合批代跑。** key 由规范化后的文件名和 URI 参数、按顺序的 `_pragma` 设置，以及 Go 函数和虚表模块的那一组构成（`sqlite.go` 的 `NewConnector`）。DSN 相同、用同一批 `Register` 建的两个连接器共用一个 key。用 `NewConnector(dsn, opts...)` 自带选项的连接器有自己的 key。注册在建连接器那一刻读取，之后的 `Register` 不改变已有的连接器。代跑的连接必须有调用方连接的一切，语句才能得到同样的结果。
 6. **永久退出合并的连接**（不把语句交进队列，也不替别人跑）：
-   - 准备过会改连接的语句：设值的 PRAGMA、ATTACH、DETACH、建或删临时对象。从准备那一刻算，不管它有没有执行、准备有没有成功
+   - 准备过会改连接的语句：ATTACH、DETACH、建或删临时对象，或者带参数的 PRAGMA。带参数的 PRAGMA 即使只写文件也算，比如 `user_version=1`、`journal_mode=WAL`。例外是只读表或索引的那些（`table_info`、`table_xinfo`、`index_info`、`index_xinfo`、`index_list`、`foreign_key_list`、`foreign_key_check`、`integrity_check`、`quick_check`），`optimize`，以及不带 schema 或带 `main.` 的 `wal_checkpoint` 和 `table_list`。从准备那一刻算，不管它有没有执行、准备有没有成功
    - 以只读方式打开
    - DSN 里打开了 `defer_foreign_keys`（SQLite 每个事务结束会关掉它，同一 DSN 的连接因此不一样）
 7. **暂时不能合并的连接**，状态结束后恢复：在事务中的连接（包括只读事务，以及还没读完的查询持有的读快照）。有语句没跑完的连接（行还没读到底，包括不读表、不持有事务的查询，比如 `SELECT 1`）照样把自己的语句交给队列，但不替别人跑。这些行的 context 一结束就会打断这个连接，而 SQLite 要等连接上没有语句在跑才清掉这个中断，在那之前它会打断别人的语句，哪怕那些调用方自己的 context 没有结束。已关闭、已出错或已失效的连接不替别人跑，返回过 `SQLITE_NOMEM`、`SQLITE_IOERR` 或 `SQLITE_FULL` 的连接也不替别人跑（见 [architecture.zh-CN.md](architecture.zh-CN.md#内存不足io-错误磁盘满之后)）。

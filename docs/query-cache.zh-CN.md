@@ -5,7 +5,7 @@ read_when:
   - 改 writer.go 的 cached 或 execCached
   - 改 engine/os.c 的 goClassify，或者新加一种会改连接的语句
   - 被问到 Query 为什么比别的驱动快，或者缓存会不会读到旧的东西
-translatedFrom: 510ac5bd8600
+translatedFrom: 04762bd9ec81
 ---
 
 # 语句缓存的规则
@@ -37,7 +37,7 @@ translatedFrom: 510ac5bd8600
 
 ## 三、什么时候扔掉
 
-6. **连接准备了会改自己的语句：留下的全部扔掉。** 这包括设值的 PRAGMA、ATTACH、DETACH、建或删临时对象。从准备那一刻算，不管它执行没有、准备成没成功（`conn.prepare` 看 `JustChanged`）。SQLite 准备设值的 PRAGMA 时就生效了，之前留下的语句是按旧设置准备的。
+6. **连接准备了会改自己的语句：留下的全部扔掉。** 这包括 ATTACH、DETACH、建或删临时对象，以及带参数的 PRAGMA，[group-commit.zh-CN.md](group-commit.zh-CN.md) 第 6 条列出的几个除外（只读表或索引的那些、`optimize`，以及 main 库上的 `wal_checkpoint` 和 `table_list`）。从准备那一刻算，不管它执行没有、准备成没成功（`conn.prepare` 看 `JustChanged`）。SQLite 准备设值的 PRAGMA 时就生效了，之前留下的语句是按旧设置准备的。
 7. **语句被 SQLite 重新准备过（schema 变了，或者新参数需要另一个执行计划）：关行时扔掉。** 它读的东西可能变了，比如一张表变成了 Go 虚表，下次查询会重新分类。
 8. **语句执行出错：关行时扔掉。** 下一次从头准备，不带着出错后的残留状态。
 9. **查询在第一步就失败：立刻扔掉。**

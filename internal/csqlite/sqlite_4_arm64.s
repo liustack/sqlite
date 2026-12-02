@@ -881,7 +881,7 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	WORD $0xf94045f0
 	WORD $0x9b2c4d31
 	WORD $0xf9417e08
-	WORD $0xb5017c88
+	WORD $0xb5017b48
 	WORD $0x794109e8
 	WORD $0x6a0e011f
 	WORD $0x54005361
@@ -3481,7 +3481,7 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	WORD $0xf94047e9
 	WORD $0xf940e908
 	WORD $0xeb08013f
-	WORD $0x54003063
+	WORD $0x54003aa3
 	WORD $0xf9404fe9
 	WORD $0xf94047ea
 	WORD $0xf940e528
@@ -3838,16 +3838,6 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	WORD $0xf9000bf5
 	CALL (R9)
 	WORD $0x17fffa47
-	WORD $0xf9404fe8
-	WORD $0xf94047e9
-	WORD $0xf940ed08
-	WORD $0xeb08013f
-	WORD $0x54000b83
-	WORD $0xf9404fe9
-	WORD $0xf94047ea
-	WORD $0xf940dd28
-	WORD $0xf900dd2a
-	WORD $0x17fffe79
 	WORD $0xa907c3f1
 	WORD $0xf90047ef
 	WORD $0xf94057e8
@@ -3886,7 +3876,7 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	WORD $0x9100e129
 	WORD $0xf9003be9
 	WORD $0x54fffc4c
-	WORD $0x140003ea
+	WORD $0x140003f4
 	WORD $0xf94043e9
 	WORD $0xf94037ea
 	WORD $0xf940ed29
@@ -3899,10 +3889,10 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	WORD $0x17ffffec
 	WORD $0xf94043e9
 	WORD $0xf9417d29
-	WORD $0xb500b969
+	WORD $0xb500baa9
 	MOVD $·engine_rodata+3600(SB), R9
 	WORD $0xb9400129
-	WORD $0x3500ba89
+	WORD $0x3500bbc9
 	MOVD $·engine_rodata+3600(SB), R9
 	WORD $0xf94057ea
 	WORD $0xf94037f5
@@ -3926,7 +3916,17 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	WORD $0xf900c128
 	MOVD $·engine_rodata+3600(SB), R10
 	WORD $0xf94047ef
-	WORD $0x17fff432
+	WORD $0x17fff43c
+	WORD $0xf9404fe8
+	WORD $0xf94047e9
+	WORD $0xf940ed08
+	WORD $0xeb08013f
+	WORD $0x54000143
+	WORD $0xf9404fe9
+	WORD $0xf94047ea
+	WORD $0xf940dd28
+	WORD $0xf900dd2a
+	WORD $0x17fffe27
 	WORD $0xf94057f4
 	WORD $0xf90007f4
 	BL ·host_poll(SB)
@@ -4822,7 +4822,7 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	BL ·host_poll(SB)
 	WORD $0xf9403be8
 	WORD $0xd100e113
-	WORD $0x17fffbed
+	WORD $0x17fffbe3
 	MOVD $·engine_rodata+3600(SB), R8
 	WORD $0xf94057e9
 	WORD $0xf9404108
@@ -5286,7 +5286,7 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	WORD $0xf9000bf5
 	WORD $0xf9000ff6
 	BL ·measureAllocationSize(SB)
-	WORD $0x17fffa3b
+	WORD $0x17fffa31
 	MOVD $·engine_rodata+4040(SB), R9
 	WORD $0xf9400135
 	WORD $0xb40001f5
@@ -5340,13 +5340,13 @@ TEXT ·sqlite3VdbeHalt(SB), $168-24
 	WORD $0xf94033e8
 	WORD $0xaa0803ea
 	WORD $0xf940c108
-	WORD $0xb4ff3af5
+	WORD $0xb4ff39b5
 	MOVD $·engine_rodata+3600(SB), R9
 	WORD $0xf9404929
 	WORD $0xf900c148
 	WORD $0xf94057e8
 	WORD $0x9100c114
-	WORD $0x17fff9f5
+	WORD $0x17fff9eb
 	WORD $0xf94057e8
 	WORD $0xf9404ff5
 	WORD $0xf94047f6

@@ -388,8 +388,9 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    state). The driver merges a statement into another
    connection's transaction only with GO_WRITES_MAIN and no GO_PRIVATE.
    GO_STATE marks a statement that changes the connection itself (a PRAGMA
-   that sets something, ATTACH, DETACH, a temporary table, index, view or
-   trigger): after one, the connection no longer runs as every other
+   with an argument but the few that set nothing, ATTACH, DETACH, a
+   temporary table, index, view or trigger): after one, the connection no
+   longer runs as every other
    connection of its pool does, so the driver stops merging with it.
 
    goClassify also sees the statements SQLite prepares while it prepares the
@@ -550,8 +551,15 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
        pragma reads its setting. */
     *flags |= GO_PRIVATE;
     /* The argument of optimize is a mask for that run, not a setting of
-       the connection. */
-    if (b && !infoPragma(a) && sqlite3_stricmp(a, "optimize") != 0) *flags |= GO_STATE;
+       the connection. The one of wal_checkpoint is the mode of that
+       checkpoint, and the one of table_list a name it lists: on the main
+       database they set nothing. Named on temp, they open the temp
+       database of the connection, as any PRAGMA there does. Any other
+       PRAGMA with an argument counts as one that changes the connection,
+       also one that only writes the file (user_version, journal_mode). */
+    if (b && !infoPragma(a) && sqlite3_stricmp(a, "optimize") != 0 &&
+        !((!db || isMain(db)) && (sqlite3_stricmp(a, "wal_checkpoint") == 0 || sqlite3_stricmp(a, "table_list") == 0)))
+      *flags |= GO_STATE;
     if (!b && sqlite3_stricmp(a, "wal_autocheckpoint") == 0) *flags |= GO_WAL_AUTO;
     if (sqlite3_stricmp(a, "optimize") == 0) *flags |= GO_WRITES;
     if (w->guard && goGuarded(w->db, a, b, db)) {

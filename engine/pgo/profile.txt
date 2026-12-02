@@ -2380,7 +2380,7 @@ sqlite.c:balance_nonroot
 166742
 167479
 166742
-166741
+166583
 166581
 227
 0
@@ -2391,7 +2391,7 @@ sqlite.c:balance_nonroot
 0
 453089
 0
-221862
+243246
 0
 0
 831401
@@ -14146,10 +14146,16 @@ sqlite.c:goCheckReservedLock
 
 sqlite.c:goClassify
 # Func Hash:
-572592556013314819
+544313022644348440
 # Num Counters:
-64
+70
 # Counter Values:
+0
+0
+0
+0
+0
+0
 0
 0
 0
@@ -15669,7 +15675,7 @@ sqlite.c:isLookaside
 3
 # Counter Values:
 137923
-83805
+129796
 67759
 
 sqlite.c:isMain
@@ -19676,7 +19682,7 @@ sqlite.c:pageFreeArray
 214847
 2238799
 2185051
-2191317
+2190114
 2185051
 4057658
 1718688
@@ -19704,7 +19710,7 @@ sqlite.c:pageInsertArray
 1250198
 14129
 0
-56177
+55087
 0
 299105
 84548
@@ -21951,11 +21957,11 @@ sqlite.c:rebuildPage
 15156
 1215517
 1160120
-1176706
+1175811
 1160120
 0
 0
-6234
+5599
 0
 0
 33993
@@ -27658,7 +27664,7 @@ sqlite.c:sqlite3DbFreeNN
 # Counter Values:
 10268395
 10100027
-9861676
+9801906
 8387312
 828340
 0
@@ -27707,7 +27713,7 @@ sqlite.c:sqlite3DbMallocSize
 # Counter Values:
 74671929
 74329442
-73776719
+74104135
 71408007
 834612
 
@@ -27727,7 +27733,7 @@ sqlite.c:sqlite3DbNNFreeNN
 5
 # Counter Values:
 136223229
-134291218
+135511819
 65118078
 64666459
 0
@@ -27750,7 +27756,7 @@ sqlite.c:sqlite3DbRealloc
 # Counter Values:
 3297593
 2392107
-889440
+843449
 757075
 692748
 78247

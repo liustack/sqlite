@@ -15658,7 +15658,7 @@ TEXT ·rtreeClose(SB), $72-24
 	BL ·sqlite3_finalize(SB)
 	WORD $0xf94023fe
 	WORD $0x2a1f03e0
-	WORD $0x1400009d
+	WORD $0x140000a1
 	WORD $0xf940ed48
 	WORD $0xeb0802df
 	WORD $0x54000083
@@ -15713,7 +15713,7 @@ TEXT ·rtreeClose(SB), $72-24
 	WORD $0x17ffffde
 	MOVD $·engine_rodata+4040(SB), R8
 	WORD $0xf9400115
-	WORD $0xb5000a15
+	WORD $0xb5000a95
 	MOVD $·engine_rodata+3600(SB), R8
 	WORD $0xf94027f4
 	WORD $0xf9401ff5
@@ -15748,7 +15748,7 @@ TEXT ·rtreeClose(SB), $72-24
 	WORD $0xf90017f6
 	MOVD $·engine_rodata+4040(SB), R8
 	WORD $0xf9400115
-	WORD $0xb5000615
+	WORD $0xb5000695
 	MOVD $·engine_rodata+3600(SB), R8
 	WORD $0xf94027f4
 	WORD $0xf94017f5
@@ -15781,6 +15781,10 @@ TEXT ·rtreeClose(SB), $72-24
 	MOVD $·engine_rodata+3600(SB), R8
 	WORD $0xf94027f4
 	WORD $0xf9404908
+	WORD $0xaa0803e9
+	WORD $0xf90007f4
+	WORD $0xf9000bf5
+	CALL (R9)
 	WORD $0x17ffff87
 	MOVD $·engine_rodata+3600(SB), R8
 	WORD $0xf94027f4
@@ -15789,7 +15793,7 @@ TEXT ·rtreeClose(SB), $72-24
 	WORD $0xf90007f4
 	WORD $0xf9000bf5
 	CALL (R9)
-	WORD $0x17ffffa9
+	WORD $0x17ffffa5
 	MOVD $·engine_rodata+3600(SB), R8
 	WORD $0xf94027f4
 	WORD $0xf9404108
@@ -15797,7 +15801,7 @@ TEXT ·rtreeClose(SB), $72-24
 	WORD $0xf90007f4
 	WORD $0xf9000bf5
 	CALL (R9)
-	WORD $0x17ffffc9
+	WORD $0x17ffffc5
 	MOVD R0, ret+16(FP)
 	RET
 

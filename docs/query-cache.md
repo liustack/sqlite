@@ -37,7 +37,7 @@ A caller's own `*sql.Stmt` is not managed by the driver: the caller controls its
 
 ## 3. When statements are let go
 
-6. **The connection prepares a statement that changes it: all kept statements are dropped.** This covers a PRAGMA that sets something, ATTACH, DETACH, and creating or dropping a temporary object. It counts from prepare, whether the statement runs or its prepare succeeds (`JustChanged` in `conn.prepare`). SQLite applies a PRAGMA that sets something during prepare, so earlier kept statements were prepared under the old settings.
+6. **The connection prepares a statement that changes it: all kept statements are dropped.** This covers ATTACH, DETACH, creating or dropping a temporary object, and a PRAGMA with an argument, except the few listed in rule 6 of [group-commit.md](group-commit.md) (the ones that only read a table or an index, `optimize`, and `wal_checkpoint` and `table_list` on the main database). It counts from prepare, whether the statement runs or its prepare succeeds (`JustChanged` in `conn.prepare`). SQLite applies a PRAGMA that sets something during prepare, so earlier kept statements were prepared under the old settings.
 7. **SQLite re-prepared the statement (the schema changed, or a new argument needed another plan): it is dropped when its rows close.** What it reads may have changed, such as a table becoming a Go table, so the next query classifies it again.
 8. **The statement failed: it is dropped when its rows close.** The next query prepares from scratch, without leftover failure state.
 9. **The query fails on its first step: it is dropped right away.**
