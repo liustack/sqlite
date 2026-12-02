@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **On Windows, a database no longer opens read-only when its `-shm` is being deleted as it opens.** When the last connection of a program deleted the `-shm` while another program, such as a virus scanner, had it open, and the program opened the database again just as the scanner let go, the `-shm` could open for reading only: every write of the process then failed with `attempt to write a readonly database` until its last connection closed. The `-shm` now opens for reading only when the file it reads is the one that cannot be written.
+
 ## v0.4.1 (2026-12-03)
 
 - **A connection that opens with `_pragma=user_version(3)` or `_pragma=application_id(n)` no longer fails with `database is locked` while other goroutines write.** These PRAGMAs write the file. They ran as the connection opened, outside the queue of writers, and beside goroutines that write without a pause one waited its whole `busy_timeout` and failed: 2 of 100 opens beside 64 writers on a laptop with `synchronous=FULL`, with up to 5 seconds in between. They now wait in the queue like any write: the same 100 opens took 34 ms at most. A PRAGMA that only sets a flag, such as `foreign_keys(1)`, is not affected. `_pragma=journal_mode(delete)` on a file in WAL mode still fails while other connections are open, as in SQLite.
