@@ -455,6 +455,12 @@ func (f *File) Sync(flags int) int {
 		case f.journal:
 			f.stopJournal()
 		case !f.noLock:
+			if f.shm != nil {
+				// First, before stopWAL waits for the WAL: readers of the
+				// process take pages from the database that the kernel
+				// may drop from now on.
+				f.shm.node.stopped.Store(true)
+			}
 			f.stopWAL()
 		}
 		return rc

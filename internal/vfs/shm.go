@@ -59,7 +59,8 @@ type shmNode struct {
 	alone bool
 	// stopped says a sync of the WAL or of the database failed: the
 	// process no longer reads or writes the database through the index.
-	// See copies and stopWAL. It is set under mu, and read without it.
+	// See copies and stopWAL. It is set under mu, or at once by a failed
+	// sync of the database, and read without mu by ReadAt.
 	stopped atomic.Bool
 	// excl says a File of the process holds EXCLUSIVE on the database. It is
 	// then the only connection of any process, and SQLite takes no slot for
