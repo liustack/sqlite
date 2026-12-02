@@ -583,8 +583,15 @@ func TestStatsWhileWriting(t *testing.T) {
 			}
 		})
 	}
+	// At least 200 reports, and on until the writers and readers were
+	// counted: on a busy machine the goroutines may not have run yet when
+	// 200 reports are taken.
 	var last FileStats
-	for range 200 {
+	deadline := time.Now().Add(10 * time.Second)
+	for i := 0; i < 200 || last.Writes.Commits < 2 || last.Statements.Hits == 0; i++ {
+		if time.Now().After(deadline) {
+			break
+		}
 		f, ok := findReport(t, path)
 		if !ok {
 			t.Fatal("the file dropped out while open")
@@ -601,8 +608,8 @@ func TestStatsWhileWriting(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
-	if last.Writes.Commits == 0 || last.Statements.Hits == 0 {
-		t.Fatalf("nothing counted while writing: %+v", last)
+	if last.Writes.Commits < 2 || last.Statements.Hits == 0 {
+		t.Fatalf("nothing counted in 10s of writing: %+v", last)
 	}
 }
 
