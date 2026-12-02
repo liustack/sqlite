@@ -761,169 +761,107 @@ func TestConsumeWakes(t *testing.T) {
 }
 
 // Holds are renewed while handlers run: a message whose handler runs longer
-// than the hold is not taken by another Consume.
-//
-// The holds last 500ms and are renewed each 100ms: a renewal has 300ms to
-// commit before watchHold cancels the handlers, whose messages are then
-// handled again, as Consume promises when the database is slow. On a disk
-// other programs share a commit can take longer: on the CI runners, beside
-// the tests of the other packages, one sync of the WAL took up to 1.5s, and
-// on a linux machine with the same load one write of it took 280ms. So a
-// try whose handlers were cancelled while the disk held the database, or
-// the process could not run, for most of the time the renewal had runs
-// again, up to three tries (renewOnce). A cancel with no such cause fails
-// the test.
+// than the hold is not taken by another Consume. The holds last 500ms and
+// are renewed each 100ms: a renewal has 300ms to commit before watchHold
+// cancels the handlers, whose messages are then handled again, as Consume
+// promises when the database is slow. A trial in which that came while the
+// disk held the database runs again (trials).
 func TestRenew(t *testing.T) {
-	for try := 1; ; try++ {
-		err, held := renewOnce(t, 0)
-		if err == nil {
-			return
-		}
-		if held == "" || try == 3 {
-			t.Fatalf("try %d: %v%s", try, err, held)
-		}
-		t.Logf("try %d: %v%s: it runs again", try, err, held)
-	}
+	trials(t, renewTrial(0))
 }
 
 // A sync of the WAL longer than the time a renewal has cancels the
-// handlers, which then run again, and renewOnce says why.
+// handlers, which then run again, and the trial tells why.
 func TestRenewSlowSync(t *testing.T) {
-	err, held := renewOnce(t, 700*time.Millisecond)
-	if err == nil || held == "" {
-		t.Fatalf("with a sync of 700ms: %v%s, want the handlers cancelled while the disk held the database", err, held)
+	tr := runTrial(t, renewTrial(700*time.Millisecond))
+	if !tr.failed() || !tr.explained() {
+		t.Fatalf("with a sync of 700ms:\n%s\nwant the handlers cancelled while the disk held the database", tr)
 	}
-	t.Logf("%v%s", err, held)
+	t.Logf("%s", tr)
 }
 
-// renewOnce runs TestRenew once, with the first sync of the WAL after the
-// handlers started slowSync long when it is not zero. It gives what failed,
-// nil when nothing did. When the handlers were cancelled as the hold could
-// not be renewed (errHoldNotRenewed), held says why if, before each cancel,
-// the disk held the database (a read, write, sync or truncate of one of its
-// files over 10ms) or the process could not run (rt.starved) for at least
-// 200ms of the 300ms the renewal had. Else held is "".
-func renewOnce(t *testing.T, slowSync time.Duration) (err error, held string) {
-	t.Helper()
-	const lease, renew = 500 * time.Millisecond, 100 * time.Millisecond
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	for i := range 3 {
-		publish(t, q, fmt.Sprint(i))
-	}
-	var path string
-	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
-		t.Fatal(err)
-	}
-	rt := &roundTrace{}
-	rt.beat(t)
-	ops := map[vfs.Op]string{vfs.OpRead: "read", vfs.OpWrite: "write", vfs.OpSync: "sync", vfs.OpTruncate: "truncate"}
-	watchIO(t, filepath.Dir(path), func(file string, op vfs.Op, start time.Time, took time.Duration) {
-		if took <= 10*time.Millisecond {
+// renewTrial gives a trial of TestRenew, with the first sync of the WAL
+// after the handlers started slowSync long when it is not zero.
+func renewTrial(slowSync time.Duration) func(t *testing.T, tr *trial) {
+	return func(t *testing.T, tr *trial) {
+		const lease, renew = 500 * time.Millisecond, 100 * time.Millisecond
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		for i := range 3 {
+			publish(t, q, fmt.Sprint(i))
+		}
+		var mu sync.Mutex
+		var cancels []time.Time
+		var calls atomic.Int32
+		h := func(ctx context.Context, m *Message) error {
+			calls.Add(1)
+			select {
+			case <-time.After(1500 * time.Millisecond):
+				return nil
+			case <-ctx.Done():
+				if errors.Is(context.Cause(ctx), errHoldNotRenewed) {
+					mu.Lock()
+					cancels = append(cancels, time.Now())
+					mu.Unlock()
+				}
+				return ctx.Err()
+			}
+		}
+		short := timed(func(t *timing) { t.lease, t.renew = lease, renew })
+		first := consume(t, q, h, Workers(3), short)
+		eventually(t, 5*time.Second, "three handlers run", func() bool { return calls.Load() == 3 })
+		if slowSync > 0 {
+			var path string
+			if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+				t.Fatal(err)
+			}
+			var slowed atomic.Bool
+			vfs.SetFault(func(p string, op vfs.Op) int {
+				if op == vfs.OpSync && p == path+"-wal" && slowed.CompareAndSwap(false, true) {
+					time.Sleep(slowSync)
+				}
+				return vfs.OK
+			})
+			t.Cleanup(func() { vfs.SetFault(nil) })
+		}
+		// One statement took them.
+		if n := count(t, db, `SELECT count(DISTINCT token) FROM `+defaultTable+` WHERE state = 1`); n != 1 {
+			t.Fatalf("the three messages were taken by %d takes, want 1", n)
+		}
+		second := consume(t, q, h, short)
+		var failed string
+		for end := time.Now().Add(5 * time.Second); count(t, db, `SELECT count(*) FROM `+defaultTable) != 0; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				failed = fmt.Sprintf("not within 5s: the table is empty, %d calls", calls.Load())
+				break
+			}
+		}
+		if failed == "" && calls.Load() != 3 {
+			failed = fmt.Sprintf("%d calls, want 3", calls.Load())
+		}
+		// The next trial runs alone.
+		for _, r := range []*running{first, second} {
+			if err := r.stop(t, 30*time.Second); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if failed == "" {
 			return
 		}
-		rt.mu.Lock()
-		rt.syncs = append(rt.syncs, stallRec{from: start, to: start.Add(took), cpu: -1, sync: filepath.Base(file) + " " + ops[op]})
-		rt.mu.Unlock()
-	})
-	var mu sync.Mutex
-	var cancels []time.Time
-	var calls atomic.Int32
-	h := func(ctx context.Context, m *Message) error {
-		calls.Add(1)
-		select {
-		case <-time.After(1500 * time.Millisecond):
-			return nil
-		case <-ctx.Done():
-			if errors.Is(context.Cause(ctx), errHoldNotRenewed) {
-				mu.Lock()
-				cancels = append(cancels, time.Now())
-				mu.Unlock()
-			}
-			return ctx.Err()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(cancels) == 0 {
+			tr.fail("%s", failed)
+			return
 		}
-	}
-	short := timed(func(t *timing) { t.lease, t.renew = lease, renew })
-	first := consume(t, q, h, Workers(3), short)
-	eventually(t, 5*time.Second, "three handlers run", func() bool { return calls.Load() == 3 })
-	if slowSync > 0 {
-		var slowed atomic.Bool
-		vfs.SetFault(func(p string, op vfs.Op) int {
-			if op == vfs.OpSync && p == path+"-wal" && slowed.CompareAndSwap(false, true) {
-				time.Sleep(slowSync)
-			}
-			return vfs.OK
-		})
-		t.Cleanup(func() { vfs.SetFault(nil) })
-	}
-	// One statement took them.
-	if n := count(t, db, `SELECT count(DISTINCT token) FROM `+defaultTable+` WHERE state = 1`); n != 1 {
-		t.Fatalf("the three messages were taken by %d takes, want 1", n)
-	}
-	second := consume(t, q, h, short)
-	for end := time.Now().Add(5 * time.Second); count(t, db, `SELECT count(*) FROM `+defaultTable) != 0; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(end) {
-			err = fmt.Errorf("not within 5s: the table is empty, %d calls", calls.Load())
-			break
-		}
-	}
-	if err == nil && calls.Load() != 3 {
-		err = fmt.Errorf("%d calls, want 3", calls.Load())
-	}
-	// The next try runs alone.
-	for _, r := range []*running{first, second} {
-		if err := r.stop(t, 30*time.Second); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if err == nil || len(cancels) == 0 {
-		return err, ""
-	}
-	// in is how much of s lies in [from, to].
-	in := func(s stallRec, from, to time.Time) time.Duration {
-		a, b := s.from, s.to
-		if a.Before(from) {
-			a = from
-		}
-		if b.After(to) {
-			b = to
-		}
-		return max(b.Sub(a), 0)
-	}
-	had := lease - 2*renew
-	spans := rt.starved()
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	var why strings.Builder
-	slices.SortFunc(cancels, func(a, b time.Time) int { return a.Compare(b) })
-	for i, c := range cancels {
-		if i > 0 && c.Sub(cancels[i-1]) < renew {
-			continue // cancelled for the same renewal
-		}
-		from := c.Add(-had)
-		var lost time.Duration
-		for _, s := range spans {
-			lost += in(s, from, c)
-		}
-		if lost < had-renew {
-			return err, ""
-		}
-		var seen []string
-		for _, s := range rt.syncs {
-			if in(s, from, c) > 0 {
-				seen = append(seen, fmt.Sprintf("%s %v", s.sync, s.to.Sub(s.from).Round(time.Millisecond)))
+		slices.SortFunc(cancels, func(a, b time.Time) int { return a.Compare(b) })
+		for i, c := range cancels {
+			if i == 0 || c.Sub(cancels[i-1]) >= renew {
+				tr.holdEnded(failed+": handlers were cancelled", c, lease, renew)
 			}
 		}
-		for _, s := range rt.stalls {
-			if s.starving() && in(s, from, c) > 0 {
-				seen = append(seen, fmt.Sprintf("a stall %v", s.to.Sub(s.from).Round(time.Millisecond)))
-			}
-		}
-		fmt.Fprintf(&why, "\n\tin the %v before a cancel, the disk held the database or the process could not run for %v: %s", had, lost.Round(time.Millisecond), strings.Join(seen, ", "))
 	}
-	return err, why.String()
 }
 
 // blocking is a handler that runs until its context ends, 3 seconds at
