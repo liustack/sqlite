@@ -15,7 +15,7 @@ English · [简体中文](scaling.zh-CN.md)
 One SQLite file takes one writer at a time. The driver puts the autocommit writes that wait together into one commit (see [group-commit.md](group-commit.md)), so one file took 57,000 small inserts a second with `synchronous=FULL` and over 300,000 with `NORMAL` on a 4-core VM (the numbers are below). When that is not enough, do these in order:
 
 1. **Find what limits the writes, and scale up.** A faster disk or a faster CPU costs no change in your program.
-2. **Then split the data into several database files.** Each file has its own write lock, so writes to different files run at the same time.
+2. **Then split the data into several database files.** Each file has its own write lock, so writes to different files run at the same time. With `synchronous=FULL` this raises the write rate when each file has writers of its own. With `NORMAL` it does not, and can lower it (see below).
 
 ## 1. Scale up first
 
@@ -58,9 +58,31 @@ What the tables say:
 
 - **With `FULL`, a split helps when each file has enough writers of its own.** Two files with 64 writers each wrote 1.9 times as many rows as one file, four files 2.3 times. The disk did 3,500 syncs a second by then, about twice what one file got out of it, and it is the ceiling here: more files after that add nothing. With 16 writers a file, `FULL` wrote 15.6k, 28.9k, 28.9k and 28.2k rows a second for 1, 2, 4 and 8 files.
 - **Cutting the same 64 writers into more files only makes each batch smaller.** The syncs go up, and the rows behind each sync go down, until the disk is the limit. One file already used every sync well.
-- **With `NORMAL`, two files with 64 writers each wrote 1.5 times as many rows as one, and four files wrote 4 to 6 times fewer than one.** With 4 files the program used less than one core, and nearly two thirds of its CPU time was in system calls (the file locks and the writes of the WAL). The disk did about 110 syncs a second, so neither the CPU nor the disk was the limit. We did not find why, so do not take for granted that more files are faster: on this machine, with `NORMAL`, two files were the best and four were worse than one.
+- **With `NORMAL`, more files do not write more, and from 4 files they write less.** Two files with 64 writers each wrote 1.5 times as many rows as one, and four files wrote 4 to 6 times fewer than one. The next part says why.
 
 The numbers are of this machine. Measure with your own writes before you split, and keep the split only if it moves them.
+
+### Why more files can write less with `NORMAL`
+
+Group commit puts writes together only when a writer finds the write lock of its file taken. If the lock is free, the writer commits at once, alone (see [group-commit.md](group-commit.md)).
+
+In a loop where writers never wait for anything else, once there are as many files as cores (`GOMAXPROCS`), each core ends up writing its own file. No writer finds a lock taken, so every row is a commit of its own. This stays so once it starts. On the 4-core VM it began at 4 files.
+
+With `NORMAL` a commit costs CPU and system calls, not a disk sync, so what changes is the work for each row:
+
+- Each row costs about 4 times the CPU. On a Mac (Apple M4, `GOMAXPROCS` 4, 64 goroutines, `NORMAL`), 2 files merged 15 rows into a commit and cost 2.3 µs of CPU a row. 4 files merged none and cost 8.7 µs a row. The rows a second went from 1.38 million to 0.36 million.
+- Each row writes a 4 KiB page of the WAL, where a merged commit shares one page between 15 to 30 rows, so the WAL fills sooner and checkpoints come far more often: about every 1,000 rows instead of every 10,000 to 20,000. A checkpoint holds the write lock of its file while it runs.
+
+The Mac runs also showed that the CPU was not idle and the disk was not at its limit. The cost was only the work of one commit for every row.
+
+### What a server that takes requests sees
+
+A server does not run the loop above. Its handlers wait for the network between two writes, and the scheduler no longer sets each core on a file of its own. We measured it on the same Mac with the load sent from a second process over HTTP (the server and the client each with `GOMAXPROCS` 4, `NORMAL`, one insert for each request):
+
+- **With 256 connections and no pause between requests,** merging shrank step by step as files were added: a commit carried 14 rows with 1 file, then 7.4, 1.5 and 0.4 with 2, 4 and 8 files. The rows a second went from about 140,000 with 1 file to 110,000 to 120,000 with 8, a drop of 15 to 20%. There was no cliff at one file for each core.
+- **With 64 connections and a random pause of 0 to 2 ms between requests,** the clients set the pace and the rows a second were the same, about 57,000, with 1, 2, 4 and 8 files.
+
+So a server loses less than the loop does, and on this machine it did not gain anything from more files either. This is one machine and one test. Measure with your own requests.
 
 ## What each file costs
 
@@ -94,4 +116,8 @@ The 64 goroutines are the same in each row, so the memory follows the connection
 
 ## How far it goes
 
-On the machine above, `FULL` went from 53k rows a second with one file to 122k with four, and stopped there because the disk was at its limit of syncs. After that, a faster disk is the next step, not more files. With `NORMAL` one file wrote 302k rows a second and two files 455k. This page covers one machine.
+On the machine above, `FULL` went from 53k rows a second with one file to 122k with four, and stopped there because the disk was at its limit of syncs. After that, a faster disk is the next step, not more files.
+
+With `NORMAL`, splitting one program's writes into more files on one machine does not raise its write rate, and can lower it. One file wrote 302k rows a second and two files 455k when each had 64 writers, and four files wrote less than one. With `NORMAL`, stay with one file and scale up the machine. Split for the reasons of the data (a domain, a tenant, a backup of its own), not for speed.
+
+With `FULL`, split when each file has enough writers of its own, up to the disk's syncs. This page covers one machine.
