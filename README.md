@@ -31,7 +31,7 @@ It is for Go programs that keep their data in SQLite and want to stay plain Go: 
 | One writer at a time | 64 goroutines, `synchronous=FULL`: 54,149 writes/s, mattn 804 ([group commit](docs/group-commit.md)) |
 | Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and a bad deploy rewinds to the second before it ([replication](docs/replication.md)) |
 | Background jobs need Redis or RabbitMQ | Every message on the disk before the call returns: 64 goroutines publish 33,578 a second, a RabbitMQ quorum queue 16,370, and take about as many as it ([queue](docs/queue-compared.md)) |
-| cgo | No cgo, no C compiler, and reading one row by key takes 3.82 µs, mattn (cgo) 7.46 µs ([benchmarks](#benchmarks)) |
+| cgo | No cgo, no C compiler, and reading one row by key takes 3.87 µs, mattn (cgo) 7.53 µs ([benchmarks](#benchmarks)) |
 
 Measured on linux/amd64, AMD EPYC 7B13, 4 cores. What is left is your app.
 
