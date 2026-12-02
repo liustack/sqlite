@@ -1,5 +1,5 @@
 ---
-summary: 'What limits the writes of one database file (the disk sync, then the CPU), what to do about it in order (a faster machine first, then several database files), how many writes a second each step gave on one 4-core machine, how to choose what goes in which file, and what splitting costs'
+summary: 'What to do when one database file cannot keep up with your writes: find what limits it (the disk sync with FULL, the CPU with NORMAL), move to a faster machine first, and split into several files only with FULL and enough writers for each, with the writes a second measured on one 4-core machine and what splitting costs'
 read_when:
   - Worried that writes will hit the ceiling of one SQLite file
   - Deciding whether to split a database into several files, and how
@@ -8,7 +8,7 @@ read_when:
 audience: users
 ---
 
-# Scaling writes
+# When one SQLite file can't keep up with your writes
 
 English · [简体中文](scaling.zh-CN.md)
 
