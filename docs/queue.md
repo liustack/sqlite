@@ -5,6 +5,7 @@ read_when:
   - Starting work only once a write of the program is committed
   - Sending one event to several parts of a program
   - Asked what the queue guarantees, or what happens to a message when the process dies
+  - Draining a large backlog faster (Prefetch)
   - Upgrading a program that used the queue of v0.2 (Push, Pop, Ack)
   - Changing queue/, internal/queuehook or the signal in writer.go
 audience: users
@@ -133,11 +134,11 @@ A body is at most 1 MiB, and `Publish` fails at once on a larger one. Keep large
 | returns `queue.RetryIn(d)` | comes again after `d`. For a handler that cannot do its work yet, as when a service asks it to wait. | no |
 | returns `queue.NoRetry(err)` | is dead now, with `err` as its error. For a message that can never work, as one that does not parse. | |
 | runs past `MaxRun` (30 minutes) | its context is cancelled. What it returns then counts as above, but `RetryIn` counts as a failure. Once the hold ends, within 30 seconds, the message can be taken again. | yes |
-| never finishes: the process died or was killed | comes again once its hold ends, within 30 seconds. | yes |
+| never finishes: the process died or was killed | comes again once its hold ends, within 30 seconds. With [`Prefetch`](#prefetch), so do those whose result it had not yet written, and the messages it took ahead, up to `n` milliseconds later. | yes |
 
 **The waits.** After take number n failed, the message waits n⁴ seconds, 10% less to 10% more, and at most 24 hours: a second after the first take, 16 seconds after the second, 10 minutes after the fifth, 2.8 hours after the tenth, and 24 hours from the 18th on. **After 20 takes that did not handle it, the message is dead.** Its 19 waits add up to about 5.8 days, so an outage of a few days does not kill the messages that wait for it.
 
-**Each take counts**, also when the process dies before the handler returns: a message that crashes the process each time it is handled stops coming after 20 takes. `m.Attempt` is the number of this take, 1 the first time. A take given back by `RetryIn` or at shutdown does not count. `m.Error` is the error of the take before, `""` the first time.
+**Each take counts**, also when the process dies before the handler returns: a message that crashes the process each time it is handled stops coming after 20 takes. `m.Attempt` is the number of this take, 1 the first time. A take given back by `RetryIn` or at shutdown does not count, nor that of a message taken ahead with [`Prefetch`](#prefetch) and given back unhandled. That give-back is one write, tried once: if it fails, as while the database fails, the message comes again once its hold ends, the take counted. `m.Error` is the error of the take before, `""` the first time.
 
 **A message may be handled more than once.** What the handler writes and the queue's record that the message is handled are not one transaction. When the process dies after the handler did its work and before the queue wrote it down, the message comes again. It also comes again when the queue could not write the result for a minute, and when a handler went on after its context ended (below). Write the handler so that a second run does no harm: `m.ID` is the same each time the message comes to its subscription, so use it as the key of what the handler writes, or as the idempotency key of the service it calls. Only one thing gives a message a new ID: a queue that gets its first named subscriptions ([Subscriptions](#subscriptions)).
 
@@ -184,7 +185,8 @@ Each time, the context ends at least 10 seconds before the hold does, and anothe
 
 | Option | What it does | If not given |
 | --- | --- | --- |
-| `queue.Workers(n)` | How many messages are handled at once, each in a goroutine of its own. `Consume` takes a message only when a worker is free, so it holds at most `n`. | 10 |
+| `queue.Workers(n)` | How many messages are handled at once, each in a goroutine of its own. Without `Prefetch`, `Consume` takes a message only when a worker is free, so it holds at most `n`. | 10 |
+| `queue.Prefetch(n)` | How many messages `Consume` may hold beyond those its workers run: taken ahead, or handled with the result not yet written. At most 1000. See [Prefetch](#prefetch). | 0 |
 | `queue.MaxAttempts(n)` | How many times a message may be taken before it is dead. | 20 |
 | `queue.MaxRun(d)` | How long a handler may run before its context is cancelled. | 30 minutes |
 | `queue.Logger(l)` | A `*slog.Logger` that gets a record for each failure of a handler, each panic, each message that dies, and each result not written because its message was no longer held for the handler. | no records: the last error of a message is kept in the table |
@@ -193,6 +195,31 @@ Each time, the context ends at least 10 seconds before the hold does, and anothe
 
 Give every `Consume` of one subscription the same `MaxAttempts`.
 
+## Prefetch
+
+By default a worker takes its next message only once the result of its last one is on the disk, and `Consume` takes a message only for a worker that is free. So between two messages a worker waits for two commits, and each commit waits for a sync of the disk. When the handler takes no time, a backlog drains at the speed of the disk.
+
+`queue.Prefetch(n)` lets `Consume` hold up to `n` messages more than its workers run, 1000 at most: messages taken ahead, which wait for a worker in the order they came due, and messages whose handler returned and whose result is not yet written, together. A worker then goes on to its next message while the result of its last one is written, and finds that message already taken. The messages taken ahead hold at most 16 MiB of bodies, and their holds are renewed like those of the messages handled. So that they keep their order, the hold of each ends a millisecond after that of the one before it: the first hold of a message taken ahead lasts up to `n` milliseconds more than 30 seconds, never less.
+
+Messages a second to drain a backlog whose handler does nothing (`BenchmarkConsume` in `queue/`), on the machine of the [comparison](queue-compared.md): a Google Cloud VM with 4 cores, where a sync of the disk takes 0.37 ms. Each is the middle of 10 runs, taken in turns:
+
+| Workers | Without `Prefetch` | `Prefetch(10)` | `Prefetch(100)` | `Prefetch(1000)` |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 849 | 3,500 | 13,100 | 20,396 |
+| 16 | 6,017 | 9,096 | 23,338 | 32,781 |
+| 64 | 18,414 | 19,808 | 28,947 | 33,935 |
+
+What it costs:
+
+- **More messages come again after a crash.** When the process dies, the messages taken ahead and those whose result was not yet written come again once their hold ends, within 30 seconds (those taken ahead up to `n` milliseconds more), as the message of a handler that ran does. Each of them counts as a take. Those whose handler had returned run a second time. So up to `n` more messages come again than without `Prefetch`, and up to `n` more run twice.
+- **Other processes cannot help.** While messages wait in one process, idle workers of another process cannot take them.
+- **A slow handler holds others up.** Messages taken ahead wait behind the handlers that run.
+- **A message that crashes the process takes more down with it.** Each crash counts a take of every message the process held, also of those taken ahead, which never ran. With a message that crashes the process each time it is handled, those taken with it can come back with it each time, and after 20 crashes up to `n` more die with it than without `Prefetch`.
+
+[`Stats`](#stats) counts these messages in `Held`. A message deleted with `Delete`, removed with its subscription or handed to the subscriptions the queue got while it waits ahead can still go to a handler, up to the next renewal of the holds, within 10 seconds. The context of that handler then ends, and what it returns is not written, as for a handler that runs when its message goes ([What happens to a message](#what-happens-to-a-message)).
+
+Use it to drain a large backlog when handlers take well under a millisecond. `Prefetch(100)` is a good start. The gain is largest with few workers: with one, `Prefetch(10)` already drains 4 times as fast, while with 64 it gains little below 100. 1000, the most, gains more still, at the price of up to 1000 messages that come again after a crash. When handlers take milliseconds, the commits are a small part of their time, and more `Workers` do more.
+
 ## When the program stops
 
 When ctx ends, `Consume` takes no new message and gives the handlers that run up to 8 seconds to return (Docker kills a container 10 seconds after it asks it to stop). What a handler returns in that time counts as at any other time. Then `Consume` cancels their contexts, and gives them one second more:
@@ -200,6 +227,8 @@ When ctx ends, `Consume` takes no new message and gives the handlers that run up
 - A handler that then returns an error gives its message back at once, and one that returns `RetryIn(d)` after `d`. Neither counts as a take: the handler was stopped, the message did not fail.
 - `NoRetry` and a panic count as at any other time, and nil handles the message.
 - A handler that does not return keeps its message held until the hold ends, up to 30 seconds, so that no other handler runs it at the same time. Its goroutine stays until it returns.
+
+With `Prefetch`, the messages taken ahead go back at once as ctx ends, with one write, the take not counted. If that write fails, `Consume` returns its error, and they come again once their hold ends, the take counted. The results being written count as handlers that run: `Consume` waits for them in the same 8 seconds and the second after.
 
 Then `Consume` returns nil. Once it returned, it writes nothing to the database: what a late handler returns is not written, and its message comes again, the take counted. So the program may close the database as soon as `Consume` returned.
 
@@ -238,7 +267,7 @@ func requeueAll(ctx context.Context, q *queue.Queue) (int, error) {
 | --- | --- |
 | `q.Dead(ctx, n, opts...)` | Lists up to `n` dead messages by ID, each with its `Body`, `Attempt` (how many times it was taken before it died), `Error` (why it died), `PublishedAt` and `DeadAt`. `queue.After(id)` lists the page after a message, and `queue.Sub(name)` the dead messages of a named subscription. |
 | `q.Requeue(ctx, ids...)` | Gives dead messages back, to be handled now as if just published: their takes count from 0 again and their error is cleared. It skips an ID that is not a dead message of the queue, and a dead message that a `Consume` with `Dead()` holds, until the hold ends. |
-| `q.Delete(ctx, ids...)` | Deletes dead messages. One with a key keeps it for 24 hours more. It skips an ID that is not a dead message of the queue. It also deletes a dead message that a `Consume` with `Dead()` holds: the context of that handler ends, and what it returns is not written. |
+| `q.Delete(ctx, ids...)` | Deletes dead messages. One with a key keeps it for 24 hours more. It skips an ID that is not a dead message of the queue. It also deletes a dead message that a `Consume` with `Dead()` holds: the context of that handler ends, and what it returns is not written. One that such a `Consume` took ahead with `Prefetch` can still go to a handler up to the next renewal ([Prefetch](#prefetch)). |
 
 `Requeue` and `Delete` take the IDs of any subscription of the queue, 1,000 at a time with one write each, and return how many messages they changed, also when one of the writes fails.
 
@@ -323,7 +352,7 @@ func check(ctx context.Context, q *queue.Queue) error {
 | --- | --- |
 | `Waiting` | Messages that may be taken now, those whose hold ended too. |
 | `Delayed` | Messages due later: published with `Delay` or `At`, given back with `RetryIn`, or waiting after their handler failed. |
-| `Held` | Messages that a handler runs. |
+| `Held` | Messages held for a `Consume`: those its handlers run and, with `Prefetch`, those it took ahead and those whose result it has not yet written. |
 | `Dead` | Dead messages, those given up too. |
 | `OldestWait` | How long the message that came due first has waited to be taken. When it grows, no `Consume` handles the subscription, or not as fast as messages come. |
 
@@ -387,6 +416,7 @@ Read the tables if you like, but change them only through the queue: `Stats`, `D
 - **`Publish` is one write,** which the driver commits together with the writes of other goroutines ([group commit](group-commit.md)). So more goroutines that publish get more messages a second, and each still returns only once its message is committed.
 - **`PublishTx` is one statement of your transaction,** which commits with it.
 - **A message handled costs about two writes:** one that takes it, with as many others as there are free workers, and one that writes its result. While handlers run, one write every 10 seconds keeps all the messages of a process held.
+- **A backlog drains at the speed of the disk** when the handlers take no time: a worker waits for two commits between messages. [`Prefetch`](#prefetch) takes that wait away, at a price after a crash.
 - **Open the database with `sqlite.Open`,** which keeps its connections open. `database/sql` on its own keeps 2 idle connections, and with more goroutines than that it closes and opens connections all the time. For a `*sql.DB` that something else opened, `sqlite.OptimizePool(db)` does the same.
 - **Your handler is the limit long before the queue is.** A handler that sends an email takes milliseconds: when handlers wait on the network, give `Consume` more `Workers`.
 

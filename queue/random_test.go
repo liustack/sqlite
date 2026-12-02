@@ -420,7 +420,7 @@ func (r *randomRun) start(sub string, dead bool, h func(context.Context, *Messag
 }
 
 // startConsume starts a Consume of a subscription, of its dead messages in
-// one of five, unless 4 run.
+// one of five, with Prefetch in four of seven, unless 4 run.
 func (r *randomRun) startConsume() {
 	if len(r.running) >= 4 {
 		return
@@ -428,7 +428,7 @@ func (r *randomRun) startConsume() {
 	subs := r.current()
 	sub := subs[r.rng.IntN(len(subs))]
 	dead := r.rng.IntN(5) == 0
-	r.start(sub, dead, r.handler(sub, dead), Workers(1+r.rng.IntN(4)), MaxAttempts(3), MaxRun(100*time.Millisecond), r.timing())
+	r.start(sub, dead, r.handler(sub, dead), Workers(1+r.rng.IntN(4)), Prefetch(max(0, r.rng.IntN(7)-2)), MaxAttempts(3), MaxRun(100*time.Millisecond), r.timing())
 }
 
 // stop stops a Consume and checks what it returned.

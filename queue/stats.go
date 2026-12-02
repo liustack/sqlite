@@ -18,7 +18,8 @@ type SubStats struct {
 	// come due later: published with Delay or At, given back with RetryIn,
 	// or waiting after their handler failed.
 	Waiting, Delayed int
-	// Held is how many are held for a handler that runs.
+	// Held is how many are held for a Consume: for a handler that runs and,
+	// with Prefetch, taken ahead or with the result not yet written.
 	Held int
 	// Dead is how many are dead.
 	Dead int
