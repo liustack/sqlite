@@ -29,44 +29,44 @@ A Google Cloud VM (t2d-standard-4), AMD EPYC 7B13, 4 cores with one thread each.
 `GOMAXPROCS=1`, pinned to one core. The goroutines of the parallel workloads take turns on it.
 
 <!-- bench:linux-amd64-1thread -->
-Commit `b9ab2e5`, Go 1.27.4, AMD EPYC 7B13, Linux 7.0.0-1017-gcp x86_64, GOMAXPROCS 1 of 1 threads, 2026-12-02. The median of 6 runs, ± is its 95% confidence interval. Load average (1, 5, 15 minutes) before: 0.10 0.35 0.23, after: 1.98 1.50 1.02.
+Commit `9f17bb9`, Go 1.27.4, AMD EPYC 7B13, Linux 7.0.0-1017-gcp x86_64, GOMAXPROCS 1 of 1 threads, 2026-12-02. The median of 6 runs, ± is its 95% confidence interval. Load average (1, 5, 15 minutes) before: 0.56 0.36 0.45, after: 1.13 1.12 0.93.
 
 Time per op, lower is better:
 
 | Benchmark | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Insert | **21.7 µs** ±2% | 23.7 µs ±2% | 26.8 µs ±1% | 24.4 µs ±1% |
-| InsertTx | **1.45 ms** ±2% | 1.66 ms ±6% | 2.20 ms ±2% | 1.87 ms ±1% |
-| Point | **3.84 µs** ±1% | 7.46 µs ±2% | 9.33 µs ±2% | 7.15 µs ±0% |
-| Scan | **34.8 ms** ±1% | 83.4 ms ±3% | 81.7 ms ±4% | 55.3 ms ±1% |
-| Aggregate | 2.83 ms ±1% | 2.87 ms ±1% | 5.00 ms ±1% | 4.81 ms ±1% |
-| PointParallel | **3.82 µs** ±1% | 7.41 µs ±2% | 9.20 µs ±2% | 7.17 µs ±1% |
-| InsertParallel/g=1 | **21.7 µs** ±1% | 23.4 µs ±1% | 26.7 µs ±1% | 24.5 µs ±3% |
-| InsertParallel/g=8 | 21.9 µs ±4% | **20.1 µs** ±7% | 26.2 µs ±6% | 24.5 µs ±2% |
-| InsertParallel/g=64 | **20.3 µs** ±1% | 21.0 µs ±6% | 30.3 µs ±5% | 29.2 µs ±12% |
-| InsertParallelFull/g=1 | 1.35 ms ±11% | 1.36 ms ±7% | 1.34 ms ±3% | 1.36 ms ±5% |
-| InsertParallelFull/g=8 | **342 µs** ±6% | 3.03 ms ±25% | 2.44 ms ±43% | 1.35 ms ±3% |
-| InsertParallelFull/g=64 | **32.3 µs** ±13% | 4.32 ms ±20% | 7.09 ms ±64% | 1.47 ms ±6% |
-| Real/insert | **1.56 ms** ±2% | 1.80 ms ±2% | 2.25 ms ±1% | 2.10 ms ±1% |
-| Real/query | **472 µs** ±3% | 899 µs ±2% | 1.13 ms ±24% | 822 µs ±1% |
-| Many/n=10 | **8.93 µs** ±1% | 17.2 µs ±3% | 18.2 µs ±15% | 14.2 µs ±1% |
-| Many/n=100 | **58.9 µs** ±3% | 113 µs ±4% | 108 µs ±20% | 80.7 µs ±1% |
-| Many/n=1000 | **586 µs** ±1% | 1.09 ms ±5% | 1.01 ms ±21% | 762 µs ±1% |
-| Large/size=50k | 2.25 ms ±3% | **2.08 ms** ±3% | 2.45 ms ±2% | 2.34 ms ±4% |
-| Large/size=200k | 8.92 ms ±2% | 8.21 ms ±10% | 9.41 ms ±2% | 9.19 ms ±2% |
-| Readers/g=2 | **35.1 ms** ±2% | 87.0 ms ±2% | 81.7 ms ±12% | 56.0 ms ±1% |
-| Readers/g=4 | **35.2 ms** ±1% | 87.8 ms ±2% | 82.2 ms ±6% | 56.1 ms ±1% |
-| Readers/g=8 | **35.1 ms** ±2% | 89.1 ms ±3% | 82.6 ms ±1% | 56.4 ms ±1% |
-| ReadWrite | **2.74 µs** ±4% | 4.34 µs ±6% | 6.61 µs ±4% | 8.25 µs ±2% |
-| geomean | 318 µs | 618 µs | 714 µs | 556 µs |
+| Insert | **21.7 µs** ±1% | 23.2 µs ±3% | 26.6 µs ±2% | 24.3 µs ±3% |
+| InsertTx | **1.43 ms** ±1% | 1.61 ms ±1% | 2.17 ms ±1% | 1.85 ms ±1% |
+| Point | **3.82 µs** ±1% | 7.46 µs ±1% | 9.42 µs ±2% | 7.15 µs ±1% |
+| Scan | **35.4 ms** ±1% | 82.6 ms ±2% | 78.1 ms ±2% | 54.9 ms ±0% |
+| Aggregate | **2.87 ms** ±1% | **2.87 ms** ±1% | 5.00 ms ±4% | 4.78 ms ±2% |
+| PointParallel | **3.81 µs** ±1% | 7.35 µs ±1% | 9.30 µs ±2% | 7.13 µs ±1% |
+| InsertParallel/g=1 | **21.6 µs** ±2% | 23.3 µs ±1% | 26.5 µs ±1% | 24.7 µs ±2% |
+| InsertParallel/g=8 | 21.9 µs ±1% | 21.4 µs ±11% | 25.5 µs ±7% | 24.7 µs ±2% |
+| InsertParallel/g=64 | **20.3 µs** ±2% | 21.4 µs ±3% | 29.9 µs ±7% | 30.3 µs ±3% |
+| InsertParallelFull/g=1 | 1.35 ms ±8% | 1.32 ms ±3% | 1.35 ms ±13% | 1.35 ms ±4% |
+| InsertParallelFull/g=8 | **346 µs** ±3% | 3.30 ms ±16% | 3.39 ms ±16% | 1.33 ms ±6% |
+| InsertParallelFull/g=64 | **29.7 µs** ±8% | 4.55 ms ±24% | 6.37 ms ±43% | 1.46 ms ±6% |
+| Real/insert | **1.55 ms** ±1% | 1.77 ms ±1% | 2.22 ms ±2% | 2.09 ms ±1% |
+| Real/query | **480 µs** ±4% | 902 µs ±2% | 1.13 ms ±1% | 826 µs ±1% |
+| Many/n=10 | **8.94 µs** ±2% | 17.0 µs ±3% | 17.9 µs ±1% | 14.2 µs ±1% |
+| Many/n=100 | **59.2 µs** ±2% | 109 µs ±5% | 103 µs ±1% | 80.8 µs ±0% |
+| Many/n=1000 | **586 µs** ±0% | 1.05 ms ±3% | 968 µs ±1% | 765 µs ±1% |
+| Large/size=50k | 2.28 ms ±2% | **2.09 ms** ±3% | 2.44 ms ±2% | 2.35 ms ±3% |
+| Large/size=200k | 9.05 ms ±2% | **8.21 ms** ±2% | 9.42 ms ±2% | 9.27 ms ±2% |
+| Readers/g=2 | **35.5 ms** ±1% | 85.0 ms ±4% | 78.6 ms ±1% | 55.4 ms ±0% |
+| Readers/g=4 | **35.6 ms** ±1% | 85.5 ms ±2% | 78.9 ms ±2% | 55.5 ms ±1% |
+| Readers/g=8 | **35.9 ms** ±2% | 86.3 ms ±4% | 80.2 ms ±1% | 56.1 ms ±1% |
+| ReadWrite | **2.67 µs** ±3% | 4.48 µs ±8% | 6.58 µs ±4% | 8.21 µs ±2% |
+| geomean | 318 µs | 618 µs | 711 µs | 556 µs |
 
 Rates, higher is better:
 
 | Benchmark | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Large/size=50k | 2220 MB/s ±4% | **2404 MB/s** ±3% | 2041 MB/s ±2% | 2134 MB/s ±4% |
-| Large/size=200k | 2243 MB/s ±2% | 2435 MB/s ±9% | 2124 MB/s ±2% | 2176 MB/s ±1% |
-| ReadWrite | 5845 writes/s ±16% | 3763 writes/s ±32% | 6601 writes/s ±16% | 4884 writes/s ±11% |
+| Large/size=50k | 2193 MB/s ±2% | **2396 MB/s** ±2% | 2050 MB/s ±2% | 2132 MB/s ±3% |
+| Large/size=200k | 2210 MB/s ±2% | **2436 MB/s** ±2% | 2124 MB/s ±2% | 2157 MB/s ±2% |
+| ReadWrite | 5487 writes/s ±27% | 4128 writes/s ±26% | 6987 writes/s ±24% | 4899 writes/s ±17% |
 
 Allocations per op, lower is better:
 
@@ -83,7 +83,7 @@ Allocations per op, lower is better:
 | InsertParallel/g=64 | **6** | **6** | 7 | 7 |
 | InsertParallelFull/g=1 | **5** | **5** | 6 | **5** |
 | InsertParallelFull/g=8 | 10 | **6** | 7 | 16 |
-| InsertParallelFull/g=64 | **11** | 19 | 35 | 108 |
+| InsertParallelFull/g=64 | **11** | 19 | 31 | 108 |
 | Real/insert | 4.63k | 4.63k | 5.04k | **2.95k** |
 | Real/query | **4.41k** | 7.90k | 7.93k | 4.44k |
 | Many/n=10 | **58** | 78 | 90 | 67 |
@@ -103,30 +103,30 @@ Allocations per op, lower is better:
 Nothing else running on the machine. Only the workloads that use several goroutines.
 
 <!-- bench:linux-amd64-4threads -->
-Commit `b9ab2e5`, Go 1.27.4, AMD EPYC 7B13, Linux 7.0.0-1017-gcp x86_64, GOMAXPROCS 4 of 4 threads, 2026-12-02. The median of 6 runs, ± is its 95% confidence interval. Load average (1, 5, 15 minutes) before: 1.48 1.42 1.00, after: 2.32 2.08 1.49.
+Commit `9f17bb9`, Go 1.27.4, AMD EPYC 7B13, Linux 7.0.0-1017-gcp x86_64, GOMAXPROCS 4 of 4 threads, 2026-12-02. The median of 6 runs, ± is its 95% confidence interval. Load average (1, 5, 15 minutes) before: 0.95 1.09 0.92, after: 2.32 2.00 1.44.
 
 Time per op, lower is better:
 
 | Benchmark | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| PointParallel | 2.37 µs ±39% | 3.14 µs ±16% | 4.13 µs ±8% | 2.76 µs ±23% |
-| InsertParallel/g=1 | 21.9 µs ±1% | 22.0 µs ±2% | 25.3 µs ±2% | 23.5 µs ±2% |
-| InsertParallel/g=8 | **11.0 µs** ±7% | 20.7 µs ±7% | 25.8 µs ±18% | 23.9 µs ±2% |
-| InsertParallel/g=64 | **3.87 µs** ±8% | 21.7 µs ±6% | 31.7 µs ±6% | 30.8 µs ±2% |
-| InsertParallelFull/g=1 | 1.34 ms ±30% | 1.34 ms ±1% | 1.35 ms ±6% | 1.33 ms ±3% |
-| InsertParallelFull/g=8 | **339 µs** ±12% | 1.97 ms ±11% | 2.00 ms ±32% | 1.33 ms ±7% |
-| InsertParallelFull/g=64 | **31.3 µs** ±12% | 25.0 ms ±18% | 23.5 ms ±55% | 1.45 ms ±4% |
-| Readers/g=2 | **17.3 ms** ±7% | 40.7 ms ±2% | 39.9 ms ±3% | 28.3 ms ±2% |
-| Readers/g=4 | **9.65 ms** ±9% | 22.4 ms ±4% | 22.0 ms ±8% | 15.4 ms ±3% |
-| Readers/g=8 | **9.07 ms** ±6% | 22.2 ms ±5% | 20.9 ms ±3% | 15.3 ms ±5% |
-| ReadWrite | **3.17 µs** ±15% | 5.30 µs ±22% | 8.38 µs ±13% | 5.02 µs ±8% |
-| geomean | 128 µs | 465 µs | 525 µs | 324 µs |
+| PointParallel | 1.77 µs ±45% | 2.82 µs ±20% | 3.91 µs ±4% | 2.61 µs ±21% |
+| InsertParallel/g=1 | 22.0 µs ±0% | 21.7 µs ±2% | 25.3 µs ±2% | 23.3 µs ±1% |
+| InsertParallel/g=8 | **10.6 µs** ±3% | 20.7 µs ±10% | 26.0 µs ±10% | 23.6 µs ±1% |
+| InsertParallel/g=64 | **3.54 µs** ±2% | 21.8 µs ±6% | 29.8 µs ±7% | 29.5 µs ±11% |
+| InsertParallelFull/g=1 | 1.30 ms ±6% | 1.29 ms ±6% | 1.31 ms ±3% | 1.31 ms ±7% |
+| InsertParallelFull/g=8 | **323 µs** ±7% | 2.06 ms ±13% | 1.85 ms ±32% | 1.32 ms ±4% |
+| InsertParallelFull/g=64 | **29.7 µs** ±7% | 23.4 ms ±26% | 20.5 ms ±64% | 1.36 ms ±5% |
+| Readers/g=2 | **17.0 ms** ±3% | 40.2 ms ±1% | 38.4 ms ±5% | 28.0 ms ±1% |
+| Readers/g=4 | **9.73 ms** ±5% | 22.8 ms ±3% | 22.3 ms ±6% | 15.6 ms ±1% |
+| Readers/g=8 | **9.53 ms** ±8% | 22.1 ms ±8% | 21.4 ms ±5% | 15.3 ms ±17% |
+| ReadWrite | **2.83 µs** ±15% | 4.61 µs ±20% | 7.86 µs ±10% | 5.09 µs ±27% |
+| geomean | 121 µs | 452 µs | 505 µs | 318 µs |
 
 Rates, higher is better:
 
 | Benchmark | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| ReadWrite | **36213 writes/s** ±13% | 14507 writes/s ±10% | 4092 writes/s ±8% | 26524 writes/s ±12% |
+| ReadWrite | **38888 writes/s** ±7% | 14139 writes/s ±12% | 4438 writes/s ±7% | 27563 writes/s ±8% |
 
 Allocations per op, lower is better:
 
@@ -137,8 +137,8 @@ Allocations per op, lower is better:
 | InsertParallel/g=8 | 10 | **6** | 7 | **6** |
 | InsertParallel/g=64 | 11 | **6** | 7 | 8 |
 | InsertParallelFull/g=1 | **5** | **5** | 6 | **5** |
-| InsertParallelFull/g=8 | 10 | **6** | 7 | 16 |
-| InsertParallelFull/g=64 | **11** | 44 | 54 | 102 |
+| InsertParallelFull/g=8 | 10 | **6** | 7 | 15 |
+| InsertParallelFull/g=64 | **11** | 44 | 54 | 97 |
 | Readers/g=2 | **400k** | 800k | 800k | **400k** |
 | Readers/g=4 | **400k** | 800k | 800k | **400k** |
 | Readers/g=8 | **400k** | 800k | 800k | **400k** |
@@ -149,44 +149,44 @@ Allocations per op, lower is better:
 ## darwin/arm64
 
 <!-- bench:darwin-arm64 -->
-Commit `b9ab2e5`, Go 1.27.2, Apple M4, Darwin 24.3.0 arm64, GOMAXPROCS 10 of 10 threads, 2026-12-02. The median of 10 runs, ± is its 95% confidence interval. Load average (1, 5, 15 minutes) before: 2.04 3.83 3.62, after: 3.53 3.43 3.48.
+Commit `9f17bb9`, Go 1.27.2, Apple M4, Darwin 24.3.0 arm64, GOMAXPROCS 10 of 10 threads, 2026-12-02. The median of 10 runs, ± is its 95% confidence interval. Load average (1, 5, 15 minutes) before: 2.32 2.09 2.66, after: 4.39 3.55 3.35.
 
 Time per op, lower is better:
 
 | Benchmark | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Insert | 6.10 µs ±5% | 6.00 µs ±1% | 7.38 µs ±2% | 6.90 µs ±4% |
-| InsertTx | **495 µs** ±5% | 567 µs ±4% | 757 µs ±3% | 605 µs ±5% |
-| Point | **1.09 µs** ±1% | 1.92 µs ±1% | 2.81 µs ±3% | 2.03 µs ±1% |
-| Scan | **13.8 ms** ±9% | 29.9 ms ±3% | 29.9 ms ±1% | 20.4 ms ±3% |
-| Aggregate | 1.27 ms ±1% | **1.13 ms** ±1% | 2.64 ms ±4% | 1.85 ms ±1% |
-| PointParallel | **1.14 µs** ±3% | 1.49 µs ±1% | 1.73 µs ±2% | 2.34 µs ±3% |
-| InsertParallel/g=1 | 6.11 µs ±10% | 6.12 µs ±4% | 7.39 µs ±2% | 6.98 µs ±1% |
-| InsertParallel/g=8 | **3.09 µs** ±1% | 6.78 µs ±3% | 8.11 µs ±11% | 48.4 µs ±9% |
-| InsertParallel/g=64 | **1.17 µs** ±9% | 9.85 µs ±26% | 6.20 ms ±131% | 83.7 µs ±12% |
-| InsertParallelFull/g=1 | 45.6 µs ±17% | 47.4 µs ±27% | 35.5 µs ±39% | 26.8 µs ±91% |
-| InsertParallelFull/g=8 | **8.30 µs** ±35% | 44.1 µs ±39% | 51.3 µs ±67% | 49.9 µs ±5% |
-| InsertParallelFull/g=64 | **1.69 µs** ±7% | 117 µs ±34% | 27.9 ms ±18% | 84.7 µs ±2% |
-| Real/insert | 570 µs ±1% | 578 µs ±2% | 1.01 ms ±3% | 731 µs ±1% |
-| Real/query | **203 µs** ±1% | 367 µs ±3% | 556 µs ±2% | 342 µs ±8% |
-| Many/n=10 | **2.70 µs** ±0% | 4.85 µs ±1% | 5.31 µs ±6% | 4.39 µs ±1% |
-| Many/n=100 | **19.2 µs** ±1% | 33.9 µs ±1% | 33.1 µs ±1% | 26.6 µs ±0% |
-| Many/n=1000 | **188 µs** ±0% | 334 µs ±1% | 322 µs ±1% | 253 µs ±0% |
-| Large/size=50k | 833 µs ±9% | 815 µs ±4% | 904 µs ±3% | 869 µs ±3% |
-| Large/size=200k | 3.55 ms ±3% | **3.34 ms** ±2% | 3.78 ms ±3% | 3.57 ms ±2% |
-| Readers/g=2 | **7.42 ms** ±1% | 15.6 ms ±1% | 16.0 ms ±8% | 10.9 ms ±1% |
-| Readers/g=4 | **4.88 ms** ±2% | 9.74 ms ±3% | 9.99 ms ±7% | 7.15 ms ±2% |
-| Readers/g=8 | **4.50 ms** ±2% | 8.63 ms ±2% | 8.42 ms ±2% | 6.07 ms ±2% |
-| ReadWrite | **1.62 µs** ±9% | 2.23 µs ±5% | 2.37 µs ±1% | 5.17 µs ±5% |
-| geomean | 66.4 µs | 128 µs | 250 µs | 151 µs |
+| Insert | 6.17 µs ±15% | 6.07 µs ±5% | 7.50 µs ±4% | 6.96 µs ±4% |
+| InsertTx | 498 µs ±11% | 559 µs ±13% | 762 µs ±4% | 577 µs ±4% |
+| Point | **1.12 µs** ±4% | 1.93 µs ±6% | 2.83 µs ±1% | 2.04 µs ±2% |
+| Scan | **14.3 ms** ±12% | 29.9 ms ±12% | 30.3 ms ±1% | 20.6 ms ±3% |
+| Aggregate | 1.29 ms ±5% | **1.15 ms** ±7% | 2.68 ms ±4% | 1.88 ms ±3% |
+| PointParallel | **1.17 µs** ±7% | 1.55 µs ±9% | 1.75 µs ±5% | 2.35 µs ±2% |
+| InsertParallel/g=1 | 6.43 µs ±11% | 6.19 µs ±8% | 7.53 µs ±2% | 7.05 µs ±6% |
+| InsertParallel/g=8 | **3.21 µs** ±5% | 6.94 µs ±4% | 8.24 µs ±10% | 44.6 µs ±22% |
+| InsertParallel/g=64 | **1.20 µs** ±4% | 8.88 µs ±6% | 1.74 ms ±274% | 84.2 µs ±6% |
+| InsertParallelFull/g=1 | 51.1 µs ±18% | 51.3 µs ±31% | 50.4 µs ±33% | 51.0 µs ±52% |
+| InsertParallelFull/g=8 | **7.97 µs** ±100% | 71.0 µs ±39% | 67.1 µs ±54% | 51.8 µs ±16% |
+| InsertParallelFull/g=64 | **1.67 µs** ±9% | 98.2 µs ±58% | 20.0 ms ±55% | 84.6 µs ±4% |
+| Real/insert | 569 µs ±8% | 577 µs ±15% | 1.02 ms ±3% | 740 µs ±3% |
+| Real/query | **206 µs** ±1% | 376 µs ±3% | 558 µs ±2% | 345 µs ±2% |
+| Many/n=10 | **2.73 µs** ±2% | 4.90 µs ±1% | 5.40 µs ±2% | 4.42 µs ±1% |
+| Many/n=100 | **19.3 µs** ±1% | 34.6 µs ±3% | 33.4 µs ±1% | 26.8 µs ±2% |
+| Many/n=1000 | **191 µs** ±1% | 336 µs ±2% | 323 µs ±1% | 254 µs ±2% |
+| Large/size=50k | 857 µs ±8% | 843 µs ±7% | 913 µs ±3% | 879 µs ±6% |
+| Large/size=200k | 3.64 ms ±18% | **3.38 ms** ±3% | 3.76 ms ±2% | 3.58 ms ±13% |
+| Readers/g=2 | **7.49 ms** ±15% | 15.9 ms ±10% | 15.9 ms ±4% | 11.0 ms ±8% |
+| Readers/g=4 | **5.07 ms** ±3% | 10.3 ms ±21% | 10.3 ms ±7% | 7.31 ms ±6% |
+| Readers/g=8 | **4.55 ms** ±5% | 8.82 ms ±6% | 8.69 ms ±5% | 6.33 ms ±7% |
+| ReadWrite | **1.65 µs** ±8% | 2.28 µs ±5% | 2.49 µs ±5% | 5.03 µs ±6% |
+| geomean | 67.8 µs | 132 µs | 242 µs | 156 µs |
 
 Rates, higher is better:
 
 | Benchmark | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Large/size=50k | 6005 MB/s ±8% | 6137 MB/s ±4% | 5531 MB/s ±3% | 5755 MB/s ±3% |
-| Large/size=200k | 5635 MB/s ±4% | **5984 MB/s** ±2% | 5292 MB/s ±3% | 5601 MB/s ±2% |
-| ReadWrite | **45603 writes/s** ±13% | 16396 writes/s ±3% | 28942 writes/s ±2% | 19705 writes/s ±4% |
+| Large/size=50k | 5834 MB/s ±7% | 5933 MB/s ±6% | 5478 MB/s ±3% | 5691 MB/s ±5% |
+| Large/size=200k | 5499 MB/s ±15% | **5925 MB/s** ±3% | 5318 MB/s ±2% | 5586 MB/s ±11% |
+| ReadWrite | **44094 writes/s** ±4% | 16329 writes/s ±3% | 27941 writes/s ±9% | 19727 writes/s ±5% |
 
 Allocations per op, lower is better:
 
@@ -200,17 +200,17 @@ Allocations per op, lower is better:
 | PointParallel | **14** | 18 | 30 | 19 |
 | InsertParallel/g=1 | **5** | **5** | 6 | **5** |
 | InsertParallel/g=8 | 11 | **6** | 7 | **6** |
-| InsertParallel/g=64 | 11 | **6** | 33 | 8 |
+| InsertParallel/g=64 | 11 | **6** | 15 | 8 |
 | InsertParallelFull/g=1 | **5** | **5** | 6 | **5** |
 | InsertParallelFull/g=8 | 10 | **6** | 7 | **6** |
 | InsertParallelFull/g=64 | 11 | **6** | 77 | 8 |
 | Real/insert | 4.64k | 4.65k | 5.05k | **2.97k** |
-| Real/query | **4.41k** | 7.90k | 7.93k | 4.44k |
+| Real/query | **4.41k** | 7.91k | 7.93k | 4.44k |
 | Many/n=10 | **58** | 78 | 90 | 67 |
 | Many/n=100 | **508** | 708 | 720 | 517 |
 | Many/n=1000 | **5.75k** | 8.50k | 8.51k | 5.76k |
 | Large/size=50k | **408** | 608 | 620 | 417 |
-| Large/size=200k | **408** | 608 | 621 | 417 |
+| Large/size=200k | **408** | 608 | 620 | 417 |
 | Readers/g=2 | **400k** | 800k | 800k | **400k** |
 | Readers/g=4 | **400k** | 800k | 800k | **400k** |
 | Readers/g=8 | **400k** | 800k | 800k | **400k** |
@@ -223,51 +223,51 @@ Allocations per op, lower is better:
 `TestContention` in `bench/contention_test.go` has 64 or 256 goroutines write at once, 30 s for each case on each driver, with `busy_timeout` 5 s for every driver, and counts the writes that got `database is locked`. A transfer is a transaction that reads two rows and updates them. Work inside a transaction is time the program spends there holding the write lock, as a program that computes something between its statements does. Each case checks that the balances still add up. `benchrun contention` runs it on every driver (see [bench/README.md](../bench/README.md)).
 
 <!-- bench:contention-linux-amd64 -->
-Commit `b9ab2e5`, Go 1.27.4, cgo with gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, AMD EPYC 7B13, Linux 7.0.0-1017-gcp x86_64, GOMAXPROCS 4 of 4 threads, 2026-12-02. Load average (1, 5, 15 minutes) before: 0.82 1.68 1.39, after: 3.20 2.56 1.99.
+Commit `9f17bb9`, Go 1.27.4, cgo with gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, AMD EPYC 7B13, Linux 7.0.0-1017-gcp x86_64, GOMAXPROCS 4 of 4 threads, 2026-12-02. Load average (1, 5, 15 minutes) before: 1.66 1.87 1.41, after: 3.06 2.40 1.90.
 
 **The slowest write** (a transaction, or an autocommit statement), and how many writes got `database is locked`, in 30 s of each:
 
 | Workload | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Insert one row, 64 goroutines at once | 24.9 ms | 2.33 s | 3.43 s | 200 ms |
-| Transactions, 64 goroutines, deferred | 1.27 s, 6023966 locked | 1.36 s, 3471611 locked | 106 ms, 1400150 locked | 1.41 s, 2454594 locked |
-| Transactions, 64 goroutines, `_txlock=immediate` | 24.9 ms | 4.63 s, 1 locked | 3.63 s | 392 ms |
-| Transactions, 64 goroutines, immediate, 2 ms of work in each | 161 ms | 5.01 s, 28 locked | 5.03 s, 59 locked | 1.99 s |
-| Transactions, 64 goroutines, deferred, a write first, 2 ms of work in each | 174 ms | 4.94 s, 44 locked | 5.01 s, 21 locked | 1.62 s |
-| Transactions, 64 goroutines, immediate, `synchronous=FULL` | 90.6 ms | 5.01 s, 230 locked | 5.01 s, 243 locked | 3.64 s |
-| Transactions, 256 goroutines, immediate, 1 ms of work in each | 339 ms | 5.01 s, 295 locked | 5.10 s, 205 locked | 4.56 s, 1 locked |
+| Insert one row, 64 goroutines at once | 222 ms | 3.23 s | 4.34 s | 84.9 ms |
+| Transactions, 64 goroutines, deferred | 939 ms, 5992224 locked | 1.07 s, 3286606 locked | 71.8 ms, 1600754 locked | 1.42 s, 2448946 locked |
+| Transactions, 64 goroutines, `_txlock=immediate` | 17.1 ms | 4.13 s, 1 locked | 3.73 s | 201 ms |
+| Transactions, 64 goroutines, immediate, 2 ms of work in each | 162 ms | 5.01 s, 24 locked | 5.01 s, 23 locked | 1.90 s |
+| Transactions, 64 goroutines, deferred, a write first, 2 ms of work in each | 161 ms | 5.01 s, 28 locked | 5.01 s, 15 locked | 1.69 s |
+| Transactions, 64 goroutines, immediate, `synchronous=FULL` | 94.8 ms | 5.01 s, 244 locked | 5.01 s, 247 locked | 4.20 s |
+| Transactions, 256 goroutines, immediate, 1 ms of work in each | 321 ms | 5.01 s, 295 locked | 5.03 s, 234 locked | 4.18 s |
 
 **Writes done per second**, all goroutines together:
 
 | Workload | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Insert one row, 64 goroutines at once | 295k writes/s | 41787 writes/s | 32340 writes/s | 27526 writes/s |
-| Transactions, 64 goroutines, deferred | 4492 writes/s | 2946 writes/s | 1608 writes/s | 1536 writes/s |
-| Transactions, 64 goroutines, `_txlock=immediate` | 17924 writes/s | 13353 writes/s | 8971 writes/s | 9441 writes/s |
-| Transactions, 64 goroutines, immediate, 2 ms of work in each | 434 writes/s | 362 writes/s | 369 writes/s | 360 writes/s |
-| Transactions, 64 goroutines, deferred, a write first, 2 ms of work in each | 433 writes/s | 375 writes/s | 361 writes/s | 353 writes/s |
-| Transactions, 64 goroutines, immediate, `synchronous=FULL` | 1832 writes/s | 728 writes/s | 734 writes/s | 1692 writes/s |
-| Transactions, 256 goroutines, immediate, 1 ms of work in each | 857 writes/s | 690 writes/s | 715 writes/s | 582 writes/s |
+| Insert one row, 64 goroutines at once | 315k writes/s | 47696 writes/s | 32540 writes/s | 29008 writes/s |
+| Transactions, 64 goroutines, deferred | 5036 writes/s | 3343 writes/s | 1617 writes/s | 1474 writes/s |
+| Transactions, 64 goroutines, `_txlock=immediate` | 18948 writes/s | 13361 writes/s | 9115 writes/s | 8839 writes/s |
+| Transactions, 64 goroutines, immediate, 2 ms of work in each | 435 writes/s | 364 writes/s | 369 writes/s | 363 writes/s |
+| Transactions, 64 goroutines, deferred, a write first, 2 ms of work in each | 434 writes/s | 365 writes/s | 365 writes/s | 354 writes/s |
+| Transactions, 64 goroutines, immediate, `synchronous=FULL` | 1852 writes/s | 755 writes/s | 735 writes/s | 1742 writes/s |
+| Transactions, 256 goroutines, immediate, 1 ms of work in each | 863 writes/s | 692 writes/s | 717 writes/s | 586 writes/s |
 
 **The largest WAL** while the case ran. A WAL that keeps growing means the checkpoints copied less than was written, and the writes have not paid for the rest yet:
 
 | Workload | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Insert one row, 64 goroutines at once | 3.95 MiB | 4.85 GiB | 3.76 GiB | 3.20 GiB |
-| Transactions, 64 goroutines, deferred | 160 MiB | 556 MiB | 307 MiB | 282 MiB |
-| Transactions, 64 goroutines, `_txlock=immediate` | 3.93 MiB | 2.48 GiB | 1.67 GiB | 799 MiB |
-| Transactions, 64 goroutines, immediate, 2 ms of work in each | 3.93 MiB | 57.7 MiB | 48.1 MiB | 69.7 MiB |
-| Transactions, 64 goroutines, deferred, a write first, 2 ms of work in each | 3.94 MiB | 53.2 MiB | 77.7 MiB | 110 MiB |
-| Transactions, 64 goroutines, immediate, `synchronous=FULL` | 3.93 MiB | 5.01 MiB | 5.47 MiB | 4.08 MiB |
-| Transactions, 256 goroutines, immediate, 1 ms of work in each | 3.93 MiB | 132 MiB | 138 MiB | 112 MiB |
+| Insert one row, 64 goroutines at once | 3.96 MiB | 5.54 GiB | 3.78 GiB | 3.37 GiB |
+| Transactions, 64 goroutines, deferred | 176 MiB | 629 MiB | 308 MiB | 270 MiB |
+| Transactions, 64 goroutines, `_txlock=immediate` | 3.93 MiB | 2.48 GiB | 1.70 GiB | 1.65 GiB |
+| Transactions, 64 goroutines, immediate, 2 ms of work in each | 3.93 MiB | 70.0 MiB | 36.6 MiB | 50.4 MiB |
+| Transactions, 64 goroutines, deferred, a write first, 2 ms of work in each | 3.94 MiB | 109 MiB | 72.2 MiB | 110 MiB |
+| Transactions, 64 goroutines, immediate, `synchronous=FULL` | 3.93 MiB | 4.57 MiB | 4.99 MiB | 4.00 MiB |
+| Transactions, 256 goroutines, immediate, 1 ms of work in each | 3.93 MiB | 133 MiB | 138 MiB | 113 MiB |
 
 <!-- /bench:contention-linux-amd64 -->
 
 - **Deferred transactions that read before they write** fail most of the time with every driver. In WAL mode such a transaction cannot wait for the write lock: once another writer commits, the snapshot it read is old. Start them with `_txlock=immediate`.
-- **With `_txlock=immediate`, or a first statement that writes,** no write of this driver got `database is locked`, and the slowest took 24.9 to 339 ms. Writers of one process wait for each other in a queue, in the order they came, so a write waits for the writes ahead of it and no more. With the other drivers they race for SQLite's lock and sleep longer and longer between tries: most writes get through fast, and a few lose again and again until the busy timeout. mattn had writes fail that way in every such case and modernc in all but one, while most writes waited a few milliseconds. ncruces had 1 fail with 256 goroutines, and none in the other cases.
-- **The waits are spread evenly**, so the median is longer with this driver where writers queue: with 2 ms of work in each transaction, 147 ms against 6.0 to 6.5 ms with mattn and modernc, and the 99th percentile 160 ms against 2.6 to 2.9 s.
-- **Writes per second** are 15 to 34% higher than mattn's in transactions, 2.5 times with `synchronous=FULL`, and 7 times for autocommit inserts, which group commit merges.
-- **The WAL of the other drivers grew to gigabytes** in 30 s on this machine: 4.85 GiB for mattn with autocommit inserts and 2.48 GiB with `_txlock=immediate`, 1.67 to 3.76 GiB for modernc and ncruces. SQLite starts the WAL over only at a moment when no connection reads it, and their 64 writers are all inside SQLite, in a transaction or retrying in the busy handler, so that moment does not come. Nothing is lost, but the file keeps its disk space after the load stops. After 30 s of such inserts and a crash, the first read of mattn's database took 2.2 s with the WAL in the page cache and 33 s without, modernc's 1.7 s and 19 s, against 2.3 ms and 63 ms for this driver (`TestReopenAfterCrash`, see [bench/README.md](../bench/README.md)). This driver queues its writers before they enter SQLite and starts the WAL over each 1000 frames: it stayed under 4 MiB, and reached 160 MiB with deferred transactions, whose 64 overlapping reads keep every reader slot of SQLite taken and so can hold off the start over at the 64 MiB limit (see [architecture.md](architecture.md#a-limit-on-the-length-of-the-wal)). On an Apple M4 with 10 cores mattn's WAL stayed at 12 MiB, so how far it grows depends on the machine.
+- **With `_txlock=immediate`, or a first statement that writes,** no write of this driver got `database is locked`, and the slowest took 17.1 to 321 ms. Writers of one process wait for each other in a queue, in the order they came, so a write waits for the writes ahead of it and no more. With the other drivers they race for SQLite's lock and sleep longer and longer between tries: most writes get through fast, and a few lose again and again until the busy timeout. mattn had writes fail that way in every such case and modernc in all but one, while most writes waited a few milliseconds. ncruces had none.
+- **The waits are spread evenly**, so the median is longer with this driver where writers queue: with 2 ms of work in each transaction, 147 ms against 6.3 to 6.7 ms with mattn and modernc, and the 99th percentile 160 ms against 2.6 to 2.7 s.
+- **Writes per second** are 19 to 42% higher than mattn's in transactions, 2.5 times with `synchronous=FULL`, and 6.6 times for autocommit inserts, which group commit merges.
+- **The WAL of the other drivers grew to gigabytes** in 30 s on this machine: 5.54 GiB for mattn with autocommit inserts and 2.48 GiB with `_txlock=immediate`, 1.65 to 3.78 GiB for modernc and ncruces. SQLite starts the WAL over only at a moment when no connection reads it, and their 64 writers are all inside SQLite, in a transaction or retrying in the busy handler, so that moment does not come. Nothing is lost, but the file keeps its disk space after the load stops. After 30 s of such inserts and a crash, the first read of mattn's database took 2.2 s with the WAL in the page cache and 33 s without, modernc's 1.7 s and 19 s, against 2.3 ms and 63 ms for this driver (`TestReopenAfterCrash`, see [bench/README.md](../bench/README.md)). This driver queues its writers before they enter SQLite and starts the WAL over each 1000 frames: it stayed under 4 MiB, and reached 176 MiB with deferred transactions, whose 64 overlapping reads keep every reader slot of SQLite taken and so can hold off the start over at the 64 MiB limit (see [architecture.md](architecture.md#a-limit-on-the-length-of-the-wal)). On an Apple M4 with 10 cores mattn's WAL stayed at 12 MiB, so how far it grows depends on the machine.
 
 ### On Windows
 
@@ -364,15 +364,15 @@ Commit `d75c3b2`, Go 1.27.4, cgo with clang version 23.1.5 (https://github.com/l
 
 [Replication](replication.md) copies each commit inside the program, so it costs CPU in the program's process. `BenchmarkGroupCommit` in `replica` inserts one row per call from 8 or 64 goroutines at once (WAL, `synchronous=NORMAL`), with replication off and on. The store is a MinIO on another core of the same machine, so that its work does not fall on the benchmark's, as a store on another machine's would not.
 
-Go 1.27.4, AMD EPYC 7B13 (4 cores, no SMT), Linux 7.0.0-1017-gcp. The one-core run is of commit `b9ab2e5` on 2026-12-02, load average 0.52 before and 1.30 after. The three-core run is of commit `8671819` on 2026-11-20, 0.00 before and 2.42 after. 6 runs each, compared with benchstat (`~` is no difference it can tell from noise). The raw output is in [bench/published/replica/](../bench/published/replica/).
+Go 1.27.4, AMD EPYC 7B13 (4 cores, no SMT), Linux 7.0.0-1017-gcp. The one-core run is of commit `9f17bb9` on 2026-12-02, load average 2.09 before and 1.58 after. The three-core run is of commit `8671819` on 2026-11-20, 0.00 before and 2.42 after. 6 runs each, compared with benchstat (`~` is no difference it can tell from noise). The raw output is in [bench/published/replica/](../bench/published/replica/).
 
 One core (`GOMAXPROCS=1` on core 0, MinIO on core 3):
 
 ```
               replica off    replica on
-g=8           22.97µ ± 2%    23.17µ ± 1%   +0.87% (p=0.002 n=6)
-g=64          21.17µ ± 0%    22.08µ ± 1%   +4.30% (p=0.002 n=6)
-geomean       22.05µ         22.62µ        +2.57%
+g=8           22.93µ ± 2%    23.12µ ± 1%   +0.83% (p=0.004 n=6)
+g=64          21.20µ ± 3%    22.10µ ± 1%   +4.24% (p=0.002 n=6)
+geomean       22.05µ         22.60µ        +2.52%
 ```
 
 Three cores (`GOMAXPROCS=3` on cores 0 to 2, MinIO on core 3):
@@ -479,12 +479,12 @@ What the tables show:
 
 ## What the numbers say
 
-- **Reads** are faster than with cgo: one row by key in about half the time (3.84 µs against 7.15 to 9.33 µs on linux), 100k rows in 35 ms against 55 to 83 ms, a user with its 400 comments in 472 µs against 822 µs to 1.13 ms. A call into the engine is a plain Go call, with no cgo crossing, and a read transaction takes no lock in the kernel when another read of the process is running or just ended (see `internal/vfs`).
-- **Many writers** are where group commit shows: from 8 writers up, one commit carries many inserts. At 64 writers an insert costs 3.87 µs against 22 to 32 µs with the other drivers (4 threads). With `synchronous=FULL` the gap grows with the cost of a commit: at 64 writers an insert costs 31.3 µs against 1.45 to 25.0 ms. On the Mac, modernc at 64 writers spends its time in SQLite's busy handler, whose sleeps grow the longer a writer waits. When one file's writes are not enough, [scaling.md](scaling.md) has what limits them and what several files give.
-- **Readers next to a writer** (ReadWrite, 4 threads): this driver serves the readers fastest (3.17 µs a read against 5.02 to 8.38 µs) and its writer writes the most (36.2k writes a second, against 26.5k with ncruces and 14.5k with mattn).
+- **Reads** are faster than with cgo: one row by key in about half the time (3.82 µs against 7.15 to 9.42 µs on linux), 100k rows in 35 ms against 55 to 83 ms, a user with its 400 comments in 480 µs against 826 µs to 1.13 ms. A call into the engine is a plain Go call, with no cgo crossing, and a read transaction takes no lock in the kernel when another read of the process is running or just ended (see `internal/vfs`).
+- **Many writers** are where group commit shows: from 8 writers up, one commit carries many inserts. At 64 writers an insert costs 3.54 µs against 22 to 30 µs with the other drivers (4 threads). With `synchronous=FULL` the gap grows with the cost of a commit: at 64 writers an insert costs 29.7 µs against 1.36 to 23.4 ms. On the Mac, modernc at 64 writers spends its time in SQLite's busy handler, whose sleeps grow the longer a writer waits. When one file's writes are not enough, [scaling.md](scaling.md) has what limits them and what several files give.
+- **Readers next to a writer** (ReadWrite, 4 threads): this driver serves the readers fastest (2.83 µs a read against 4.61 to 7.86 µs) and its writer writes the most (38.9k writes a second, against 27.6k with ncruces and 14.1k with mattn).
 - **One writer** (Insert) is close to mattn on both machines. The time goes to the WAL write and the locks SQLite's protocol asks for, the same system calls for every driver.
 - **Join and group** (Aggregate), which is all work inside the engine, takes as long as with cgo on linux and 12% longer on darwin: the engine is the same C, compiled by LLVM, and the Go assembly it becomes is close to, but not as good as, what clang makes for the machine.
-- **Large text values** are read 9% slower than with mattn on linux (100 rows of 200 KB in 8.92 ms against 8.21 ms) and faster than with modernc and ncruces. On darwin mattn reads them 6% faster, and this driver is as fast as ncruces and faster than modernc.
+- **Large text values** are read 10% slower than with mattn on linux (100 rows of 200 KB in 9.05 ms against 8.21 ms) and faster than with modernc and ncruces. On darwin mattn reads them 8% faster, and this driver is as fast as ncruces and faster than modernc.
 - **Allocations**: a number is copied straight into the `Scan` destination (`driver.RowsColumnScanner`, Go 1.27), without boxing it in an interface, so a scan allocates half as often as with mattn and modernc.
 - **Against SQLite in C**, work inside the engine takes 15% (linux) and 21% (darwin) longer in the geometric mean. One reader is faster than C, as a read makes no system call for its lock. Many readers on linux read more rows than C's calling liustack/sqlite directly, and 85 to 107% through `database/sql`. With group commit, 64 writers insert 15 to 69 times as many rows. Readers next to writers on linux read 98% of C's rows calling liustack/sqlite directly and 62% through `database/sql`, with writers that insert 10 to 15 times as many.
 - **Point on linux** includes one `fstat` per query, for every driver: when the WAL is empty, as it is in a fresh copy of the fixture, SQLite reads the size of the database file at the start of each read. A system call costs about 0.8 µs on this VM, which is most of the gap between linux and darwin in that row.
