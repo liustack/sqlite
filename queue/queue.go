@@ -33,26 +33,6 @@
 // and do not wait for it: when the program closes the database, such a
 // round stops, but may still end the statement it runs after Close
 // returned. A round that fails stops, and the next one tries again.
-//
-// Queue v0.2 kept the messages in the table liustack_queue, unless given a
-// Table. New of a queue given no Table moves the messages of the queue from
-// there, and each round of cleanup moves those that processes of v0.2 left
-// since: a message that waits, or whose hold ended, waits here, with when
-// it is due, its key and its takes. One that was confirmed keeps its key as
-// long as v0.2 would have. One that is dead is dead from the move on. A
-// message that a process of v0.2 holds moves once it is confirmed or its
-// hold ends, so that processes of both versions can run at once while the
-// program is deployed. Meanwhile a queue lets in one message with a key,
-// whichever version pushes or publishes it: New puts triggers on the table
-// of v0.2, which run inside the writes of v0.2 and check its keys against
-// the table of this version. The table of v0.2 is left in place: once no
-// process of v0.2 runs and it has no rows, the program may drop it, and its
-// triggers go with it. The triggers write to the table of this version: as
-// long as they are there, a write of v0.2 that adds or deletes a message
-// fails without that table. Going back to v0.2 once its table was dropped,
-// or on a database this version made, is not supported: v0.2 would start
-// from nothing, giving IDs from 1 again and knowing none of the keys the
-// queue has.
 package queue
 
 import (
@@ -109,9 +89,6 @@ type Queue struct {
 	// reg is the queue as the driver holds it for sqlite.Stats: each round
 	// of cleanup gives it the messages it counted (count).
 	reg *queuehook.Queue
-	// fromV02 says the queue is on the default table, the one the messages
-	// of the table of v0.2 (oldTable) move to.
-	fromV02 bool
 	// wait is how long Publish waits for a connection and the write lock,
 	// the two together: the busy timeout of the database, or noBusyWait.
 	wait time.Duration
@@ -183,8 +160,7 @@ type Option func(*config)
 // Table names the table the queue keeps its messages in: letters, digits
 // and underscores. Its subscriptions are kept in the table of that name
 // with "_subs" after it. The queues of one table share it. If not given,
-// the tables are _liustack_queue and _liustack_queue_subs. A table of queue
-// v0.2 cannot be given: New fails and says so.
+// the tables are _liustack_queue and _liustack_queue_subs.
 func Table(name string) Option { return func(c *config) { c.table = name } }
 
 // Subscriptions declares named subscriptions of the queue: each message
@@ -214,8 +190,7 @@ func Subscriptions(names ...string) Option {
 
 // New gives the queue name of the database db, which must be a database
 // file opened with github.com/liustack/sqlite. It makes the tables on first
-// use, moves the messages of the queue from the table of queue v0.2 if the
-// database has it, and declares the subscriptions given.
+// use, and declares the subscriptions given.
 //
 // A Queue has nothing to close. A round of cleanup that Publish started
 // stops once the program closes the database, and the one a Consume started
@@ -241,10 +216,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 			return nil, fmt.Errorf("queue: subscription %q is given twice", s)
 		}
 	}
-	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs", lim: c.lim,
-		// SQLite does not tell apart names of tables in other cases of ASCII
-		// letters.
-		fromV02: strings.EqualFold(c.table, defaultTable)}
+	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs", lim: c.lim}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
 	}
@@ -260,11 +232,6 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		// SQLite then gives up on a lock at once, and the pool would wait
 		// for a connection for ever.
 		q.wait = noBusyWait
-	}
-	// Before the subscriptions are declared: the first of them get the
-	// messages moved, as they get those of the default subscription.
-	if err := q.migrate(ctx); err != nil {
-		return nil, err
 	}
 	if len(c.subs) > 0 {
 		if err := q.declare(ctx, c.subs); err != nil {
@@ -378,13 +345,6 @@ var (
 //     died: to count them, list them, and delete the oldest. A row is dead
 //     when dead_at is set.
 func (q *Queue) setUp(ctx context.Context, table string) error {
-	var old bool
-	if err := q.db.QueryRowContext(ctx, isOldSQL, table).Scan(&old); err != nil {
-		return err
-	}
-	if old {
-		return fmt.Errorf("queue: %s is a table of queue v0.2: give Table another name, or none, since this version keeps its messages in a table of its own, and moves there by itself only those of %s, the table of v0.2 when it was given no Table", table, oldTable)
-	}
 	subs := table + "_subs"
 	var have int
 	err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
@@ -399,15 +359,6 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 			return err
 		}
 		defer tx.Rollback()
-		var made, old bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE)`, table).Scan(&made); err != nil {
-			return err
-		}
-		if !made && q.fromV02 {
-			if err := tx.QueryRowContext(ctx, isOldSQL, oldTable).Scan(&old); err != nil {
-				return err
-			}
-		}
 		for _, s := range []string{
 			`CREATE TABLE IF NOT EXISTS main.` + table + ` (
 				id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -435,21 +386,6 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 			) STRICT, WITHOUT ROWID`,
 		} {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
-				return fmt.Errorf("queue: table %s: %w", table, err)
-			}
-		}
-		if old {
-			// The messages of v0.2 that move to the default subscription keep
-			// their IDs, and a program may use an ID as the key of the work a
-			// message did. So the IDs of the table start 2³² past the last
-			// ID v0.2 gave: none is one that v0.2 gave, or gives as long as
-			// it runs beside this version, unless it publishes 4 billion
-			// messages meanwhile. SQLite gives the next ID past the larger of
-			// the sequence of the table and its largest ID. The sequence has
-			// the name of the table as it was made, in any case of letters.
-			if _, err := tx.ExecContext(ctx, `INSERT INTO main.sqlite_sequence (name, seq)
-				SELECT ?1, max(coalesce((SELECT max(seq) FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0),
-					coalesce((SELECT max(id) FROM main.`+oldTable+`), 0)) + ?3`, table, oldTable, idGap); err != nil {
 				return fmt.Errorf("queue: table %s: %w", table, err)
 			}
 		}
@@ -824,8 +760,7 @@ type Message struct {
 	// queue gets its first named subscriptions, the messages of the default
 	// subscription that wait or are held go to each of them with new IDs:
 	// one that a handler of the default subscription ran may come again
-	// under another ID. A message of queue v0.2 moved to the default
-	// subscription keeps the ID v0.2 gave it.
+	// under another ID.
 	ID   int64
 	Body []byte
 	// Attempt is how many times the message was taken for its
