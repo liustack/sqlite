@@ -173,7 +173,8 @@ func Workers(n int) ConsumeOption { return consumeFunc(func(c *consumeConfig) { 
 // before its next message.
 //
 // The cost is in what a crash does. When the process dies, these messages
-// come again once their hold ends, within 30 seconds, as those of the
+// come again once their hold ends, within 30 seconds (those taken ahead up
+// to n milliseconds more, which keeps their order), as those of the
 // handlers that ran: each take counts, and those whose handler returned run
 // again. While they wait in this process, no other Consume takes them, also
 // when its workers are free, and they may wait behind a slow handler. When
@@ -540,9 +541,10 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// The messages taken ahead wait in the order the take picked them,
 		// the order they came due, and fetch gives them in the order of
 		// run_at: so the hold of each ends a millisecond after that of the one
-		// before it. The last ends ?4 ms from when the statement runs, and
-		// those of the free workers ?5 - ?7 ms before.
-		takeAhead: set(9, nowMS+` + ?4 - ?5 + max(s.k, ?7)`) + `
+		// before it. Those of the free workers end ?4 ms from when the
+		// statement runs, as those of take, and those after them up to ?5 -
+		// ?7 ms later: no hold is shorter than without Prefetch.
+		takeAhead: set(9, nowMS+` + ?4 + max(s.k, ?7) - ?7`) + `
 			FROM (SELECT id AS sid, k FROM (
 				SELECT id, row_number() OVER w AS k, sum(size) OVER w AS upto FROM (
 					` + due(`id, run_at, length(body) AS size`, `id, run_at, size`) + `
@@ -929,12 +931,10 @@ func (c *consumer) take(ctx context.Context, free, ahead int) (int64, error) {
 		query, args = c.sql.takeAhead, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free+ahead, c.cfg.maxAttempts, free, left)
 	}
 	// The hold counts from when the statement runs, after this. That of a
-	// message taken ahead ends up to ahead milliseconds earlier (takeAhead).
+	// message taken ahead ends up to ahead milliseconds later (takeAhead):
+	// holdEnds is the earliest end.
 	start := time.Now()
 	holdEnds := start.Add(c.cfg.t.lease)
-	if c.cfg.prefetch > 0 {
-		holdEnds = holdEnds.Add(-time.Duration(ahead) * time.Millisecond)
-	}
 	var t took
 	err := c.q.onConn(ctx, func(bg context.Context, conn *sql.Conn) error {
 		// When ctx ends as it waits for the write lock, it does not run. Once

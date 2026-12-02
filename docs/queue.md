@@ -134,7 +134,7 @@ A body is at most 1 MiB, and `Publish` fails at once on a larger one. Keep large
 | returns `queue.RetryIn(d)` | comes again after `d`. For a handler that cannot do its work yet, as when a service asks it to wait. | no |
 | returns `queue.NoRetry(err)` | is dead now, with `err` as its error. For a message that can never work, as one that does not parse. | |
 | runs past `MaxRun` (30 minutes) | its context is cancelled. What it returns then counts as above, but `RetryIn` counts as a failure. Once the hold ends, within 30 seconds, the message can be taken again. | yes |
-| never finishes: the process died or was killed | comes again once its hold ends, within 30 seconds. With [`Prefetch`](#prefetch), so do the messages it took ahead and those whose result it had not yet written. | yes |
+| never finishes: the process died or was killed | comes again once its hold ends, within 30 seconds. With [`Prefetch`](#prefetch), so do those whose result it had not yet written, and the messages it took ahead, up to `n` milliseconds later. | yes |
 
 **The waits.** After take number n failed, the message waits n⁴ seconds, 10% less to 10% more, and at most 24 hours: a second after the first take, 16 seconds after the second, 10 minutes after the fifth, 2.8 hours after the tenth, and 24 hours from the 18th on. **After 20 takes that did not handle it, the message is dead.** Its 19 waits add up to about 5.8 days, so an outage of a few days does not kill the messages that wait for it.
 
@@ -199,7 +199,7 @@ Give every `Consume` of one subscription the same `MaxAttempts`.
 
 By default a worker takes its next message only once the result of its last one is on the disk, and `Consume` takes a message only for a worker that is free. So between two messages a worker waits for two commits, and each commit waits for a sync of the disk. When the handler takes no time, a backlog drains at the speed of the disk.
 
-`queue.Prefetch(n)` lets `Consume` hold up to `n` messages more than its workers run, 1000 at most: messages taken ahead, which wait for a worker in the order they came due, and messages whose handler returned and whose result is not yet written, together. A worker then goes on to its next message while the result of its last one is written, and finds that message already taken. The messages taken ahead hold at most 16 MiB of bodies, and their holds are renewed like those of the messages handled.
+`queue.Prefetch(n)` lets `Consume` hold up to `n` messages more than its workers run, 1000 at most: messages taken ahead, which wait for a worker in the order they came due, and messages whose handler returned and whose result is not yet written, together. A worker then goes on to its next message while the result of its last one is written, and finds that message already taken. The messages taken ahead hold at most 16 MiB of bodies, and their holds are renewed like those of the messages handled. So that they keep their order, the hold of each ends a millisecond after that of the one before it: the first hold of a message taken ahead lasts up to `n` milliseconds more than 30 seconds, never less.
 
 Messages a second to drain a backlog whose handler does nothing (`BenchmarkConsume` in `queue/`), on the machine of the [comparison](queue-compared.md): a Google Cloud VM with 4 cores, where a sync of the disk takes 0.37 ms. Each is the middle of 10 runs, taken in turns:
 
@@ -211,7 +211,7 @@ Messages a second to drain a backlog whose handler does nothing (`BenchmarkConsu
 
 What it costs:
 
-- **More messages come again after a crash.** When the process dies, the messages taken ahead and those whose result was not yet written come again once their hold ends, within 30 seconds, as the message of a handler that ran does. Each of them counts as a take. Those whose handler had returned run a second time. So up to `n` more messages come again than without `Prefetch`, and up to `n` more run twice.
+- **More messages come again after a crash.** When the process dies, the messages taken ahead and those whose result was not yet written come again once their hold ends, within 30 seconds (those taken ahead up to `n` milliseconds more), as the message of a handler that ran does. Each of them counts as a take. Those whose handler had returned run a second time. So up to `n` more messages come again than without `Prefetch`, and up to `n` more run twice.
 - **Other processes cannot help.** While messages wait in one process, idle workers of another process cannot take them.
 - **A slow handler holds others up.** Messages taken ahead wait behind the handlers that run.
 - **A message that crashes the process takes more down with it.** Each crash counts a take of every message the process held, also of those taken ahead, which never ran. With a message that crashes the process each time it is handled, those taken with it can come back with it each time, and after 20 crashes up to `n` more die with it than without `Prefetch`.

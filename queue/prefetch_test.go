@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -391,6 +392,107 @@ func TestPrefetchHoldNotRenewed(t *testing.T) {
 	}
 	if n := takes.Load() - before; n != 0 {
 		t.Fatalf("%d takes once b and c went back, want none while renewals fail", n)
+	}
+}
+
+// Each hold of a take lasts at least a lease, as without Prefetch, so
+// that a transaction shorter than a renewal does not end a handler: those
+// of the free workers end a lease from the take, and those taken ahead a
+// millisecond after each other, in the order they came due, so that they
+// wait in that order.
+func TestPrefetchHoldLength(t *testing.T) {
+	const lease = 5 * time.Second
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for range 102 {
+		publish(t, q, "x")
+	}
+	release := make(chan struct{})
+	// A renewal would make all the holds end at the same time.
+	refuseRenewals(t)
+	var mu sync.Mutex
+	var takes []time.Time
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		<-release
+		return nil
+	}, Workers(2), Prefetch(100), timed(func(t *timing) { t.lease, t.renew = lease, 100*time.Millisecond }), consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, start time.Time, _ time.Duration) {
+			if step == "take" {
+				mu.Lock()
+				takes = append(takes, start)
+				mu.Unlock()
+			}
+		}
+	}))
+	defer close(release)
+	eventually(t, 5*time.Second, "102 messages held", func() bool { return len(heldBodies(t, q)) == 102 })
+	ends := column(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = ? ORDER BY id`, stateTaken)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(takes) != 1 {
+		t.Fatalf("%d takes, want 1", len(takes))
+	}
+	at := func(i int) int64 {
+		n, err := strconv.ParseInt(ends[i], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	base := at(0)
+	if min := takes[0].Add(lease - clockSlack).UnixMilli(); base < min {
+		t.Fatalf("the holds of the free workers end %v after the take, want a lease, %v", time.UnixMilli(base).Sub(takes[0]), lease)
+	}
+	for i := range ends {
+		want := base + int64(max(i-1, 0))
+		if at(i) != want {
+			t.Fatalf("hold %d ends %d ms after the first, want %d", i, at(i)-base, want-base)
+		}
+	}
+}
+
+// A message taken ahead whose hold cannot be renewed goes back a renewal
+// before its hold ends, as a handler is cancelled then: past the end,
+// another Consume could take it as a worker of this one starts it. With
+// Prefetch(100), the holds of a take end up to 100 ms apart, as long as a
+// renewal: each goes back at least half a renewal before it ends.
+func TestPrefetchBackBeforeHoldEnds(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for range 101 {
+		publish(t, q, "x")
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	refuseRenewals(t)
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release // keeps the worker
+		return nil
+	}, Workers(1), Prefetch(100), shortHold)
+	defer close(release)
+	recv(t, started, "a handler runs")
+	// The earliest end of a hold taken ahead, until they go back.
+	var first int64
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the messages taken ahead did not go back")
+		}
+		var n int
+		var e int64
+		if err := db.QueryRow(`SELECT count(*), coalesce(min(run_at), 0) FROM `+defaultTable+` WHERE state = ? AND id > 1`, stateTaken).Scan(&n, &e); err != nil {
+			t.Fatal(err)
+		}
+		if n < 100 {
+			break
+		}
+		first = e
+	}
+	if left := time.UnixMilli(first).Sub(time.Now()); left < 50*time.Millisecond {
+		t.Fatalf("the messages taken ahead went back %v before the first of their holds ended, want about a renewal, 100ms", left)
 	}
 }
 
