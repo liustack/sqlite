@@ -614,6 +614,170 @@ func TestPrefetchHoldNotRenewedMany(t *testing.T) {
 	}
 }
 
+// Once a renewal works again, Consume takes ahead again: renewals that
+// fail stop it only while they fail.
+func TestPrefetchResumes(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "a")
+	var refuse atomic.Bool
+	f := func() error {
+		if refuse.Load() {
+			return errors.New("renewal refused")
+		}
+		return nil
+	}
+	renewHook.Store(&f)
+	t.Cleanup(func() { renewHook.Store(nil) })
+	var failed, worked atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		if string(m.Body) == "a" {
+			started <- struct{}{}
+		}
+		<-release
+		return nil
+	}, Workers(1), Prefetch(2), timed(func(t *timing) {
+		t.lease, t.renew, t.poll = 5*time.Second, 100*time.Millisecond, 100*time.Millisecond
+	}), consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, _ time.Time, _ time.Duration) {
+			switch step {
+			case "renew failed":
+				failed.Add(1)
+			case "renew":
+				if failed.Load() > 0 {
+					worked.Add(1)
+				}
+			}
+		}
+	}))
+	defer close(release)
+	recv(t, started, "a runs")
+	refuse.Store(true)
+	eventually(t, 5*time.Second, "a renewal fails", func() bool { return failed.Load() > 0 })
+	refuse.Store(false)
+	eventually(t, 5*time.Second, "a renewal works again", func() bool { return worked.Load() > 0 })
+	publish(t, q, "b")
+	publish(t, q, "c")
+	eventually(t, 3*time.Second, "b and c taken ahead", func() bool { return len(heldBodies(t, q)) == 3 })
+}
+
+// When the holds cannot be renewed, a message taken ahead goes back with
+// those whose holds end no later, not with those of a later take: each
+// goes back a renewal before its own hold ends. b is taken with a and its
+// hold renewed, c and d are taken after that renewal, and the renewals
+// fail from then on: b goes back alone, then c and d together, two writes.
+func TestPrefetchTwoTakesGoBack(t *testing.T) {
+	const renew = time.Second
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "a")
+	publish(t, q, "b")
+	var refuse atomic.Bool
+	f := func() error {
+		if refuse.Load() {
+			return errors.New("renewal refused")
+		}
+		return nil
+	}
+	renewHook.Store(&f)
+	t.Cleanup(func() { renewHook.Store(nil) })
+	var renewed, giveBacks atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		if string(m.Body) == "a" {
+			started <- struct{}{}
+		}
+		<-release // keeps the worker
+		return nil
+	}, Workers(1), Prefetch(4), timed(func(t *timing) {
+		t.lease, t.renew, t.poll = 3*time.Second, renew, 100*time.Millisecond
+	}), consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, _ time.Time, _ time.Duration) {
+			switch step {
+			case "renew":
+				renewed.Add(1)
+			case "give back":
+				giveBacks.Add(1)
+			}
+		}
+	}))
+	defer close(release)
+	recv(t, started, "a runs")
+	eventually(t, 5*time.Second, "a and b held", func() bool { return len(heldBodies(t, q)) == 2 })
+	n := renewed.Load()
+	eventually(t, 5*time.Second, "a renewal", func() bool { return renewed.Load() > n })
+	// c and d in one transaction, so that one take takes both, before the
+	// next renewal, a second later.
+	n = renewed.Load()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []string{"c", "d"} {
+		if err := q.PublishTx(t.Context(), tx, []byte(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, "c and d taken ahead", func() bool { return len(heldBodies(t, q)) == 4 })
+	refuse.Store(true)
+	if renewed.Load() != n {
+		t.Fatal("a renewal worked after c and d were taken: the machine is too slow for this test")
+	}
+	// When each message taken ahead was last seen held, the end of its hold,
+	// and when it was first seen back.
+	type seen struct {
+		ends int64
+		back time.Time
+	}
+	got := map[string]*seen{"b": {}, "c": {}, "d": {}}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("not all given back: %+v", got)
+		}
+		rows, err := db.Query(`SELECT CAST(body AS TEXT), state, run_at FROM ` + defaultTable + ` WHERE id > 1`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		for rows.Next() {
+			var b string
+			var state int
+			var runAt int64
+			if err := rows.Scan(&b, &state, &runAt); err != nil {
+				t.Fatal(err)
+			}
+			s := got[b]
+			switch {
+			case state == stateTaken:
+				s.ends = runAt
+			case s.back.IsZero():
+				s.back = now
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		if !got["b"].back.IsZero() && !got["c"].back.IsZero() && !got["d"].back.IsZero() {
+			break
+		}
+	}
+	for _, b := range []string{"b", "c", "d"} {
+		if left := time.UnixMilli(got[b].ends).Sub(got[b].back); left < renew/2 {
+			t.Errorf("%s went back %v before its hold ended, want about a renewal, %v", b, left, renew)
+		}
+	}
+	if n := giveBacks.Load(); n != 2 {
+		t.Errorf("%d writes gave back the messages taken ahead, want 2: b, then c and d", n)
+	}
+}
+
 // A renewal that fails and is tried again in time keeps the holds of the
 // messages taken ahead, as of the handler that runs: none goes back, the
 // handler keeps its context, and each message is handled once, at its
