@@ -672,6 +672,7 @@ func TestKeysSteady(t *testing.T) {
 	keep, every := 150*time.Millisecond, 25*time.Millisecond
 	db := openDB(t)
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.keepKey, l.every = keep, every }))
+	rt := traceRounds(t, db, q)
 	type done struct {
 		key string
 		at  time.Time // before the handler returned, so before its result
@@ -744,8 +745,15 @@ func TestKeysSteady(t *testing.T) {
 	stopSample()
 	r.alive(t)
 	// A key goes once keepKey passed and then a round of cleanup, which
-	// starts each every and may wait a little for the write lock.
-	steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50, nil)
+	// starts each every and may wait a little for the write lock. Cleanup
+	// cannot run while the process gets no CPU or the disk holds a commit:
+	// the window is longer by each time that happened within it, measured
+	// in this run, as for the dead messages (TestDeadCapped).
+	starved := rt.starved()
+	t.Logf("%d times the process got no CPU or the disk held a commit", len(starved))
+	if at := steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50, starved); !at.IsZero() {
+		rt.log(t, points, at, "rows")
+	}
 	for _, b := range mustDrop {
 		mu.Lock()
 		got := again[b]
