@@ -561,13 +561,14 @@ func (c *Capturer) step() error {
 }
 
 // errWALStopped is why the WAL is lost after a failed sync stopped it.
-var errWALStopped = errors.New("a sync of the WAL failed: the frames it may not have written were cut from it")
+var errWALStopped = errors.New("a sync of the WAL or the database failed and stopped the WAL: any frames the disk may not hold were cut from it")
 
 // walStopped closes the connections of the capturer after a failed sync
 // stopped the WAL of the database: the WAL opens again only once every
 // connection that has it open is closed (internal/vfs). The frames cut from
 // it may have been staged, and the database no longer has them, so a full
-// copy follows. A snapshot under way keeps its connection until a step
+// copy follows. A failed sync of the database cuts nothing, and costs a full
+// copy all the same. A snapshot under way keeps its connection until a step
 // after it.
 func (c *Capturer) walStopped() error {
 	c.lose(errWALStopped)

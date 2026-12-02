@@ -1022,3 +1022,155 @@ func TestStoppedWALCutAtCheckpoint(t *testing.T) {
 		t.Fatalf("%d rows, want 1", n)
 	}
 }
+
+// A failed sync of the database in WAL mode stops the WAL as a failed sync
+// of the WAL does. A checkpoint that a reader held back copied frames into
+// the database without syncing it, and counts them as copied: readers take
+// those pages from the database from then on. Once a sync of the database
+// fails, the kernel may drop them. A later checkpoint whose sync succeeds
+// would let the WAL start over and write over the frames, the only copy of
+// those pages: an update told committed would be lost, and readers would
+// read the rows as they were before it.
+//
+// So until every connection of the process that has the WAL open is closed,
+// every read and write of the database fails, nothing is copied and the WAL
+// is left as it is. The next connection builds the WAL index again from the
+// WAL, and its checkpoint copies every frame: no write told committed is
+// lost.
+func TestDatabaseSyncStopsWAL(t *testing.T) {
+	for _, sync := range []string{"NORMAL", "FULL"} {
+		t.Run(sync, func(t *testing.T) { databaseSyncStopsWAL(t, sync) })
+	}
+}
+
+func databaseSyncStopsWAL(t *testing.T, sync string) {
+	path := mPath(t)
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(" + sync + ")&_pragma=wal_autocheckpoint(0)"
+	db := mOpen(t, dsn)
+	ctx := context.Background()
+	// An update leaves each row as long as it was, in its page: a page the
+	// kernel drops reads back as it was before the update.
+	before := func(k int) string { return strings.Repeat(fmt.Sprintf("o%04d", k), 10) }
+	after := func(k int) string { return strings.Repeat(fmt.Sprintf("n%04d", k), 10) }
+	mExec(t, db, `CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u(k INTEGER PRIMARY KEY, v TEXT)`)
+	for k := range 200 {
+		mExec(t, db, `INSERT INTO t VALUES (?, ?)`, k, before(k))
+	}
+	mExec(t, db, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	mExec(t, db, `UPDATE t SET v = replace(v, 'o', 'n')`)
+	want := map[string]map[int]string{"t": {}, "u": {}}
+	for k := range 200 {
+		want["t"][k] = after(k)
+	}
+
+	reader, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := reader.QueryContext(ctx, `SELECT k FROM t`)
+	if err != nil || !rows.Next() {
+		t.Fatalf("read: %v", err)
+	}
+	for k := range 100 {
+		mExec(t, db, `INSERT INTO u VALUES (?, ?)`, k, after(k))
+		want["u"][k] = after(k)
+	}
+	failed := loseOnFailedSync(t, "m.db", 1)
+	// The reader holds the checkpoint back: it copies the update into the
+	// database, does not sync it, and counts it as copied.
+	mExec(t, db, `PRAGMA wal_checkpoint`)
+	if failed() {
+		t.Fatal("a checkpoint held back by a reader synced the database")
+	}
+	rows.Close()
+	reader.Close()
+	// A connection the program keeps, which has read nothing of t.
+	kept, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kept.Close()
+	mExec(t, kept, `SELECT count(*) FROM sqlite_schema`)
+
+	// Copies the rows of u, and its sync of the database fails.
+	if _, err := db.Exec(`PRAGMA wal_checkpoint`); err == nil || !failed() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed())
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vfs.WALStopped(real) {
+		t.Error("the WAL is not stopped")
+	}
+	wal, err := os.ReadFile(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA wal_checkpoint`); err == nil {
+		t.Error("a checkpoint went on after the sync of the database failed")
+	}
+	for k := 100; k < 110; k++ {
+		if _, err := db.Exec(`INSERT INTO u VALUES (?, ?)`, k, after(k)); err == nil {
+			want["u"][k] = after(k)
+			t.Errorf("insert %d went on after the sync of the database failed", k)
+		}
+	}
+	var v string
+	if err := db.QueryRow(`SELECT v FROM t WHERE k = 0`).Scan(&v); err == nil {
+		t.Errorf("a read went on after the sync of the database failed: %q", v)
+	}
+	if err := kept.QueryRowContext(ctx, `SELECT v FROM t WHERE k = 0`).Scan(&v); err == nil {
+		t.Errorf("a read of a kept connection went on after the sync of the database failed: %q", v)
+	}
+	if now, err := os.ReadFile(path + "-wal"); err != nil {
+		t.Fatal(err)
+	} else if !bytes.Equal(now, wal) {
+		t.Error("the WAL changed after the sync of the database failed")
+	}
+	kept.Close()
+
+	writesGoOn(t, db, `INSERT INTO u VALUES (1000, '`+after(1000)+`')`)
+	want["u"][1000] = after(1000)
+	mExec(t, db, `PRAGMA wal_checkpoint(TRUNCATE)`)
+
+	check := func(db *sql.DB, when string) {
+		t.Helper()
+		var ic string
+		if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&ic); err != nil || ic != "ok" {
+			t.Errorf("%s: integrity_check %q %v", when, ic, err)
+		}
+		for _, table := range []string{"t", "u"} {
+			rows, err := db.Query(`SELECT k, v FROM ` + table)
+			if err != nil {
+				t.Fatalf("%s: %v", when, err)
+			}
+			have := map[int]string{}
+			for rows.Next() {
+				var k int
+				var v string
+				if err := rows.Scan(&k, &v); err != nil {
+					t.Fatalf("%s: %v", when, err)
+				}
+				have[k] = v
+			}
+			if err := rows.Err(); err != nil {
+				t.Errorf("%s: %v", when, err)
+			}
+			rows.Close()
+			wrong := 0
+			for k, v := range want[table] {
+				if have[k] != v {
+					wrong++
+				}
+			}
+			if wrong > 0 || len(have) != len(want[table]) {
+				t.Errorf("%s: %d of %d rows of %s are missing or have the value before a write told committed, and %d rows are there",
+					when, wrong, len(want[table]), table, len(have))
+			}
+		}
+	}
+	check(db, "after the failure")
+	db.Close()
+	check(mOpen(t, dsn), "opened again")
+}
