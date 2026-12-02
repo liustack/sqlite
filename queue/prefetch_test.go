@@ -269,7 +269,7 @@ func TestPrefetchShutdownMany(t *testing.T) {
 	eventually(t, 5*time.Second, "the messages taken ahead back", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 1099
 	})
-	if n := giveBacks.Load(); n != 1 {
+	if n := settled(t, giveBacks.Load); n != 1 {
 		t.Fatalf("%d writes gave back the messages taken ahead, want 1", n)
 	}
 	close(release)
@@ -633,7 +633,7 @@ func TestPrefetchHoldNotRenewedMany(t *testing.T) {
 	eventually(t, 5*time.Second, "the messages taken ahead back", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 100
 	})
-	if n := writes.Load(); n != 1 {
+	if n := settled(t, writes.Load); n != 1 {
 		t.Fatalf("%d writes gave back the messages taken ahead, want 1", n)
 	}
 }
