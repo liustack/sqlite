@@ -27,3 +27,7 @@ func processCPU() (time.Duration, error) {
 	}
 	return span(kernel) + span(user), nil
 }
+
+// processWait is how long the threads of the process waited for a CPU, -1:
+// windows does not say.
+func processWait() (time.Duration, error) { return -1, nil }
