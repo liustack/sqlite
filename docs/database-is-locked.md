@@ -71,7 +71,7 @@ tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 
 It takes no write lock and waits for no writer. A plain `db.Begin()` takes the write lock at `BEGIN`, even if it then only reads, and until it ends every writer waits for it, as does every other transaction started that way. Such reads run one after the other, and one that runs for longer than `busy_timeout`, as a report or an export does, makes the writers that wait for it fail with `database is locked`.
 
-**Keep write transactions short.** A transaction holds the write lock from `BEGIN` to `COMMIT`, and every other writer waits for it. Call other services, and do slow work, before `BEGIN` or after `COMMIT`. A statement that writes and gives rows (`INSERT ... RETURNING`) holds the lock the same way, from the call until its rows are read to the end or closed: read them at once and close them.
+**Keep write transactions short.** A transaction holds the write lock from `BEGIN` to `COMMIT`, and every other writer waits for it. Call other services, and do slow work, before `BEGIN` or after `COMMIT`. A statement that writes and gives rows (`INSERT ... RETURNING`) holds the lock the same way, from the call until its rows are read to the end or closed: read them at once and close them. A schema change or a backfill that runs for long is such a transaction too: [migrations.md](migrations.md) says which ones are, and how to run them.
 
 **Give the wait a deadline when you need one.** The wait for the write lock ends when the context of the call is done, with the context's error. So does the wait for a lock that another process holds.
 

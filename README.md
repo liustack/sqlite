@@ -308,6 +308,7 @@ The driver registers as `sqlite`, as modernc.org/sqlite and glebarez/go-sqlite d
 | [Benchmarks](docs/benchmarks.md) | You want the full numbers, or to run them on your machine |
 | [Architecture](docs/architecture.md) | You want to know how C becomes Go assembly, or how group commit works |
 | [database is locked](docs/database-is-locked.md) | A write got `database is locked`, or you want to know how to write transactions so that none does |
+| [Migrations without locked errors](docs/migrations.md) | You are about to change the schema or backfill data of a database a server is using, and want to know what holds the write lock and for how long |
 | [A WAL that grows](docs/wal-growth.md) | The `-wal` file is large or keeps growing, or your program holds reads open for long |
 | [Group commit](docs/group-commit.md) | You want to know which concurrent writes merge, and what error each gets when one fails |
 | [Statement cache](docs/query-cache.md) | You want to know which statements the driver keeps for you, and why a kept one never reads something stale |

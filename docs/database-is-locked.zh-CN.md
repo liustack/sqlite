@@ -5,7 +5,7 @@ read_when:
   - 想决定要不要改事务开始的方式（_txlock）
   - 要写一个先读后写的事务
   - 被问到 SQLite 能不能承受很多写者同时写
-translatedFrom: adafbc93960f
+translatedFrom: 24d7802d5c3d
 ---
 
 # database is locked
@@ -71,7 +71,7 @@ tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 
 它不拿写锁，也不用等任何写者。普通的 `db.Begin()` 在 `BEGIN` 时就会拿写锁，即使后面只读。它结束之前，所有写者都要等它，别的这样开始的事务也要等它。这样的读是一个接一个跑的。其中一个跑得比 `busy_timeout` 还久（比如报表或导出），等它的写者就会拿到 `database is locked`。
 
-**写事务尽量短。** 事务从 `BEGIN` 到 `COMMIT` 一直拿着写锁，别的写者都要等它。调用别的服务、做慢的事，放在 `BEGIN` 之前或 `COMMIT` 之后。会写入又会返回行的语句（`INSERT ... RETURNING`）也一样拿着写锁，从调用开始，到它的行读完或关掉为止：拿到就读完，然后关掉。
+**写事务尽量短。** 事务从 `BEGIN` 到 `COMMIT` 一直拿着写锁，别的写者都要等它。调用别的服务、做慢的事，放在 `BEGIN` 之前或 `COMMIT` 之后。会写入又会返回行的语句（`INSERT ... RETURNING`）也一样拿着写锁，从调用开始，到它的行读完或关掉为止：拿到就读完，然后关掉。跑得很久的改表结构和回填也是这样的事务：哪些是，怎么跑，见 [migrations.zh-CN.md](migrations.zh-CN.md)。
 
 **需要的话给等待设个截止时间。** 调用的 context 结束时，等写锁的那次等待也会结束，返回 context 的错误。等别的进程占着的锁也一样。
 

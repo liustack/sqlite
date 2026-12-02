@@ -1,4 +1,4 @@
-<!-- translatedFrom: c59c32aca57f -->
+<!-- translatedFrom: ec2c59398b2b -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -309,6 +309,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 | [基准测试](docs/benchmarks.zh-CN.md) | 想看完整数据，或者在自己机器上跑一遍 |
 | [架构](docs/architecture.zh-CN.md) | 想知道 C 怎么变成 Go 汇编，或者合并提交怎么工作 |
 | [database is locked](docs/database-is-locked.zh-CN.md) | 有写操作报了 `database is locked`，或者想知道事务怎么写才不会碰上 |
+| [迁移不报 locked 错误](docs/migrations.zh-CN.md) | 你要给一个正在被服务使用的数据库改表结构或回填数据，想知道什么会占着写锁、占多久 |
 | [WAL 越涨越大](docs/wal-growth.zh-CN.md) | `-wal` 文件很大或一直在涨，或者程序会长时间开着读 |
 | [合并提交](docs/group-commit.zh-CN.md) | 想知道并发写入哪些会合并、失败时各自拿到什么错误 |
 | [语句缓存](docs/query-cache.zh-CN.md) | 想知道驱动替你留下哪些语句，以及留下的语句为什么不会读到旧东西 |
