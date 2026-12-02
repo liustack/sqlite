@@ -1,4 +1,4 @@
-<!-- translatedFrom: 6d69c83bd8c0 -->
+<!-- translatedFrom: 8c0308acc7bf -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -32,7 +32,7 @@
 | 一次只能一个写入者 | 64 个 goroutine、`synchronous=FULL`，每秒 54,149 次写，mattn 804 次（[合并提交](docs/group-commit.zh-CN.md)） |
 | 数据只在一台机器上 | 每次提交约一秒后就在 R2 里。换台机器从旧机器停下的地方接着跑，上线删错了数据也能倒回到删之前的那一秒（[复制](docs/replication.zh-CN.md)） |
 | 后台任务得上 Redis 或 RabbitMQ | 每条消息落盘后调用才返回：64 个 goroutine 每秒发布 33,578 条，RabbitMQ 仲裁队列 16,370 条，取走的和它差不多（[队列](docs/queue-compared.zh-CN.md)） |
-| cgo | 不用 cgo，不用 C 编译器，按主键读一行 3.84 µs，mattn（cgo）7.46 µs（[基准测试](#基准测试)） |
+| cgo | 不用 cgo，不用 C 编译器，按主键读一行 3.82 µs，mattn（cgo）7.46 µs（[基准测试](#基准测试)） |
 
 数字测自 linux/amd64，AMD EPYC 7B13，4 核。剩下的就是你的业务了。
 
