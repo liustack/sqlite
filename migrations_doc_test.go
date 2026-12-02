@@ -113,33 +113,46 @@ func migCount(t *testing.T, db *sql.DB, q string) int {
 }
 
 // The backfill runs beside a writer that never stops, and neither fails.
+// The writer goes in between the pieces: each of its rows says how many
+// pieces were done as it wrote, and of the 5 times between two of the 6
+// pieces that fill rows, it writes in 3 or more. Not in each one, as it
+// may: a goroutine of the test can get no CPU for a few pieces, which take
+// about a millisecond each.
 func TestMigrationsBackfill(t *testing.T) {
 	db := migDB(t, "")
 	migExec(t, db, `CREATE TABLE items (id INTEGER PRIMARY KEY, price REAL)`)
 	migExec(t, db, `INSERT INTO items (price) SELECT 1.25 FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5500) SELECT i FROM n)`)
-	migExec(t, db, `CREATE TABLE log (id INTEGER PRIMARY KEY)`)
+	migExec(t, db, `CREATE TABLE log (id INTEGER PRIMARY KEY, done INTEGER)`)
 	migExec(t, db, `ALTER TABLE items ADD COLUMN price_cents INTEGER`)
 
 	stop := make(chan struct{})
+	ready := make(chan struct{})
+	wrote := sync.OnceFunc(func() { close(ready) })
 	var wg sync.WaitGroup
-	var writes int
 	var werr error
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer wrote()
 		for {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			if _, err := db.Exec(`INSERT INTO log DEFAULT VALUES`); err != nil {
+			// The pieces fill the rows in the order of id, 1000 at a time.
+			if _, err := db.Exec(`INSERT INTO log (done) SELECT count(*) FROM items
+				WHERE id IN (1000, 2000, 3000, 4000, 5000, 5500) AND price_cents IS NOT NULL`); err != nil {
 				werr = err
 				return
 			}
-			writes++
+			wrote()
 		}
 	}()
+	// The first write of the writer opens a connection of its own, and the
+	// goroutine may start late: the backfill starts once the writer wrote,
+	// so that it writes beside the backfill from the first piece on.
+	<-ready
 	err := backfill(t.Context(), db)
 	close(stop)
 	wg.Wait()
@@ -149,8 +162,8 @@ func TestMigrationsBackfill(t *testing.T) {
 	if werr != nil {
 		t.Fatalf("the writer beside the backfill failed: %v", werr)
 	}
-	if writes < 6 {
-		t.Fatalf("the writer got in %d times in 6 pieces of the backfill", writes)
+	if n := migCount(t, db, `SELECT count(DISTINCT done) FROM log WHERE done BETWEEN 1 AND 5`); n < 3 {
+		t.Fatalf("the writer got in %d of the 5 times between two pieces of the backfill, want 3 or more", n)
 	}
 	if n := migCount(t, db, `SELECT count(*) FROM items WHERE price_cents IS NOT 125`); n != 0 {
 		t.Fatalf("%d rows are not filled", n)
