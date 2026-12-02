@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.4.1 (2026-12-03)
 
 - **A connection that opens with `_pragma=user_version(3)` or `_pragma=application_id(n)` no longer fails with `database is locked` while other goroutines write.** These PRAGMAs write the file. They ran as the connection opened, outside the queue of writers, and beside goroutines that write without a pause one waited its whole `busy_timeout` and failed: 2 of 100 opens beside 64 writers on a laptop with `synchronous=FULL`, with up to 5 seconds in between. They now wait in the queue like any write: the same 100 opens took 34 ms at most. A PRAGMA that only sets a flag, such as `foreign_keys(1)`, is not affected. `_pragma=journal_mode(delete)` on a file in WAL mode still fails while other connections are open, as in SQLite.
 - **A write that reads `pragma_data_version` now stores its own connection's value.** A write such as `INSERT INTO t SELECT data_version FROM pragma_data_version` could be merged into the transaction of another connection, and then stored that connection's `data_version`, not the one its caller would read. A write that reads a table whose name starts with `pragma_` now always runs on its own connection. A write that reads a table of your own with such a name no longer merges either, so it is a little slower when many goroutines write at once. A pragma table named only in `JOIN ... USING` or `NATURAL JOIN` is still not seen (see [group-commit.md](docs/group-commit.md#1-which-statements-merge)).
