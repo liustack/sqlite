@@ -6,7 +6,7 @@ read_when:
   - 写或读一个 goroutine 不停顿地循环调数据库的压测
   - 改事务路径上的锁、等待或唤醒（internal/vfs/shm.go、writer.go、conn.go）
   - 想在驱动里调 runtime.Gosched
-translatedFrom: b4a5d3e38c40
+translatedFrom: 626868aeff9a
 ---
 
 # 所有核都忙的时候
@@ -34,6 +34,8 @@ translatedFrom: b4a5d3e38c40
 **Go 的时间片。** 做计算的 goroutine 最多占着核 10 ms，运行时才把核交给下一个。单核上有 N 个从不阻塞的 goroutine，每个都要等最多 N 乘 10 ms 才轮到：32 个就是三分之一秒左右。一次调用如果中途离开核几次（写文件、sync、时间片用完），每次都要等这么久。不用数据库也能看到。单核上 8 个只做计算的 goroutine，就能让一步 1 µs 的操作最长花 240 ms（linux 上 161 ms）。
 
 **唤醒别人的 goroutine 把核直接交出去。** 一个 goroutine 唤醒另一个之后自己阻塞，核就会直接交给被唤醒的那个，排在所有等待者前面。`database/sql` 在有 goroutine 等连接时归还连接就是这样：连接递给等待者，归还连接的 goroutine 自己去等下一个连接。单核、goroutine 比连接多、调用之间不停顿时，几个 goroutine 可以这样把核来回传上几秒，其余的一直等（[golang/go#73964](https://github.com/golang/go/issues/73964)）。只用 `database/sql` 加一个只做计算的驱动就能看到：64 个 goroutine、32 个连接、单核，4 秒的一轮里最长的一次调用占 3.5 到 4 s。两个核时降到 40 到 61 ms。
+
+**一次提交带的写变少。** 组提交把一次提交进行期间排进队的写放进下一次提交（见 [group-commit.zh-CN.md](group-commit.zh-CN.md)）。所有核都忙时，一个写者的提交刚返回，它要先等到核才能再来排队，而这段等待比一次提交占锁的时间长得多。于是交锁时队伍多半是空的，每个写都单独提交，付一整次提交的代价。在 Apple M4 上，`GOMAXPROCS` 4，64 个 goroutine 往一个文件插入，每次提交带约 30 行，每秒写 87 万行。再加 16 个不停读的 goroutine，每次提交不到 1 行，每秒只写 8.5 万行。有空闲的核，合并就回来：同样 16 个读者，每个限在每秒 5,000 次读，每次提交又带 27 行。
 
 服务程序不会撞上这件事。它的 goroutine 在两次请求之间阻塞在网络上，而阻塞在网络上不唤醒任何人。
 
