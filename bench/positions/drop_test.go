@@ -6,9 +6,11 @@
 package positions
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -55,4 +57,30 @@ func TestDropPagesFailsWhenAPageStays(t *testing.T) {
 		t.Skip("linux only")
 	}
 	testDropPagesLocked(t)
+}
+
+// A page that stays after the first advice and goes at a later one is
+// dropped. One that never goes fails after the last try, and an error of the
+// advice or of mincore stops at once.
+func TestUntilDroppedAsksAgain(t *testing.T) {
+	left := []int{1, 1, 0}
+	advised := 0
+	advise := func() error { advised++; return nil }
+	resident := func() (int, int, error) { n := left[0]; left = left[1:]; return n, 10, nil }
+	if err := untilDropped("bin", 5, 0, advise, resident); err != nil || advised != 3 {
+		t.Fatalf("err %v after %d advices", err, advised)
+	}
+	advised = 0
+	err := untilDropped("bin", 3, 0, advise, func() (int, int, error) { return 2, 10, nil })
+	if err == nil || advised != 3 || !strings.Contains(err.Error(), "2 of its 10 pages") {
+		t.Fatalf("err %v after %d advices", err, advised)
+	}
+	advised = 0
+	boom := errors.New("boom")
+	if err := untilDropped("bin", 3, 0, advise, func() (int, int, error) { return 0, 0, boom }); err != boom || advised != 1 {
+		t.Fatalf("err %v after %d advices", err, advised)
+	}
+	if err := untilDropped("bin", 3, 0, func() error { return boom }, resident); err != boom {
+		t.Fatalf("err %v", err)
+	}
 }

@@ -14,8 +14,8 @@ import (
 
 // DropPages writes the file out (fsync, since the kernel keeps dirty pages),
 // asks the kernel to drop its cached pages (POSIX_FADV_DONTNEED), and checks
-// with mincore that none is left in memory. It fails when one is: the advice
-// is only advice. The next process that maps the file reads it again into
+// with mincore that none is left in memory, asking again a few times
+// (untilDropped). It fails when one still is: the advice is only advice. The next process that maps the file reads it again into
 // pages the kernel picks, which may or may not be the same ones.
 func DropPages(path string) error {
 	f, err := os.Open(path)
@@ -27,17 +27,13 @@ func DropPages(path string) error {
 		return fmt.Errorf("fsync %s: %w", path, err)
 	}
 	const dontneed = 4
-	if _, _, e := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, dontneed, 0, 0); e != 0 {
-		return fmt.Errorf("fadvise %s: %w", path, e)
+	advise := func() error {
+		if _, _, e := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, dontneed, 0, 0); e != 0 {
+			return fmt.Errorf("fadvise %s: %w", path, e)
+		}
+		return nil
 	}
-	n, total, err := Resident(path)
-	if err != nil {
-		return err
-	}
-	if n > 0 {
-		return fmt.Errorf("%s: %d of its %d pages are still in memory after DONTNEED (locked, or in use)", path, n, total)
-	}
-	return nil
+	return untilDropped(path, dropTries, dropWait, advise, func() (int, int, error) { return Resident(path) })
 }
 
 // Resident returns how many pages of the file are in the page cache, of how
