@@ -22,7 +22,7 @@ There is a second case where no timeout helps. In WAL mode, a transaction reads 
 
 ## What the driver does
 
-Inside one process, writers queue in Go in the order they arrive. As soon as a writer finishes, the next one gets the write lock. A write waits for the writes ahead of it, up to `busy_timeout` (5 s by default), not longer because it was unlucky. When writes outside a transaction arrive at the same time, the driver commits them together ([group commit](group-commit.md)), so the queue moves faster than one commit per write.
+Inside one process, writers queue in Go in the order they arrive. As soon as a writer finishes, the next one gets the write lock. A write waits for the writes ahead of it, up to `busy_timeout` (5 s by default), not longer because it was unlucky. When writes outside a transaction arrive at the same time, the driver commits them together ([group commit](group-commit.md)), so the queue moves faster than one commit per write. A `_pragma` in the DSN that writes the file (`user_version`, `application_id`) runs as a connection opens, and waits in the same queue.
 
 Another process is not in that queue. Between processes, there is only SQLite's lock, which does not tell anyone when it is released. SQLite's own busy handler sleeps 1, 2, 5 and up to 100 ms between tries. Next to a process that writes all the time, the handler mostly wakes while that process holds the lock again. So when another process holds the lock, the next writer in this process retries every millisecond and gets in at the other process's next pause. It still fails once its `busy_timeout` has passed on the clock. A connection opened on another database that only attaches this file is not in the queue either, and waits as SQLite does.
 
