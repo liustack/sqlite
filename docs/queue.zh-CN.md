@@ -8,7 +8,7 @@ read_when:
   - 想更快清掉一大批积压的消息（Prefetch）
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 7bd848f0816a
+translatedFrom: d334a1328ccc
 ---
 
 # 放在数据库里的队列

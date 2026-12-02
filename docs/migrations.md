@@ -12,27 +12,27 @@ audience: users
 
 English · [简体中文](migrations.zh-CN.md)
 
-SQLite lets one connection write a database file at a time, and it has no row locks. A write transaction that runs for a minute makes every other writer wait for that minute, and a writer that waits longer than `busy_timeout` (5 s by default) fails with `database is locked`. SQLite has no `CREATE INDEX CONCURRENTLY`, and `BEGIN CONCURRENT` is only in a branch of SQLite, not in a release. So a slow migration cannot be made invisible. What you can do is know which ones are slow, and run those where no writer waits for them. Reads go on during all of it, as the file is in WAL mode: a loop of reads that ran beside a rewrite of a 100 MiB table and the build of an index on it did not wait for either (102,880 reads, the slowest 0.55 ms).
+SQLite lets one connection write a database file at a time, and it has no row locks. A write transaction that runs for a minute makes every other writer wait for that minute. A writer that waits longer than `busy_timeout` (5 s by default) fails with `database is locked`. SQLite has no `CREATE INDEX CONCURRENTLY`, and `BEGIN CONCURRENT` is only in a branch of SQLite, not in a release. You cannot hide a slow migration. Know which ones are slow, and run them where no writer waits. Reads keep running through all of it because the file is in WAL mode. A read loop running beside a 100 MiB table rewrite and an index build on it did not wait for either (102,880 reads, the slowest 0.55 ms).
 
 ## Which migrations are slow
 
 | Migration | How long it holds the write lock | What to do |
 | --- | --- | --- |
-| `CREATE TABLE`, `CREATE VIEW`, `ALTER TABLE ... RENAME TO`, `RENAME COLUMN` | A moment, whatever the size of the table | Run it any time |
-| `ADD COLUMN` | A moment, whatever the size of the table, unless the new column has a `CHECK` or is a generated column that is `NOT NULL` | Run it any time. With a `CHECK` or a `NOT NULL` generated column, treat it as a rebuild |
-| `DROP INDEX`, `DROP TABLE` | Short, and it grows with the size, as pages are given back to the file: 12 to 60 ms for a table of 2 million rows | Run it any time, and time it first on a very large table |
+| `CREATE TABLE`, `CREATE VIEW`, `ALTER TABLE ... RENAME TO`, `RENAME COLUMN` | A moment, for any table size | Run it any time |
+| `ADD COLUMN` | A moment, for any table size, unless the new column has a `CHECK` or is a `NOT NULL` generated column | Run it any time. With a `CHECK` or a `NOT NULL` generated column, treat it as a rebuild |
+| `DROP INDEX`, `DROP TABLE` | Short, growing with size as it returns pages to the file: 12 to 60 ms for a table of 2 million rows | Run it any time, and time it first on a very large table |
 | `DROP COLUMN` | As long as it takes to rewrite the table: 0.6 s for 2 million rows | [Run it before serving](#rebuilds-and-big-index-builds) |
-| Rebuild of a table (change a type, add a constraint, reorder columns) | As long as it takes to copy the table | [Run it before serving](#rebuilds-and-big-index-builds) |
+| Table rebuild (change a type, add a constraint, reorder columns) | As long as it takes to copy the table | [Run it before serving](#rebuilds-and-big-index-builds) |
 | `CREATE INDEX` on a big table | As long as it takes to read the table and sort the index: 0.5 to 1.2 s for 2 million rows | [Run it before serving](#rebuilds-and-big-index-builds) |
 | `UPDATE` or `DELETE` of many rows | As long as it runs, if it is one statement | [Split it](#backfills) |
 
 The times are from one run of the driver on a Mac, on rows of a number and a 40 character string. They show the shape, not what your disk gives. A table ten times larger takes about ten times as long.
 
-The first two rows are what SQLite says in [its ALTER TABLE page](https://www.sqlite.org/lang_altertable.html): `ADD COLUMN` and the renames only change the SQL text of the schema, so they run as fast on a table of 10 million rows as on one of 1. `ADD COLUMN` still refuses a `PRIMARY KEY` or `UNIQUE` column, a `NOT NULL` column with no default, and a default that is not a constant.
+The first two rows follow what SQLite says in [its ALTER TABLE page](https://www.sqlite.org/lang_altertable.html). `ADD COLUMN` and the renames only change the schema SQL text, so they run as fast on 10 million rows as on 1. `ADD COLUMN` still refuses a `PRIMARY KEY` or `UNIQUE` column, a `NOT NULL` column with no default, and a non-constant default.
 
 ## Backfills
 
-A backfill that is one `UPDATE` or `DELETE` of millions of rows is one transaction, and holds the write lock to its end. Cut it in pieces of about 1000 rows, each its own statement, and loop until one changes nothing. The write lock then changes hands between the pieces, and the writers of the rest of the program go in between:
+A backfill written as one `UPDATE` or `DELETE` of millions of rows runs as one transaction and holds the write lock until it finishes. Split it into pieces of about 1000 rows, each as its own statement, and loop until a piece changes no rows. The write lock then changes hands between pieces, so other writers in the program can run in between:
 
 ```go
 // backfill fills price_cents, a column added with ADD COLUMN, 1000 rows at a time.
@@ -54,36 +54,36 @@ func backfill(ctx context.Context, db *sql.DB) error {
 }
 ```
 
-Run it with the database from `sqlite.Open("app.db")`, in a goroutine of the program or at start. The pieces are plain `Exec` calls, so they queue with the other writes of the program in order, and the driver may commit them together with those ([group commit](group-commit.md)).
+Run it on the database from `sqlite.Open("app.db")`, in a goroutine of the program or at startup. Each piece is a plain `Exec` call, so it queues in order with the program's other writes, and the driver may commit it together with them ([group commit](group-commit.md)).
 
-Two things to keep:
+Two things to keep in mind:
 
-- **The `WHERE` must find the rows left cheaply.** Here it is the rows that still have `NULL`. When no index finds them, each piece scans the table from the start, and the loop gets slower as it goes. Then step through the table by key instead (`WHERE id > ? ORDER BY id LIMIT 1000`, and the last `id` of a piece is the start of the next).
-- **A piece is its own commit.** If the program stops in the middle, the rows done stay done, and the loop picks up the rest on the next run. Write it so that running it again is harmless, as this one is.
+- **The `WHERE` clause must find remaining rows cheaply.** Here it matches rows that still have `NULL`. When no index finds them, each piece scans the table from the start, and the loop slows down as it goes. Then step through the table by key instead (`WHERE id > ? ORDER BY id LIMIT 1000`), using the last `id` of each piece to start the next.
+- **Each piece commits on its own.** If the program stops midway, finished rows stay done, and the loop picks up the rest on the next run. Write it so running it again is harmless, as this one is.
 
 ## Rebuilds and big index builds
 
-`DROP COLUMN`, the rebuild of a table, a `CREATE INDEX` on a big table and an `ADD COLUMN` with a `CHECK` cannot be cut in pieces. Each holds the write lock until it is done, so run it where nothing waits:
+You cannot split `DROP COLUMN`, a table rebuild, a `CREATE INDEX` on a big table, or an `ADD COLUMN` with a `CHECK` into pieces. Each holds the write lock until it finishes, so run it where nothing waits:
 
-- **As the program starts, before it serves requests.** Run the migration in `main`, on the same `*sql.DB`, and only then start the server. No other writer exists yet, so none waits. This is the safest place, and what migration at deploy time comes to.
+- **At startup, before serving requests.** Run the migration in `main` on the same `*sql.DB`, and only then start the server. No other writer exists yet, so none waits. This is the safest place, and it is what migration at deploy time means.
 - **In a maintenance window,** with the writers stopped.
-- **Not from another process while the server runs.** A migration in the `sqlite3` shell, a cron job or a second copy of your program is another process: it has only SQLite's own locks, and the server's writes wait for it up to `busy_timeout` and then fail ([database-is-locked.md](database-is-locked.md#when-it-can-still-come)). The same holds for a rolling deploy where the new process migrates while the old one still serves: stop the old one first. If the other process must run, start the server with a `busy_timeout` longer than the migration (`_pragma=busy_timeout(120000)`), so its writes wait for it and do not fail. They are still slow for that long.
+- **Not from another process while the server runs.** A migration in the `sqlite3` shell, a cron job, or a second copy of your program runs in another process. It uses only SQLite's own locks, so the server's writes wait up to `busy_timeout` and then fail ([database-is-locked.md](database-is-locked.md#when-it-can-still-come)). The same holds for a rolling deploy where the new process migrates while the old one still serves. Stop the old one first. If the other process must run, start the server with a `busy_timeout` longer than the migration (`_pragma=busy_timeout(120000)`). The server's writes then wait instead of failing, though they are still slow for that long.
 
-Time it first, on a copy. `VACUUM INTO` writes a consistent copy of the database without stopping the program:
+Time it on a copy first. `VACUUM INTO` writes a consistent copy of the database without stopping the program:
 
 ```sql
 VACUUM INTO '/tmp/app-copy.db'
 ```
 
-Run the migration on the copy, and you know how long the real one holds the lock. Timing on a copy gives the order of magnitude, not the exact time.
+Run the migration on the copy to see how long the real one will hold the lock. Timing a copy gives the order of magnitude, not the exact time.
 
 Tools such as goose and golang-migrate run each file in a transaction. That is right for the migration, but not for turning foreign keys off, as the next section shows.
 
 ### Rebuilding a table
 
-SQLite's way to change what `ALTER TABLE` cannot ([the 12 steps](https://www.sqlite.org/lang_altertable.html#otheralter)) is to create the new table, copy the rows, drop the old table, rename the new one and rebuild its indexes, all in one transaction. It starts with `PRAGMA foreign_keys=OFF`, which does nothing inside a transaction. If foreign keys are on (`_pragma=foreign_keys(1)`), dropping the old table deletes, without an error, every row of the tables that refer to it with `ON DELETE CASCADE`.
+SQLite's way to make a change that `ALTER TABLE` cannot ([the 12 steps](https://www.sqlite.org/lang_altertable.html#otheralter)) is to create the new table, copy the rows, drop the old table, rename the new one and rebuild its indexes, all in one transaction. It starts with `PRAGMA foreign_keys=OFF`, which does nothing inside a transaction. If foreign keys are on (`_pragma=foreign_keys(1)`), dropping the old table deletes every row in tables that refer to it with `ON DELETE CASCADE`, without an error.
 
-So turn them off on a connection of its own, before `BEGIN`, check them before `COMMIT`, and throw that connection away at the end:
+Turn foreign keys off on a separate connection before `BEGIN`, check them before `COMMIT`, and close that connection at the end:
 
 ```go
 // rebuildUsers changes users.age from TEXT to INTEGER, as SQLite's
@@ -129,12 +129,12 @@ func rebuildUsers(ctx context.Context, db *sql.DB) error {
 }
 ```
 
-Why the connection is thrown away: a connection that ran a `PRAGMA` that sets something is no longer one the driver merges writes on ([group-commit.md](group-commit.md)), and it would go back to the pool with foreign keys off. Closing it at the end gives the pool a fresh connection with your settings. The same code is in the [package documentation](../sqlite.go) of the driver.
+Close that connection for two reasons. Once a connection runs a `PRAGMA` that sets a value, the driver no longer merges writes on it ([group-commit.md](group-commit.md)), and returning it to the pool would leave foreign keys off. Closing it gives the pool a fresh connection with your settings. The same code is in the driver's [package documentation](../sqlite.go).
 
-The same page of SQLite lists the order of the steps and what to rebuild afterwards: the indexes, triggers and views of the old table. Read them off `SELECT type, sql FROM sqlite_schema WHERE tbl_name = 'users'` before you drop it.
+The same SQLite page lists the step order and what to rebuild afterwards: the old table's indexes, triggers, and views. Read them with `SELECT type, sql FROM sqlite_schema WHERE tbl_name = 'users'` before you drop the table.
 
 ## The WAL and the replica
 
-A migration that runs as one transaction writes every page it changes to the `-wal` file before the database gets them, so the WAL grows with what the migration rewrites. An `UPDATE` of every row of a 100 MiB table left a WAL of 110 MiB. The driver starts the WAL over after the commit, but the file keeps its size until `journal_size_limit` cuts it ([wal-growth.md](wal-growth.md)). Leave room on the disk for the table and its copy at once, since a rebuild holds both until it commits.
+A migration that runs as one transaction writes every changed page to the `-wal` file before the database gets them, so the WAL grows with what the migration rewrites. An `UPDATE` on every row of a 100 MiB table left a 110 MiB WAL. The driver starts the WAL over after the commit, but the file keeps its size until `journal_size_limit` shrinks it ([wal-growth.md](wal-growth.md)). Leave disk space for the table and its copy at once, since a rebuild holds both until it commits.
 
-A database that is [replicated](replication.md) sends each page that changed to the store. A rebuild of a 5 GiB table is then an upload of about 5 GiB, and its staging folder needs that room too (`StagingLimit` stops staging once the files waiting pass it, but the one transaction that crosses the limit is staged whole). Backfills in small pieces send the same pages over a longer time.
+A [replicated](replication.md) database sends each changed page to the store. Rebuilding a 5 GiB table uploads about 5 GiB, and the staging folder needs that space too. `StagingLimit` stops staging once waiting files pass it, but the single transaction that crosses the limit is staged whole. Backfills in small pieces send the same pages over a longer time.
