@@ -10,7 +10,7 @@ audience: developers
 
 # Measuring a change across code layouts
 
-Moving the engine by bytes that never run changes how fast the same code is. On a GCP machine (AMD EPYC 7B13), padding after the first engine function moved `Scan` by about 8%, in a period of 128 bytes, while `Point` did not move. So one build timed against another can show a change that is only a move, and a change of a few percent is judged here over 16 layouts of the code, never over one build.
+Moving the engine by bytes that never run changes how fast the same code is. On a GCP machine (AMD EPYC 7B13), padding after the first engine function moved `Scan` by about 8%, in a period of 128 bytes, while `Point` did not move. On an AMD EPYC 9354P the same layouts move `Scan` far less (see [A baseline](#a-baseline)): how much the layout matters depends on the CPU. So one build timed against another can show a change that is only a move, and a change of a few percent is judged here over 16 layouts of the code, never over one build.
 
 The tool is `bench/cmd/positions`, linux/amd64 only. It sits beside `benchrun` and does not touch what `benchrun` publishes.
 
@@ -29,7 +29,16 @@ The NOPs of a shift go after the `RET` that ends a function, where they never ru
 
 Go starts a function on 32 bytes, so a section moves by a multiple of 32 and takes 4 places in a block of 128 bytes. The 16 layouts (`Protocol` in `bench/positions/positions.go`) are an orthogonal array: each section takes each of its 4 places 4 times, the front each of its 4 values 4 times, and any two of the five take each of their 16 pairs once, so no place follows another. The body of `sqlite3VdbeExec` takes each 16-byte place of a 128-byte block twice, and each section lands in another 256 bytes of its 4 KiB page in each layout. `TestProtocolTables` checks all of it.
 
-The sections were chosen from profiles of the benchmarks on linux/arm64: `sqlite3VdbeExec` and `sqlite3_column_type` take a third of `Scan`, the btree a third of the inserts with indexes and of `Aggregate`, the Go code after the engine up to 19%, and the engine section the page cache and `memcpy` of the inserts. The bounds are read from the formal binary, so a change that reorders the engine moves them with it.
+The sections were chosen so that each holds code that one benchmark or more spends its time in. The share of the CPU time of each section, from profiles of the formal binary on linux/amd64 (AMD EPYC 9354P, one core, `-benchtime 5s`):
+
+| benchmark | engine | vm | btree | go | does not move |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scan | 2% | 25% | 7% | 18% | 36% |
+| Point | 5% | 6% | 12% | 16% | 55% |
+| Insert | 3% | 2% | 9% | 5% | 78% |
+| InsertTx | 4% | 10% | 21% | 19% | 37% |
+
+What does not move is the Go runtime before the engine: system calls (the `fsync` of each `Insert`), allocation and the garbage collector. The rest of each row, 4% to 13%, is Go functions the compiler inlined, which the profile gives no address. Profiles on linux/arm64 give the same picture: vm and go lead `Scan`, btree and go lead the others. The bounds are read from the formal binary, so a change that reorders the engine moves them with it.
 
 ## The check after linking
 
@@ -54,7 +63,7 @@ taskset -c 0 go run ./cmd/positions run -bin ~/bins -out ~/runs/x.jsonl -env GOM
 
 A block is every side at one layout, one after the other. The layouts come in a random order, the formal one 3 times a round, and in a block the sides run in a random order in an even round and in the reverse order in the next. Before each process the tool drops the cached pages of its binary and checks with `mincore` that none is left, so each process gets physical pages of its own. A block runs again whole, up to 3 times, when other work took over 5% of the timing core (or its sibling, with `-sib`) or the host stole over 1%. Every record keeps its start time, order, attempt and the load of the other cores. `x.jsonl.manifest.json` names the experiment: its plan, the SHA-256 of every binary, the command line, the folder and the environment. A run that goes on in the same file must match it, and more rounds can be added with `-round0`. A run is resumable: blocks already in the file do not run again.
 
-Split long runs into rounds of at most 25 minutes with `-rounds 2 -round0 N`.
+A round of two sides with these 4 benchmarks at `-benchtime 1s` takes about 4 minutes on a 4-core AMD EPYC 9354P. Split long runs into sessions of at most 25 minutes with `-rounds N -round0 M`.
 
 ## Judging a change
 
@@ -74,6 +83,24 @@ The unit is the two blocks of one layout in rounds 2k and 2k+1, where the sides 
 `positions spread -in FILE -side SIDE -detail` reads one side alone: for each benchmark, the fastest and the slowest layout, the range between them, and where the formal layout sits. Use it to see how far a benchmark moves with the layout before reading a change of it.
 
 After a change to the tool, the harness or the machine, run an A/A first (the binaries of one side copied under a second side name): it must say "no regression beyond delta" with an interval that holds 0.
+
+## A baseline
+
+An A/A of main on a KVM VPS with an AMD EPYC 9354P (4 cores, one thread a core, a host shared with other tenants): the 16 binaries, copied as a second side, 10 rounds, `Scan`, `Point`, `Insert` and `InsertTx` at `-benchtime 1s` with `GOMAXPROCS=1` on core 0.
+
+| benchmark | range of the layouts | the same in the copy | formal rank, of 16 | layout SD | run SD |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scan | 8.5% | 6.4% | 6 | 1.5% | 6.5% |
+| Point | 5.5% | 5.1% | 3 | 0.1% | 6.3% |
+| Insert | 2.9% | 4.0% | 7 | 0% | 5.1% |
+| InsertTx | 5.0% | 6.7% | 8 | 0% | 8.4% |
+
+- **Most of the range is the noise of the runs.** The two copies do not agree on which layout is slow: the medians of a layout in one copy and in the other correlate between -0.7 and 0.4. The slowest layout of `Scan` was 6.3% over the median in one copy and 1% in the other. Only `Scan` shows a layout effect, about 1.5% (layout SD), far less than the 8% of the EPYC 7B13. So the range of one side is no measure of what the layout does: read the layout SD of an A/A.
+- **The formal layout sits in the middle**: within 2.1% of the median of the layouts in both copies.
+- **The A/A passes on geomean**: +0.00% [-0.57%, +0.58%], no regression beyond delta, and so do `Insert` and `Point`. `Scan`, +0.17% [-1.15%, +1.51%], and `InsertTx`, +0.32% [-0.94%, +1.60%], are inconclusive: their intervals reach past 1%. The formal layout alone is inconclusive for every benchmark.
+- **The order of the sides matters.** On `Point` the side that ran second in a block differed by about 2% from the side that ran first (the order effect), which the unit cancels.
+
+How many rounds a verdict at 1% needs on such a machine follows from the run SD, since the interval narrows with the square root of the rounds. Geomean reached "no regression beyond delta" at 6 rounds, not at 4 (about 25 minutes). A benchmark with a run SD of 6% to 8%, such as `Scan` or `InsertTx`, had an interval of about ±1.3% at 10 rounds, so it needs about 20 rounds (80 minutes) to say "no regression beyond 1%" on its own. A quiet machine of one's own, with a smaller run SD, needs fewer.
 
 ## Limits
 
