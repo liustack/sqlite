@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -535,15 +536,32 @@ func TestPrefetchHoldLength(t *testing.T) {
 // before its hold ends, as a handler is cancelled then: past the end,
 // another Consume could take it as a worker of this one starts it. With
 // Prefetch(100), the holds of a take end up to 100 ms apart, as long as a
-// renewal: each goes back at least half a renewal before it ends.
+// renewal: the write that gives them back starts at least half a renewal
+// before the first of them ends.
+//
+// The test holds when the write starts, which Consume chooses, and not
+// when it lands: a slow sync of the disk, or a process that gets no CPU,
+// can make it land past the end of a hold. That is safe: the messages left
+// this Consume as the write started, and a write that lands after another
+// Consume took them changes nothing (docs/queue.md). What Consume could
+// add to the write is a wait for the write lock behind a write of its own:
+// nothing else writes the database then, so the write must not wait for
+// the lock.
 func TestPrefetchBackBeforeHoldEnds(t *testing.T) {
-	db := openDB(t)
+	const renew = 100 * time.Millisecond // of shortHold
+	path := filepath.Join(t.TempDir(), "q.db")
+	db := openPath(t, path)
 	q := newQueue(t, db, "jobs")
 	for range 101 {
 		publish(t, q, "x")
 	}
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
+	type write struct {
+		start time.Time
+		took  time.Duration
+	}
+	backs := make(chan write, 101)
 	refuseRenewals(t)
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		select {
@@ -552,27 +570,33 @@ func TestPrefetchBackBeforeHoldEnds(t *testing.T) {
 		}
 		<-release // keeps the worker
 		return nil
-	}, Workers(1), Prefetch(100), shortHold)
+	}, Workers(1), Prefetch(100), shortHold, consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, start time.Time, took time.Duration) {
+			if step == "give back" {
+				backs <- write{start, took}
+			}
+		}
+	}))
 	defer close(release)
 	recv(t, started, "a handler runs")
-	// The earliest end of a hold taken ahead, until they go back.
+	eventually(t, 5*time.Second, "101 messages held", func() bool { return len(heldBodies(t, q)) == 101 })
+	// The earliest end of a hold taken ahead.
 	var first int64
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the messages taken ahead did not go back")
-		}
-		var n int
-		var e int64
-		if err := db.QueryRow(`SELECT count(*), coalesce(min(run_at), 0) FROM `+defaultTable+` WHERE state = ? AND id > 1`, stateTaken).Scan(&n, &e); err != nil {
-			t.Fatal(err)
-		}
-		if n < 100 {
-			break
-		}
-		first = e
+	if err := db.QueryRow(`SELECT min(run_at) FROM `+defaultTable+` WHERE state = ? AND id > 1`, stateTaken).Scan(&first); err != nil {
+		t.Fatal(err)
 	}
-	if left := time.UnixMilli(first).Sub(time.Now()); left < 50*time.Millisecond {
-		t.Fatalf("the messages taken ahead went back %v before the first of their holds ended, want about a renewal, 100ms", left)
+	q.cl.wait() // a round of cleanup writes too
+	before := reported(t, path)
+	if before == nil {
+		t.Fatal("sqlite.Stats does not list the file")
+	}
+	gb := recv(t, backs, "the messages taken ahead go back")
+	after := reported(t, path)
+	if left := time.UnixMilli(first).Sub(gb.start); left < renew/2 {
+		t.Errorf("the write that gave back the messages taken ahead started %v before the first of their holds ended, want about a renewal, %v", left, renew)
+	}
+	if n, waited := after.Writes.LockWaits-before.Writes.LockWaits, after.Writes.LockWaitTime-before.Writes.LockWaitTime; waited > renew/4 {
+		t.Errorf("the write that gave back the messages taken ahead took %v, and %d waits for the write lock took %v: want under %v, as nothing else writes", gb.took, n, waited, renew/4)
 	}
 }
 
