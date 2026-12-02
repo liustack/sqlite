@@ -1,4 +1,4 @@
-<!-- translatedFrom: b36e256ec691 -->
+<!-- translatedFrom: e8e049613e0b -->
 # 架构
 
 [English](architecture.md) · 简体中文
