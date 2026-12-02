@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -723,5 +724,115 @@ func TestCheckpointAgainOnce(t *testing.T) {
 	t.Logf("%d syncs of the WAL, %d automatic checkpoints", syncs.Load(), ran)
 	if n := syncs.Load(); n > 2*ran+5 {
 		t.Errorf("the WAL was synced %d times in %d writes, with %d automatic checkpoints, want at most two syncs each", n, writes, ran)
+	}
+}
+
+// A write that waits for the lock waits for the checkpoint that is running,
+// for the writes ahead of it and for the checkpoints those bring: the driver
+// checkpoints before it hands the lock on (docs/wal-growth.md). Here every
+// sync of the database file takes 300 ms, so each checkpoint takes at least
+// that, two connections write enough to run one with every statement, and a
+// transaction writer comes in again and again. No write may get "database is
+// locked", and the transaction writer must get the lock after a few
+// checkpoints each time: the one running, those of the writes ahead of it
+// (at most two requests, one per connection) and the writes themselves.
+// Writes that came after it going first would show as waits that grow with
+// the time the test runs.
+func TestCheckpointWaitBounded(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes about 6 seconds")
+	}
+	const (
+		syncTime = 300 * time.Millisecond
+		// 1 checkpoint running, 2 for the writes ahead (one batch or two),
+		// and as many again for their own time and for a slow machine.
+		bound = 8 * syncTime
+		span  = 6 * time.Second
+	)
+	db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(100)")
+	db.SetMaxOpenConns(4)
+	walTable(t, db)
+	l := walLock(t, db)
+	var slept atomic.Int64
+	vfs.SetFault(func(path string, op vfs.Op) int {
+		if op == vfs.OpSync && strings.HasSuffix(path, "m.db") {
+			slept.Add(1)
+			time.Sleep(syncTime)
+		}
+		return vfs.OK
+	})
+	t.Cleanup(func() { vfs.SetFault(nil) })
+	ran0 := l.walCheckpoints.Load()
+
+	var (
+		stop    atomic.Bool
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		longest time.Duration
+		tries   int
+		errs    []error
+	)
+	fail := func(err error) {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				// About 150 pages of the WAL, over the 100 of a checkpoint.
+				if _, err := db.Exec(`UPDATE t SET v = randomblob(1000) WHERE k < 600`); err != nil {
+					fail(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for k := 0; !stop.Load(); k++ {
+			start := time.Now()
+			tx, err := db.BeginTx(context.Background(), nil)
+			wait := time.Since(start)
+			if err != nil {
+				fail(err)
+				return
+			}
+			_, err = tx.Exec(`UPDATE t SET v = randomblob(10) WHERE k = ?`, 1000+k%1000)
+			if err == nil {
+				err = tx.Commit()
+			} else {
+				tx.Rollback()
+			}
+			if err != nil {
+				fail(err)
+				return
+			}
+			mu.Lock()
+			tries++
+			longest = max(longest, wait)
+			mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	time.Sleep(span)
+	stop.Store(true)
+	wg.Wait()
+	for _, err := range errs {
+		t.Error(err)
+	}
+	ran := l.walCheckpoints.Load() - ran0
+	if ran < 4 || slept.Load() < 4 {
+		t.Fatalf("%d checkpoints and %d slow syncs in %v, want the writes to run them", ran, slept.Load(), span)
+	}
+	t.Logf("%d transactions, the longest waited %v for the lock, %d checkpoints", tries, longest, ran)
+	if tries < 3 {
+		t.Errorf("the transaction writer got in %d times in %v", tries, span)
+	}
+	if longest > bound {
+		t.Errorf("a transaction waited %v for the lock, more than %v (%d syncs of %v)", longest, bound, bound/syncTime, syncTime)
 	}
 }
