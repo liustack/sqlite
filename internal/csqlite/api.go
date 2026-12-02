@@ -768,6 +768,10 @@ func (s *Stmt) IsExplain() bool { return int32(sqlite3_stmt_isexplain(s.c.sp, s.
 // it, run or not.
 func (c *Conn) ChangedItself() bool { return c.changed }
 
+// SetChangedItself puts back what ChangedItself said, after a Prepare that
+// only looked at a statement the DSN gives every connection of its key.
+func (c *Conn) SetChangedItself(v bool) { c.changed = v }
+
 // JustChanged says the last Prepare was of a statement that changes the
 // connection, even one that failed after SQLite applied it (PRAGMA
 // busy_timeout = 0 junk).

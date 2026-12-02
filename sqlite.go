@@ -269,6 +269,10 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 // setUp makes conn, just opened, what the connector says.
 func (c *Connector) setUp(conn *conn) error {
 	cc := conn.c
+	// A write of a PRAGMA below gives the lock back as any write does, which
+	// would run a batch of the queue on this connection, with the PRAGMAs
+	// after it not applied yet. alone, until the end of setUp sets it.
+	conn.alone = true
 	var attached bool
 	if path := cc.Filename("main"); path != "" {
 		var err error
@@ -300,7 +304,7 @@ func (c *Connector) setUp(conn *conn) error {
 		if c.setsWAL[i] {
 			err = conn.setWAL(p)
 		} else {
-			err = cc.Exec(p)
+			err = conn.execPragma(p)
 		}
 		if err != nil {
 			return fmt.Errorf("sqlite: %s: %w", p, err)
@@ -410,16 +414,7 @@ func (c *conn) setWAL(stmt string) error {
 		return c.c.Exec(stmt) // no file: nothing changes
 	}
 	// A file in WAL mode already is only read, which waits for no writer.
-	s, _, err := c.c.Prepare("PRAGMA main.journal_mode")
-	if err != nil {
-		return err
-	}
-	row, err := s.Step()
-	var mode string
-	if err == nil && row {
-		mode, err = s.ColumnText(0)
-	}
-	s.Finalize()
+	mode, err := c.journalMode()
 	if err != nil {
 		return err
 	}
@@ -452,13 +447,119 @@ func (c *conn) setWAL(stmt string) error {
 	}
 }
 
+// journalMode is the journal mode of the main database, read.
+func (c *conn) journalMode() (mode string, err error) {
+	s, _, err := c.c.Prepare("PRAGMA main.journal_mode")
+	if err != nil {
+		return "", err
+	}
+	row, err := s.Step()
+	if err == nil && row {
+		mode, err = s.ColumnText(0)
+	}
+	s.Finalize()
+	return mode, err
+}
+
+// execPragma runs stmt, a PRAGMA of the DSN that does not put the main
+// database in WAL mode, as the connection opens.
+//
+// One that writes the file (user_version, application_id,
+// incremental_vacuum) takes the write lock of the file first, as a write
+// does: the writers of the process wait for each other in its queue, and off
+// the queue this one would meet them at SQLite's lock, sleep as its busy
+// handler does and, beside writers that never pause, wait its whole
+// busy timeout. It also keeps the replicator's rule that no frame comes
+// while the lock is held. The lock is given back as a write gives it back,
+// so the replicator learns of the commit and the checkpoints are counted.
+//
+// SQLite says whether it writes: the statement is prepared and asked
+// (sqlite3_stmt_readonly). Preparing only looks: the connection does not
+// count as changed, as it does not for the PRAGMA run by Exec, since every
+// connection of the DSN has it.
+func (c *conn) execPragma(stmt string) error {
+	if c.wl == nil {
+		return c.c.Exec(stmt)
+	}
+	// SQLite compiles journal_mode with no value to the opcode that changes
+	// it, and calls the statement a write, but it only reads the mode. Of
+	// the PRAGMAs with no value, only this one is read-only in effect and
+	// not read-only for SQLite (the others are incremental_vacuum, optimize
+	// and wal_checkpoint, which write or checkpoint).
+	if _, name, rest := pragmaParts(strings.TrimPrefix(stmt, "PRAGMA ")); strings.EqualFold(name, "journal_mode") &&
+		strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), ";")) == "" {
+		return c.c.Exec(stmt)
+	}
+	if want, ok := pragmaSetsJournalMode(strings.TrimPrefix(stmt, "PRAGMA ")); ok {
+		// The mode the file has already is only read, as in setWAL.
+		if mode, err := c.journalMode(); err == nil && strings.EqualFold(mode, want) {
+			return c.c.Exec(stmt)
+		}
+	}
+	writes, err := c.pragmaWrites(stmt)
+	if err != nil {
+		return err
+	}
+	if !writes {
+		return c.c.Exec(stmt)
+	}
+	// The driver's checkpoints, not SQLite's, as the lock is given back.
+	c.takeCheckpoints()
+	ms, _ := c.c.BusyTimeoutNow()
+	if err := c.wl.acquire(c.waitCtx, time.Duration(ms)*time.Millisecond); err != nil {
+		return err
+	}
+	c.hold()
+	err = c.c.Exec(stmt)
+	c.endWrite()
+	return err
+}
+
+// pragmaWrites says one of the statements of stmt may write the database.
+// A statement after the first that SQLite cannot prepare yet, as one that
+// needs an ATTACH of an earlier one, counts as a write: the lock costs
+// little, and Exec tells the error.
+func (c *conn) pragmaWrites(stmt string) (bool, error) {
+	was := c.c.ChangedItself()
+	defer c.c.SetChangedItself(was)
+	for first := true; ; first = false {
+		s, tail, err := c.c.Prepare(stmt)
+		if err != nil {
+			if first {
+				return false, err
+			}
+			return true, nil
+		}
+		if s == nil {
+			return false, nil
+		}
+		writes := !s.ReadOnly()
+		s.Finalize()
+		if writes {
+			return true, nil
+		}
+		if tail == "" {
+			return false, nil
+		}
+		stmt = tail
+	}
+}
+
 // pragmaSetsWAL says p, a _pragma value, does nothing but put the main
 // database in WAL mode (and with no schema, the attached ones):
 // "journal_mode(WAL)", "main.journal_mode = 'wal'".
 func pragmaSetsWAL(p string) bool {
+	mode, ok := pragmaSetsJournalMode(p)
+	return ok && strings.EqualFold(mode, "wal")
+}
+
+// pragmaSetsJournalMode says p, a _pragma value, sets the journal mode of
+// the main database (and with no schema, the attached ones), and to which:
+// "journal_mode(delete)", "main.journal_mode = 'delete'".
+func pragmaSetsJournalMode(p string) (mode string, ok bool) {
 	schema, name, rest := pragmaParts(p)
 	if !strings.EqualFold(name, "journal_mode") || schema != "" && !strings.EqualFold(schema, "main") {
-		return false
+		return "", false
 	}
 	rest = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), ";"))
 	switch {
@@ -467,13 +568,13 @@ func pragmaSetsWAL(p string) bool {
 	case strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")"):
 		rest = rest[1 : len(rest)-1]
 	default:
-		return false
+		return "", false
 	}
 	rest = strings.TrimSpace(rest)
 	if n := len(rest); n >= 2 && (rest[0] == '\'' || rest[0] == '"') && rest[n-1] == rest[0] {
 		rest = rest[1 : n-1]
 	}
-	return strings.EqualFold(rest, "wal")
+	return rest, true
 }
 
 // pragmaName is the name of the PRAGMA a _pragma value starts with, without
