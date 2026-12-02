@@ -6,7 +6,7 @@ read_when:
   - 被问到 sqlite.Stats 有没有开销，会不会等写入
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 593b40ec1d16
+translatedFrom: a1599ef5d6cd
 ---
 
 # 驱动的运行数据
@@ -44,7 +44,7 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 | `Writes.LockWaits` | 写入、事务或者复制器发现文件的写锁被占着、于是去等的次数。 |
 | `Writes.LockWaitTime` | 它们等了多久：等到拿到锁，或者等到某一批把它的写入接走，或者等到放弃。 |
 | `Writes.Busy` | 返回 `database is locked`（`SQLITE_BUSY`）的调用。它们也算在 `Errors.Other` 里。 |
-| `WAL.Checkpoints` | 驱动做的检查点，失败的也算：每 `wal_autocheckpoint` 页一次的，以及 WAL 超过 `_wal_limit` 时让它从头写的。 |
+| `WAL.Checkpoints` | 驱动做的检查点，失败的也算：每 `wal_autocheckpoint` 页一次的，期间有别的进程写过、WAL 没能从头写时再补的一次，以及 WAL 超过 `_wal_limit` 时让它从头写的。 |
 | `WAL.CheckpointTime` | 它们花的时间。这期间文件的写者都在等。 |
 | `WAL.SizeBytes` | 最后一次写入留下的 WAL 有多长，驱动让它从头写之后是 0。当前值。 |
 | `Errors.Full`、`IO`、`Corrupt`、`Constraint` | 调用返回的错误，按错误码分：磁盘满了，文件读不了或写不了，文件坏了，约束没通过。 |

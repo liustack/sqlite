@@ -126,11 +126,16 @@ func (c *conn) walMissed(l *writeLock, frames int64, salt uint32) bool {
 	return moved && l.walAt > 0 && !l.walAgain && l.otherWrote.Load()
 }
 
-// checkpointAgain runs the checkpoint walMissed asks for, which counts as
-// no automatic checkpoint. One that could not run is tried again at the
-// next commit, as the automatic one. It is called without l.mu.
+// checkpointAgain runs the checkpoint walMissed asks for, which does not
+// move walAt as the automatic one does. Stats counts it and its time all
+// the same. One that could not run is tried again at the next commit, as
+// the automatic one. It is called without l.mu.
 func (c *conn) checkpointAgain(l *writeLock) {
-	if _, _, err := c.c.Checkpoint(csqlite.CheckpointPassive); err == nil {
+	start := time.Now()
+	_, _, err := c.c.Checkpoint(csqlite.CheckpointPassive)
+	l.n.checkpoints.Add(1)
+	l.n.checkpointTime.Add(int64(time.Since(start)))
+	if err == nil {
 		l.walAgain = true
 	}
 }

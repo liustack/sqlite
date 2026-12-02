@@ -43,7 +43,7 @@ The fields keep their Go names in JSON. A duration is a `time.Duration`, a numbe
 | `Writes.LockWaits` | Times a write, a transaction or the replicator found the write lock of the file held, and waited. |
 | `Writes.LockWaitTime` | How long they waited: until they had the lock, a batch took their write, or they gave up. |
 | `Writes.Busy` | Calls that returned `database is locked` (`SQLITE_BUSY`). They are in `Errors.Other` too. |
-| `WAL.Checkpoints` | Checkpoints the driver ran, those that failed too: one each `wal_autocheckpoint` pages, and those that start the WAL over past `_wal_limit`. |
+| `WAL.Checkpoints` | Checkpoints the driver ran, those that failed too: one each `wal_autocheckpoint` pages, one more when another process wrote meanwhile and the WAL did not start over, and those that start the WAL over past `_wal_limit`. |
 | `WAL.CheckpointTime` | The time they took. Writers of the file wait meanwhile. |
 | `WAL.SizeBytes` | How long the WAL was as the last write left it, 0 once the driver started it over. A gauge. |
 | `Errors.Full`, `IO`, `Corrupt`, `Constraint` | Errors that calls returned, by code: a full disk, a file that could not be read or written, a damaged file, a constraint that failed. |
