@@ -6,7 +6,7 @@ read_when:
   - 被问到 sqlite.Stats 有没有开销，会不会等写入
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: a1599ef5d6cd
+translatedFrom: 59b91d0265a9
 ---
 
 # 驱动的运行数据
