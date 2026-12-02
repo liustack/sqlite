@@ -1,0 +1,194 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package queue
+
+import (
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/liustack/sqlite/internal/vfs"
+)
+
+// A trial is one run of a test whose bounds wait on commits. A commit can
+// wait on the disk, and the disk of a test machine is shared: on the CI
+// runners, beside the tests of the other packages, one sync of a WAL took
+// up to 1.5s, and on a linux machine with the same load one write of it
+// took 280ms. So a trial keeps the reads, writes, syncs and truncates of
+// the files of its database that took over 10ms, and the times the process
+// could not run (roundTrace). A test runs again (trials) only when each of
+// its failures is explained by them, as late and holdEnded say. A failure
+// with no such cause fails the test at once, with what was recorded.
+type trial struct {
+	rt *roundTrace
+
+	mu    sync.Mutex
+	fails []trialFail
+}
+
+type trialFail struct {
+	msg       string
+	explained bool
+}
+
+// trials runs f up to three times, each time with a new trial: again only
+// while each failure of the trial was explained.
+func trials(t *testing.T, f func(t *testing.T, tr *trial)) {
+	t.Helper()
+	for n := 1; ; n++ {
+		tr := runTrial(t, f)
+		if !tr.failed() {
+			return
+		}
+		if !tr.explained() || n == 3 {
+			t.Fatalf("trial %d:\n%s", n, tr)
+		}
+		t.Logf("trial %d, run again:\n%s", n, tr)
+	}
+}
+
+// runTrial runs f once, with a new trial, and gives the trial.
+func runTrial(t *testing.T, f func(t *testing.T, tr *trial)) *trial {
+	t.Helper()
+	tr := &trial{rt: &roundTrace{}}
+	tr.rt.beat(t)
+	f(t, tr)
+	return tr
+}
+
+// watch has tr keep the reads, writes, syncs and truncates of the files of
+// db, a database of the test's own directory, that take over 10ms.
+func (tr *trial) watch(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var path string
+	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	ops := map[vfs.Op]string{vfs.OpRead: "read", vfs.OpWrite: "write", vfs.OpSync: "sync", vfs.OpTruncate: "truncate"}
+	watchIO(t, filepath.Dir(path), func(file string, op vfs.Op, start time.Time, took time.Duration) {
+		if took <= 10*time.Millisecond {
+			return
+		}
+		tr.rt.mu.Lock()
+		tr.rt.syncs = append(tr.rt.syncs, stallRec{from: start, to: start.Add(took), cpu: -1, sync: filepath.Base(file) + " " + ops[op]})
+		tr.rt.mu.Unlock()
+	})
+}
+
+// held gives how long, of the time from from to to, the disk held the
+// database or the process could not run, and what did.
+func (tr *trial) held(from, to time.Time) (time.Duration, string) {
+	in := func(s stallRec) time.Duration {
+		a, b := s.from, s.to
+		if a.Before(from) {
+			a = from
+		}
+		if b.After(to) {
+			b = to
+		}
+		return max(b.Sub(a), 0)
+	}
+	var lost time.Duration
+	for _, s := range tr.rt.starved() {
+		lost += in(s)
+	}
+	tr.rt.mu.Lock()
+	defer tr.rt.mu.Unlock()
+	var seen []string
+	for _, s := range tr.rt.syncs {
+		if in(s) > 0 {
+			seen = append(seen, fmt.Sprintf("%s %v at %v", s.sync, s.to.Sub(s.from).Round(time.Millisecond), s.from.Sub(from).Round(time.Millisecond)))
+		}
+	}
+	for _, s := range tr.rt.stalls {
+		if s.starving() && in(s) > 0 {
+			seen = append(seen, fmt.Sprintf("a stall %v at %v", s.to.Sub(s.from).Round(time.Millisecond), s.from.Sub(from).Round(time.Millisecond)))
+		}
+	}
+	if len(seen) == 0 {
+		return lost, "nothing"
+	}
+	return lost, strings.Join(seen, ", ")
+}
+
+// late checks that what came from from to to, within lo to hi. Late by more
+// than hi, it is explained when the disk held the database or the process
+// could not run for as long as it was late, or longer, in that time: else
+// what came would have been in time. Early is never explained.
+func (tr *trial) late(what string, from, to time.Time, lo, hi time.Duration) {
+	d := to.Sub(from)
+	if d >= lo && d <= hi {
+		return
+	}
+	msg := fmt.Sprintf("%s %v after, want %v to %v", what, d, lo, hi)
+	if d < lo {
+		tr.fail("%s", msg)
+		return
+	}
+	lost, seen := tr.held(from, to)
+	tr.add(trialFail{fmt.Sprintf("%s: the disk held the database or the process could not run for %v of it: %s", msg, lost.Round(time.Millisecond), seen), lost >= d-hi})
+}
+
+// holdEnded tells of what a hold that could not be renewed in time did at
+// at: a handler cancelled (errHoldNotRenewed), or a message taken ahead
+// given back. That is a renewal before the hold ends, with lease and renew
+// the timing of the Consume, and the renewals had lease-2*renew before: the
+// last one that wrote started lease-renew before, and the next started
+// within renew of it. It is explained when, of that time, the disk held
+// the database or the process could not run for all but a renewal at most.
+func (tr *trial) holdEnded(what string, at time.Time, lease, renew time.Duration) {
+	had := lease - 2*renew
+	lost, seen := tr.held(at.Add(-had), at)
+	tr.add(trialFail{fmt.Sprintf("%s, as the hold could not be renewed: in the %v before, the disk held the database or the process could not run for %v: %s", what, had, lost.Round(time.Millisecond), seen), lost >= had-renew})
+}
+
+// fail records a failure that no wait explains.
+func (tr *trial) fail(format string, args ...any) {
+	tr.add(trialFail{fmt.Sprintf(format, args...), false})
+}
+
+func (tr *trial) add(f trialFail) {
+	tr.mu.Lock()
+	tr.fails = append(tr.fails, f)
+	tr.mu.Unlock()
+}
+
+// failed says whether the trial failed.
+func (tr *trial) failed() bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return len(tr.fails) > 0
+}
+
+// explained says whether each failure of the trial was explained.
+func (tr *trial) explained() bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	for _, f := range tr.fails {
+		if !f.explained {
+			return false
+		}
+	}
+	return true
+}
+
+func (tr *trial) String() string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	var out []string
+	for _, f := range tr.fails {
+		mark := "not explained"
+		if f.explained {
+			mark = "explained"
+		}
+		out = append(out, fmt.Sprintf("\t%s (%s)", f.msg, mark))
+	}
+	return strings.Join(out, "\n")
+}

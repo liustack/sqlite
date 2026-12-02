@@ -1140,7 +1140,8 @@ type roundTrace struct {
 	ticks  []tickRec
 	stalls []stallRec
 	// syncs are the syncs of the files of the database that took over
-	// 10ms, as a stall of the heartbeat does.
+	// 10ms, as a stall of the heartbeat does (for TestRenew, the reads,
+	// writes and truncates too).
 	syncs []stallRec
 }
 
@@ -1162,8 +1163,9 @@ type tickRec struct {
 // GOMAXPROCS then, and how long the threads of the process waited for a
 // CPU in waitSpan, a span that ends at to and holds the stall (-1 when the
 // system does not say: processWait). Or, with sync set, a sync of that
-// file of the database that took from from to to: the disk held the
-// commit that made it, and every write of the database waited for it.
+// file of the database (or for TestRenew a read, write or truncate) that
+// took from from to to: the disk held the commit that made it, and every
+// write of the database waited for it.
 type stallRec struct {
 	from, to time.Time
 	cpu      time.Duration
@@ -1368,8 +1370,8 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
 		t.Fatal(err)
 	}
-	watchSyncs(t, filepath.Dir(path), func(file string, start time.Time, took time.Duration) {
-		if took <= 10*time.Millisecond {
+	watchIO(t, filepath.Dir(path), func(file string, op vfs.Op, start time.Time, took time.Duration) {
+		if op != vfs.OpSync || took <= 10*time.Millisecond {
 			return
 		}
 		rt.mu.Lock()
@@ -1551,36 +1553,40 @@ func TestConsumeDiskFull(t *testing.T) {
 	}
 }
 
-// syncWatchers are the functions that watchSyncs set, by the directory of
-// their database, as the path of the directory ends: one function of the
-// VFS (vfs.SetSyncWatch) tells them all.
-var syncWatchers struct {
-	sync.Mutex
-	m map[string]func(file string, start time.Time, took time.Duration)
+// ioWatchers are the functions that watchIO set, by the directory of their
+// database, as the path of the directory ends: one function of the VFS
+// (vfs.SetIOWatch) tells them all, set while there are any.
+var ioWatchers struct {
+	sync.RWMutex
+	m map[string]func(file string, op vfs.Op, start time.Time, took time.Duration)
 }
 
-// watchSyncs has f told of each sync of a file in dir until t ends: its
-// name, when it began and how long it took.
-func watchSyncs(t *testing.T, dir string, f func(file string, start time.Time, took time.Duration)) {
+// watchIO has f told of each read, write, sync and truncate of a file in dir
+// until t ends: its name, the operation, when it began and how long it took.
+func watchIO(t *testing.T, dir string, f func(file string, op vfs.Op, start time.Time, took time.Duration)) {
 	key := string(filepath.Separator) + filepath.Join(filepath.Base(filepath.Dir(dir)), filepath.Base(dir)) + string(filepath.Separator)
-	syncWatchers.Lock()
-	if syncWatchers.m == nil {
-		syncWatchers.m = map[string]func(string, time.Time, time.Duration){}
-		vfs.SetSyncWatch(func(file string, start time.Time, took time.Duration) {
-			syncWatchers.Lock()
-			defer syncWatchers.Unlock()
-			for k, f := range syncWatchers.m {
+	ioWatchers.Lock()
+	if ioWatchers.m == nil {
+		ioWatchers.m = map[string]func(string, vfs.Op, time.Time, time.Duration){}
+		vfs.SetIOWatch(func(file string, op vfs.Op, start time.Time, took time.Duration) {
+			ioWatchers.RLock()
+			defer ioWatchers.RUnlock()
+			for k, f := range ioWatchers.m {
 				if strings.Contains(file, k) {
-					f(file, start, took)
+					f(file, op, start, took)
 				}
 			}
 		})
 	}
-	syncWatchers.m[key] = f
-	syncWatchers.Unlock()
+	ioWatchers.m[key] = f
+	ioWatchers.Unlock()
 	t.Cleanup(func() {
-		syncWatchers.Lock()
-		delete(syncWatchers.m, key)
-		syncWatchers.Unlock()
+		ioWatchers.Lock()
+		delete(ioWatchers.m, key)
+		if len(ioWatchers.m) == 0 {
+			vfs.SetIOWatch(nil)
+			ioWatchers.m = nil
+		}
+		ioWatchers.Unlock()
 	})
 }

@@ -378,48 +378,82 @@ func TestPrefetchGiveBackNotWorked(t *testing.T) {
 
 // The holds of the messages taken ahead are renewed as those of the
 // messages handled: another Consume does not take them, also past the
-// length of a hold.
+// length of a hold. A renewal that waits on the disk past the hold gives
+// them back instead (trials).
 func TestPrefetchRenew(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	for _, b := range []string{"a", "b", "c"} {
-		publish(t, q, b)
-	}
-	type call struct {
-		who, body string
-		attempt   int
-	}
-	calls := make(chan call, 6)
-	started := make(chan struct{}, 1)
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		calls <- call{"first", string(m.Body), m.Attempt}
-		if string(m.Body) == "a" {
-			started <- struct{}{}
-			time.Sleep(2500 * time.Millisecond) // two holds and a half
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		for _, b := range []string{"a", "b", "c"} {
+			publish(t, q, b)
 		}
-		return nil
-	}, Workers(1), Prefetch(2), shortHold)
-	recv(t, started, "a runs")
-	if got := heldBodies(t, q); !slices.Equal(got, []string{"a", "b", "c"}) {
-		t.Fatalf("held: %q, want a, b and c", got)
-	}
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		calls <- call{"second", string(m.Body), m.Attempt}
-		return nil
-	}, shortHold)
-	var got []call
-	for range 3 {
-		got = append(got, recv(t, calls, "a message is handled"))
-	}
-	want := []call{{"first", "a", 1}, {"first", "b", 1}, {"first", "c", 1}}
-	if !slices.Equal(got, want) {
-		t.Fatalf("handled %+v, want %+v", got, want)
-	}
-	select {
-	case c := <-calls:
-		t.Fatalf("handled %+v too", c)
-	case <-time.After(200 * time.Millisecond):
-	}
+		type call struct {
+			who, body string
+			attempt   int
+		}
+		calls := make(chan call, 6)
+		started := make(chan struct{}, 1)
+		// When a hold could not be renewed in time: a was cancelled, or b
+		// and c went back.
+		var mu sync.Mutex
+		var ended []time.Time
+		end := func() {
+			mu.Lock()
+			ended = append(ended, time.Now())
+			mu.Unlock()
+		}
+		consume(t, q, func(ctx context.Context, m *Message) error {
+			calls <- call{"first", string(m.Body), m.Attempt}
+			if string(m.Body) == "a" {
+				stop := context.AfterFunc(ctx, func() {
+					if errors.Is(context.Cause(ctx), errHoldNotRenewed) {
+						end()
+					}
+				})
+				defer stop()
+				started <- struct{}{}
+				time.Sleep(2500 * time.Millisecond) // two holds and a half
+			}
+			return nil
+		}, Workers(1), Prefetch(2), shortHold, consumeFunc(func(c *consumeConfig) {
+			c.trace = func(step string, _ time.Time, _ time.Duration) {
+				if step == "give back" {
+					end()
+				}
+			}
+		}))
+		recv(t, started, "a runs")
+		if got := heldBodies(t, q); !slices.Equal(got, []string{"a", "b", "c"}) {
+			t.Fatalf("held: %q, want a, b and c", got)
+		}
+		consume(t, q, func(ctx context.Context, m *Message) error {
+			calls <- call{"second", string(m.Body), m.Attempt}
+			return nil
+		}, shortHold)
+		var got []call
+		for range 3 {
+			got = append(got, recv(t, calls, "a message is handled"))
+		}
+		select {
+		case c := <-calls:
+			got = append(got, c)
+		case <-time.After(200 * time.Millisecond):
+		}
+		want := []call{{"first", "a", 1}, {"first", "b", 1}, {"first", "c", 1}}
+		if slices.Equal(got, want) {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(ended) == 0 {
+			tr.fail("handled %+v, want %+v", got, want)
+			return
+		}
+		for _, at := range ended {
+			tr.holdEnded(fmt.Sprintf("handled %+v, want %+v: a was cancelled or b and c went back", got, want), at, time.Second, 100*time.Millisecond)
+		}
+	})
 }
 
 // A message taken ahead whose hold cannot be renewed goes back before the
