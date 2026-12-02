@@ -17,6 +17,8 @@ One SQLite file takes one writer at a time. The driver puts the autocommit write
 1. **Find what limits the writes, and scale up.** A faster disk or a faster CPU costs no change in your program.
 2. **Then split the data into several database files.** Each file has its own write lock, so writes to different files run at the same time. With `synchronous=FULL` this raises the write rate when each file has writers of its own. With `NORMAL` it does not, and can lower it (see below).
 
+This is about writes. Reads in WAL mode do not wait for the write lock, and one file serves reads on every core at once. On a Mac (Apple M4, 4 cores used, no writes), one file took 1.7 to 1.9 million reads of one row by its key a second, from 16 or 64 goroutines. At that rate the limit was the lock of `database/sql`'s pool of connections, one for each `sql.DB`, not SQLite, and 8 files read about 1.5 times as many. Few programs come near that, so do not split a file for reads: more cores, an index or a cache do more.
+
 ## 1. Scale up first
 
 What stops a write depends on `synchronous`:
@@ -83,6 +85,12 @@ A server does not run the loop above. Its handlers wait for the network between 
 - **With 64 connections and a random pause of 0 to 2 ms between requests,** the clients set the pace and the rows a second were the same, about 57,000, with 1, 2, 4 and 8 files.
 
 So a server loses less than the loop does, and on this machine it did not gain anything from more files either. This is one machine and one test. Measure with your own requests.
+
+### When reads share the machine
+
+The numbers above are of a program that only writes. Reads beside the writes take CPU, so the writers get less of it and merge less, and the ceiling is lower. On the Mac (Apple M4, `GOMAXPROCS` 4, `NORMAL`, 64 goroutines writing one file), 16 more goroutines reading one row by its key without pause took the writes from 686,000 rows a second to 76,000, while the reads came to 483,000 a second. A commit carried 22 rows without the reads and less than 1 with them. With the reads, more files did not write less: 1, 2, 4 and 8 files wrote 76,000, 84,000, 74,000 and 101,000 rows a second. The WAL grew to 64 to 128 MiB, as it does when short reads overlap without a gap (see [wal-growth.md](wal-growth.md)).
+
+In this test every core was busy all the time, so a server with idle CPU loses less. The write ceiling of a program that only writes is not the ceiling of one that also reads: measure with your own mix of reads and writes.
 
 ## What each file costs
 
