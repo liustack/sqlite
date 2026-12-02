@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.4.0 (2026-12-02)
 
 - **Breaking: the queue no longer moves messages from the table of v0.2.** `queue.New` does not look for the v0.2 table `liustack_queue`, does not move its messages, and does not put triggers on it. A program still running on that table must finish its messages before it upgrades. IDs of the queue start from 1.
 - **A failed sync of the database file no longer loses committed writes in WAL mode.** When a read was open, a checkpoint could copy pages into the database without syncing it. If a later sync of the database then failed, Linux could drop those pages and report the next sync as good, and the WAL started over on top of the only other copy: writes told committed were lost, and reads returned rows as they were before them. On linux and darwin, such a failure now stops the database in the process, as a failed sync of the WAL already did: calls on it fail until every connection that has it open is closed, then the next connection rebuilds it from the WAL with nothing lost. With replication, it costs a full copy. On windows SQLite's own behavior is kept, as for the WAL. See [architecture.md](docs/architecture.md#when-a-sync-of-the-wal-or-the-database-fails).
