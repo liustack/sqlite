@@ -646,9 +646,10 @@ type job struct {
 	// returned without a worker: given back, or forgotten (unahead).
 	// ahead says it waits, worker that it holds a worker, and returned
 	// that its handler returned, or that it left ahead without one: then
-	// neither watchHold nor renew act on it but to renew its hold until its
-	// result is written. ctx and cancel are set as it gets a worker, or
-	// just before: a job that is neither ahead nor returned has them.
+	// neither watchHold nor renew act on it but to renew the hold of one
+	// whose handler ran until its result is written. ctx and cancel are set
+	// as it gets a worker, or just before: a job that is neither ahead nor
+	// returned has them, and one that left ahead without a worker does not.
 	ahead, worker, returned bool
 	// holdEnds is when the hold of the message ends at the earliest, by
 	// the clock of Go: a hold counted from just before the take or the
@@ -1752,9 +1753,12 @@ func (c *consumer) renew() (err error) {
 
 // renewing says whether renew renews the hold of j: taken ahead, a
 // handler that runs with its context not ended, or one that returned with
-// its result not yet written. j.ctx is nil while j waits ahead. c.mu is
-// held.
-func (j *job) renewing() bool { return j.ahead || j.returned || j.ctx.Err() == nil }
+// its result not yet written. Not one that left ahead without a handler:
+// it goes back, or was forgotten. j.ctx is nil while j waits ahead, and
+// stays nil unless j gets a worker. c.mu is held.
+func (j *job) renewing() bool {
+	return j.ahead || j.ctx != nil && (j.returned || j.ctx.Err() == nil)
+}
 
 // shutdown ends Consume once ctx ended, or the database failed for too
 // long (err): it waits for the handlers, cancels those that do not return,

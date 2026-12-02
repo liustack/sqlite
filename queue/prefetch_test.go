@@ -515,6 +515,27 @@ func TestPrefetchRenewRetry(t *testing.T) {
 	}
 }
 
+// renew renews the hold of a message taken ahead, and of one whose
+// handler returned with its result not yet written, but not of one taken
+// ahead that left without a handler, as it goes back: a renewal then would
+// keep it held for a hold more if the give-back failed.
+func TestPrefetchRenewing(t *testing.T) {
+	c := &consumer{cfg: consumeConfig{t: timing{renew: time.Second}}, held: map[holdKey]*job{}}
+	ahead := &job{token: 1, holdEnds: time.Now().Add(time.Hour)}
+	left := &job{token: 2, holdEnds: time.Now().Add(time.Hour)}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	handled := &job{token: 3, ctx: ctx, cancel: cancel, returned: true}
+	c.mu.Lock()
+	c.hold(ahead)
+	c.hold(left)
+	c.unahead(left)
+	c.mu.Unlock()
+	defer ahead.watch.Stop()
+	if !ahead.renewing() || left.renewing() || !handled.renewing() {
+		t.Fatalf("renewing: taken ahead %v, left ahead %v, handled %v, want true, false, true", ahead.renewing(), left.renewing(), handled.renewing())
+	}
+}
+
 // cancelAt counts a message taken ahead, which has no context yet:
 // watchHold gives it back a renewal before its hold ends, so a renewal
 // that failed is tried again before then, also when no handler would be
