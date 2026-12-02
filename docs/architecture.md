@@ -115,14 +115,14 @@ What a program sees of it:
 - A connection with an attached database has SQLite's own automatic checkpoints until it detaches: they cover every database of the connection, and the driver's only the main one.
 - Writers of other processes checkpoint as SQLite does, and the checkpoints of a replicated file are its replicator's.
 
-## When a sync of the WAL fails
+## When a sync of the WAL or the database fails
 
 When an fsync fails, Linux marks the pages it could not write clean. They still read back from memory and the next fsync succeeds, but once the kernel drops them they read back as the disk holds them. With `synchronous=NORMAL`, SQLite syncs the WAL only when it checkpoints, so after that sync fails, the next checkpoint copies frames that may not be on disk into the database. SQLite's own VFS lets it, and the database is damaged once the pages are dropped.
 
 So on linux and darwin, the first failed sync of a WAL stops it in the process:
 
 - The WAL is cut at the first byte written since its last good sync, as long as no other process has the database open. This removes the frames that may not be on disk, from the file and from memory. Writes and syncs of one WAL never overlap, so the cut never takes a commit another sync already made durable. Frames that a checkpoint may already have copied into the database are kept too: without them, older frames left in the WAL would be read in place of newer pages of the database. Such frames come from a checkpoint of another process, or of this one under `synchronous=OFF`.
-- Every read, write and sync of the WAL then fails, and no connection can open it. The process no longer writes the database file either, so a checkpoint that was running copies nothing more.
+- Every read, write and sync of the WAL then fails, and no connection can open it. The connections of the process that have the WAL open no longer read or write the database file either, so a checkpoint that was running copies nothing more.
 - `database/sql` drops each connection of that database (main or attached) when it takes it from its pool or gives it back (`IsValid`). Connections of other databases are not touched.
 - The WAL opens again once it is cut and no connection of the process has it open. The next connection, of any process, then rebuilds the WAL index from the frames on disk. Until then the WAL index still counts the frames cut, so a process that opens the database meanwhile finds it locked: it waits, and gets an error after about ten seconds.
 - While another process has the database open, the WAL is not cut and stays stopped here. That process shares the WAL index, which counts the frames: it would write past a cut and read the gap as empty pages. Once it is gone, the WAL is cut if the WAL, its index and the database are still as the failed sync left them. If they are not, that process wrote or made a checkpoint meanwhile, no cut is safe any more, and the WAL opens as it is.
@@ -132,6 +132,8 @@ So on linux and darwin, the first failed sync of a WAL stops it in the process:
 The cost: with `synchronous=NORMAL`, what was committed since the last good sync of the WAL is lost, as on a power loss. With `synchronous=FULL` nothing told committed is lost, since a commit whose sync failed never joined the WAL. Until the WAL opens again, every call on the database fails. A connection that no one takes keeps it stopped: a `sql.Conn` or `sql.Tx` the program keeps open, or the idle connections of another `sql.DB` of the same file that gets no calls. `SetConnMaxIdleTime` lets `database/sql` close such idle connections. On windows SQLite's own behavior is kept.
 
 Another process is not stopped. One that has the database open when the sync fails goes on as with SQLite's own VFS: the frames that may not be on disk stay in the WAL, and it may still copy them into the database. This process stays stopped as long as the other has the database open. The same holds for a process that opens the database after a cut failed and this process closed it. So the protection is whole only for a database that one process opens.
+
+A failed sync of the database in WAL mode stops the WAL in the same way, with nothing to cut. A checkpoint that an open read holds back copies some frames into the database without syncing it, and from then on reads take those pages from the database, not from the WAL. When a later sync of the database fails, the kernel may drop those pages too, and the next sync succeeds. With SQLite's own VFS, the next checkpoint then counts every frame as copied, the next commit starts the WAL over on top of them, and a write told committed is gone: reads find the rows as they were before it, or a damaged database. Stopped, the WAL keeps every frame. When it opens again, the next connection builds the WAL index from the frames on disk, with none counted as copied, and its checkpoint copies every frame again. So nothing told committed is lost, with `synchronous` FULL or NORMAL. Until the WAL opens again, calls on the database fail as above, and another process is not stopped.
 
 ## When a sync of the rollback journal fails
 

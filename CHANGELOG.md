@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **A failed sync of the database file no longer loses committed writes in WAL mode.** When a read was open, a checkpoint could copy pages into the database without syncing it. If a later sync of the database then failed, Linux could drop those pages and report the next sync as good, and the WAL started over on top of the only other copy: writes told committed were lost, and reads returned rows as they were before them. Such a failure now stops the database in the process, as a failed sync of the WAL already did: calls on it fail until every connection that has it open is closed, then the next connection rebuilds it from the WAL with nothing lost. With replication, it costs a full copy. See [architecture.md](docs/architecture.md#when-a-sync-of-the-wal-or-the-database-fails).
+
 ## v0.3.1 (2026-12-02)
 
 - **A long write transaction no longer cancels the handlers of a `Consume`.** When a transaction of the program held the write lock past `busy_timeout` (5 seconds unless the DSN sets one) as `Consume` renewed the holds of its messages, the renewal failed and was tried again only 10 seconds later, as every running handler had its context cancelled already: their messages came again once the holds ended, and ran a second time. A renewal that fails is now tried again at once, then less and less often, so a transaction that holds the write lock for less than 10 seconds no longer cancels a handler. A renewal that fails writes nothing, and the queue writes no more renewals than before.
