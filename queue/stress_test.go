@@ -505,7 +505,7 @@ type point struct {
 // stay at what that window brings, however long the test runs. It gives
 // the time of the first point that fails, or the zero time. The window of
 // a point is longer by the stalls of starved within it, times the process
-// got no CPU, in order, none overlapping (nil: none).
+// could not run, in order, none overlapping (nil: none).
 func steady(t *testing.T, what string, points []point, warm time.Time, window time.Duration, slack int, starved []stallRec) time.Time {
 	t.Helper()
 	checked := 0
@@ -525,7 +525,7 @@ func steady(t *testing.T, what string, points []point, warm time.Time, window ti
 		if limit := int(p.came-from) + slack; p.rows > limit {
 			span := window.String()
 			if d := p.at.Sub(start); d > window {
-				span = fmt.Sprintf("%v (%v and %v the process got no CPU or the disk held a commit)", d, window, d-window)
+				span = fmt.Sprintf("%v (%v and %v the process could not run or the disk held a commit)", d, window, d-window)
 			}
 			t.Errorf("%v in: %d %s, want at most %d, what came in the last %s and %d", p.at.Sub(points[0].at), p.rows, what, limit, span, slack)
 			return p.at
@@ -672,6 +672,7 @@ func TestKeysSteady(t *testing.T) {
 	keep, every := 150*time.Millisecond, 25*time.Millisecond
 	db := openDB(t)
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.keepKey, l.every = keep, every }))
+	rt := traceRounds(t, db, q)
 	type done struct {
 		key string
 		at  time.Time // before the handler returned, so before its result
@@ -744,8 +745,15 @@ func TestKeysSteady(t *testing.T) {
 	stopSample()
 	r.alive(t)
 	// A key goes once keepKey passed and then a round of cleanup, which
-	// starts each every and may wait a little for the write lock.
-	steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50, nil)
+	// starts each every and may wait a little for the write lock. Cleanup
+	// cannot run while the process cannot or the disk holds a commit:
+	// the window is longer by each time that happened within it, measured
+	// in this run, as for the dead messages (TestDeadCapped).
+	starved := rt.starved()
+	t.Logf("%d times the process could not run or the disk held a commit", len(starved))
+	if at := steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50, starved); !at.IsZero() {
+		rt.log(t, points, at, "rows")
+	}
 	for _, b := range mustDrop {
 		mu.Lock()
 		got := again[b]
@@ -829,7 +837,7 @@ func TestStoppedSubscription(t *testing.T) {
 
 // A sync of the WAL that takes slowSync, once the run is warm, holds every
 // write of the database, cleanup too, while the process has CPU: the
-// window is longer by it, as by a time the process got no CPU.
+// window is longer by it, as by a time the process could not run.
 func TestStoppedSubscriptionSlowSync(t *testing.T) {
 	stoppedSubscription(t, 500*time.Millisecond)
 }
@@ -950,12 +958,12 @@ func stoppedSubscription(t *testing.T, slowSync time.Duration) {
 	r.alive(t)
 	points, sizes = points[:inRun], sizes[:inRun]
 	warm := points[0].at.Add(warmUp)
-	// Cleanup cannot run while the process gets no CPU: the window is
-	// longer by each time that happened within it, measured in this run.
+	// Cleanup cannot run while the process cannot: the window is longer by
+	// each time that happened within it, measured in this run.
 	// A failure says how long a commit took, before the run and in it, and
 	// what each round of cleanup did.
 	starved := rt.starved()
-	t.Logf("a commit takes %v, and %d times the process got no CPU or the disk held a commit", commit, len(starved))
+	t.Logf("a commit takes %v, and %d times the process could not run or the disk held a commit", commit, len(starved))
 	if at := steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, starved); !at.IsZero() {
 		rt.log(t, points, at, "rows of the stopped subscription")
 	}
@@ -1094,20 +1102,21 @@ func TestDeadCapped(t *testing.T) {
 	for i := range points {
 		points[i].rows -= maxDead
 	}
-	// Cleanup cannot run while the process gets no CPU, so the window is
-	// longer by each time that happened within it, and by nothing else:
-	// the heartbeat ran over 10ms late, and the process used less than a
-	// tenth of the CPU its threads could have used meanwhile. Each such
-	// time is measured as it happens, in this run: the window does not
-	// assume a slow machine. A stall while the process used the CPU, for
-	// a busy loop of its own say, does not count, and with no stall the
-	// window is as above.
+	// Cleanup cannot run while the process cannot, so the window is longer
+	// by each time that happened within it, and by nothing else: the
+	// heartbeat ran over 10ms late, and meanwhile the process used less
+	// than a tenth of the CPU its threads could have used, or the system
+	// kept its threads waiting for a CPU as long as that (starving). Each
+	// such time is measured as it happens, in this run: the window does
+	// not assume a slow machine. A stall while the process used the CPU,
+	// for a busy loop of its own say, on cores it did not wait for, does
+	// not count, and with no stall the window is as above.
 	starved := rt.starved()
 	var lost time.Duration
 	for _, s := range starved {
 		lost += s.to.Sub(s.from)
 	}
-	t.Logf("%d times the process got no CPU or the disk held a commit, %v in all", len(starved), lost)
+	t.Logf("%d times the process could not run or the disk held a commit, %v in all", len(starved), lost)
 	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10, starved); !at.IsZero() {
 		rt.log(t, points, at, "dead over maxDead")
 	}
@@ -1119,8 +1128,8 @@ func TestDeadCapped(t *testing.T) {
 // changed, and each tick of the ticker of a Consume, with how late it came.
 // And when the goroutines of the process did not run: a heartbeat due each
 // millisecond that runs over 10ms late, with the CPU time the process used
-// meanwhile, which says whether the process got no CPU or used it for
-// something else.
+// meanwhile and the time its threads waited for a CPU, which say whether
+// the process could not run or used the CPU for something else.
 type roundTrace struct {
 	every time.Duration
 	names map[string]string
@@ -1149,14 +1158,18 @@ type tickRec struct {
 }
 
 // A stallRec is a time the heartbeat did not run, from from to to, the CPU
-// time the process used meanwhile (-1 when it could not be read) and
-// GOMAXPROCS then. Or, with sync set, a sync of that file of the database
-// that took from from to to: the disk held the commit that made it, and
-// every write of the database waited for it.
+// time the process used meanwhile (-1 when it could not be read),
+// GOMAXPROCS then, and how long the threads of the process waited for a
+// CPU in waitSpan, a span that ends at to and holds the stall (-1 when the
+// system does not say: processWait). Or, with sync set, a sync of that
+// file of the database that took from from to to: the disk held the
+// commit that made it, and every write of the database waited for it.
 type stallRec struct {
 	from, to time.Time
 	cpu      time.Duration
 	procs    int
+	wait     time.Duration
+	waitSpan time.Duration
 	sync     string
 }
 
@@ -1166,15 +1179,28 @@ func (s stallRec) noCPU() bool {
 	return s.cpu >= 0 && 10*s.cpu < s.to.Sub(s.from)*time.Duration(s.procs)
 }
 
-// starved gives the stalls in which the process got no CPU, and the syncs
-// that held a commit of the database, in order, none overlapping: two that
-// overlap are one.
+// starving says whether the process could not run in the stall: it got no
+// CPU, or the system kept its threads, ready to run, waiting for one: as
+// long in all as the time the wait was measured over, as if one of them
+// waited all along. That time holds the stall and is a little longer at
+// most (beat). A process busy with work of its own, on a machine with
+// cores to spare, waits for none: such a stall does not count.
+func (s stallRec) starving() bool {
+	if s.noCPU() {
+		return true
+	}
+	return s.wait >= 0 && s.wait >= max(s.to.Sub(s.from), s.waitSpan)
+}
+
+// starved gives the stalls in which the process could not run (starving),
+// and the syncs that held a commit of the database, in order, none
+// overlapping: two that overlap are one.
 func (rt *roundTrace) starved() []stallRec {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	var out []stallRec
 	for _, s := range rt.stalls {
-		if s.noCPU() {
+		if s.starving() {
 			out = append(out, s)
 		}
 	}
@@ -1216,7 +1242,17 @@ func (rt *roundTrace) beat(t *testing.T) {
 			}
 			return d
 		}
+		wait := func() time.Duration {
+			d, err := processWait()
+			if err != nil {
+				return -1
+			}
+			return d
+		}
 		last, lastCPU := time.Now(), cpu()
+		// The wait is read each 10ms or so, not at each beat: on linux it
+		// reads a file for each thread.
+		waitAt, waited := last, wait()
 		for {
 			select {
 			case <-stop:
@@ -1229,9 +1265,16 @@ func (rt *roundTrace) beat(t *testing.T) {
 				if used >= 0 && lastCPU >= 0 {
 					r.cpu = used - lastCPU
 				}
+				r.wait = -1
+				if w := wait(); w >= 0 && waited >= 0 {
+					r.wait, r.waitSpan = w-waited, now.Sub(waitAt)
+					waitAt, waited = now, w
+				}
 				rt.mu.Lock()
 				rt.stalls = append(rt.stalls, r)
 				rt.mu.Unlock()
+			} else if now.Sub(waitAt) >= 10*time.Millisecond {
+				waitAt, waited = now, wait()
 			}
 			last, lastCPU = now, used
 		}
@@ -1242,8 +1285,8 @@ func (rt *roundTrace) beat(t *testing.T) {
 	})
 }
 
-// A heartbeat that runs as due has no stall in which the process got no
-// CPU, on windows too, where the clock of Go moves a tick of the system's
+// A heartbeat that runs as due has no stall in which the process could not
+// run, on windows too, where the clock of Go moves a tick of the system's
 // timer at a time: a heartbeat of an idle process sees it move 15.6ms at
 // once, in which the process used no CPU. Half the time of the test lets
 // a real stall or two be.
@@ -1257,8 +1300,59 @@ func TestBeatSteps(t *testing.T) {
 		lost += s.to.Sub(s.from)
 	}
 	if lost > run/2 {
-		t.Errorf("the process got no CPU for %v of %v, by %d stalls of the heartbeat", lost, run, len(rt.starved()))
+		t.Errorf("the process could not run for %v of %v, by %d stalls of the heartbeat", lost, run, len(rt.starved()))
 	}
+}
+
+// A stall is time the process could not run when it got no CPU, or when
+// the system kept its threads waiting for one at least as long as the
+// stall: as on a runner with 4 cores shared with the tests of 3 other
+// packages, where the heartbeat stalled 86ms while the process used 52ms
+// of CPU, more than a tenth of what 4 threads could have used.
+func TestStallStarving(t *testing.T) {
+	t.Parallel()
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	at := time.Now()
+	stall := func(d, cpu, wait time.Duration) stallRec {
+		return stallRec{from: at, to: at.Add(d), cpu: cpu, procs: 4, wait: wait}
+	}
+	spanned := func(s stallRec, span time.Duration) stallRec {
+		s.waitSpan = span
+		return s
+	}
+	for _, c := range []struct {
+		name string
+		s    stallRec
+		want bool
+	}{
+		{"no CPU, the wait unknown", stall(ms(86), ms(1), -1), true},
+		{"no CPU, no wait", stall(ms(86), ms(1), 0), true},
+		{"CPU, the wait unknown", stall(ms(86), ms(52), -1), false},
+		{"CPU, a short wait", stall(ms(86), ms(52), ms(85)), false},
+		{"CPU, a wait as long as the stall", stall(ms(86), ms(52), ms(86)), true},
+		{"CPU, a longer wait", stall(ms(86), ms(52), ms(300)), true},
+		{"the CPU unknown, a long wait", stall(ms(86), -1, ms(300)), true},
+		{"a wait as long as the stall, read over more", spanned(stall(ms(86), ms(52), ms(90)), ms(96)), false},
+		{"a wait as long as the time read over", spanned(stall(ms(86), ms(52), ms(96)), ms(96)), true},
+	} {
+		if got := c.s.starving(); got != c.want {
+			t.Errorf("%s: starving() = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// The time the threads of the process waited for a CPU can be read where
+// the system says it: on darwin and linux.
+func TestProcessWait(t *testing.T) {
+	t.Parallel()
+	d, err := processWait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d < 0 && runtime.GOOS != "windows" {
+		t.Fatalf("no wait read on %s", runtime.GOOS)
+	}
+	t.Logf("the threads waited %v for a CPU so far", d)
 }
 
 // traceRounds has the cleanup of q told to a roundTrace, and runs its
@@ -1364,14 +1458,20 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time, rows s
 	for _, s := range rt.stalls {
 		text := fmt.Sprintf("stall: the heartbeat, due each 1ms, did not run for %v (until %s), ", s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
 		if s.cpu < 0 {
-			text += "the CPU time of the process could not be read: the window is not longer for it"
+			text += "the CPU time of the process could not be read"
 		} else {
-			text += fmt.Sprintf("and the process used %v of CPU meanwhile (GOMAXPROCS %d): ", s.cpu.Round(10*time.Microsecond), s.procs)
-			if s.noCPU() {
-				text += "no CPU, the window is longer for it"
-			} else {
-				text += "it had CPU, the window is not longer for it"
-			}
+			text += fmt.Sprintf("the process used %v of CPU meanwhile (GOMAXPROCS %d)", s.cpu.Round(10*time.Microsecond), s.procs)
+		}
+		if s.wait >= 0 {
+			text += fmt.Sprintf(", and its threads waited %v for a CPU in %v", s.wait.Round(10*time.Microsecond), max(s.to.Sub(s.from), s.waitSpan).Round(10*time.Microsecond))
+		}
+		switch {
+		case s.noCPU():
+			text += ": no CPU, the window is longer for it"
+		case s.starving():
+			text += ": no CPU for its threads, the window is longer for it"
+		default:
+			text += ": it could run, the window is not longer for it"
 		}
 		lines = append(lines, line{s.from, text})
 	}
