@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -747,4 +748,60 @@ func TestShmReadOnlyParam(t *testing.T) {
 	}
 	lockT(t, "shared 3", f.ShmLock(3, 1, ShmLock|ShmShared), OK)
 	f.ShmUnmap(false)
+}
+
+// SetIOWatch is told of each read, write, truncate and sync of a file, in
+// order, with how long each took: the time SetFault's function took too.
+func TestIOWatch(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "watch.db")
+	f := openT(t, name, mainDB)
+	type seen struct {
+		op   Op
+		took time.Duration
+	}
+	var mu sync.Mutex
+	var got []seen
+	SetIOWatch(func(path string, op Op, start time.Time, took time.Duration) {
+		if path != name {
+			return
+		}
+		mu.Lock()
+		got = append(got, seen{op, took})
+		mu.Unlock()
+	})
+	t.Cleanup(func() { SetIOWatch(nil) })
+	const slow = 20 * time.Millisecond
+	SetFault(func(path string, op Op) int {
+		if path == name && op == OpSync {
+			time.Sleep(slow)
+		}
+		return OK
+	})
+	t.Cleanup(func() { SetFault(nil) })
+	if rc := f.WriteAt([]byte("hello"), 0); rc != OK {
+		t.Fatalf("WriteAt = %d", rc)
+	}
+	if rc := f.ReadAt(make([]byte, 5), 0); rc != OK {
+		t.Fatalf("ReadAt = %d", rc)
+	}
+	if rc := f.Truncate(2); rc != OK {
+		t.Fatalf("Truncate = %d", rc)
+	}
+	if rc := f.Sync(SyncNormal); rc != OK {
+		t.Fatalf("Sync = %d", rc)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []Op{OpWrite, OpRead, OpTruncate, OpSync}
+	if len(got) != len(want) {
+		t.Fatalf("watched %v, want the ops %v", got, want)
+	}
+	for i, s := range got {
+		if s.op != want[i] {
+			t.Errorf("op %d = %v, want %v", i, s.op, want[i])
+		}
+	}
+	if s := got[3]; s.took < slow {
+		t.Errorf("the sync took %v, want at least the %v the fault slept", s.took, slow)
+	}
 }
