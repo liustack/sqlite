@@ -343,7 +343,8 @@ func TestPrefetchRenew(t *testing.T) {
 // A message taken ahead whose hold cannot be renewed goes back before the
 // hold ends, the take not counted, as the handler that runs has its
 // context cancelled. While renewals fail, Consume takes nothing ahead: it
-// could not hold it.
+// could not hold it. That lasts once no hold is left to renew, a's context
+// ended and b and c gone: the test looks for a second, ten polls.
 func TestPrefetchHoldNotRenewed(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -353,6 +354,7 @@ func TestPrefetchHoldNotRenewed(t *testing.T) {
 	started := make(chan struct{}, 1)
 	cause := make(chan error, 1)
 	release := make(chan struct{})
+	var takes atomic.Int32
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		if string(m.Body) == "a" {
 			started <- struct{}{}
@@ -361,7 +363,13 @@ func TestPrefetchHoldNotRenewed(t *testing.T) {
 			<-release // keeps the worker
 		}
 		return nil
-	}, Workers(1), Prefetch(2), shortHold)
+	}, Workers(1), Prefetch(2), shortHold, timed(func(t *timing) { t.poll = 100 * time.Millisecond }), consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, _ time.Time, _ time.Duration) {
+			if step == "take" {
+				takes.Add(1)
+			}
+		}
+	}))
 	defer close(release)
 	recv(t, started, "a runs")
 	if got := heldBodies(t, q); !slices.Equal(got, []string{"a", "b", "c"}) {
@@ -375,9 +383,14 @@ func TestPrefetchHoldNotRenewed(t *testing.T) {
 		return slices.Equal(column(t, db, `SELECT CAST(body AS TEXT) FROM `+defaultTable+` WHERE state = ? AND attempt = 0 ORDER BY id`, stateWaiting), []string{"b", "c"})
 	}
 	eventually(t, 5*time.Second, "b and c back, not counted, as a still runs", back)
-	time.Sleep(500 * time.Millisecond) // five renewals that fail
-	if !back() {
-		t.Fatalf("b and c: %+v, want them still waiting: nothing is taken ahead while renewals fail", rowsOf(t, db, defaultTable, "id > 1"))
+	before := takes.Load()
+	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if !back() {
+			t.Fatalf("b and c: %+v, want them still waiting: nothing is taken ahead while renewals fail", rowsOf(t, db, defaultTable, "id > 1"))
+		}
+	}
+	if n := takes.Load() - before; n != 0 {
+		t.Fatalf("%d takes once b and c went back, want none while renewals fail", n)
 	}
 }
 

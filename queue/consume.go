@@ -609,9 +609,11 @@ type consumer struct {
 	// stopping is set once Consume stops: no handler starts, and ahead
 	// stays empty.
 	stopping bool
-	// unrenewed is set while the renewals of the holds fail: Consume takes
-	// no message ahead, which it could not keep held, but only for the
-	// workers that are free.
+	// unrenewed says that the last renewal that ran failed: Consume then
+	// takes no message ahead, which it could not keep held, but only for
+	// the workers that are free. A renewal with no hold to renew does not
+	// run, and leaves it: it is cleared by the first renewal that works,
+	// which comes once a message is held again.
 	unrenewed bool
 	// freed gets a value when a message leaves held, or its worker.
 	freed chan struct{}
@@ -1647,10 +1649,13 @@ func (c *consumer) cancelAt(after time.Time) time.Time {
 // renewal: a handler that stops when its context is cancelled does not
 // run at once with theirs, as one past MaxRun does not with the next take.
 func (c *consumer) renew() (err error) {
+	ran := false
 	defer func() {
-		c.mu.Lock()
-		c.unrenewed = err != nil
-		c.mu.Unlock()
+		if ran {
+			c.mu.Lock()
+			c.unrenewed = err != nil
+			c.mu.Unlock()
+		}
 	}()
 	var held [][2]int64
 	c.mu.Lock()
@@ -1666,6 +1671,7 @@ func (c *consumer) renew() (err error) {
 	if len(held) == 0 {
 		return nil
 	}
+	ran = true
 	list, err := json.Marshal(held)
 	if err != nil {
 		return err
