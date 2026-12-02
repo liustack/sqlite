@@ -92,3 +92,49 @@ func TestWALStopped(t *testing.T) {
 	}
 	sameAs(t, c, name)
 }
+
+// A failed sync of the database stops the WAL too, and cuts nothing. The
+// capturer closes its connections all the same, so that the WAL opens again,
+// and stages a full copy.
+func TestDatabaseSyncStopped(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(NORMAL)")
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	step(t, c)
+	copies := c.FullCopies()
+
+	failed := failNextSync(t, name)
+	err := c.checkpoint(ctx)
+	if err == nil || !failed.Load() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
+	}
+	if !vfs.WALStopped(name) {
+		t.Fatal("the WAL is not stopped")
+	}
+	ok := false
+	for range 10 {
+		c.Sync(ctx)
+		if _, err := db.Exec("INSERT INTO t VALUES (2)"); err == nil {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		t.Fatal("the database does not take writes again")
+	}
+	step(t, c)
+	if c.FullCopies() != copies+1 {
+		t.Fatalf("%d full copies after the failure", c.FullCopies()-copies)
+	}
+	sameAs(t, c, name)
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("%d rows, %v: want 2", n, err)
+	}
+}
