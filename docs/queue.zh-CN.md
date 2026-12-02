@@ -1,15 +1,14 @@
 ---
-summary: '怎么用 queue 包把消息队列放在数据库里：和你自己的写入一起发布、用 Consume 处理消息、处理失败或进程死掉时消息会怎样、死信、订阅、队列留什么留多久、它的限制，以及怎么从 v0.2 升级'
+summary: '怎么用 queue 包把消息队列放在数据库里：和你自己的写入一起发布、用 Consume 处理消息、处理失败或进程死掉时消息会怎样、死信、订阅、队列留什么留多久，以及它的限制'
 read_when:
   - 想把活儿丢到后台去做（发邮件、调 webhook、调别的服务），又不想上 Redis 或消息中间件
   - 想等程序的某次写入提交了才开始干活
   - 想把一个事件发给程序里的好几个部分
   - 被问到队列保证什么，或者进程死掉时消息会怎样
   - 想更快清掉一大批积压的消息（Prefetch）
-  - 升级用了 v0.2 队列（Push、Pop、Ack）的程序
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: feffd98b2a7d
+translatedFrom: f9aaef5140ac
 ---
 
 # 放在数据库里的队列
@@ -431,41 +430,3 @@ func publishEvery(ctx context.Context, q *queue.Queue, name string, period time.
 - **正文最多 1 MiB，一个队列最多 64 个订阅，** 每个订阅都有每条正文的一份。
 - **占用跟着机器的时钟走。** 时钟往前跳，占用可能提前到期，消息被处理两次。时钟往回跳，消息来得晚一些。
 - **不理 context 的处理函数**，在它返回之前一直占着它的名额和它的 goroutine。
-
-## 从 v0.2 升级
-
-v0.2 的接口没有了，用了它的程序在 v0.3 下编译不过。各自改用什么：
-
-| v0.2 | v0.3 |
-| --- | --- |
-| `q.Push(ctx, db, body)` | `q.Publish(ctx, body)` |
-| `q.Push(ctx, tx, body)` | `q.PublishTx(ctx, tx, body)` |
-| `queue.Key(k)` | `queue.Dedup(k)`。key 在消息处理完后留 24 小时，不是 7 天。 |
-| `PushOption` | `PublishOption`。`queue.Delay` 还在，`queue.At` 是新加的。 |
-| `q.Pop`、`q.PopN` 和围着它们写的循环 | `q.Consume(ctx, handler)` |
-| `m.Ack`、`q.AckAll` | 处理函数返回 nil。 |
-| `m.Retry(ctx, delay, err)` | 处理函数返回 `err`，等多久由队列定。`queue.RetryIn(d)` 等 `d`，这次取走不算数。 |
-| `m.Fail(ctx, err)` | 处理函数返回 `queue.NoRetry(err)`。 |
-| `m.Release`、`q.ReleaseAll` | 不用了：停机时 `Consume` 会把被它叫停的处理函数手上的消息还回去。 |
-| `m.Extend`、`q.ExtendAll`、`queue.Timeout`、`m.Deadline` | 不用了：处理函数在跑，`Consume` 就一直为它占着消息。`queue.MaxRun` 限制处理函数最多跑多久，到了它的 context 就结束。 |
-| `queue.MaxAttempts(n)`，`New` 的选项 | `queue.MaxAttempts(n)`，`Consume` 的选项。不给时是 20，不是 10。 |
-| `queue.ErrExpired` | 不用了：队列只在占着消息的时候才写结果。 |
-| `queue.Execer` | `PublishTx` 接受一个 `*sql.Tx`。 |
-| `queue.MaxBatch` | 不用了：`Consume` 一次最多取 `Workers` 条。 |
-| `queue.DefaultTable`（`liustack_queue`） | 现在的表是 `_liustack_queue` 和 `_liustack_queue_subs`。 |
-| 在表上用 SQL 管死信 | `q.Dead`、`q.Requeue`、`q.Delete` 和 `q.Stats`。死信现在 30 天后删掉。 |
-
-**消息会自己搬过来。** v0.2 没给 `Table` 时，把消息存在 `liustack_queue` 里。没给 `Table` 的队列，`New` 会把这个队列的消息从那里搬过来，之后每一轮清理再把 v0.2 进程新留下的搬过来：
-
-- 在等的消息，和时限已经过了的消息，搬过来接着等，保留它的到点时间、key 和取走次数。
-- 确认过的消息，key 照 v0.2 本来会留的那么久留着：从 `Ack` 起 7 天。
-- 死信搬过来还是死信，它的 30 天从搬的时候算起。
-- v0.2 进程正拿着的消息，等那个进程确认了它，或者它的时限过了再搬，这样它的 `Ack` 还找得到它。
-
-搬进默认订阅的消息保留 v0.2 给它的 ID，所以按 `m.ID` 做过的活儿不会换个新 ID 再做一遍。新表的 ID 从 v0.2 给过的最后一个 ID 再往后 2³² 开始，所以 v0.3 的 ID 不会和 v0.2 给过的重复。有命名订阅的队列，给每个订阅一份，ID 各自新给，取走次数从 0 算，和第一次声明时一样。
-
-**发版的时候，** v0.2 和 v0.3 的进程可以同时跑。这段时间 v0.2 推进来的消息也会被搬过来。不管是哪个版本推或者发布的，一个 key 照样只让一条消息进队列：`New` 在 `liustack_queue` 上装了触发器，v0.2 写进来的每个 key 都会拿去和新表核对。
-
-**发版以后。** `liustack_queue` 会留在原地。没有 v0.2 进程在跑了，表里也没有行了，就把它删掉（`DROP TABLE liustack_queue`），触发器会跟着一起删掉。触发器还在的时候，不要删 `_liustack_queue`：触发器要往它里面写，所以 v0.2 每一次加消息或删消息的写入都会失败。v0.2 的表删掉以后再退回 v0.2，或者在 v0.3 建的数据库上用 v0.2，都不支持：v0.2 会从零开始，ID 又从 1 给起，队列里已有的 key 它一个都不知道。
-
-**给 v0.2 指定过 `Table` 的程序。** 那张表里的消息不会搬：升级之前让 v0.2 把它们处理完。`Table` 指的是一张 v0.2 的表时，`New` 会失败：换个名字，或者不给 `Table`。
