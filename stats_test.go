@@ -787,6 +787,47 @@ func TestStatsFailedCheckpoint(t *testing.T) {
 	}
 }
 
+// The checkpoint the driver runs again after another process wrote counts
+// as the automatic one, with its time: the writers waited for it the same.
+func TestStatsCheckpointAgain(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(50)")
+	db.SetMaxOpenConns(1)
+	walTable(t, db)
+	l := walLock(t, db)
+	mExec(t, db, `UPDATE t SET v = randomblob(1000) WHERE k = 0`)
+	f0 := fileReport(t, path)
+	// The checkpoint writes the database file: the first write takes 1ms
+	// more, so that its time shows where the clock moves in steps.
+	var slowed atomic.Int64
+	vfs.SetFault(func(path string, op vfs.Op) int {
+		if op == vfs.OpWrite && strings.HasSuffix(path, ".db") && slowed.Add(1) == 1 {
+			time.Sleep(time.Millisecond)
+		}
+		return vfs.OK
+	})
+	t.Cleanup(func() { vfs.SetFault(nil) })
+	sc, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.Raw(func(dc any) error { dc.(*conn).checkpointAgain(l); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	sc.Close()
+	vfs.SetFault(nil)
+	if slowed.Load() == 0 {
+		t.Fatal("the checkpoint wrote nothing to the database file")
+	}
+	f := fileReport(t, path)
+	if d := f.WAL.Checkpoints - f0.WAL.Checkpoints; d != 1 {
+		t.Errorf("%d checkpoints, the driver ran one again", d)
+	}
+	if d := f.WAL.CheckpointTime - f0.WAL.CheckpointTime; d < time.Millisecond {
+		t.Errorf("checkpoint time %v of one that took over 1ms", d)
+	}
+}
+
 // The WAL is reckoned in the page size of the file: not in the default a
 // connection that does not write saw as it opened the new file first, and
 // also when no connection set the journal mode, as with a DSN that keeps
