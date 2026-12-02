@@ -5,7 +5,7 @@ read_when:
   - 改 writer.go 的 cached 或 execCached
   - 改 engine/os.c 的 goClassify，或者新加一种会改连接的语句
   - 被问到 Query 为什么比别的驱动快，或者缓存会不会读到旧的东西
-translatedFrom: 3e6926dfa603
+translatedFrom: 04762bd9ec81
 ---
 
 # 语句缓存的规则
@@ -29,7 +29,7 @@ translatedFrom: 3e6926dfa603
 
 ## 二、查询缓存留哪些语句
 
-1. **只留只读、而且只读 main 库的语句。** `sqlite3_stmt_readonly` 必须为真，`goClassify` 不能标 `GO_PRIVATE`（不碰 temp 库、ATTACH 进来的库、Go 虚表或 PRAGMA），也不能是 `EXPLAIN`。SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表 `goClassify` 看不到。Go 虚表由 Go 模块的 `xBestIndex` 补报，照样不留。temp 库和 attach 进来的库在那里会漏掉，留下也无害：用到它们之前的 ATTACH 和建临时对象，以及之后的 DETACH 和删临时对象，都会清空缓存（第 6 条）。
+1. **只留只读、而且只读 main 库的语句。** `sqlite3_stmt_readonly` 必须为真，`goClassify` 不能标 `GO_PRIVATE`（不碰 temp 库、ATTACH 进来的库、Go 虚表、名字以 `pragma_` 开头的表或 PRAGMA），也不能是 `EXPLAIN`。SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表 `goClassify` 看不到。Go 虚表由 Go 模块的 `xBestIndex` 补报，照样不留。temp 库和 attach 进来的库在那里会漏掉，留下也无害：用到它们之前的 ATTACH 和建临时对象，以及之后的 DETACH 和删临时对象，都会清空缓存（第 6 条）。pragma 表在那里漏掉也无害：每次读它都会重新执行它的 PRAGMA。
 2. **按完整的 SQL 文本查找。** 文本差一个空格就是另一条。
 3. **行还开着时，语句不共用。** 第二次查询同样的 SQL 会自己准备一条，用完就扔，不进缓存。
 4. **缓存满了，就扔最久没用、且没有行开着的那条。** 留满 64 条，或者连同 SQL 一共占到 512 KiB，就算满。如果不扔行开着的语句腾不出足够地方，新语句不留。单条超过 64 KiB 的语句也不留，比如 SQL 里写了一长串值的：它准备的开销和执行比起来很小。
@@ -37,7 +37,7 @@ translatedFrom: 3e6926dfa603
 
 ## 三、什么时候扔掉
 
-6. **连接准备了会改自己的语句：留下的全部扔掉。** 这包括设值的 PRAGMA、ATTACH、DETACH、建或删临时对象。从准备那一刻算，不管它执行没有、准备成没成功（`conn.prepare` 看 `JustChanged`）。SQLite 准备设值的 PRAGMA 时就生效了，之前留下的语句是按旧设置准备的。
+6. **连接准备了会改自己的语句：留下的全部扔掉。** 这包括 ATTACH、DETACH、建或删临时对象，以及带参数的 PRAGMA，[group-commit.zh-CN.md](group-commit.zh-CN.md) 第 6 条列出的几个除外（只读表或索引的那些、`optimize`，以及 main 库上的 `wal_checkpoint` 和 `table_list`）。从准备那一刻算，不管它执行没有、准备成没成功（`conn.prepare` 看 `JustChanged`）。SQLite 准备设值的 PRAGMA 时就生效了，之前留下的语句是按旧设置准备的。
 7. **语句被 SQLite 重新准备过（schema 变了，或者新参数需要另一个执行计划）：关行时扔掉。** 它读的东西可能变了，比如一张表变成了 Go 虚表，下次查询会重新分类。
 8. **语句执行出错：关行时扔掉。** 下一次从头准备，不带着出错后的残留状态。
 9. **查询在第一步就失败：立刻扔掉。**
@@ -64,7 +64,7 @@ translatedFrom: 3e6926dfa603
 
 - **调用方的 SQL 一律经 `conn.prepare` 准备**，这样会改连接的语句一定会清空查询缓存和写语句缓存。新加准备路径要么走 `conn.prepare`，要么证明那条 SQL 不会改连接。
 - **只留程序完全取决于 SQL 文本和 schema 的语句。** 如果程序还取决于能在 SQLite 不知情时改变的连接设置，就不能留。新加一种可留的语句之前，先证明这一点，再加测试。
-- **授权回调有看不到的读**（`USING` 和 `NATURAL JOIN` 比较的列）。Go 虚表靠 `xBestIndex` 补报，temp 库和 attach 进来的库靠第 6 条兜住。改授权回调、Go 模块或第 6 条时，三处要一起想。
+- **授权回调有看不到的读**（`USING` 和 `NATURAL JOIN` 比较的列）。Go 虚表靠 `xBestIndex` 补报，temp 库和 attach 进来的库靠第 6 条兜住，pragma 表每次读都重新执行它的 PRAGMA。改授权回调、Go 模块或第 6 条时，四处要一起想。
 - **留下的语句被 SQLite 重新准备后，不能沿用旧的分类。** 查询缓存和写语句缓存扔掉它，批语句缓存重新分类。
 - **SQLite 从没重新准备过的语句，绑定前不调 `sqlite3_clear_bindings`。** 每次执行都会绑上所有参数、少给就拒绝，所以语句不会带着旧值跑。如果执行计划看过参数值（列用 `=` 比较又带 `ORDER BY` 或 `min()`、`LIKE` 模式、部分索引、`LIMIT`），SQLite 3.54.1 在 `sqlite3_clear_bindings` 之后的下一次执行都会重新准备它，值没变也一样。只做绑定只在 SQLite 标记过「新值可能需要换计划」的地方才触发重新准备。原来清空的做法让这类查询每次调用都准备两遍，也永远留不进缓存。
 - **SQLite 重新准备过的语句，每次绑定前先清空。** SQLite 3.54.1 重新准备语句时，会把旧程序的标记带到新程序上，而这些标记对新程序可能是错的，之后的绑定就可能跑为旧值做的计划，比如走一个根本不含新值那些行的部分索引（3.54.1 之后已修，SQLite check-in 836eec040f）。清空之后，计划看参数的语句每次执行都重新准备，和以前一样。查询缓存和写语句缓存不会绑定这样的语句，因为 SQLite 一重新准备它们就扔掉（第 7、12 条）。

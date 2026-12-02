@@ -154,6 +154,30 @@ func TestAttachAlias(t *testing.T) {
 	}
 }
 
+// On a database attached for replication, a journal mode is refused unless
+// it is exactly wal: one that SQLite reads as wal (w, wa) is refused too.
+func TestAttachJournalMode(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	detach, err := replhook.Attach(realName(t, name), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detach()
+	db := openDB(t, name)
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA journal_mode='wal'", "PRAGMA main.journal_mode=wal", "PRAGMA journal_mode"} {
+		if _, err := db.Exec(q); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	for _, q := range []string{"PRAGMA journal_mode=w", "PRAGMA journal_mode=wa", "PRAGMA journal_mode=truncate", "PRAGMA journal_mode=nosuch"} {
+		if _, err := db.Exec(q); !errors.Is(err, csqlite.ErrGuarded) {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	db.Close()
+}
+
 // committed is called after each write, holding the write lock, with the
 // frames of the WAL the write left.
 func TestAttachCommitted(t *testing.T) {

@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: b56bf1554812
+translatedFrom: 7baa9fa362c7
 ---
 
 # 合并提交的规则
@@ -16,6 +16,13 @@ translatedFrom: b56bf1554812
 
 这是驱动替调用方做的决定，调用方并不知道自己被合并了。下面的规则守住两件事：一条语句执行过就不再执行第二次，被合并的语句除了第五节列出的不同，结果和它单独执行时一样。改这部分代码之前，先把这份文档读完。
 
+## 让写入一直能合并
+
+- **设置写在 DSN 里**，比如 `sqlite.Open("app.db?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)")`。池里每个连接打开时都会带上它们，也都能一直合并。`db.Exec("PRAGMA foreign_keys=ON")` 只改池里执行它的那一个连接：之后恰好拿到这个连接的调用带着这个设置，别的连接没有。这个连接也不再合并，直到池把它关掉。`sqlite.Open` 会关掉空闲满 5 分钟的连接，需要时再按 DSN 开新的。
+- **不用自己跑 `PRAGMA wal_checkpoint` 或 `PRAGMA journal_mode=WAL`。** DSN 没写日志模式时，驱动打开文件就把它设成 WAL，检查点也由驱动自己跑（[wal-growth.zh-CN.md](wal-growth.zh-CN.md)）。跑过 `wal_checkpoint` 的连接仍能合并，跑过 `journal_mode=WAL` 的就不能了。
+- **会改连接的事，放在单独的 `sql.Conn` 上做，做完把它移出连接池。** 比如要 `PRAGMA foreign_keys=OFF` 的迁移、临时表、`ATTACH`。`conn.Close()` 会把连接原样还回池里。最后改调 `conn.Raw(func(any) error { return driver.ErrBadConn })`，它会关掉这个连接（例子见 [migrations.zh-CN.md](migrations.zh-CN.md)）。
+- **离开合并的连接付出什么：** 它的写入一条一条单独提交，不和别人一起提交，很多 goroutine 同时写时会慢一些。别的都不变：它的写入照样排队等写锁，和别的写入一样安全。
+
 ## 一、哪些语句能合并
 
 1. **只合并写 main 库的自动提交 INSERT、UPDATE 和 DELETE**（含 REPLACE、UPSERT 和以 WITH 开头的写语句）。只有 `Exec` 会合并，`Query` 不会。`EXPLAIN` 不写任何东西，所以不合并。别的语句（DDL、PRAGMA、ATTACH）会改连接或 schema，换个连接执行结果就不一样。
@@ -25,8 +32,9 @@ translatedFrom: b56bf1554812
    - 不经触发器写表（触发器可能是临时的）。只在触发器里读或调用函数的，不受这条限制
    - 不写也不读 Go 虚表（Go 状态 SQLite 撤不回来，每个连接的表实例也可能不同）
    - 不调用 `last_insert_rowid()`、`changes()`、`total_changes()`（它们读的是连接自己的计数）
+   - 不读名字以 `pragma_` 开头的表，比如 `pragma_data_version`。SQLite 的 pragma 表在跑这条语句的连接上执行它的 PRAGMA，而两个连接的 `data_version` 不一样。`pragma_optimize` 会跑 ANALYZE，所以它也和 `PRAGMA optimize` 一样先等写锁。读你自己建的、叫这种名字的表的写，也不合并
 
-   SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表会被漏掉。Go 虚表由 Go 模块的 `xBestIndex` 补报，SQLite 给每张要读的虚表做计划时都会调用它，重新准备时也一样。temp 库和 attach 进来的库在那里仍会漏掉，但用到它们的连接已经改过自己（第 6 条），永远不合并。
+   SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表会被漏掉。Go 虚表由 Go 模块的 `xBestIndex` 补报，SQLite 给每张要读的虚表做计划时都会调用它，重新准备时也一样。temp 库和 attach 进来的库在那里仍会漏掉，但用到它们的连接已经改过自己（第 6 条），永远不合并。只在那里出现的 pragma 表会漏掉，外部内容 FTS5 表读的 pragma 表也会漏掉，因为 FTS5 要到语句执行时才去读它。pragma 表里，`pragma_data_version`（值是连接自己的）、`pragma_optimize`（它会写）和 `pragma_module_list`（连接列出它自己用过的 pragma 表）这时可能给出不同的结果。
 
    SQLite 在准备期间嵌套准备的语句（比如 R*Tree 第一次被连接用到时准备的影子表语句）也会经过这个回调。它们可以让外层语句不能合并，但永远不会让外层语句变成「写 main 库」。
 4. **schema 变了，语句可能变得不能合并。** SQLite 会在 `sqlite3_step` 开头重新准备它，这时它还什么都没做。如果这发生在替别人跑批的连接上，而语句已经不能合并，`goClassify` 让这次准备失败，语句回到调用方自己的连接执行并重新分类。拒绝如果落在准备期间嵌套准备的语句上（比如虚表连接时准备的语句），会记在外层语句的 Parse 上，让外层的准备也失败。不这样的话，虚表可能吞掉嵌套语句的错误继续执行（带辅助列的 R*Tree 就会），让被拒的语句真的跑起来。
@@ -35,7 +43,7 @@ translatedFrom: b56bf1554812
 
 5. **只有同一个文件、同一个合并 key 的连接才会合批代跑。** key 由规范化后的文件名和 URI 参数、按顺序的 `_pragma` 设置，以及 Go 函数和虚表模块的那一组构成（`sqlite.go` 的 `NewConnector`）。DSN 相同、用同一批 `Register` 建的两个连接器共用一个 key。用 `NewConnector(dsn, opts...)` 自带选项的连接器有自己的 key。注册在建连接器那一刻读取，之后的 `Register` 不改变已有的连接器。代跑的连接必须有调用方连接的一切，语句才能得到同样的结果。
 6. **永久退出合并的连接**（不把语句交进队列，也不替别人跑）：
-   - 准备过会改连接的语句：设值的 PRAGMA、ATTACH、DETACH、建或删临时对象。从准备那一刻算，不管它有没有执行、准备有没有成功
+   - 准备过会改连接的语句：ATTACH、DETACH、建或删临时对象，或者带参数的 PRAGMA。带参数的 PRAGMA 即使只写文件也算，比如 `user_version=1`、`journal_mode=WAL`。例外是只读表或索引的那些（`table_info`、`table_xinfo`、`index_info`、`index_xinfo`、`index_list`、`foreign_key_list`、`foreign_key_check`、`integrity_check`、`quick_check`），`optimize`，以及不带 schema 或带 `main.` 的 `wal_checkpoint` 和 `table_list`。从准备那一刻算，不管它有没有执行、准备有没有成功
    - 以只读方式打开
    - DSN 里打开了 `defer_foreign_keys`（SQLite 每个事务结束会关掉它，同一 DSN 的连接因此不一样）
 7. **暂时不能合并的连接**，状态结束后恢复：在事务中的连接（包括只读事务，以及还没读完的查询持有的读快照）。有语句没跑完的连接（行还没读到底，包括不读表、不持有事务的查询，比如 `SELECT 1`）照样把自己的语句交给队列，但不替别人跑。这些行的 context 一结束就会打断这个连接，而 SQLite 要等连接上没有语句在跑才清掉这个中断，在那之前它会打断别人的语句，哪怕那些调用方自己的 context 没有结束。已关闭、已出错或已失效的连接不替别人跑，返回过 `SQLITE_NOMEM`、`SQLITE_IOERR` 或 `SQLITE_FULL` 的连接也不替别人跑（见 [architecture.zh-CN.md](architecture.zh-CN.md#内存不足io-错误磁盘满之后)）。
