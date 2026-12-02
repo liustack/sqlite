@@ -525,7 +525,7 @@ func steady(t *testing.T, what string, points []point, warm time.Time, window ti
 		if limit := int(p.came-from) + slack; p.rows > limit {
 			span := window.String()
 			if d := p.at.Sub(start); d > window {
-				span = fmt.Sprintf("%v (%v and %v the process got no CPU)", d, window, d-window)
+				span = fmt.Sprintf("%v (%v and %v the process got no CPU or the disk held a commit)", d, window, d-window)
 			}
 			t.Errorf("%v in: %d %s, want at most %d, what came in the last %s and %d", p.at.Sub(points[0].at), p.rows, what, limit, span, slack)
 			return p.at
@@ -824,6 +824,17 @@ func TestManySubscriptions(t *testing.T) {
 // subscription is seen waiting, then dead, then gone, in that order.
 func TestStoppedSubscription(t *testing.T) {
 	t.Parallel()
+	stoppedSubscription(t, 0)
+}
+
+// A sync of the WAL that takes slowSync, once the run is warm, holds every
+// write of the database, cleanup too, while the process has CPU: the
+// window is longer by it, as by a time the process got no CPU.
+func TestStoppedSubscriptionSlowSync(t *testing.T) {
+	stoppedSubscription(t, 500*time.Millisecond)
+}
+
+func stoppedSubscription(t *testing.T, slowSync time.Duration) {
 	run := time.Duration(sized(1500, 20_000)) * time.Millisecond
 	stale, deadFor, every := 100*time.Millisecond, 300*time.Millisecond, 25*time.Millisecond
 	db := openDB(t)
@@ -893,6 +904,21 @@ func TestStoppedSubscription(t *testing.T) {
 		}
 	})
 	warmUp := stale + deadFor + 2*every
+	if slowSync > 0 {
+		var path string
+		if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+			t.Fatal(err)
+		}
+		var armed, fired atomic.Bool
+		vfs.SetFault(func(p string, op vfs.Op) int {
+			if op == vfs.OpSync && strings.HasSuffix(p, "-wal") && strings.Contains(p, filepath.Base(filepath.Dir(path))) && armed.Load() && fired.CompareAndSwap(false, true) {
+				time.Sleep(slowSync)
+			}
+			return vfs.OK
+		})
+		t.Cleanup(func() { vfs.SetFault(nil) })
+		time.AfterFunc(warmUp+stale, func() { armed.Store(true) })
+	}
 	waitPoints(t, &mu, &points, warmUp, run, func() {})
 	// Where a commit is slow, fewer messages come in the run: enough of
 	// them for the check of their states.
@@ -929,7 +955,7 @@ func TestStoppedSubscription(t *testing.T) {
 	// A failure says how long a commit took, before the run and in it, and
 	// what each round of cleanup did.
 	starved := rt.starved()
-	t.Logf("a commit takes %v, and %d times the process got no CPU", commit, len(starved))
+	t.Logf("a commit takes %v, and %d times the process got no CPU or the disk held a commit", commit, len(starved))
 	if at := steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, starved); !at.IsZero() {
 		rt.log(t, points, at, "rows of the stopped subscription")
 	}
@@ -1081,7 +1107,7 @@ func TestDeadCapped(t *testing.T) {
 	for _, s := range starved {
 		lost += s.to.Sub(s.from)
 	}
-	t.Logf("%d times the process got no CPU, %v in all", len(starved), lost)
+	t.Logf("%d times the process got no CPU or the disk held a commit, %v in all", len(starved), lost)
 	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10, starved); !at.IsZero() {
 		rt.log(t, points, at, "dead over maxDead")
 	}
@@ -1104,6 +1130,9 @@ type roundTrace struct {
 	cur    *roundRec
 	ticks  []tickRec
 	stalls []stallRec
+	// syncs are the syncs of the files of the database that took over
+	// 10ms, as a stall of the heartbeat does.
+	syncs []stallRec
 }
 
 type roundRec struct {
@@ -1121,11 +1150,14 @@ type tickRec struct {
 
 // A stallRec is a time the heartbeat did not run, from from to to, the CPU
 // time the process used meanwhile (-1 when it could not be read) and
-// GOMAXPROCS then.
+// GOMAXPROCS then. Or, with sync set, a sync of that file of the database
+// that took from from to to: the disk held the commit that made it, and
+// every write of the database waited for it.
 type stallRec struct {
 	from, to time.Time
 	cpu      time.Duration
 	procs    int
+	sync     string
 }
 
 // noCPU says whether the process got no CPU in the stall: it used less
@@ -1134,7 +1166,9 @@ func (s stallRec) noCPU() bool {
 	return s.cpu >= 0 && 10*s.cpu < s.to.Sub(s.from)*time.Duration(s.procs)
 }
 
-// starved gives the stalls in which the process got no CPU, in order.
+// starved gives the stalls in which the process got no CPU, and the syncs
+// that held a commit of the database, in order, none overlapping: two that
+// overlap are one.
 func (rt *roundTrace) starved() []stallRec {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -1144,7 +1178,19 @@ func (rt *roundTrace) starved() []stallRec {
 			out = append(out, s)
 		}
 	}
-	return out
+	out = append(out, rt.syncs...)
+	slices.SortFunc(out, func(a, b stallRec) int { return a.from.Compare(b.from) })
+	var merged []stallRec
+	for _, s := range out {
+		if n := len(merged); n > 0 && !s.from.After(merged[n-1].to) {
+			if s.to.After(merged[n-1].to) {
+				merged[n-1].to = s.to
+			}
+			continue
+		}
+		merged = append(merged, s)
+	}
+	return merged
 }
 
 // beat runs the heartbeat of rt until t ends: it is due each 1ms, and a
@@ -1224,6 +1270,18 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
 	}}
 	rt.beat(t)
+	var path string
+	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	watchSyncs(t, filepath.Dir(path), func(file string, start time.Time, took time.Duration) {
+		if took <= 10*time.Millisecond {
+			return
+		}
+		rt.mu.Lock()
+		rt.syncs = append(rt.syncs, stallRec{from: start, to: start.Add(took), cpu: -1, sync: filepath.Base(file)})
+		rt.mu.Unlock()
+	})
 	// New may have started a round, if every passed within it: it reads
 	// the hook.
 	q.cl.wait()
@@ -1298,6 +1356,10 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time, rows s
 		}
 		prev = k.due
 		lines = append(lines, line{k.got, text})
+	}
+	for _, s := range rt.syncs {
+		text := fmt.Sprintf("sync of %s took %v (until %s): the disk held a commit of the database, the window is longer for it", s.sync, s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
+		lines = append(lines, line{s.from, text})
 	}
 	for _, s := range rt.stalls {
 		text := fmt.Sprintf("stall: the heartbeat, due each 1ms, did not run for %v (until %s), ", s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
@@ -1387,4 +1449,38 @@ func TestConsumeDiskFull(t *testing.T) {
 	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&ok); err != nil || ok != "ok" {
 		t.Fatalf("integrity_check: %q, %v", ok, err)
 	}
+}
+
+// syncWatchers are the functions that watchSyncs set, by the directory of
+// their database, as the path of the directory ends: one function of the
+// VFS (vfs.SetSyncWatch) tells them all.
+var syncWatchers struct {
+	sync.Mutex
+	m map[string]func(file string, start time.Time, took time.Duration)
+}
+
+// watchSyncs has f told of each sync of a file in dir until t ends: its
+// name, when it began and how long it took.
+func watchSyncs(t *testing.T, dir string, f func(file string, start time.Time, took time.Duration)) {
+	key := string(filepath.Separator) + filepath.Join(filepath.Base(filepath.Dir(dir)), filepath.Base(dir)) + string(filepath.Separator)
+	syncWatchers.Lock()
+	if syncWatchers.m == nil {
+		syncWatchers.m = map[string]func(string, time.Time, time.Duration){}
+		vfs.SetSyncWatch(func(file string, start time.Time, took time.Duration) {
+			syncWatchers.Lock()
+			defer syncWatchers.Unlock()
+			for k, f := range syncWatchers.m {
+				if strings.Contains(file, k) {
+					f(file, start, took)
+				}
+			}
+		})
+	}
+	syncWatchers.m[key] = f
+	syncWatchers.Unlock()
+	t.Cleanup(func() {
+		syncWatchers.Lock()
+		delete(syncWatchers.m, key)
+		syncWatchers.Unlock()
+	})
 }

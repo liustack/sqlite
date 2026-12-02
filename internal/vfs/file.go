@@ -44,6 +44,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -470,6 +471,9 @@ func (f *File) Sync(flags int) int {
 
 // sync is Sync without what a WAL needs.
 func (f *File) sync(flags int) int {
+	if syncWatch.Load() != nil {
+		defer watchSync(f.path, time.Now())
+	}
 	if rc := f.faultOf(OpSync); rc != OK {
 		return rc
 	}

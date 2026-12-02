@@ -290,6 +290,9 @@ func (f *File) Truncate(size int64) int {
 // Sync writes the file to disk. Windows has one kind of sync, and no
 // directory to sync.
 func (f *File) Sync(flags int) int {
+	if syncWatch.Load() != nil {
+		defer watchSync(f.path, time.Now())
+	}
 	if rc := f.faultOf(OpSync); rc != OK {
 		return rc
 	}
