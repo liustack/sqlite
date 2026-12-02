@@ -25,9 +25,15 @@ import (
 // per line, on one connection to the database named in its environment. For
 // each it prints the rows, the columns of a row joined by "|", or the
 // error, and then peerDone.
+//
+// The line peerCheckpoints is not a statement: the first one has the helper
+// watch the checkpoints the driver runs in its process (watchCheckpoints),
+// and each prints how many it saw and the longest, in nanoseconds, joined
+// by "|".
 const (
-	peerEnv  = "SQLITE_TEST_PEER_DB"
-	peerDone = "--done--"
+	peerEnv         = "SQLITE_TEST_PEER_DB"
+	peerDone        = "--done--"
+	peerCheckpoints = "--checkpoints--"
 )
 
 // PeerEnv and PeerHelper are for TestMain, which is in the other test package.
@@ -43,8 +49,17 @@ func peerHelper(dsn string) int {
 		return 1
 	}
 	var conn *sql.Conn
+	var watch *checkpointWatch
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
+		if in.Text() == peerCheckpoints {
+			if watch == nil {
+				watch = watchCheckpoints("")
+			}
+			c := watch.now()
+			fmt.Printf("%d|%d\n%s\n", c.n, int64(c.longest), peerDone)
+			continue
+		}
 		// A connection that failed is dropped by database/sql: the next
 		// statement takes a new one.
 		if conn == nil {
