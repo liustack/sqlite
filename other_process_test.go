@@ -11,6 +11,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -131,13 +134,19 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 	}
 }
 
-// The other way round: another process writes one short transaction after
-// the other with no pause, as a migration that fills a column row by row
-// does, for 3 s. Neither process waits long. Before, whichever process got
-// the lock kept it from one commit to the next: a writer of the other slept
-// as SQLite does, up to 100 ms at a time, and mostly woke while the lock
-// was held again, so it waited seconds or its whole busy timeout.
-func TestOtherProcessBackToBack(t *testing.T) {
+// The other way round: a command writes the database while the server
+// writes at full speed, as a migration that fills a column does: steps of
+// short transactions of 2000 rows each, one after the other for 250 ms,
+// then a pause of 250 ms, for 3 s. Neither process gets database is locked,
+// and neither waits long. Before, whichever process got the lock kept it
+// from one commit to the next: a writer of the other slept as SQLite does,
+// up to 100 ms at a time, and mostly woke while the lock was held again, so
+// it waited seconds or its whole busy timeout.
+//
+// Two processes that both write with no pause for long are not what the
+// driver is for (docs/database-is-locked.md): the WAL may then not start
+// over and grow without end, and the waits with it.
+func TestOtherProcessMigratesInSteps(t *testing.T) {
 	path := mPath(t)
 	db, err := Open("file:" + path + "?" + normalSync)
 	if err != nil {
@@ -148,36 +157,189 @@ func TestOtherProcessBackToBack(t *testing.T) {
 	mExec(t, db, `CREATE TABLE c(x INTEGER)`)
 	p := startPeerDSN(t, "driver", path, "file:"+path+"?"+normalSync)
 	p.want(`SELECT count(*) FROM c`, "0")
+	p.want(peerCheckpoints, "0|0")
+	here := watchCheckpoints(fileReport(t, path).Path)
+	defer here.stop()
+	disk := watchDisk(t, filepath.Dir(path))
 
 	w := startWriters(db, 64)
 	time.Sleep(300 * time.Millisecond)
+	const step = `WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i < 2000) INSERT INTO c SELECT i FROM r`
 	start := time.Now()
 	var failed []string
 	var slowest time.Duration
 	n := 0
 	for time.Since(start) < 3*time.Second {
-		printed, d := p.many(`INSERT INTO c VALUES (1)`, 1000)
-		failed = append(failed, printed...)
-		slowest = max(slowest, d)
-		n += 1000
+		for begun := time.Now(); time.Since(begun) < 250*time.Millisecond; {
+			s := time.Now()
+			if out := p.do(step); out != "" {
+				failed = append(failed, out)
+			}
+			slowest = max(slowest, time.Since(s))
+			n++
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
 	took := time.Since(start)
 	w.end(t)
-	t.Logf("the other process wrote %d transactions in %v, %d failed, and its longest took about %v. This process wrote %d rows, got database is locked %d times, and its longest write took %v",
-		n, took, len(failed), slowest, w.writes.Load(), w.locked.Load(), time.Duration(w.slowest.Load()))
+	var theirs checkpointCount
+	if _, err := fmt.Sscanf(p.do(peerCheckpoints), "%d|%d", &theirs.n, &theirs.longest); err != nil {
+		t.Fatalf("the checkpoints of the other process: %v", err)
+	}
+	ours := here.now()
+	stall := disk.stop()
+	// A writer of this process waits for the one that holds the write
+	// lock of the process to give it back, then writes, and gives the lock
+	// back itself. Each of those two may run the automatic checkpoint and,
+	// after a write of the other process, one more (checkpointAgain), and
+	// a checkpoint syncs the database file, which on a slow disk can take
+	// most of a second. A write of the other process, which has one
+	// connection, waits for its own two: it gets in while this process
+	// checkpoints. A disk that stops for a while stops a commit too, which
+	// writes the WAL: twice the longest wait of the probe. 200 ms is for
+	// the rest, on a busy machine, with a clock that moves in steps of up
+	// to 15.6 ms on windows.
+	longest := max(ours.longest, theirs.longest)
+	theirLimit := 200*time.Millisecond + 2*longest + 2*stall
+	ourLimit := 200*time.Millisecond + 4*longest + 2*stall
+	t.Logf("the other process wrote %d transactions in %v, %d failed, its longest took %v (limit %v), and it ran %d checkpoints, the longest %v. This process wrote %d rows, got database is locked %d times, its longest write took %v (limit %v), and it ran %d checkpoints, the longest %v. The probe of the disk waited %v at most",
+		n, took, len(failed), slowest, theirLimit, theirs.n, theirs.longest, w.writes.Load(), w.locked.Load(), time.Duration(w.slowest.Load()), ourLimit, ours.n, ours.longest, stall)
 	if len(failed) > 0 {
 		t.Errorf("the other process: %d of its writes failed, the first with %s", len(failed), failed[0])
 	}
-	if slowest > 500*time.Millisecond {
-		t.Errorf("a write of the other process took about %v", slowest)
+	if slowest > theirLimit {
+		t.Errorf("a write of the other process took %v", slowest)
 	}
 	if n := w.locked.Load(); n > 0 {
 		t.Errorf("this process got database is locked %d times", n)
 	}
-	if d := time.Duration(w.slowest.Load()); d > 500*time.Millisecond {
+	if d := time.Duration(w.slowest.Load()); d > ourLimit {
 		t.Errorf("a write of this process took %v", d)
 	}
 }
+
+// A diskWatch writes 4 KiB to a file of its own and syncs it, every 10 ms,
+// and keeps the longest that took: how long the disk, and not the driver,
+// kept a write waiting. CI does the same beside the tests on windows.
+type diskWatch struct {
+	longest  time.Duration
+	once     sync.Once
+	done     chan struct{}
+	finished chan struct{}
+}
+
+// watchDisk starts a diskWatch on a file in dir, until stop.
+func watchDisk(t *testing.T, dir string) *diskWatch {
+	t.Helper()
+	f, err := os.Create(filepath.Join(dir, "probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &diskWatch{done: make(chan struct{}), finished: make(chan struct{})}
+	go func() {
+		defer close(d.finished)
+		defer f.Close()
+		buf := make([]byte, 4096)
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-d.done:
+				return
+			case <-tick.C:
+			}
+			start := time.Now()
+			if _, err := f.WriteAt(buf, 0); err != nil {
+				t.Errorf("probe: %v", err)
+				return
+			}
+			if err := f.Sync(); err != nil {
+				t.Errorf("probe: %v", err)
+				return
+			}
+			d.longest = max(d.longest, time.Since(start))
+		}
+	}()
+	t.Cleanup(func() { d.stop() })
+	return d
+}
+
+// stop ends d once the write it may be doing ends, and gives the longest.
+func (d *diskWatch) stop() time.Duration {
+	d.once.Do(func() { close(d.done) })
+	<-d.finished
+	return d.longest
+}
+
+// checkpointCount is how many checkpoints a checkpointWatch saw, and the
+// longest.
+type checkpointCount struct {
+	n       int64
+	longest time.Duration
+}
+
+// A checkpointWatch keeps the longest checkpoint the driver runs in its
+// process on a file, as Stats counts them. It reads Stats each millisecond,
+// and as now is called: the time added in between is that of the
+// checkpoints that ended in between, which ran one after the other, as each
+// holds the write lock of the file. So what it keeps is never shorter than
+// the longest checkpoint, and longer only by those that ended in the same
+// millisecond.
+type checkpointWatch struct {
+	path string
+	mu   sync.Mutex
+	n    int64         // the checkpoints Stats counted at the last read
+	d    time.Duration // and their time
+	seen checkpointCount
+	done chan struct{}
+}
+
+// watchCheckpoints watches the checkpoints of the file Stats names path,
+// of every file with "", until stop.
+func watchCheckpoints(path string) *checkpointWatch {
+	w := &checkpointWatch{path: path, done: make(chan struct{})}
+	w.n, w.d = w.totals()
+	go func() {
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-w.done:
+				return
+			case <-tick.C:
+			}
+			w.now()
+		}
+	}()
+	return w
+}
+
+// totals is what Stats counts of the checkpoints of the file of w now.
+func (w *checkpointWatch) totals() (n int64, d time.Duration) {
+	for _, f := range Stats().Files {
+		if w.path == "" || f.Path == w.path {
+			n += f.WAL.Checkpoints
+			d += f.WAL.CheckpointTime
+		}
+	}
+	return n, d
+}
+
+// now reads Stats and gives what w has seen so far, with the checkpoints
+// that ended since the last tick.
+func (w *checkpointWatch) now() checkpointCount {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, d := w.totals()
+	if n > w.n {
+		w.seen.n += n - w.n
+		w.seen.longest = max(w.seen.longest, d-w.d)
+	}
+	w.n, w.d = n, d
+	return w.seen
+}
+
+func (w *checkpointWatch) stop() { close(w.done) }
 
 // A writer kept out by another process gives up once its busy timeout has
 // passed on the clock, however often it looks: the time of its sleeps and
