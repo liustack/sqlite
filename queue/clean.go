@@ -215,18 +215,14 @@ func (q *Queue) count(ctx context.Context) error {
 	return nil
 }
 
-// clean runs a round of cleanup of the queue. It moves the messages of
-// the queue that the table of v0.2 has (migrate), and then, on each
-// subscription with rows: a message that came due and is not taken for a
+// clean runs a round of cleanup of the queue. On each subscription
+// with rows: a message that came due and is not taken for a
 // while is dead, a dead message is dropped once it is old or its
 // subscription has too many, and the rows kept for a key are deleted once
 // the key is no longer kept. A message dropped with a key is kept for it.
 // Each statement changes up to a batch of rows, so that other writes go
 // on in between.
 func (q *Queue) clean(ctx context.Context) error {
-	if err := q.migrate(ctx); err != nil {
-		return err
-	}
 	if err := q.handOver(ctx); err != nil {
 		return err
 	}
