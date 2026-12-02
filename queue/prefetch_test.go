@@ -394,6 +394,44 @@ func TestPrefetchHoldNotRenewed(t *testing.T) {
 	}
 }
 
+// The messages of one take whose holds cannot be renewed go back with one
+// write, not one each: the database fails then, and should get as few
+// writes as can be.
+func TestPrefetchHoldNotRenewedMany(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for range 101 {
+		publish(t, q, "x")
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var writes atomic.Int32
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release // keeps the worker
+		return nil
+	}, Workers(1), Prefetch(100), shortHold, consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, _ time.Time, _ time.Duration) {
+			if step == "give back" {
+				writes.Add(1)
+			}
+		}
+	}))
+	defer close(release)
+	recv(t, started, "a handler runs")
+	eventually(t, 5*time.Second, "101 messages held", func() bool { return len(heldBodies(t, q)) == 101 })
+	refuseRenewals(t)
+	eventually(t, 5*time.Second, "the messages taken ahead back", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 100
+	})
+	if n := writes.Load(); n != 1 {
+		t.Fatalf("%d writes gave back the messages taken ahead, want 1", n)
+	}
+}
+
 // A renewal that fails and is tried again in time keeps the holds of the
 // messages taken ahead, as of the handler that runs: none goes back, the
 // handler keeps its context, and each message is handled once, at its

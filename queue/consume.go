@@ -120,7 +120,8 @@ type consumeConfig struct {
 	// each look for when the next message is due ("next"), and of each
 	// sleep before the next look ("sleep"). It also gets each try of a
 	// renewal of the holds, from the time its pace counts from ("renew",
-	// or "renew failed").
+	// or "renew failed"), and each write that gives back messages taken
+	// ahead ("give back").
 	trace func(step string, start time.Time, d time.Duration)
 }
 
@@ -1241,7 +1242,9 @@ func (c *consumer) handle(j *job) {
 // stops is done before another Consume may take the message, as at MaxRun.
 // While renewals extend the hold, it looks again a renewal before the new
 // end. A message taken ahead that still waits for a worker then goes back
-// at once, the take not counted: no handler ran it.
+// at once, the take not counted: no handler ran it. So do, with the same
+// write, the others taken ahead whose holds end no later, as those of the
+// same take or renewal: their timers find them gone.
 func (c *consumer) watchHold(j *job) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1253,15 +1256,27 @@ func (c *consumer) watchHold(j *job) {
 		return
 	}
 	if j.ahead {
-		c.unahead(j)
+		var back []*job
+		c.ahead = slices.DeleteFunc(c.ahead, func(a *job) bool {
+			if a.holdEnds.After(j.holdEnds) {
+				return false
+			}
+			back = append(back, a)
+			return true
+		})
+		for _, a := range back {
+			c.leave(a)
+		}
 		if c.closed {
-			c.drop(j)
+			for _, a := range back {
+				c.drop(a)
+			}
 			return
 		}
 		c.writing.Add(1)
 		go func() {
 			defer c.writing.Done()
-			c.giveBack([]*job{j})
+			c.giveBack(back)
 		}()
 		return
 	}
@@ -1281,7 +1296,11 @@ func (c *consumer) giveBack(js []*job) error {
 	}
 	list, err := json.Marshal(pairs)
 	if err == nil {
+		start := time.Now()
 		_, err = c.q.write(c.bg, c.sql.giveBack, string(list), queuehook.Wake{})
+		if c.cfg.trace != nil {
+			c.cfg.trace("give back", start, time.Since(start))
+		}
 	}
 	c.mu.Lock()
 	for _, j := range js {
