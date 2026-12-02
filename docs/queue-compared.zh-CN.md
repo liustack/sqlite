@@ -5,7 +5,7 @@ read_when:
   - 被问到这个队列和 RabbitMQ、BullMQ、honker 或别的队列比怎么样
   - 改队列时可能动到这些数字，或者要重新发布它们
 audience: users
-translatedFrom: 85ab701b51b7
+translatedFrom: a99eb995356b
 ---
 
 # 队列和 RabbitMQ、BullMQ、honker 放在一起比
