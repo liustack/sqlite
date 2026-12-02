@@ -1033,7 +1033,10 @@ func TestStoppedWALCutAtCheckpoint(t *testing.T) {
 // read the rows as they were before it.
 //
 // So until every connection of the process that has the WAL open is closed,
-// every read and write of the database fails, nothing is copied and the WAL
+// no connection of the process reads a page from the WAL or the database
+// file, or writes either: a read SQLite answers from the page cache of its
+// connection still succeeds, with the pages that connection read or wrote,
+// which are not the ones the kernel may drop. Nothing is copied and the WAL
 // is left as it is. The next connection builds the WAL index again from the
 // WAL, and its checkpoint copies every frame: no write told committed is
 // lost.
@@ -1173,4 +1176,77 @@ func databaseSyncStopsWAL(t *testing.T, sync string) {
 	check(db, "after the failure")
 	db.Close()
 	check(mOpen(t, dsn), "opened again")
+}
+
+// When another process has the database open as its sync fails, the WAL
+// stays stopped here and its index stays as it is: that process shares it.
+// Once that process is gone, the WAL opens again, and the index is emptied
+// first, though nothing is cut. The process that opens the -shm next would
+// build the index again in any case, but one that looked at the DMS lock
+// while the other process held it, and takes its own lock once this one
+// let go, uses the index it finds: it would take the pages the index counts
+// as copied from the database, which may have lost them. That moment cannot
+// be timed in a test, so the test checks that no index is left.
+func TestDatabaseSyncStopsWALOtherProcess(t *testing.T) {
+	path := mPath(t)
+	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(0)"
+	db := mOpen(t, dsn)
+	ctx := context.Background()
+	before := func(k int) string { return strings.Repeat(fmt.Sprintf("o%04d", k), 10) }
+	after := func(k int) string { return strings.Repeat(fmt.Sprintf("n%04d", k), 10) }
+	mExec(t, db, `CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u(k INTEGER PRIMARY KEY, v TEXT)`)
+	for k := range 200 {
+		mExec(t, db, `INSERT INTO t VALUES (?, ?)`, k, before(k))
+	}
+	mExec(t, db, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	mExec(t, db, `UPDATE t SET v = replace(v, 'o', 'n')`)
+	p := startPeer(t, "driver", path)
+	p.want(`SELECT count(*) FROM t`, "200")
+
+	reader, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := reader.QueryContext(ctx, `SELECT k FROM t`)
+	if err != nil || !rows.Next() {
+		t.Fatalf("read: %v", err)
+	}
+	for k := range 100 {
+		mExec(t, db, `INSERT INTO u VALUES (?, ?)`, k, after(k))
+	}
+	failed := loseOnFailedSync(t, "m.db", 1)
+	mExec(t, db, `PRAGMA wal_checkpoint`)
+	rows.Close()
+	reader.Close()
+	if _, err := db.Exec(`PRAGMA wal_checkpoint`); err == nil || !failed() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed())
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vfs.WALStopped(real) {
+		t.Fatal("the WAL is not stopped")
+	}
+	p.stop()
+	db.Close()
+	if vfs.WALStopped(real) {
+		t.Fatal("the WAL is still stopped once the other process is gone")
+	}
+
+	// No index is left for a process to use as it is.
+	if st, err := os.Stat(path + "-shm"); err == nil && st.Size() > 3 {
+		t.Errorf("the -shm still holds the index of the failure: %d bytes", st.Size())
+	}
+	db = mOpen(t, dsn)
+	var ic string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&ic); err != nil || ic != "ok" {
+		t.Errorf("integrity_check %q %v", ic, err)
+	}
+	if n := mCount(t, db, `SELECT count(*) FROM t WHERE v = replace(v, 'o', 'n')`); n != 200 {
+		t.Errorf("%d of 200 rows have their update", n)
+	}
+	if n := mCount(t, db, `SELECT count(*) FROM u`); n != 100 {
+		t.Errorf("%d of 100 rows of u", n)
+	}
 }

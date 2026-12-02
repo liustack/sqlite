@@ -70,9 +70,11 @@ import (
 // database fails, the kernel may drop those pages too, and the next sync
 // succeeds. A checkpoint would then count every frame as copied, and the
 // next writer would start the WAL over, writing over the only copy of the
-// pages. Stopped, the WAL keeps every frame, and its index is built again
-// before the WAL opens (stopped.reindex), with nothing counted as copied:
-// the next checkpoint copies every frame again.
+// pages. Stopped, the WAL keeps every frame, and no one uses the index of
+// the failure once the WAL opens again: the next connection builds it from
+// the frames, with nothing counted as copied, and its checkpoint copies
+// every frame again. When this process was alone, the node empties the -shm
+// as it closes. When it was not, settle empties it (stopped.reindex).
 
 // wal is a WAL file of one or more Files of the process.
 type wal struct {
@@ -199,8 +201,12 @@ type stopped struct {
 	// there is nothing to cut.
 	at int64
 	// reindex says a sync of the database failed: the index counts frames
-	// as copied that may not be in the database, so it is emptied before
-	// the WAL opens again, also when nothing is cut.
+	// as copied that may not be in the database. So settle empties the -shm
+	// it opened itself also when nothing is cut, as cut does for frames it
+	// cuts. The next process to open the -shm empties it in any case, but a
+	// process that saw the DMS lock held by the other process, and takes its
+	// own once settle let go, would use the index as it is. Under a node of
+	// this process, node.alone empties it as the node closes.
 	reindex bool
 	// wiped says settle emptied the -shm before a cut that then failed.
 	wiped bool
