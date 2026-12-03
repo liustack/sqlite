@@ -5,7 +5,7 @@ read_when:
   - 改 writer.go 的 cached 或 execCached
   - 改 engine/os.c 的 goClassify，或者新加一种会改连接的语句
   - 被问到 Query 为什么比别的驱动快，或者缓存会不会读到旧的东西
-translatedFrom: 04762bd9ec81
+translatedFrom: 91cf7bcbb9f2
 ---
 
 # 语句缓存的规则
@@ -58,6 +58,7 @@ translatedFrom: 04762bd9ec81
 ## 六、和每次准备的区别
 
 17. **结果没有区别。** schema 变化后，SQLite 会自动重新准备留下的语句，驱动随后重读列名和声明类型（`stmt.columns`）。
+    有两处例外，都发生在语句读的表被删之后。（a）一条语句同时有两个错误（参数个数不对，表也没了）时，留下的语句可能报另一个错误：它先检查参数。两种情况都失败。（b）留下的语句因为表被删，在第一步就失败，但 SQLite 已经开了读事务。同一连接上还有别的语句开着时，SQLite 会把这个事务留到它们全部结束，期间这个连接上的 `PRAGMA wal_checkpoint` 返回 `SQLITE_LOCKED`。现场准备的语句更早就失败，不会开事务。
 18. **内存**：每个连接最多多留 64 条查询语句和 64 条写语句（各自缓存最多 512 KiB），外加 64 条批语句。行关闭后，留下的语句不持有读快照，也不持有锁。
 
 ## 七、改这部分代码时必须守住的
@@ -68,5 +69,5 @@ translatedFrom: 04762bd9ec81
 - **留下的语句被 SQLite 重新准备后，不能沿用旧的分类。** 查询缓存和写语句缓存扔掉它，批语句缓存重新分类。
 - **SQLite 从没重新准备过的语句，绑定前不调 `sqlite3_clear_bindings`。** 每次执行都会绑上所有参数、少给就拒绝，所以语句不会带着旧值跑。如果执行计划看过参数值（列用 `=` 比较又带 `ORDER BY` 或 `min()`、`LIKE` 模式、部分索引、`LIMIT`），SQLite 3.54.1 在 `sqlite3_clear_bindings` 之后的下一次执行都会重新准备它，值没变也一样。只做绑定只在 SQLite 标记过「新值可能需要换计划」的地方才触发重新准备。原来清空的做法让这类查询每次调用都准备两遍，也永远留不进缓存。
 - **SQLite 重新准备过的语句，每次绑定前先清空。** SQLite 3.54.1 重新准备语句时，会把旧程序的标记带到新程序上，而这些标记对新程序可能是错的，之后的绑定就可能跑为旧值做的计划，比如走一个根本不含新值那些行的部分索引（3.54.1 之后已修，SQLite check-in 836eec040f）。清空之后，计划看参数的语句每次执行都重新准备，和以前一样。查询缓存和写语句缓存不会绑定这样的语句，因为 SQLite 一重新准备它们就扔掉（第 7、12 条）。
-- **每条规则都要有测试。** 测试在 `query_cache_test.go`、`query_cache_public_test.go`、`write_cache_test.go`、`merge_test.go` 和 `internal/csqlite` 里。
+- **每条规则都要有测试。** 测试在 `query_cache_test.go`、`query_cache_public_test.go`、`write_cache_test.go`、`merge_test.go` 和 `internal/csqlite` 里。`cache_diff_test.go` 用一长串混合的 SQL 检验整个承诺：同样的调用在两个数据库上各跑一遍，一个走 `db.Query` 和 `db.Exec`，另一个每条语句都现场预编译，两边的结果必须一样。
 - **改规则时同步更新所有写到它的地方**：这份文档的中英两版、[architecture.zh-CN.md](architecture.zh-CN.md) 的摘要，以及受影响的测试。

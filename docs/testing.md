@@ -1,5 +1,5 @@
 ---
-summary: 'The checks every commit passes, the check of the generated engine, the tests that play a power loss, the tests of the S3 client and the replica, the tests of the capture of changes for replication, the tests of the queue in its extreme cases and in processes that are killed, the tests of the generator that run LLVM, and the ones that only run on linux/amd64'
+summary: 'The checks every commit passes, the check of the generated engine, the tests that play a power loss, the tests of the S3 client and the replica, the tests of the capture of changes for replication, the check of the statement cache against statements prepared fresh, the tests of the queue in its extreme cases and in processes that are killed, the tests of the generator that run LLVM, and the ones that only run on linux/amd64'
 read_when:
   - Getting ready to commit
   - Changing the generator, its LLVM pass, engine/ or engine/flags.sh
@@ -8,6 +8,7 @@ read_when:
   - Changing replica or replica/internal/s3, or running their tests against MinIO
   - Changing replica/internal/capture or internal/replhook
   - Changing queue, or running its long tests
+  - Changing cache.go or the way conn.go prepares and runs caller SQL, or a failure of TestStatementCacheDifferential
 audience: developers
 ---
 
@@ -116,6 +117,14 @@ Some differences from fuzzcheck apply (the test comment lists the rest):
 - The engine cannot call a Go progress handler, so a statement is interrupted after 200 ms (`FUZZDATA_STMT_MS`) where fuzzcheck stops a case after a step count.
 - Rather than keeping files in memory, the test stores them through the engine's VFS in a temporary directory, and redirects paths the SQL names elsewhere (`ATTACH '/00'`) into that directory too.
 - Memory counting is off (`SQLITE_DEFAULT_MEMSTATUS` is 0), so heap limits and leak checks are left out, along with fuzzcheck's extensions and query result checks.
+
+## The statement cache against fresh statements
+
+`TestStatementCacheDifferential` in `cache_diff_test.go` checks the promise of [docs/query-cache.md](query-cache.md) on a stream of SQL made from a seed. Two databases get the same calls. On the first they go through `db.Query` and `db.Exec`, so the driver keeps statements. On the second each call is prepared as a `*sql.Stmt` of its own and closed after, which the driver never keeps. Every call must give the same column names, declared types, rows, error, `RowsAffected` and `LastInsertId`. The stream mixes reads, writes, DDL, `ATTACH` and `DETACH`, temp objects, PRAGMAs that set something, `EXPLAIN`, a Go table whose plan changes, statements that fail, rows held open while the next call runs, and short scenarios that run the same SQL before and after a change that could make a kept statement wrong. It starts again on two new databases every 30 to 300 calls, so that writes meet a connection that has not changed itself yet.
+
+It runs 20 seeds of 1500 calls by default (a second or two). `SQLITE_CACHEDIFF_SEEDS`, `SQLITE_CACHEDIFF_STEPS` and `SQLITE_CACHEDIFF_FIRST` make it longer or move it to other seeds, and a failure prints its seed and the calls before it. `FuzzStatementCache` lets `go test -fuzz` choose the seed and the length.
+
+Two differences are known and the test allows them, as `sameOutcome` explains. Both come from a kept statement meeting a schema that changed under it. A call that fails on both sides for two reasons (too many arguments, and a table that is gone) reports the argument count from a kept statement and the missing table from a fresh one. And `PRAGMA wal_checkpoint` answers `SQLITE_LOCKED` after a kept statement failed on its first step, while another statement of the connection is still open, because the failed step began a read transaction that SQLite keeps until the other statement is done.
 
 ## SQL Logic Test
 
