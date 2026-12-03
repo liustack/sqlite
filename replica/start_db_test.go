@@ -1230,3 +1230,29 @@ func TestStoreURL(t *testing.T) {
 		t.Errorf("http on another host with AllowHTTP: %v", err)
 	}
 }
+
+// What a restore killed on the way leaves beside the database goes at the
+// next Start: the files of its own names only.
+func TestStartDropsRestoreLeftovers(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	ours := []string{name + ".0123456789abcdef.restoring", name + ".0123456789abcdef.restoring.ltx"}
+	others := []string{name + ".notours.restoring", name + ".0123456789abcdef.restored", filepath.Join(filepath.Dir(name), "other.db.0123456789abcdef.restoring")}
+	for _, f := range append(ours, others...) {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := openApp(t, name)
+	startOn(t, db, cfg)
+	for _, f := range ours {
+		if _, err := os.Stat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is still there: %v", f, err)
+		}
+	}
+	for _, f := range others {
+		if _, err := os.Stat(f); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
+	}
+}

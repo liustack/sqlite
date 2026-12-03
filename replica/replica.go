@@ -58,6 +58,8 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -634,6 +636,9 @@ type restored struct {
 // It uploads the staged files a database that holds nothing leaves, and
 // restores the replica to copy into it.
 func (r *replicator) plan(ctx context.Context, st capture.State, replace bool) (capture.Plan, error) {
+	if err := dropLeftovers(r.name); err != nil {
+		return capture.Plan{}, err
+	}
 	mark, marked, err := capture.ReadMark(r.name)
 	if err != nil {
 		return capture.Plan{}, err
@@ -836,4 +841,31 @@ func (r *replicator) diverged(err error, st capture.State, mark *capture.Mark) e
 			ErrDiverged, r.name, r.name, r.store.URL, r.end.txid, ways)
 	}
 	return fmt.Errorf("%w: %s ends at TXID %s, and %s holds data it does not lead to. %s", ErrDiverged, r.store.URL, r.end.txid, r.name, ways)
+}
+
+// dropLeftovers removes what a restore into the database name killed on
+// the way left beside it (restoreBeside): name.<16 hex digits>.restoring
+// and the .ltx beside it. Nothing else writes those names: Restore and
+// RestoreFile refuse a name that is there, and Start holds the staging
+// folder of name.
+func dropLeftovers(name string) error {
+	dir, base := filepath.Split(name)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), base+".")
+		if !ok {
+			continue
+		}
+		id, tail, _ := strings.Cut(rest, ".")
+		if len(id) != 16 || strings.Trim(id, "0123456789abcdef") != "" || tail != "restoring" && tail != "restoring.ltx" {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
