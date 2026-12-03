@@ -2083,7 +2083,13 @@ func TestStopLeavesTakeInBatch(t *testing.T) {
 // result once a connection is free.
 func TestWriteWaitsForConnection(t *testing.T) {
 	db := openDB(t, "_pragma=busy_timeout(200)")
-	q := newQueue(t, db, "jobs")
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = time.Hour }))
+	// No round of cleanup in the test: one that waited for a connection
+	// would fail, and its failure would be over only with the next round.
+	q.cl.wait()
+	if done, ok := q.cl.claim(time.Hour, true); ok {
+		q.cl.end(done)
+	}
 	db.SetMaxOpenConns(2)
 	publish(t, q, "x")
 	started, ret := make(chan struct{}), make(chan struct{})

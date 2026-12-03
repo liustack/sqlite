@@ -385,8 +385,14 @@ func (c *consumer) cleanLoop(ctx context.Context) {
 			h.tick(due, got, ok)
 		}
 		if ok {
-			c.q.round(ctx, "consume")
+			err := c.q.round(ctx, "consume")
 			c.q.cl.end(done)
+			switch {
+			case err == nil:
+				c.worked(cleanStmt)
+			case ctx.Err() == nil:
+				c.failed(err, cleanStmt)
+			}
 		}
 		select {
 		case <-c.quit:
@@ -720,6 +726,9 @@ const (
 	readStmt  stmtKind = 1 << iota // next, or the subscriptions as Consume starts
 	takeStmt                       // a take
 	renewStmt                      // a renewal of the holds
+	// cleanStmt is a round of cleanup, which only another round that works
+	// ends: it writes rows that no other statement of Consume writes.
+	cleanStmt
 	// writeStmts are the writes that any write that works ends: they are
 	// statements alike on the same table. The result of a handler is apart
 	// (job.failedResult): it is over only once that result is written.

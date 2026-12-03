@@ -604,3 +604,32 @@ func TestKeyKeptFromWrite(t *testing.T) {
 		})
 	}
 }
+
+// A round of cleanup of a Consume that fails is a failure of the database:
+// OnError hears of it and Stats shows it, until a round works.
+func TestCleanFailsTold(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 200 * time.Millisecond }))
+	q.cl.wait()
+	insertDead(t, db, "jobs", "", time.Now().Add(-365*24*time.Hour), "old", "")
+	if _, err := db.Exec(`CREATE TRIGGER no_drop BEFORE UPDATE ON ` + defaultTable + `
+		WHEN NEW.state = 2 BEGIN SELECT RAISE(ABORT, 'no drop'); END`); err != nil {
+		t.Fatal(err)
+	}
+	rs := &reports{}
+	consume(t, q, func(context.Context, *Message) error { return nil }, rs.option())
+	eventually(t, 5*time.Second, "OnError hears the round failed", func() bool {
+		errs := databaseErrors(t, rs)
+		return len(errs) == 1 && strings.Contains(errs[0].Err.Error(), "no drop")
+	})
+	if c := consumesOf(q); len(c) != 1 || c[0].FailingSince.IsZero() {
+		t.Fatalf("the Consume: %+v, want it failing", c)
+	}
+	if _, err := db.Exec(`DROP TRIGGER no_drop`); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, "OnError hears a round works", func() bool {
+		errs := databaseErrors(t, rs)
+		return len(errs) == 2 && errs[1].Recovered
+	})
+}
