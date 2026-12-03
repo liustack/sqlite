@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/internal/csqlite"
 )
 
 // events collects the events of OnEvent.
@@ -131,7 +133,7 @@ func TestNoOutput(t *testing.T) {
 	}
 	// Another program writes and checkpoints: a full copy.
 	before := len(got.kinds())
-	writeOutside(t, rep.name, "INSERT INTO t VALUES (99)")
+	checkpointOutside(t, rep.name, "INSERT INTO t VALUES (99)")
 	run(t, db, "INSERT INTO t VALUES (4)")
 	if _, err := Sync(context.Background(), db); err != nil {
 		t.Fatal(err)
@@ -199,5 +201,32 @@ func TestEventRestored(t *testing.T) {
 	s, err := Status(db)
 	if err != nil || s.Restores != 1 || s.LastRestore.IsZero() || s.Phase != PhaseReplicating {
 		t.Fatalf("Status after a restore: %+v %v", s, err)
+	}
+}
+
+// checkpointOutside writes q to the database name and checkpoints it with
+// TRUNCATE, through a connection outside the driver, as another program
+// would: it tries again while the replicator reads the WAL.
+func checkpointOutside(t *testing.T, name, q string) {
+	t.Helper()
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := raw.BusyTimeout(5000); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Exec(q); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		n, _, err := raw.Checkpoint(csqlite.CheckpointTruncate)
+		if err == nil && n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("checkpoint: %d frames left, %v", n, err)
+		}
 	}
 }
