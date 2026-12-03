@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/liustack/sqlite/internal/replhook"
 )
@@ -35,6 +36,9 @@ func attachOpen(ctx context.Context, path string, committed func(frames, salt ui
 	if err != nil {
 		return nil, err
 	}
+	// Written through an earlier write lock of the file: looked up before
+	// writeLocks, as it may read the file system.
+	before := wasWritten(identify(path, file))
 	writeLocks.Lock()
 	l := findWriteLock(file)
 	if l == nil {
@@ -57,7 +61,7 @@ func attachOpen(ctx context.Context, path string, committed func(frames, salt ui
 		err = errors.New("sqlite: " + path + " is replicated already")
 	case l.attachRefs > 0:
 		err = errors.New("sqlite: " + path + " is attached to a connection (ATTACH): writes through it would not be replicated")
-	case l.wrote:
+	case l.wrote || before:
 		err = fmt.Errorf("%w: %s", replhook.ErrWritten, path)
 	default:
 		l.attached, l.replOn = true, true
@@ -343,48 +347,82 @@ func attachedLock(path string) (*writeLock, error) {
 }
 
 // written holds the files a statement of the program wrote to while they
-// were not replicated (writeLock.wrote), for as long as the process runs:
-// the write lock of a file goes with its last connection, and the mark must
-// not, or a program that wrote through a sql.DB it closed could start
-// replication after it. An entry goes once its path no longer names its
-// file (deleted, moved, replaced): a new file may then have its identity
-// (the inode on unix), and was never written. Its lock is taken last, after
-// any other.
+// were not replicated (writeLock.wrote): the write lock of a file goes with
+// its last connection, and the mark must not, or a program that wrote
+// through a sql.DB it closed could start replication after it. A file is
+// known by its identity and its birth time, so that a new file that takes
+// a deleted one's inode is another one. Where the file system has no birth
+// time, an entry goes once its path no longer names its file. It holds
+// writtenMax entries at most, the oldest dropped first: a dropped one only
+// lets a write before replication go unseen, which the content of the
+// database still shows (replica.Start). Its lock is taken last, and no file
+// is read while it is held.
 var written struct {
 	sync.Mutex
-	files []writtenFile
+	files []fileID
 }
 
-// A writtenFile is a file written and the name it was opened by.
-type writtenFile struct {
-	path string
-	file os.FileInfo
+// writtenMax is the most entries of written.
+const writtenMax = 1024
+
+// A fileID is a file: its identity, its name and its birth time.
+type fileID struct {
+	file     os.FileInfo
+	path     string
+	birth    time.Time
+	hasBirth bool
+}
+
+// identify is the fileID of file, named path. It reads the file system.
+func identify(path string, file os.FileInfo) fileID {
+	b, ok := birthTime(path)
+	return fileID{file: file, path: path, birth: b, hasBirth: ok}
+}
+
+// same says a and b are one file.
+func (a fileID) same(b fileID) bool {
+	if !os.SameFile(a.file, b.file) {
+		return false
+	}
+	return !a.hasBirth || !b.hasBirth || a.birth.Equal(b.birth)
 }
 
 // markWritten notes that file, opened by path, was written while not
 // replicated.
 func markWritten(path string, file os.FileInfo) {
-	if wasWritten(file) {
+	id := identify(path, file)
+	written.Lock()
+	defer written.Unlock()
+	if slices.ContainsFunc(written.files, id.same) {
 		return
+	}
+	if len(written.files) == writtenMax {
+		written.files = slices.Delete(written.files, 0, 1)
+	}
+	written.files = append(written.files, id)
+}
+
+// wasWritten says markWritten noted the file id. The entries with no birth
+// time whose path no longer names their file go first.
+func wasWritten(id fileID) bool {
+	written.Lock()
+	var check []fileID
+	for _, w := range written.files {
+		if !w.hasBirth {
+			check = append(check, w)
+		}
+	}
+	written.Unlock()
+	var gone []fileID
+	for _, w := range check {
+		if now, err := os.Stat(w.path); err != nil || !os.SameFile(now, w.file) {
+			gone = append(gone, w)
+		}
 	}
 	written.Lock()
 	defer written.Unlock()
-	written.files = append(written.files, writtenFile{path, file})
-}
-
-// wasWritten says markWritten noted file, and drops the entries whose path
-// no longer names their file.
-func wasWritten(file os.FileInfo) bool {
-	written.Lock()
-	defer written.Unlock()
-	found := false
-	written.files = slices.DeleteFunc(written.files, func(w writtenFile) bool {
-		now, err := os.Stat(w.path)
-		if err != nil || !os.SameFile(now, w.file) {
-			return true
-		}
-		found = found || os.SameFile(w.file, file)
-		return false
+	written.files = slices.DeleteFunc(written.files, func(w fileID) bool {
+		return slices.ContainsFunc(gone, func(g fileID) bool { return g.path == w.path && os.SameFile(g.file, w.file) })
 	})
-	return found
+	return slices.ContainsFunc(written.files, id.same)
 }

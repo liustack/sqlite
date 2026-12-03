@@ -261,10 +261,6 @@ func newWriteLock(file os.FileInfo, path string) *writeLock {
 	if s := findSignal(file); s != nil {
 		l.signal.Store(s)
 	}
-	if wasWritten(file) {
-		l.wrote = true
-		l.wroteSet.Store(true)
-	}
 	writeLocks.all = append(writeLocks.all, l)
 	return l
 }
