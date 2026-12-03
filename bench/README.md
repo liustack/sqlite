@@ -65,6 +65,11 @@ Each benchmark uses its own database file in `b.TempDir()` and one `*sql.DB`. Th
 | `Point`          | `SELECT` one row by primary key from 100k rows, prepared, one goroutine                            |
 | `Scan`           | `SELECT` all 100k rows of (id, name ~20 bytes, score, created) and scan every column               |
 | `Aggregate`      | Join 10k users with 100k posts, `GROUP BY`, `ORDER BY`, 250 rows back                              |
+| `DirectPoint`    | `Point` through `db.QueryRow` with the SQL text each call, not a prepared statement                 |
+| `DirectReadTx`   | A read-only transaction of three `Point` reads through `tx.QueryRow` with the SQL text             |
+| `DirectInsert`   | `Insert` through `db.Exec` with the SQL text each call                                             |
+| `Like`           | Count the 100k names that match `LIKE '%12%'`, with string functions on the rows that match        |
+| `NameIndex`      | `SELECT` one row by its 20-byte text key through an index, prepared                                |
 | `PointParallel`  | `Point` from `b.RunParallel` (GOMAXPROCS goroutines) on a pool of GOMAXPROCS*2 connections         |
 | `InsertParallel` | One autocommit `INSERT`, from exactly `g=1`, `g=8` or `g=64` goroutines, pool capped at `g` connections |
 | `InsertParallelFull` | `InsertParallel` with `synchronous=FULL`: every commit syncs the WAL to the disk (on macOS without `fullfsync`, so the disk cache may still hold it) |
@@ -76,6 +81,8 @@ Each benchmark uses its own database file in `b.TempDir()` and one `*sql.DB`. Th
 | `ReadWrite`      | One `Point`, from 8 goroutines while one more inserts without pause. `writes/s` is the writer's rate |
 
 `Real`, `Many`, `Large` and `Readers` follow [cvilsmeier/go-sqlite-bench](https://github.com/cvilsmeier/go-sqlite-bench) (real, many, large, concurrent) at smaller sizes, so that six rounds of four drivers take minutes and not hours. `ReadWrite` is the mix of readers and writers of modernc's `BenchmarkConcurrent`.
+
+The `Direct` workloads time what a driver keeps between calls, such as the statements it prepared before, which a statement prepared once by the program never reaches.
 
 In `InsertParallel`, `Readers` and `ReadWrite`, `ns/op` is wall time divided by all the ops of all goroutines, so a lower number with more goroutines means the driver gets more done per second. Every insert is a separate autocommit and returns only after its commit.
 
