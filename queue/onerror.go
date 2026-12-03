@@ -7,6 +7,7 @@ package queue
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -35,11 +36,20 @@ import (
 // handling of messages, but never lets the hold of a message end. A
 // *DatabaseError and a *StuckError come in a goroutine of their own, one
 // at a time and in the order they happened, so that the renewals of the
-// holds never wait for f. f may cancel the context of Consume, which then
-// stops as when the context ends, but f must not wait for Consume to
-// return: Consume returns once each call of f it began has returned, and
-// calls f no more after. A panic in f is not recovered: it ends the
-// program, as a panic in any goroutine does.
+// holds never wait for f. While f does not return, those that wait are
+// kept few, at most 2 of the database and 2 for each worker: a failure
+// that began and ended before f heard of it, and failed again, is one
+// failure, and a handler stuck that returned before f heard of it is not
+// told. Each that began is followed by its end, and the last says how
+// things stand.
+//
+// f may cancel the context of Consume, which then stops as when the
+// context ends, but f must not wait for Consume to return. As it returns,
+// Consume waits for the calls of f that run, and makes no new call of the
+// goroutine of its own: a *DatabaseError or a *StuckError that still
+// waits is dropped. An f that never returns keeps Consume from returning.
+// A panic in f is not recovered: it ends the program, as a panic in any
+// goroutine does.
 func OnError(f func(error)) ConsumeOption {
 	return consumeFunc(func(c *consumeConfig) { c.onError = f })
 }
@@ -163,12 +173,24 @@ func (e *StuckError) Error() string {
 }
 
 // notifier gives the errors of the database and of handlers stuck to the
-// OnError of a Consume, in a goroutine of its own, in order.
+// OnError of a Consume, in a goroutine of its own, in order. While f does
+// not return, it keeps the errors that wait few: each fails and works again
+// in turn, so a pair that waits whole is folded into the failure around it,
+// and a handler stuck that returned before f heard of it is dropped. At
+// most 2 errors of the database wait, and 2 for each worker, as no more
+// than Workers handlers are stuck at once (fold).
 type notifier struct {
-	f    func(error)
-	mu   sync.Mutex
+	f  func(error)
+	mu sync.Mutex
+	// list is the errors that wait, in the order they came, each a
+	// *DatabaseError or a *StuckError.
 	list []error
-	// ended is set once run is told to end: errors after are not given.
+	// began is the Since of the last *DatabaseError that began and was
+	// given or waits, and folded the tries of the failures folded into it:
+	// the one that says it is over carries them.
+	began  time.Time
+	folded int
+	// ended is set once end is called: no error is given after.
 	ended bool
 	wake  chan struct{}
 	done  chan struct{}
@@ -184,7 +206,7 @@ func newNotifier(f func(error)) *notifier {
 	return n
 }
 
-// add has run give err to f.
+// add has run give err, a *DatabaseError or a *StuckError, to f.
 func (n *notifier) add(err error) {
 	if n.f == nil {
 		return
@@ -194,7 +216,7 @@ func (n *notifier) add(err error) {
 		n.mu.Unlock()
 		return
 	}
-	n.list = append(n.list, err)
+	n.fold(err)
 	n.mu.Unlock()
 	select {
 	case n.wake <- struct{}{}:
@@ -202,36 +224,103 @@ func (n *notifier) add(err error) {
 	}
 }
 
-// run gives the errors to f until end is called, and then those added
-// before. It closes done as it returns.
+// fold adds err to the list, or folds it into what waits. n.mu is held.
+func (n *notifier) fold(err error) {
+	switch e := err.(type) {
+	case *DatabaseError:
+		i := slices.IndexFunc(n.list, func(w error) bool { _, ok := w.(*DatabaseError); return ok })
+		var first, second *DatabaseError
+		if i >= 0 {
+			first = n.list[i].(*DatabaseError)
+			if j := slices.IndexFunc(n.list[i+1:], func(w error) bool { _, ok := w.(*DatabaseError); return ok }); j >= 0 {
+				second = n.list[i+1+j].(*DatabaseError)
+			}
+		}
+		switch {
+		case !e.Recovered && second != nil && !first.Recovered:
+			// Began, recovered and began again while f did not hear: one
+			// failure, which began as the first did.
+			n.folded += second.Tries
+			n.list = slices.DeleteFunc(n.list, func(w error) bool { return w == error(second) })
+		case !e.Recovered:
+			n.began = e.Since
+			n.list = append(n.list, e)
+		case second != nil && first.Recovered:
+			// Recovered, began and recovered again while f did not hear: the
+			// failure f heard of goes on until now.
+			r := *first
+			r.Tries += e.Tries
+			r.Err = e.Err
+			n.list[i] = &r
+			n.began = r.Since
+			n.list = slices.DeleteFunc(n.list, func(w error) bool { return w == error(second) })
+		default:
+			r := *e
+			r.Since = n.began
+			r.Tries += n.folded
+			n.folded = 0
+			n.list = append(n.list, &r)
+		}
+	case *StuckError:
+		if e.Returned {
+			k := slices.IndexFunc(n.list, func(w error) bool {
+				s, ok := w.(*StuckError)
+				return ok && !s.Returned && s.ID == e.ID && s.Attempt == e.Attempt
+			})
+			if k >= 0 {
+				// f did not hear it was stuck: it hears of neither.
+				n.list = slices.Delete(n.list, k, k+1)
+				return
+			}
+		}
+		n.list = append(n.list, e)
+	}
+}
+
+// run gives the errors to f, one at a time, until end is called. It closes
+// done as it returns.
 func (n *notifier) run() {
 	defer close(n.done)
 	for {
 		<-n.wake
-		n.mu.Lock()
-		list, ended := n.list, n.ended
-		n.list = nil
-		n.mu.Unlock()
-		for _, err := range list {
+		for {
+			n.mu.Lock()
+			if n.ended || len(n.list) == 0 {
+				ended := n.ended
+				n.mu.Unlock()
+				if ended {
+					return
+				}
+				break
+			}
+			err := n.list[0]
+			n.list = slices.Delete(n.list, 0, 1)
+			n.mu.Unlock()
 			n.f(err)
-		}
-		if ended {
-			return
 		}
 	}
 }
 
-// end has run give the errors added so far, and return. It waits for it.
+// end has run give no more errors, drops those that wait, and waits for the
+// call of f that runs, if one does.
 func (n *notifier) end() {
 	if n.f == nil {
 		return
 	}
 	n.mu.Lock()
 	n.ended = true
+	n.list = nil
 	n.mu.Unlock()
 	select {
 	case n.wake <- struct{}{}:
 	default:
 	}
 	<-n.done
+}
+
+// waiting is how many errors wait to be given to f.
+func (n *notifier) waiting() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.list)
 }

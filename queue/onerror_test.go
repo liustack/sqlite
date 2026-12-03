@@ -1,0 +1,117 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package queue
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+// While OnError does not return, the database fails and works again a
+// thousand times and handlers get stuck and return: the errors that wait
+// for OnError stay few, at most 2 of the database and 2 for each worker.
+// Once OnError returns, it gets each failure that began with its end, in
+// order, and the last of each says how things stand now.
+func TestOnErrorWaitingBounded(t *testing.T) {
+	const workers = 3
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var got []error
+	first := make(chan struct{})
+	f := func(err error) {
+		mu.Lock()
+		got = append(got, err)
+		n := len(got)
+		mu.Unlock()
+		if n == 1 {
+			close(first)
+			<-release
+		}
+	}
+	c := &consumer{q: &Queue{name: "jobs"}, cfg: consumeConfig{workers: workers, t: timing{quiet: 0}}, notes: newNotifier(f)}
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	// Freed first, so that end does not wait for ever on a failure.
+	defer c.notes.end()
+	defer free()
+	c.failed(errors.New("fail 0"), true)
+	recv(t, first, "OnError gets the first failure")
+	most := 0
+	stuck := map[int64]bool{}
+	for i := 1; i <= 1000; i++ {
+		c.worked(true)
+		for !c.lastOK.After(c.lastFail) {
+			time.Sleep(time.Microsecond)
+			c.worked(true)
+		}
+		c.settle()
+		c.failed(fmt.Errorf("fail %d", i), true)
+		// Up to workers handlers stuck at once, each returning later.
+		id := int64(i)
+		c.mu.Lock()
+		c.notes.add(&StuckError{Queue: "jobs", ID: id, Attempt: 1})
+		stuck[id] = true
+		if old := id - workers + 1; old > 0 {
+			c.notes.add(&StuckError{Queue: "jobs", ID: old, Attempt: 1, Returned: true})
+			delete(stuck, old)
+		}
+		c.mu.Unlock()
+		most = max(most, c.notes.waiting())
+	}
+	if limit := 2 + 2*workers; most > limit {
+		t.Fatalf("up to %d errors waited for OnError, want %d at most", most, limit)
+	}
+	free()
+	eventually(t, 5*time.Second, "OnError gets what waits", func() bool { return c.notes.waiting() == 0 })
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	var db []*DatabaseError
+	stuckSeen := map[int64][]bool{}
+	for _, err := range got {
+		var d *DatabaseError
+		var s *StuckError
+		switch {
+		case errors.As(err, &d):
+			db = append(db, d)
+		case errors.As(err, &s):
+			stuckSeen[s.ID] = append(stuckSeen[s.ID], s.Returned)
+		default:
+			t.Fatalf("OnError got %v", err)
+		}
+	}
+	// The database: began and recovered in turn, each recovered with the
+	// Since of the began before it, and failing at the end, as it is.
+	for i, d := range db {
+		if d.Recovered != (i%2 == 1) || d.Recovered && !d.Since.Equal(db[i-1].Since) {
+			t.Fatalf("database error %d of %d: %v (recovered %v), want began and recovered in turn", i, len(db), d, d.Recovered)
+		}
+	}
+	if len(db) == 0 || db[len(db)-1].Recovered {
+		t.Fatalf("%d database errors, the last recovered: want it failing, as it is", len(db))
+	}
+	if last := db[len(db)-1].Err.Error(); len(db) > 1 && last == "fail 0" {
+		t.Fatalf("the last failure given: %q, want a later one", last)
+	}
+	// Each handler: stuck, then returned, never returned alone, and stuck
+	// at the end for those stuck now.
+	for id, seen := range stuckSeen {
+		if len(seen) > 2 || seen[0] || len(seen) == 2 && !seen[1] {
+			t.Fatalf("handler %d: returned %v in order, want stuck and then returned", id, seen)
+		}
+		if now := len(seen) == 1; now != stuck[id] {
+			t.Fatalf("handler %d: given as stuck %v at the end, stuck now %v", id, now, stuck[id])
+		}
+	}
+	for id := range stuck {
+		if len(stuckSeen[id]) != 1 {
+			t.Fatalf("handler %d is stuck now, OnError got %v", id, stuckSeen[id])
+		}
+	}
+}

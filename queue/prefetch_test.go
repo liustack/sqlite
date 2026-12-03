@@ -320,8 +320,9 @@ func countSteps(step string) (*atomic.Int32, ConsumeOption) {
 }
 
 // When the write that gives back the messages taken ahead fails as ctx
-// ends, OnError gets its error, a *notGivenBack, Consume returns the error
-// of ctx, and the messages stay held until their holds end.
+// ends, Consume returns the error of ctx, and the messages stay held until
+// their holds end. OnError gets the error, a *notGivenBack, unless Consume
+// returned first.
 func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -346,9 +347,10 @@ func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatalf("Consume: %v, want the error of its context", err)
 	}
+	// Consume may return before OnError hears of it: then it is dropped.
 	errs := databaseErrors(t, rs)
-	if ng := (*notGivenBack)(nil); len(errs) != 1 || !errors.As(errs[0], &ng) || !strings.Contains(errs[0].Error(), "no give-back") {
-		t.Fatalf("OnError got %v, want the error of the give-back, a *notGivenBack", errs)
+	if ng := (*notGivenBack)(nil); len(errs) > 1 || len(errs) == 1 && (!errors.As(errs[0], &ng) || !strings.Contains(errs[0].Error(), "no give-back")) {
+		t.Fatalf("OnError got %v, want the error of the give-back, a *notGivenBack, or nothing", errs)
 	}
 	if got := heldBodies(t, q); !slices.Equal(got, []string{"b", "c"}) {
 		t.Fatalf("held once Consume returned: %q, want b and c, which could not go back", got)

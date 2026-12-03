@@ -1184,6 +1184,7 @@ func TestRenewRecovers(t *testing.T) {
 	if n := renewals.Load(); n < 3 {
 		t.Fatalf("%d renewals, want 2 that failed and then one that worked", n)
 	}
+	eventually(t, 5*time.Second, "OnError hears the renewals work again", func() bool { return len(rs.errors()) == 2 })
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -1817,6 +1818,7 @@ func TestConsumeFails(t *testing.T) {
 		c := consumesOf(q)[0]
 		return c.FailingSince.IsZero() && c.LastError == ""
 	})
+	eventually(t, 5*time.Second, "OnError hears the database works again", func() bool { return len(rs.errors()) == 2 })
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
