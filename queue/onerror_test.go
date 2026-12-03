@@ -34,24 +34,19 @@ func TestOnErrorWaitingBounded(t *testing.T) {
 			<-release
 		}
 	}
-	c := &consumer{q: &Queue{name: "jobs"}, cfg: consumeConfig{workers: workers, t: timing{quiet: 0}}, notes: newNotifier(f)}
+	c := &consumer{q: &Queue{name: "jobs"}, cfg: consumeConfig{workers: workers}, notes: newNotifier(f)}
 	var once sync.Once
 	free := func() { once.Do(func() { close(release) }) }
 	// Freed first, so that end does not wait for ever on a failure.
 	defer c.notes.end()
 	defer free()
-	c.failed(errors.New("fail 0"), true)
+	c.failed(errors.New("fail 0"), takeStmt)
 	recv(t, first, "OnError gets the first failure")
 	most := 0
 	stuck := map[int64]bool{}
 	for i := 1; i <= 1000; i++ {
-		c.worked(true)
-		for !c.lastOK.After(c.lastFail) {
-			time.Sleep(time.Microsecond)
-			c.worked(true)
-		}
-		c.settle()
-		c.failed(fmt.Errorf("fail %d", i), true)
+		c.worked(takeStmt)
+		c.failed(fmt.Errorf("fail %d", i), takeStmt)
 		// Up to workers handlers stuck at once, each returning later.
 		id := int64(i)
 		c.mu.Lock()

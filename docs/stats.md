@@ -64,7 +64,7 @@ A queue's numbers come from its last cleanup round, which runs at most once a mi
 | `Path`, `Table`, `Queue` | The file of the queue, the table of its messages, and its name. |
 | `Sub`, `Dead` | The subscription the `Consume` handles, `""` for the default one, and whether it hands out dead messages. |
 | `Workers`, `StuckWorkers` | How many workers it has, and how many are held by a handler that ran past `MaxRun` and has not returned 30 seconds after its context was cancelled. A gauge. |
-| `FailingSince`, `LastError` | When the database began to fail for it, and the last error since. The zero time and `""` while the database works. It counts as working again once a statement worked and none failed for 15 seconds. |
+| `FailingSince`, `LastError` | When the database began to fail for it, and the last error since. The zero time and `""` while the database works. It counts as working again once what failed works again: reads once a read works, writes once a write works, and the result of a handler once it is written ([queue.md](queue.md#errors)). |
 
 ## Reading it
 

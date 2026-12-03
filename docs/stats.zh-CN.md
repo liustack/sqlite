@@ -7,7 +7,7 @@ read_when:
   - 想看 queue 包的 Consume 能不能连上数据库，有没有卡住的名额
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 5453a4e56eed
+translatedFrom: 0d1661def863
 ---
 
 # 驱动的运行数据
@@ -65,7 +65,7 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 | `Path`、`Table`、`Queue` | 队列所在的文件、存消息的表、队列的名字。 |
 | `Sub`、`Dead` | 这个 `Consume` 处理的订阅，默认订阅是 `""`，以及它是不是在处理死信。 |
 | `Workers`、`StuckWorkers` | 它有几个名额，其中几个被超过 `MaxRun`、context 被取消 30 秒后还没返回的处理函数占着。当前值。 |
-| `FailingSince`、`LastError` | 数据库从什么时候开始对它出错，以及之后最近一次的错误。数据库正常时是零值时间和 `""`。有一条语句成功、之后 15 秒里没有语句失败，才算恢复正常。 |
+| `FailingSince`、`LastError` | 数据库从什么时候开始对它出错，以及之后最近一次的错误。数据库正常时是零值时间和 `""`。出错的那类语句又能用了才算恢复正常：读出错要等读成功，写出错要等写成功，处理函数的结果要等它写进去（见 [queue.zh-CN.md](queue.zh-CN.md#错误)）。 |
 
 
 ## 怎么读

@@ -236,7 +236,6 @@ func TestConsumeDefaults(t *testing.T) {
 		{"the wait for a handler cancelled at MaxRun", d.stuck, 30 * time.Second},
 		{"the first wait before a statement that failed runs again", d.retryWait[0], 100 * time.Millisecond},
 		{"the longest wait before a statement that failed runs again", d.retryWait[1], 5 * time.Second},
-		{"how long no statement fails before the database works again", d.quiet, 15 * time.Second},
 	} {
 		if c.have != c.want {
 			t.Errorf("%s: %v, want %v", c.name, c.have, c.want)
@@ -2336,11 +2335,9 @@ func TestMaxRunLongest(t *testing.T) {
 }
 
 // shortRetry makes the waits of Consume after a failure of the database
-// short: 10ms and then up to 50ms before a try again, and 150ms with no
-// failure before the database counts as working again.
+// short: 10ms and then up to 50ms before a try again.
 func shortRetry(t *timing) {
 	t.retryWait = [2]time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
-	t.quiet = 150 * time.Millisecond
 }
 
 // With each worker stuck, Consume looks for its subscription once a poll,
@@ -2406,5 +2403,67 @@ func TestResultNotWrittenAtStop(t *testing.T) {
 	}
 	if want := []string{"dead false, not written true, retry at 0001-01-01 00:00:00 +0000 UTC"}; !slices.Equal(got, want) {
 		t.Fatalf("OnError got %q, want %q", got, want)
+	}
+}
+
+// While the result of a handler cannot be written, the database fails for
+// Consume, also when renewals work in between, however long between two
+// tries of the result: OnError hears once that it began, and not that it
+// ended.
+func TestFailureNotOverWhileResultFails(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "m")
+	rs := &reports{}
+	r := consume(t, q, func(context.Context, *Message) error { return nil }, rs.option(), timed(func(t *timing) {
+		t.lease, t.renew, t.poll = time.Second, 20*time.Millisecond, 5*time.Millisecond
+		t.shutdown, t.cancelled = 50*time.Millisecond, 50*time.Millisecond
+		shortRetry(t)
+	}))
+	time.Sleep(time.Second)
+	r.alive(t)
+	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Recovered {
+		t.Fatalf("OnError got %v, want the failure as it began, and not its end", errs)
+	}
+}
+
+// A take that failed is over once no message is left to take, as another
+// Consume took them: the database takes writes again. OnError hears that
+// the failure ended, and Stats no longer shows it.
+func TestFailureOverWhenNothingToTake(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	if _, err := db.Exec(`CREATE TRIGGER no_take BEFORE UPDATE ON ` + defaultTable + `
+		WHEN NEW.state = 1 BEGIN SELECT RAISE(ABORT, 'no take'); END`); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "m")
+	rs := &reports{}
+	consume(t, q, func(context.Context, *Message) error { return nil }, rs.option(), timed(func(t *timing) {
+		shortRetry(t)
+		t.retryWait = [2]time.Duration{time.Second, time.Second}
+	}))
+	eventually(t, 5*time.Second, "the take fails", func() bool { return len(rs.errors()) == 1 })
+	if _, err := db.Exec(`DROP TRIGGER no_take`); err != nil {
+		t.Fatal(err)
+	}
+	// Another Consume takes the message while the first waits to try again.
+	handled := make(chan struct{}, 1)
+	consume(t, q, func(context.Context, *Message) error {
+		handled <- struct{}{}
+		return nil
+	})
+	recv(t, handled, "the other Consume handles the message")
+	eventually(t, 5*time.Second, "OnError hears the failure is over", func() bool {
+		errs := databaseErrors(t, rs)
+		return len(errs) == 2 && errs[1].Recovered
+	})
+	for _, c := range consumesOf(q) {
+		if !c.FailingSince.IsZero() {
+			t.Fatalf("a Consume still fails: %+v", c)
+		}
 	}
 }

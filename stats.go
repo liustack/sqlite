@@ -206,8 +206,9 @@ type ConsumeStats struct {
 	// takes no message. A gauge.
 	Workers, StuckWorkers int64
 	// FailingSince is when the database began to fail for it: the zero
-	// time while it works, which it counts as again once a statement
-	// worked and none failed for 15 seconds. LastError is the last error
+	// time while it works, which it counts as again once what failed works
+	// again, reads once a read works, writes once a write works, and the
+	// result of a handler once it is written. LastError is the last error
 	// of the database since then, "" while it works.
 	FailingSince time.Time
 	LastError    string

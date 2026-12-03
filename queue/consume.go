@@ -73,12 +73,6 @@ type timing struct {
 	// may take the message and run it a second time. A try that fails
 	// writes nothing, so trying each 5 seconds costs the disk nothing.
 	retryWait [2]time.Duration
-	// quiet is how long no statement may fail, once one worked, before the
-	// database counts as working again (settle): twice the longest wait
-	// before a try again, and a wait for the write lock as long as the
-	// default busy_timeout, 5 seconds. A statement that still failed has
-	// tried again by then.
-	quiet time.Duration
 	// backoff is how long a message waits after its handler failed on
 	// attempt n.
 	backoff func(n int) time.Duration
@@ -93,7 +87,6 @@ func defaultTiming() timing {
 		cancelled: time.Second,
 		stuck:     30 * time.Second,
 		retryWait: [2]time.Duration{100 * time.Millisecond, 5 * time.Second},
-		quiet:     15 * time.Second,
 		backoff:   func(n int) time.Duration { return backoff(n, rand.Float64()) },
 	}
 }
@@ -417,14 +410,14 @@ func (c *consumer) readSubs(ctx context.Context) (subs []string, declared []int6
 		cancel()
 		switch {
 		case err == nil:
-			c.worked(false)
+			c.worked(readStmt)
 			return subs, declared, nil
 		case ctx.Err() != nil:
 			return nil, nil, ctx.Err()
 		case closedDB(err):
 			return nil, nil, err
 		}
-		c.failed(err, false)
+		c.failed(err, readStmt)
 		sleep(wait, ctx.Done(), nil, nil)
 		wait = min(2*wait, c.cfg.t.retryWait[1])
 	}
@@ -634,16 +627,15 @@ type consumer struct {
 	freed chan struct{}
 	// failing is when the database began to fail, zero while it works,
 	// lastErr its last error and tries how many statements failed since.
-	// failedWrite says a write failed since then: then a read that works
-	// does not count, as reads may work while writes fail, as on a full
-	// disk.
+	// open is the kinds of statements that failed and have not worked
+	// since, and openResults how many results of handlers failed and are
+	// not written (job.failedResult): the failure is over once neither is
+	// left (clear).
 	failing     time.Time
 	lastErr     error
 	tries       int
-	failedWrite bool
-	// lastFail is when a statement last failed, and lastOK when one last
-	// worked while the database fails (settle).
-	lastFail, lastOK time.Time
+	open        stmtKind
+	openResults int
 	// stuck is how many workers are held by a handler that is stuck
 	// (job.stuck), and stuckScan when run last looked for new ones.
 	stuck     int
@@ -682,6 +674,9 @@ type job struct {
 	// as it gets a worker, or just before: a job that is neither ahead nor
 	// returned has them, and one that left ahead without a worker does not.
 	ahead, worker, returned bool
+	// failedResult says its result failed to be written, and has not been
+	// written since. Guarded by c.mu.
+	failedResult bool
 	// stuck says that its handler ran past MaxRun and was found stuck
 	// (findStuck), and has not returned since.
 	stuck bool
@@ -711,46 +706,114 @@ func (c *consumer) lookCtx(ctx context.Context) (context.Context, context.Cancel
 	return context.WithTimeout(ctx, c.q.wait)
 }
 
-// failed notes that a statement failed with err, a write when write is
-// set. When the database worked until then, OnError gets a *DatabaseError.
-func (c *consumer) failed(err error, write bool) {
+// The kinds of statements of Consume, for what must work again before a
+// failure of the database is over (failed).
+type stmtKind int
+
+const (
+	readStmt     stmtKind = 1 << iota // next, or the subscriptions as Consume starts
+	takeStmt                          // a take
+	renewStmt                         // a renewal of the holds
+	giveBackStmt                      // a give-back of messages taken ahead
+	// writeStmts are the writes that any write that works ends: they are
+	// statements alike on the same table. The result of a handler is apart
+	// (job.failedResult): it is over only once that result is written.
+	writeStmts = takeStmt | renewStmt | giveBackStmt
+)
+
+// failed notes that a statement of kind k failed with err. When the
+// database worked until then, OnError gets a *DatabaseError.
+func (c *consumer) failed(err error, k stmtKind) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := time.Now()
-	if c.failing.IsZero() {
-		c.failing, c.tries, c.failedWrite, c.lastOK = now, 0, false, time.Time{}
-		c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: now, Tries: 1, Err: err})
-	}
-	c.lastErr, c.lastFail = err, now
-	c.tries++
-	c.failedWrite = c.failedWrite || write
-}
-
-// worked notes that a statement worked, a write when write is set. While
-// the database fails, it counts unless a write failed and this is a read:
-// as on a full disk, reads may work while writes fail.
-func (c *consumer) worked(write bool) {
-	c.mu.Lock()
-	if !c.failing.IsZero() && (write || !c.failedWrite) {
-		c.lastOK = time.Now()
-	}
-	c.mu.Unlock()
-}
-
-// settle ends a failure of the database once a statement worked and none
-// failed for quiet: each that still failed has tried again by then.
-// OnError then gets a *DatabaseError that says the database works again.
-// A database that works for some statements and fails for others, as one
-// whose write lock a transaction holds for long, so fails once, and not
-// again and again.
-func (c *consumer) settle() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.failing.IsZero() || !c.lastOK.After(c.lastFail) || time.Since(c.lastFail) < c.cfg.t.quiet {
+	if k == renewStmt && len(c.held) == 0 {
+		// The messages it would renew left as it waited: it renewed
+		// nothing that matters (drop).
 		return
 	}
-	c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: c.failing, Tries: c.tries, Err: c.lastErr, Recovered: true})
-	c.failing, c.lastErr, c.tries, c.failedWrite = time.Time{}, nil, 0, false
+	c.fail(err)
+	c.open |= k
+}
+
+// failedResult notes that the result of j failed to be written with err.
+func (c *consumer) failedResult(j *job, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fail(err)
+	if !j.failedResult {
+		j.failedResult = true
+		c.openResults++
+	}
+}
+
+// fail notes a statement that failed with err. c.mu is held.
+func (c *consumer) fail(err error) {
+	if c.failing.IsZero() {
+		c.failing, c.tries = time.Now(), 0
+		c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: c.failing, Tries: 1, Err: err})
+	}
+	c.lastErr = err
+	c.tries++
+}
+
+// worked notes that a statement of kind k worked. A read ends the reads
+// that failed, and a write the writes but the results: a read that works
+// says nothing of writes, as on a full disk reads still work.
+func (c *consumer) worked(k stmtKind) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if k&writeStmts != 0 {
+		k |= writeStmts | readStmt
+	}
+	c.clear(k)
+}
+
+// nothingDue notes that next found no message to take, with the
+// subscription there: a take that failed is over, as the messages it would
+// have taken were taken, or deleted, by a write that worked.
+func (c *consumer) nothingDue() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clear(takeStmt | readStmt)
+}
+
+// wroteResult notes that the result of j is written, a write that worked,
+// and dropResult that it will not be, as Consume returns.
+func (c *consumer) wroteResult(j *job) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unresult(j)
+	c.clear(writeStmts | readStmt)
+}
+
+func (c *consumer) dropResult(j *job) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unresult(j)
+	c.clear(0)
+}
+
+// unresult takes the result of j out of those that failed. c.mu is held.
+func (c *consumer) unresult(j *job) {
+	if j.failedResult {
+		j.failedResult = false
+		c.openResults--
+	}
+}
+
+// clear notes that the statements of kinds k work again. Once no kind of
+// statement and no result that failed is left, the failure of the database
+// is over, and OnError gets a *DatabaseError that says so. While a write
+// that failed has no write after it to try, as when no message is left to
+// handle, the failure goes on: a full disk is not told over before a write
+// works. c.mu is held.
+func (c *consumer) clear(k stmtKind) {
+	c.open &^= k
+	if c.failing.IsZero() || c.open != 0 || c.openResults > 0 {
+		return
+	}
+	c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: c.failing, Tries: c.tries, Err: c.lastErr, Recovered: true, at: time.Now()})
+	c.failing, c.lastErr, c.tries = time.Time{}, nil, 0
 }
 
 // findStuck marks the handlers that became stuck since it last looked, and
@@ -814,7 +877,6 @@ func (c *consumer) run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return c.shutdown(ctx.Err())
 		}
-		c.settle()
 		free, ahead, stuck := c.slots()
 		allStuck := free == 0 && past(stuck)
 		c.findStuck(allStuck)
@@ -880,18 +942,29 @@ func (c *consumer) run(ctx context.Context) error {
 			return c.shutdown(err)
 		case notGiven(err) && ctx.Err() != nil:
 			// More than the end of ctx: what the take took stays held.
-			c.failed(err, true)
+			c.failed(err, giveBackStmt)
 			return c.shutdown(ctx.Err())
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
 		case err != nil:
-			c.failed(err, took)
+			k := readStmt
+			if took {
+				k = takeStmt
+			}
+			c.failed(err, k)
 			sleep(wait, ctx.Done(), nil, nil)
 			wait = min(2*wait, c.cfg.t.retryWait[1])
 			continue
 		}
 		wait = c.cfg.t.retryWait[0]
-		c.worked(took)
+		switch {
+		case took:
+			c.worked(takeStmt)
+		case !look && !until.IsZero():
+			c.nothingDue()
+		default:
+			c.worked(readStmt)
+		}
 		if !until.IsZero() {
 			slept := time.Now()
 			sleep(time.Until(until), ctx.Done(), fired, freed)
@@ -1341,7 +1414,7 @@ func (c *consumer) watchHold(j *job) {
 		go func() {
 			defer c.writing.Done()
 			if err := c.giveBack(back); err != nil {
-				c.failed(err, true)
+				c.failed(err, giveBackStmt)
 			}
 		}()
 		return
@@ -1385,6 +1458,13 @@ func (c *consumer) giveBack(js []*job) error {
 // no longer held. c.mu is held, and the caller calls wake.
 func (c *consumer) drop(j *job) (run []*job) {
 	delete(c.held, j.key())
+	if c.open&renewStmt != 0 && len(c.held) == 0 {
+		// A renewal that failed has no message left to hold: each left
+		// with its result written, given back, or as Consume stops. A
+		// message given back while renewals fail is one taken ahead, as
+		// handlers run whose messages stay.
+		c.clear(renewStmt)
+	}
 	if j.worker {
 		j.worker = false
 		c.busy--
@@ -1544,18 +1624,20 @@ func (c *consumer) writeResult(j *job, r result) (int64, bool) {
 	for {
 		n, err := changed(c.write(j, r))
 		if err == nil {
-			c.worked(true)
+			c.wroteResult(j)
 			return n, true
 		}
 		if closedDB(err) {
+			c.dropResult(j)
 			return 0, false
 		}
-		c.failed(err, true)
+		c.failedResult(j, err)
 		sleep(wait, c.quit, nil, nil)
 		c.mu.Lock()
 		closed := c.closed
 		c.mu.Unlock()
 		if closed {
+			c.dropResult(j)
 			return 0, false
 		}
 		wait = min(2*wait, c.cfg.t.retryWait[1])
@@ -1658,7 +1740,7 @@ func (c *consumer) renewLoop() {
 		case closedDB(err):
 			return
 		}
-		c.failed(err, true)
+		c.failed(err, renewStmt)
 		next := start.Add(min(wait, c.cfg.t.renew))
 		soonest := start.Add(c.cfg.t.retryWait[0])
 		if at := c.cancelAt(soonest); !at.IsZero() && !next.Before(at) {
@@ -1780,10 +1862,10 @@ func (c *consumer) renew() (err error) {
 		}
 	}
 	c.mu.Unlock()
-	// With each worker busy, a renewal is what says that the database
-	// works again. A result that cannot be written still is given up on
-	// by finish, which counts its own failures.
-	c.worked(true)
+	// With each worker busy, a renewal is what says that writes work
+	// again. A result that cannot be written still keeps the failure on
+	// until it is written (failedResult).
+	c.worked(renewStmt)
 	return nil
 }
 
@@ -1840,7 +1922,7 @@ func (c *consumer) giveBackAhead() {
 		return
 	}
 	if err := c.giveBack(back); err != nil {
-		c.failed(err, true)
+		c.failed(err, giveBackStmt)
 	}
 }
 

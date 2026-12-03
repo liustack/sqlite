@@ -142,12 +142,14 @@ type DatabaseError struct {
 	// Recovered says the database works again: the failure that began at
 	// Since is over.
 	Recovered bool
+	// at is when the failure was over, with Recovered.
+	at time.Time
 }
 
 func (e *DatabaseError) Error() string {
 	if e.Recovered {
 		return fmt.Sprintf("queue %q sub %q: the database works again after %v and %d failed tries, the last: %v",
-			e.Queue, e.Sub, time.Since(e.Since).Round(time.Millisecond), e.Tries, e.Err)
+			e.Queue, e.Sub, e.at.Sub(e.Since).Round(time.Millisecond), e.Tries, e.Err)
 	}
 	return fmt.Sprintf("queue %q sub %q: the database fails, Consume tries again: %v", e.Queue, e.Sub, e.Err)
 }
@@ -258,7 +260,7 @@ func (n *notifier) fold(err error) {
 			// failure f heard of goes on until now.
 			r := *first
 			r.Tries += e.Tries
-			r.Err = e.Err
+			r.Err, r.at = e.Err, e.at
 			n.list[i] = &r
 			n.began = r.Since
 			n.list = slices.DeleteFunc(n.list, func(w error) bool { return w == error(second) })
