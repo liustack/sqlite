@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 549005cc9f03
+translatedFrom: c46bb505447b
 ---
 
 # 放在数据库里的队列
@@ -249,7 +249,7 @@ err = q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err
 
 | 类型 | 什么时候来 | 带着什么 |
 | --- | --- | --- |
-| `*queue.MessageError` | 处理函数返回了错误或者 panic 了，一条消息成了死信，或者因为消息不再为处理函数占着，结果没写进去。 | 消息的 `ID` 和 `Attempt`。`Err`，也就是处理函数返回的错误，panic 时是一个带着 panic 的值和调用栈的 `*queue.PanicError`，没有处理函数跑过就成了死信时是它的死因。消息现在是死信时 `Dead` 为真，结果没写进去时 `NotWritten` 为真，`RetryAt` 是失败后消息再来的时间。 |
+| `*queue.MessageError` | 处理函数返回了错误或者 panic 了，一条消息成了死信，或者结果没写进去：消息不再为处理函数占着，或者数据库还没收下结果，`Consume` 就停了。 | 消息的 `ID` 和 `Attempt`。`Err`，也就是处理函数返回的错误，panic 时是一个带着 panic 的值和调用栈的 `*queue.PanicError`，没有处理函数跑过就成了死信时是它的死因。消息现在是死信时 `Dead` 为真，结果没写进去时 `NotWritten` 为真，`RetryAt` 是失败后消息再来的时间。 |
 | `*queue.DatabaseError` | 数据库对这个 `Consume` 出错了：开始出错时来一次，好了再来一次。 | `Since`，开始出错的时间。`Tries`，从那以后失败了几条语句。`Err`，最近一次的错误。第二次来时 `Recovered` 为真。 |
 | `*queue.StuckError` | 一个处理函数超过了 `MaxRun`，context 被取消 30 秒后还没返回：这时来一次，它返回了再来一次。 | 消息的 `ID` 和 `Attempt`，`Started`，处理函数开始的时间，第二次来时 `Returned` 为真。 |
 

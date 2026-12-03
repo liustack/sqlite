@@ -72,20 +72,28 @@ type MessageError struct {
 	// times and not handled. With Dead(), it says that the dead message is
 	// given up.
 	Dead bool
-	// NotWritten says that the result was not written, as the message was
-	// no longer held for the handler: it went to the subscriptions the
-	// queue got, was removed with its subscription (Unsubscribe) or
-	// deleted (Delete), or its hold ended and it was taken again. The
-	// message does not come again from this result.
+	// NotWritten says that the result was not written, and Dead and
+	// RetryAt are not set: the message was no longer held for the handler,
+	// as it went to the subscriptions the queue got, was removed with its
+	// subscription (Unsubscribe) or deleted (Delete), or its hold ended and
+	// it was taken again, or Consume returned or the database was closed
+	// while the database failed to take the result. The message does not
+	// come again from this result: in the last case it comes again once its
+	// hold ends, the take counted.
 	NotWritten bool
 	// RetryAt is when the message comes again after a handler that
 	// failed, the zero time when it does not.
 	RetryAt time.Time
+	// stopped says the result was not written as Consume returned or the
+	// database was closed first.
+	stopped bool
 }
 
 func (e *MessageError) Error() string {
 	var what string
 	switch {
+	case e.NotWritten && e.stopped:
+		what = "result not written: Consume stopped before the database took it"
 	case e.NotWritten:
 		what = "result not written: the message is no longer held for this handler"
 	case e.Dead:

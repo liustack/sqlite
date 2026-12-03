@@ -248,7 +248,7 @@ Each error is one of three types, which `errors.As` tells apart. Each has `Queue
 
 | Type | When | What it holds |
 | --- | --- | --- |
-| `*queue.MessageError` | A handler returned an error or panicked, a message died, or a result was not written because the message was no longer held for the handler. | `ID` and `Attempt` of the message. `Err`, what the handler returned, a `*queue.PanicError` with the panic value and the stack for a panic, or why the message died when no handler ran. `Dead` when the message is dead now, `NotWritten` when the result was not written, and `RetryAt`, when the message comes again after a failure. |
+| `*queue.MessageError` | A handler returned an error or panicked, a message died, or a result was not written: the message was no longer held for the handler, or `Consume` stopped while the database failed to take the result. | `ID` and `Attempt` of the message. `Err`, what the handler returned, a `*queue.PanicError` with the panic value and the stack for a panic, or why the message died when no handler ran. `Dead` when the message is dead now, `NotWritten` when the result was not written, and `RetryAt`, when the message comes again after a failure. |
 | `*queue.DatabaseError` | The database fails for `Consume`: once when it begins, and once more when it works again. | `Since`, when it began to fail. `Tries`, how many statements failed since. `Err`, the last error. `Recovered` on the second. |
 | `*queue.StuckError` | A handler ran past `MaxRun` and has not returned 30 seconds after its context was cancelled: once then, and once more when it returns. | `ID` and `Attempt` of the message, `Started`, when the handler started, and `Returned` on the second. |
 

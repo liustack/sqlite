@@ -1525,9 +1525,12 @@ func (c *consumer) finish(j *job, r result) {
 	defer c.writing.Done()
 	// OnError hears of it after the write, which says whether the message
 	// was still held for j.
-	if n, written := c.writeResult(j, r); written && n == 0 {
-		c.reportNotHeld(j, r)
-	} else {
+	switch n, written := c.writeResult(j, r); {
+	case !written:
+		c.reportNotWritten(j, r, true)
+	case n == 0:
+		c.reportNotWritten(j, r, false)
+	default:
 		c.reportResult(j, r)
 	}
 }
@@ -1580,16 +1583,17 @@ func (c *consumer) write(j *job, r result) (sql.Result, error) {
 	}
 }
 
-// reportNotHeld gives OnError a result that was not written, as the message
-// of j was no longer held for it: the message went to the subscriptions the
-// queue got, was removed or deleted, or was taken again once its hold
-// ended. Whatever the result, it says only that, with what the handler
-// returned: the message does not come again from it.
-func (c *consumer) reportNotHeld(j *job, r result) {
+// reportNotWritten gives OnError a result that was not written: Consume
+// stopped or the database was closed before it could be written (stopped),
+// or the message of j was no longer held for it, as it went to the
+// subscriptions the queue got, was removed or deleted, or was taken again
+// once its hold ended. Whatever the result, it says only that, with what
+// the handler returned.
+func (c *consumer) reportNotWritten(j *job, r result, stopped bool) {
 	if c.cfg.onError == nil {
 		return
 	}
-	c.cfg.onError(&MessageError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Err: r.cause, NotWritten: true})
+	c.cfg.onError(&MessageError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Err: r.cause, NotWritten: true, stopped: stopped})
 }
 
 // reportResult gives OnError a failure, a panic or a death.

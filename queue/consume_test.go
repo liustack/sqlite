@@ -2368,3 +2368,43 @@ func TestStuckLooksEachPoll(t *testing.T) {
 		t.Fatalf("%d looks in 400ms with a poll of 20ms, want about 20", n)
 	}
 }
+
+// A result that Consume stopped before it could write is not told as if it
+// were written: OnError hears that it was not written, not that the
+// message died.
+func TestResultNotWrittenAtStop(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "m")
+	if _, err := db.Exec(`CREATE TRIGGER no_dead BEFORE UPDATE ON ` + defaultTable + `
+		WHEN NEW.state = 3 BEGIN SELECT RAISE(ABORT, 'no death'); END`); err != nil {
+		t.Fatal(err)
+	}
+	returned := make(chan struct{}, 1)
+	rs := &reports{}
+	r := consume(t, q, func(context.Context, *Message) error {
+		returned <- struct{}{}
+		return NoRetry(errors.New("bad"))
+	}, rs.option(), timed(func(t *timing) {
+		t.shutdown, t.cancelled = 50*time.Millisecond, 50*time.Millisecond
+		shortRetry(t)
+	}))
+	recv(t, returned, "the handler returns")
+	time.Sleep(100 * time.Millisecond) // the result fails
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := stateOf(t, db, 1); s != stateTaken {
+		t.Fatalf("the message is in state %d, want still taken", s)
+	}
+	var got []string
+	for _, err := range rs.errors() {
+		var m *MessageError
+		if errors.As(err, &m) {
+			got = append(got, fmt.Sprintf("dead %v, not written %v, retry at %v", m.Dead, m.NotWritten, m.RetryAt))
+		}
+	}
+	if want := []string{"dead false, not written true, retry at 0001-01-01 00:00:00 +0000 UTC"}; !slices.Equal(got, want) {
+		t.Fatalf("OnError got %q, want %q", got, want)
+	}
+}
