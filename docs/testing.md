@@ -179,7 +179,7 @@ The tests in `replica` rebuild the database from the files in the store and chec
 - `TestProbeLostAnswer`: drops the answer to the first PUT of `Start`'s store check. Sent again, it gets 412, and `Start` must continue.
 - `TestCloseHoldsStaging`: starts a second replicator while `Close` uploads what it staged. It must fail until that upload finishes.
 - `TestCloseEndsSync`: closes while a Sync upload hangs. When Close returns, the Sync must have ended, and a Sync after Close must fail.
-- `TestDiverged`: checks that a replica written from another database is refused with an error that names the replica's end, the database and `replica.Replace`, and can be taken over with `Replace`.
+- `TestDiverged`: checks that a replica written from another database is refused with an error that names the replica's end, the database and `replica.RemoveLocal`.
 - `Restore` tests: restore every TXID and the time after each, refuse a replica with a missing, damaged or wrong file (including one cut where ltx's decoder would panic, and one whose checksums all agree while `integrity_check` fails), and continue replicating from a restored database.
 - `TestRestoreLevels`: restores from a snapshot and compacted files at each TXID where a file ends and at each time.
 - `TestRestoreBadTime`: puts a later time in the last file's header while leaving its checksum as it was. Restoring to a time after every state must fail instead of returning an older one.
@@ -196,13 +196,13 @@ The tests in `replica` rebuild the database from the files in the store and chec
 - `TestSyncStopped`: checks that Sync resumes from stopped staging at once, without waiting for background uploads.
 - `TestCloseStagingStopped`: closes while staging is stopped at `StagingLimit` with the store back up. The replica must restore the database including what was committed while staging was stopped.
 - `TestCloseStagingStoppedFails`: makes the first upload of that Close fail. Close must return `ErrStagingFull`, and the next replicator must upload the rest.
-- `TestStartFrom`: the table of what `Start` does with each database (empty or not), staging folder, replica end and rollback mark.
+- `TestStartFrom`: the table of what `Start` does with each database (empty or not), staging folder, replica end and mark of a copy into the database.
 - `TestStartNoCommitMissed`: holds the write lock while `Start` and 64 writers queue for it, so that the writers' statements, which started before the attach, commit after it. The replica must hold every write that returned, with no full copy.
 - `TestStartExistingConnections`, `TestStartAttachedConn`, `TestStartStmtPrepared`: connections open before `Start`, one of them with another database attached and SQLite's own automatic checkpoints, and a `PRAGMA wal_checkpoint` prepared before. None may checkpoint the file once `Start` returned: no full copy may follow.
 - `TestStartLateCheckpointFullCopy`: checkpoints the file from outside the driver after `Start`, as a statement that started before it could once. A full copy must follow, and the replica must be whole.
 - `TestStartAfterWriteFails`: a write of the program before `Start` must fail it, with nothing replicated.
 - `TestStartRestoresEmpty`, `TestStartRestoreCookie`, `TestStartRestorePageSize`, `TestStartRestoreWriteDuringDownload`: on a new machine, `Start` must restore the replica into the empty database with no upload, the connections open before must read the restored schema, a replica of another page size must be restored with the database's and uploaded whole, and a write from another process during the download must fail `Start` and leave the database as it is.
-- `TestRollback`, `TestRollbackReplicaMoved`: after a `Restore` to an earlier time, the next `Start` must upload the database as the replica's next state once, and must fail with `ErrDiverged`, uploading nothing, when another replicator wrote to the replica since.
+- `TestRemoveLocalConfirmed`, `TestRemoveLocalMovesAside`, `TestRemoveLocalRefusesOpen`: `RemoveLocal` must remove a database whose writes the replica holds, after uploading what is staged, move one aside as it is when the store cannot be reached or the replica does not hold it, and refuse one a process has open or replicates.
 - `TestCloseBounded`, `TestCloseBusyConn`: `db.Close` must return within its time when the store does not answer or a connection holds a write transaction, and the next `Start` must upload what is left.
 - `TestDocExamples`: each Go block of docs/replication.md is in `replica/doc_example_test.go` as it is, and a test runs it.
 - `TestNoSecrets`: collects every error and status a program sees from a store that puts request headers in its errors, and checks that neither the secret nor the session token appears.

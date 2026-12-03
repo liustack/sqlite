@@ -1,4 +1,4 @@
-<!-- translatedFrom: 24d8abb934fb -->
+<!-- translatedFrom: 6ae06a027633 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -179,10 +179,10 @@ err = replica.Start(ctx, db, replica.Store{
 })
 ```
 
-用 `sql.Open("sqlite", "app.db")` 打开的库也一样复制。在任何东西写库之前调用 `Start`，`db.Close()` 结束复制。换一台新机器，同样这几行就把数据库带回来：`Start` 发现库是空的，把副本恢复进去。上线出了问题，停掉程序、把库挪开，一个调用就能回到之前某个时间的样子，默认至少能回到一天前：
+用 `sql.Open("sqlite", "app.db")` 打开的库也一样复制。在任何东西写库之前调用 `Start`，`db.Close()` 结束复制。换一台新机器，同样这几行就把数据库带回来：`Start` 发现库是空的，把副本恢复进去。上线出了问题，一个调用就能把之前某个时间的库拷成一个单独的文件，默认至少能回到一天前，再用新的写入把要的数据要回来：
 
 ```go
-p, err := replica.Restore(ctx, "app.db", replica.Store{URL: url}, replica.At(t))
+p, err := replica.RestoreFile(ctx, "before.db", replica.Store{URL: url}, replica.At(t))
 ```
 
 - **写入从不等上传。** 存储慢了或者连不上，写入不会变慢，也不会失败。改动先存在数据库旁边的磁盘上，存储一恢复就传上去。
@@ -191,7 +191,7 @@ p, err := replica.Restore(ctx, "app.db", replica.Store{URL: url}, replica.At(t))
 - **Litestream 也能读同一份副本。** 布局和 Litestream 一样，测试里让 `litestream restore` 在每个恢复点重建一遍，核对逐字节相同。
 - **`replica.Sync(ctx, db)` 会等到已提交的内容进了存储**，给那些必须先存好再往下走的写入用。
 
-怎么配置、怎么回滚和换机器、副本落后多少、有哪些限制：[复制](docs/replication.zh-CN.md)。
+怎么配置、怎么看之前的状态和换机器、副本落后多少、有哪些限制：[复制](docs/replication.zh-CN.md)。
 
 ## 后台任务就放在你的 SQLite 文件里
 

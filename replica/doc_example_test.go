@@ -186,27 +186,24 @@ func TestDocHealthShutdown(t *testing.T) {
 	}
 }
 
-// rollback is step 2 of the rollback of the docs.
-func rollback(ctx context.Context, store replica.Store, t time.Time) (replica.Point, error) {
-	for _, s := range []string{"", "-wal", "-shm", "-replica"} {
-		os.Rename("app.db"+s, "app.db.before"+s) // a file that is not there is skipped
-	}
-	p, err := replica.Restore(ctx, "app.db", store, replica.At(t))
+// before is the look at an earlier state of the docs.
+func before(ctx context.Context, store replica.Store, t time.Time) (replica.Point, error) {
+	p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 	return p, err
 }
 
-// A rollback to the time before a bad write: the next start takes the
-// replica over, and the database moved away keeps the bad write.
-func TestDocRollback(t *testing.T) {
+// A copy of the state before a bad write, which a Start refuses: the
+// database only goes forward.
+func TestDocBefore(t *testing.T) {
 	ctx := t.Context()
 	url, store := docStore(t)
-	var before time.Time
+	var at time.Time
 	err := runApp(ctx, url, func(db *sql.DB) error {
 		if _, err := write(ctx, db, "good"); err != nil {
 			return err
 		}
 		time.Sleep(5 * time.Millisecond)
-		before = time.Now()
+		at = time.Now()
 		time.Sleep(5 * time.Millisecond)
 		_, err := write(ctx, db, "bad")
 		return err
@@ -214,21 +211,14 @@ func TestDocRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rollback(ctx, store, before); err != nil {
+	if _, err := before(ctx, store, at); err != nil {
 		t.Fatal(err)
 	}
-	if err := runApp(ctx, url, func(db *sql.DB) error { _, err := replica.Sync(ctx, db); return err }); err != nil {
-		t.Fatal(err)
+	if got := rowsOf(t, "before.db"); got != "good" {
+		t.Fatalf("the copy holds %q", got)
 	}
-	if got := rowsOf(t, "app.db.before"); got != "good,bad" {
-		t.Fatalf("moved away: %q", got)
-	}
-	machine(t)
-	if err := runApp(ctx, url, func(*sql.DB) error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if got := rowsOf(t, "app.db"); got != "good" {
-		t.Fatalf("the replica holds %q after the rollback", got)
+	if got := rowsOf(t, "app.db"); got != "good,bad" {
+		t.Fatalf("the database holds %q", got)
 	}
 }
 
@@ -238,15 +228,16 @@ func verify(ctx context.Context, store replica.Store) (replica.Point, error) {
 	return p, err
 }
 
-// replace is the takeover of the docs.
-func replace(ctx context.Context, db *sql.DB, store replica.Store) error {
-	err := replica.Replace(ctx, db, store)
-	return err
+// removeLocal is the replacing of the local database of the docs.
+func removeLocal(ctx context.Context, store replica.Store) (string, error) {
+	movedTo, err := replica.RemoveLocal(ctx, "app.db", store)
+	return movedTo, err
 }
 
-// Verify restores the latest state, and a database put in place by hand is
-// refused by Start and taken by Replace.
-func TestDocVerifyReplace(t *testing.T) {
+// Verify restores the latest state. A database put in place by hand is
+// refused by Start, and RemoveLocal moves it aside, as the replica does not
+// hold it: the next Start restores the replica.
+func TestDocVerifyRemoveLocal(t *testing.T) {
 	ctx := t.Context()
 	url, store := docStore(t)
 	var last replica.Point
@@ -275,16 +266,18 @@ func TestDocVerifyReplace(t *testing.T) {
 	if err := runApp(ctx, url, func(*sql.DB) error { return nil }); !errors.Is(err, replica.ErrDiverged) {
 		t.Fatalf("Start: %v, want ErrDiverged", err)
 	}
-	db, err := sqlite.Open("app.db")
-	if err != nil {
+	movedTo, err := removeLocal(ctx, store)
+	if err != nil || movedTo == "" {
+		t.Fatalf("RemoveLocal: %q %v", movedTo, err)
+	}
+	if got := rowsOf(t, filepath.Join(movedTo, "app.db")); got != "by hand" {
+		t.Fatalf("moved aside: %q", got)
+	}
+	if err := runApp(ctx, url, func(*sql.DB) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if err := replace(ctx, db, store); err != nil {
-		t.Fatal(err)
-	}
-	if p, err := replica.Sync(ctx, db); err != nil || p.TXID != last.TXID+1 {
-		t.Fatalf("Sync: %+v %v", p, err)
+	if got := rowsOf(t, "app.db"); got != "a" {
+		t.Fatalf("restored %q", got)
 	}
 }
 

@@ -835,32 +835,6 @@ func TestRestartStopped(t *testing.T) {
 	}
 }
 
-// Stage places a file in an empty staging folder, and refuses one that
-// holds a staged file.
-func TestStage(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "x.db")
-	from := name + ".ltx"
-	if err := os.WriteFile(from, []byte("ltx"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := Stage(name, from, 7, 7); err != nil {
-		t.Fatal(err)
-	}
-	staged := filepath.Join(StageDir(name), ltx.FormatFilename(7, 7))
-	if b, err := os.ReadFile(staged); err != nil || string(b) != "ltx" {
-		t.Fatalf("staged: %q %v", b, err)
-	}
-	if err := os.WriteFile(from, []byte("other"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := Stage(name, from, 8, 8); err == nil {
-		t.Fatal("Stage into a folder with a staged file: no error")
-	}
-	if _, err := os.Stat(filepath.Join(StageDir(name), ltx.FormatFilename(8, 8))); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the second file was staged: %v", err)
-	}
-}
-
 // A snapshot taken while the program writes holds the database where the
 // staged files of its TXID leave it, and the writes go on staged after it.
 func TestSnapshot(t *testing.T) {

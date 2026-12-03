@@ -83,8 +83,7 @@ func TestRestore(t *testing.T) {
 	if txid != last.txid {
 		t.Fatalf("restored TXID %d, the replica ends at %d", txid, last.txid)
 	}
-	// Nothing is left beside it but its staging folder, which holds the
-	// last file.
+	// Nothing is left beside it.
 	entries, err := os.ReadDir(filepath.Dir(out))
 	if err != nil {
 		t.Fatal(err)
@@ -93,15 +92,8 @@ func TestRestore(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if fmt.Sprint(names) != "[restored.db restored.db-replica]" {
+	if fmt.Sprint(names) != "[restored.db]" {
 		t.Fatalf("beside the restored database: %v", names)
-	}
-	staged, err := os.ReadDir(capture.StageDir(out))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(staged) != 1 || staged[0].Name() != ltx.FormatFilename(ltx.TXID(txid), ltx.TXID(txid)) {
-		t.Fatalf("staged: %v", staged)
 	}
 	if got, want := dump(t, out), dump(t, name); got != want {
 		t.Fatalf("restored\n%s\nthe database\n%s", got, want)
@@ -150,7 +142,7 @@ func TestRestoreRefuses(t *testing.T) {
 		t.Fatalf("Restore of an empty replica: %v", err)
 	}
 	history(t, cfg)
-	for _, there := range []string{"restored.db", "restored.db-wal", "restored.db-journal", "restored.db-replica/ltx/0/0000000000000001-0000000000000001.ltx"} {
+	for _, there := range []string{"restored.db", "restored.db-wal", "restored.db-journal"} {
 		dir := t.TempDir()
 		keep := filepath.Join(dir, there)
 		if err := os.MkdirAll(filepath.Dir(keep), 0o755); err != nil {
@@ -511,13 +503,6 @@ func TestRestoreLevels(t *testing.T) {
 	// on without a full copy.
 	r.Close()
 	out, txid = restoreTo(t, cfg, restoreAt{})
-	staged, err := os.ReadDir(capture.StageDir(out))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(staged) != 1 || staged[0].Name() == ltx.FormatFilename(ltx.TXID(txid), ltx.TXID(txid)) {
-		t.Fatalf("staged: %v, want a compacted file", staged)
-	}
 	r2 := newReplica(t, out, cfg)
 	if n := r2.c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies", n)

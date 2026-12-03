@@ -127,8 +127,8 @@ func (r *testReplica) Status() testStatus {
 }
 
 // startReplica opens the database name and starts replicating it with
-// cfg, Replace when replace.
-func startReplica(ctx context.Context, name string, cfg config, replace bool) (*testReplica, error) {
+// cfg.
+func startReplica(ctx context.Context, name string, cfg config) (*testReplica, error) {
 	dsn := name
 	if cfg.DSN != "" {
 		dsn = "file:" + name + "?" + cfg.DSN
@@ -137,7 +137,7 @@ func startReplica(ctx context.Context, name string, cfg config, replace bool) (*
 	if err != nil {
 		return nil, err
 	}
-	r, err := start(ctx, db, cfg.store(), replace, cfg.options())
+	r, err := start(ctx, db, cfg.store(), cfg.options())
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -148,7 +148,7 @@ func startReplica(ctx context.Context, name string, cfg config, replace bool) (*
 // New starts replicating the database name, opened as a database the test
 // does not write to.
 func New(ctx context.Context, name string, cfg config) (*testReplica, error) {
-	return startReplica(ctx, name, cfg, false)
+	return startReplica(ctx, name, cfg)
 }
 
 func newReplica(t *testing.T, name string, cfg config) *testReplica {
@@ -179,9 +179,9 @@ func (o restoreAt) options() []RestoreOption {
 	return opts
 }
 
-// restore is Restore with cfg and o, giving the TXID restored.
+// restore is RestoreFile with cfg and o, giving the TXID restored.
 func restore(ctx context.Context, name string, cfg config, o restoreAt) (uint64, error) {
-	p, err := Restore(ctx, name, cfg.store(), o.options()...)
+	p, err := RestoreFile(ctx, name, cfg.store(), o.options()...)
 	return p.TXID, err
 }
 
@@ -501,7 +501,7 @@ func TestTwoReplicators(t *testing.T) {
 }
 
 // A replica written from another database is refused, with a message that
-// says where each is and the two ways on, and taken over with Replace.
+// says where each is and what to do.
 func TestDiverged(t *testing.T) {
 	cfg := testConfig(t)
 	dir := t.TempDir()
@@ -517,34 +517,13 @@ func TestDiverged(t *testing.T) {
 	if !errors.Is(err, ErrDiverged) {
 		t.Fatalf("Start of another database: %v, want ErrDiverged", err)
 	}
-	for _, want := range []string{ltx.TXID(end).String(), realPath(t, second), "replica.Replace", cfg.URL,
-		"before anything writes to the database, migrations too", "Only if", "Retention"} {
+	for _, want := range []string{ltx.TXID(end).String(), realPath(t, second), "replica.RemoveLocal", cfg.URL,
+		"before anything writes to the database, migrations too", "only goes forward"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error does not say %s: %v", want, err)
 		}
 	}
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	r2, err := startReplica(context.Background(), second, cfg, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { r2.Close() })
-	syncNow(t, r2)
-	sameAs(t, cfg, second)
-	if s := r2.Status(); s.Uploaded != uint64(end)+1 {
-		t.Fatalf("Replace uploaded to TXID %d, want %d", s.Uploaded, end+1)
-	}
-	r2.Close()
-	// Once replaced, the replica leads to it: Start goes on.
-	r3 := newReplica(t, second, cfg)
-	run(t, openDB(t, second), "INSERT INTO t VALUES ('b2')")
-	syncNow(t, r3)
-	sameAs(t, cfg, second)
-	if n := r3.c.FullCopies(); n != 0 {
-		t.Fatalf("%d full copies after Replace", n)
-	}
+
 }
 
 // realPath is the name SQLite gives the file name.

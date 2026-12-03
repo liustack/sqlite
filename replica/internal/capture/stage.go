@@ -282,35 +282,6 @@ func dropStaged(dir string, drop func(ltx.TXID) bool) error {
 	return syncDir(dir)
 }
 
-// Stage moves the LTX file from, which holds TXIDs min to max and leaves the
-// database path as it is now, into the staging folder of path, so that
-// Open goes on from it. The folder must hold no LTX file. The folders it
-// makes are synced, up to the folder of path.
-func Stage(path, from string, min, max ltx.TXID) error {
-	unlock, err := lockStaging(path)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	dir := StageDir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if _, _, err := ltx.ParseFilename(e.Name()); err == nil {
-			return fmt.Errorf("capture: %s holds staged files already", dir)
-		}
-	}
-	if err := rename(from, filepath.Join(dir, ltx.FormatFilename(min, max))); err != nil {
-		return err
-	}
-	return syncUp(path)
-}
-
 // syncUp syncs the staging folder of path and each folder above it, up to
 // the folder of path, so that the folders made for staging stay.
 func syncUp(path string) error {
@@ -342,6 +313,17 @@ func Verify(r io.Reader) (h ltx.Header, t ltx.Trailer, err error) {
 }
 
 var errStagedElsewhere = errors.New("capture: another process replicates the database")
+
+// Replicated says a process holds the lock of the staging of the database
+// path, this one too: it replicates the database.
+func Replicated(path string) bool {
+	f, err := os.OpenFile(filepath.Join(path+"-replica", "lock"), os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close() // lets the lock go
+	return errors.Is(lockFile(f), errStagedElsewhere)
+}
 
 // lockStaging takes the lock of the staging of the database path, which
 // one process holds while it stages: <path>-replica/lock. The lock goes
@@ -390,79 +372,6 @@ func dropCompactions(path string) error {
 		}
 	}
 	return nil
-}
-
-// A Mark is what Restore leaves beside the staged file it places when it
-// restores a state before the replica's end: the restored TXID, and the
-// TXID and checksum the replica ended with then. It counts once: the next
-// start uploads the database as the replica's next state if the replica
-// still ends there, and drops it.
-type Mark struct {
-	Restored, End ltx.TXID
-	Post          ltx.Checksum
-}
-
-// markName is the file of the mark of the database path.
-func markName(path string) string { return filepath.Join(path+"-replica", "rollback") }
-
-// WriteMark writes m for the database path, durably.
-func WriteMark(path string, m Mark) error {
-	name := markName(path)
-	tmp := name + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(f, "restored %s\nend %s\npost %s\n", m.Restored, m.End, m.Post)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = rename(tmp, name)
-	}
-	if err != nil {
-		remove(tmp)
-		return err
-	}
-	return syncDir(filepath.Dir(name))
-}
-
-// ReadMark reads the mark of the database path: ok is false when there is
-// none.
-func ReadMark(path string) (m Mark, ok bool, err error) {
-	b, err := os.ReadFile(markName(path))
-	if errors.Is(err, fs.ErrNotExist) {
-		return Mark{}, false, nil
-	} else if err != nil {
-		return Mark{}, false, err
-	}
-	var restored, end, post string
-	if _, err := fmt.Sscanf(string(b), "restored %s\nend %s\npost %s\n", &restored, &end, &post); err != nil {
-		return Mark{}, false, fmt.Errorf("capture: the mark %s: %w", markName(path), err)
-	}
-	if m.Restored, err = ltx.ParseTXID(restored); err == nil {
-		if m.End, err = ltx.ParseTXID(end); err == nil {
-			m.Post, err = ltx.ParseChecksum(post)
-		}
-	}
-	if err != nil {
-		return Mark{}, false, fmt.Errorf("capture: the mark %s: %w", markName(path), err)
-	}
-	return m, true, nil
-}
-
-// DropMark removes the mark of the database path, if any, durably.
-func DropMark(path string) error {
-	err := os.Remove(markName(path))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(markName(path)))
 }
 
 // A FillMark is what Open writes before it copies a database into an empty

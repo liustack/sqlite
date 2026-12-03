@@ -4,7 +4,7 @@ read_when:
   - Setting up replication of a database, or restoring one
   - Asked what the replicator guarantees, or what happens while the store is down
   - Asked what a lost machine means for the data, or what replication costs on R2
-  - Rolling back after a bad deploy, or moving a replicated database to another machine
+  - Looking at the data before a bad deploy, replacing the local database, or moving a replicated database to another machine
   - Changing the user-facing behavior of replica
 audience: users
 ---
@@ -73,7 +73,7 @@ Options of `Start` you may want to change:
 
 ## A new machine
 
-On a new machine, run the same lines. `sqlite.Open` makes an empty database, and when `Start` finds the database empty and the replica holding one, it restores the latest state of the replica into it before it returns, with every check a restore makes ([below](#restore)). The log gets one line:
+On a new machine, run the same lines. `sqlite.Open` makes an empty database, and when `Start` finds the database empty and the replica holding one, it restores the latest state of the replica into it before it returns, with every check a restore makes ([below](#restoring-to-a-file)). The log gets one line:
 
 ```
 level=INFO msg="replica: restored the database" db=/srv/app.db url=s3://my-bucket/app.db txid=0000000000000722 took=4.1s
@@ -165,25 +165,15 @@ Writes go on as usual and changes pile up in the staging folder. Any request tha
 
 Once staged changes pass `StagingLimit`, staging stops and the log gets an error matching `replica.ErrStagingFull`, which `Status` also shows. Checkpoints still run, so the WAL does not grow because the store is down. When the store comes back and the staged files finish uploading, the replicator uploads a full copy of the database and goes on staging from there. Changes written while staging was stopped do not have their own restore points. If the machine is lost while the store is down, any unuploaded changes are lost with it: no design can keep them while the store cannot be reached.
 
-## Rolling back after a bad deploy
+## Looking at an earlier state
 
-To bring the database back to how it was before a bad deploy or a migration that went wrong, with the program stopped (as a one-off command, or a flag of your program):
-
-1. Stop the program. Its `db.Close` uploads its last writes.
-2. Move the database away, which keeps it as it was, and restore the state you want:
+The database only goes forward: no earlier state ever becomes the replica's state again. To see how the data was before a bad deploy, or to take some of it back, copy that state into a file of its own:
 
 ```go
-for _, s := range []string{"", "-wal", "-shm", "-replica"} {
-	os.Rename("app.db"+s, "app.db.before"+s) // a file that is not there is skipped
-}
-p, err := replica.Restore(ctx, "app.db", store, replica.At(t))
+p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 ```
 
-3. Start the program as usual. `Start` finds the restored database and uploads it as the replica's next state, once, and logs it. The replica then goes on from the restored state, and the states after it stay in the replica's history.
-
-`replica.At(t)` picks the state just before `t`. A `Point` that `Sync` returned picks one exactly: `replica.AtTXID(p.TXID)`. `Restore` fails, and lists what is there, if anything of the old database is still in place. Nothing of the old database is lost: what the replica did not have yet (writes not uploaded when it stopped) is in `app.db.before`. To undo the rollback, do the same three steps with the time before the rollback, or move `app.db.before*` back and call `replica.Replace` once ([below](#a-database-put-in-place-by-hand)).
-
-Step 3 only takes the replica over if no one wrote to it since the restore. If another machine did (the program was not stopped everywhere), `Start` fails with `replica.ErrDiverged` and uploads nothing.
+`replica.At(t)` picks the state just before `t`. A `Point` that `Sync` returned picks one exactly: `replica.AtTXID(p.TXID)`. Read the copy with any SQLite tool, and write what you want back to the database as new writes, through the program. `Start` on the copy fails with `replica.ErrDiverged`, unless it is the latest state.
 
 ## Moving to another machine
 
@@ -201,27 +191,19 @@ p, err := replica.Verify(ctx, store)
 
 It only reads the replica, so it can run anywhere, at any time, beside the program. It needs room for one copy of the database in `os.TempDir()`. Run it now and then, from a job of its own.
 
-## Restore
+## Restoring to a file
 
-`replica.Restore(ctx, "app.db", store)` rebuilds a database from the replica, to go on replicating from it: the latest state, or the one `replica.At` or `replica.AtTXID` picks. It downloads the newest snapshot that fits and every file after it. It checks each file's own checksum, the database's checksum after applying it, and the database's checksum before applying it when it starts where the previous file ended. It then runs `PRAGMA integrity_check` on the result, and puts the database in place only after every check passes. It never writes over a database, nor beside a WAL, journal or staging folder that is there. Run it with the program stopped.
+`replica.RestoreFile(ctx, "copy.db", store)` rebuilds a database from the replica as a new file: the latest state, or the one `replica.At` or `replica.AtTXID` picks. It downloads the newest snapshot that fits and every file after it. It checks each file's own checksum, the database's checksum after applying it, and the database's checksum before applying it when it starts where the previous file ended. It then runs `PRAGMA integrity_check` on the result, and puts the file in place only after every check passes. It never writes over a file, nor beside a WAL or journal that is there, and leaves nothing beside the file. The program does not need it: `Start` restores the latest state into a new database itself.
 
-The next `Start` goes on from the restored database: with no upload after a restore to the latest state, and with the upload of [step 3](#rolling-back-after-a-bad-deploy) after a restore to an earlier one.
+## Replacing the local database
 
-`replica.RestoreFile(ctx, "copy.db", store)` makes a copy, to look at or to hand on, with the same checks. It never writes over a file and leaves nothing beside it. A copy of an earlier state never takes the replica over: `Start` on it fails with `replica.ErrDiverged`.
-
-## A database put in place by hand
-
-When the database and the replica went apart, `Start` fails with `replica.ErrDiverged` and an error that says where each is and the two ways on. It happens on a new machine where something wrote to the database before `Start` (a migration, a test, another process), after a database was imported, repaired or copied in by hand, and when another machine wrote to the replica.
-
-Most often the replica holds the data you want. Then stop the program, move the database, its `-wal` and its `-replica` folder away, and start again, with `Start` called before anything writes to the database, migrations too, also those another process runs: `Start` restores the replica.
-
-Only when the local database is the one to keep, and what the replica holds after it is to go, call `replica.Replace` in place of `replica.Start`, once:
+When the database and the replica went apart, `Start` fails with `replica.ErrDiverged` and an error that says where each is and what to do. It happens on a new machine where something wrote to the database before `Start` (a migration, a test, another process), after a database was imported, repaired or copied in by hand, and when another machine wrote to the replica. The replica holds the data that counts: stop every process that has the database open, and remove the local database:
 
 ```go
-err := replica.Replace(ctx, db, store)
+movedTo, err := replica.RemoveLocal(ctx, "app.db", store)
 ```
 
-It uploads the database whole as the replica's newest state. The replica's states before it can still be restored for `Retention`, and are gone after that. Where the replica already leads to the database, `Replace` is `Start`, so a `Replace` left in the code uploads nothing more. `Replace` refuses a database with no table in the place of a replica of more than one page, which is most often a database made again by mistake.
+It uploads what is staged and not uploaded yet, then removes the database, its `-wal`, `-shm` and `-replica` only when the replica holds every write of it. When it cannot tell (the database went apart from the replica, or the store cannot be reached), it moves them into a new folder beside the database, `app.db.removed-<time>`, and returns its path: nothing is ever lost. It fails while a process has the database open or replicates it. Then start the program as usual, with `Start` called before anything writes to the database, migrations too, also those another process runs: `Start` restores the latest state of the replica.
 
 ## Several databases
 

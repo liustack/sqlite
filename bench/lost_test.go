@@ -131,7 +131,7 @@ read:
 
 	out := filepath.Join(t.TempDir(), "restored.db")
 	start := time.Now()
-	if _, err := replica.Restore(context.Background(), out, replica.Store{URL: url}); err != nil {
+	if _, err := replica.RestoreFile(context.Background(), out, replica.Store{URL: url}); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
 	took := time.Since(start)

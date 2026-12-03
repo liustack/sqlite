@@ -174,9 +174,9 @@ type State struct {
 var ErrStagingFull = errors.New("replica: staging stopped at StagingLimit")
 
 // ErrDiverged is under the error of Start when the database holds data the
-// replica does not lead to: another machine wrote to the replica, or the
-// database was replaced by hand. It is also the error of the Start after a
-// Restore to an earlier state, when the replica moved on since the restore.
+// replica does not lead to: another machine wrote to the replica, something
+// wrote to a new database before Start, or the database was replaced by
+// hand.
 var ErrDiverged = errors.New("replica: the database and the replica went apart")
 
 // A replicator copies one database file to S3.
@@ -193,8 +193,6 @@ type replicator struct {
 	// What start found and did, for its log.
 	end       remoteEnd // where the replica ended, or ends once the staged files it uploads are in
 	restored  *restored
-	rolled    bool // it uploads the database restored to an earlier state
-	dropMark  bool // the mark of a restore is done with once start succeeds
 	dropFill  bool // the mark of a copy into the database is done with once start succeeds
 	unbind    func()
 	db        *sql.DB
@@ -236,45 +234,32 @@ var running struct {
 
 // Start replicates the database file of db to store until db.Close. db
 // comes from sqlite.Open, or from sql.Open("sqlite", ...): db.Close ends
-// replication either way.
+// replication either way. Call it right after opening the database and
+// before writing to it.
 //
-// Call it before the program writes to the database: Start fails when a
-// statement of this process wrote to the file through the driver while it
-// was not replicated, since the process first opened it (through any
-// sql.DB, also one closed since), so that a program that writes first fails
-// the first time it runs, and not on the day a new machine has to restore.
-// A PRAGMA of the DSN is no such write, and a write through another
-// database's connection that attached the file (ATTACH) is not seen. The
-// database must be in WAL mode.
+// Start fails when a statement of this process wrote to the file through
+// the driver while it was not replicated, since the process first opened
+// it, so that a program that writes first fails the first time it runs,
+// and not on the day a new machine has to restore. A PRAGMA of the DSN is
+// no such write, and a write through another database's connection that
+// attached the file (ATTACH) is not seen. The database must be in WAL mode.
 //
-// When the database holds nothing (no table, no page but the first) and the
-// replica holds a database, Start restores the latest state of the replica
-// into db, checking every file as Restore does. When the replica is empty
-// too, it starts the replica from the database. When the database holds
-// data and the replica does not lead to it (another machine wrote to the
-// replica, or the database was replaced by hand), Start fails with
-// ErrDiverged.
+// When the database holds nothing (no page but the first, nothing in
+// sqlite_schema) and the replica holds a database, Start restores the
+// latest state of the replica into db, checking every file as RestoreFile
+// does. When the replica is empty too, it starts the replica from the
+// database. A database with data the replica does not lead to fails with
+// ErrDiverged: RemoveLocal, then Start again, takes the replica's.
 //
 // Start fails when the store cannot be reached, when another process
 // replicates the file, and for a database in memory or read only. ctx
 // bounds the requests, the restore and the wait for the write lock.
 func Start(ctx context.Context, db *sql.DB, store Store, opts ...Option) error {
-	_, err := start(ctx, db, store, false, opts)
+	_, err := start(ctx, db, store, opts)
 	return err
 }
 
-// Replace starts replicating db as Start does, with the database as the
-// replica's next state whatever the replica ends with: for a database put
-// in place by hand (imported, repaired), where Start fails with
-// ErrDiverged. It uploads a full copy. The states before stay in the replica
-// for Retention. Where the replica leads to the database already, and for
-// a database that holds nothing, it is Start.
-func Replace(ctx context.Context, db *sql.DB, store Store, opts ...Option) error {
-	_, err := start(ctx, db, store, true, opts)
-	return err
-}
-
-func start(ctx context.Context, db *sql.DB, store Store, replace bool, opts []Option) (*replicator, error) {
+func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replicator, error) {
 	o := options{syncInterval: time.Second, retention: 24 * time.Hour, stagingLimit: 1 << 30}
 	for _, opt := range opts {
 		opt(&o)
@@ -342,7 +327,7 @@ func start(ctx context.Context, db *sql.DB, store Store, replace bool, opts []Op
 		OnError:          r.report,
 		Hold:             true,
 		Start: func(st capture.State) (capture.Plan, error) {
-			return r.plan(ctx, st, replace)
+			return r.plan(ctx, st)
 		},
 	})
 	if r.restored != nil {
@@ -354,7 +339,7 @@ func start(ctx context.Context, db *sql.DB, store Store, replace bool, opts []Op
 	case errors.Is(err, capture.ErrNotAt), errors.Is(err, capture.ErrNotEmpty):
 		// The database is not where the replica ends, or was written to
 		// while the replica was restored for it.
-		return nil, r.diverged(errApart, capture.State{}, nil)
+		return nil, r.diverged(errApart, capture.State{})
 	case err != nil:
 		return nil, err
 	}
@@ -364,13 +349,6 @@ func start(ctx context.Context, db *sql.DB, store Store, replace bool, opts []Op
 		r.c.Close()
 		r.c.Unlock()
 		return nil, err
-	}
-	if r.dropMark {
-		// The mark was for this start, or for a database gone: what it
-		// asked for is staged.
-		if err := capture.DropMark(name); err != nil {
-			return fail(err)
-		}
 	}
 	if r.dropFill {
 		if err := capture.DropFill(name); err != nil {
@@ -383,9 +361,6 @@ func start(ctx context.Context, db *sql.DB, store Store, replace bool, opts []Op
 	}
 	if r.restored != nil {
 		r.log.Info("replica: restored the database", "db", name, "url", store.URL, "txid", ltx.TXID(r.restored.txid), "took", time.Since(began).Round(time.Millisecond))
-	}
-	if r.rolled {
-		r.log.Info("replica: uploading the database restored to an earlier state as the replica's next state", "db", name, "url", store.URL, "txid", end.txid+1)
 	}
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	running.Lock()
@@ -639,17 +614,9 @@ type restored struct {
 // the database: the staged files and whether the database holds nothing.
 // It uploads the staged files a database that holds nothing leaves, and
 // restores the replica to copy into it.
-func (r *replicator) plan(ctx context.Context, st capture.State, replace bool) (capture.Plan, error) {
+func (r *replicator) plan(ctx context.Context, st capture.State) (capture.Plan, error) {
 	if err := dropLeftovers(r.name); err != nil {
 		return capture.Plan{}, err
-	}
-	mark, marked, err := capture.ReadMark(r.name)
-	if err != nil {
-		return capture.Plan{}, err
-	}
-	var m *capture.Mark
-	if marked && !st.Empty {
-		m = &mark
 	}
 	filled, isFilled, err := capture.ReadFill(r.name)
 	if err != nil {
@@ -659,16 +626,10 @@ func (r *replicator) plan(ctx context.Context, st capture.State, replace bool) (
 	if isFilled && !st.Empty {
 		f = &filled
 	}
-	d, err := decide(r.end, st, m, f, replace)
-	if errors.Is(err, errReplaceEmpty) {
-		return capture.Plan{}, fmt.Errorf("replica: Replace refuses to put %s, which has no table, in the place of %s, a database of %d pages at TXID %s: "+
-			"its states would be gone once Retention passes. To take the replica's state, move %[1]s, %[1]s-wal and %[1]s-replica away and call replica.Start",
-			r.name, r.store.URL, r.end.pages, r.end.txid)
-	}
+	d, err := decide(r.end, st, f)
 	if err != nil {
-		return capture.Plan{}, r.diverged(err, st, m)
+		return capture.Plan{}, r.diverged(err, st)
 	}
-	r.dropMark = marked && (st.Empty || d == next)
 	r.dropFill = isFilled || d == fill // a fill writes one
 	end := capture.Restart{TXID: r.end.txid, Post: r.end.post}
 	switch d {
@@ -676,13 +637,8 @@ func (r *replicator) plan(ctx context.Context, st capture.State, replace bool) (
 		return capture.Plan{}, nil
 	case first:
 		return capture.Plan{Restart: &capture.Restart{}}, nil
-	case next:
-		r.rolled = m != nil
-		return capture.Plan{Restart: &end}, nil
 	case at:
 		return capture.Plan{At: &end}, nil
-	case atOrNext:
-		return capture.Plan{At: &end, AtCopy: true}, nil
 	case filledAt:
 		// A copy into this database did not get to its end.
 		return capture.Plan{At: &end, AtCopy: true, Page1: f.Page1}, nil
@@ -774,9 +730,7 @@ type decision int
 const (
 	resume   decision = iota // go on from the staged files
 	first                    // drop the staged files, of another replica, and start the replica
-	next                     // upload the database as the replica's next state
 	at                       // go on from the replica's end, where the database is, else ErrDiverged
-	atOrNext                 // go on from the replica's end, where the database is, else next
 	fill                     // upload what is staged, restore the replica and copy it into the database
 	filledAt                 // go on from the replica's end, which a copy whose start did not end put in the database
 )
@@ -786,14 +740,10 @@ const (
 var errApart = errors.New("apart")
 
 // decide is what start does, from where the replica ends, what is staged,
-// whether the database holds nothing, the mark of a restore to an earlier
-// state and the mark of a copy into the database (nil for none).
-func decide(end remoteEnd, st capture.State, mark *capture.Mark, filled *capture.FillMark, replace bool) (decision, error) {
-	if replace && !st.Empty && !st.Tables && end.pages > 1 {
-		// Most likely a database made again by mistake, which would take
-		// the replica's place.
-		return 0, errReplaceEmpty
-	}
+// whether the database holds nothing, and the mark of a copy into the
+// database (nil for none). The database only goes forward: no state of the
+// replica but its end is ever the base of what is uploaded.
+func decide(end remoteEnd, st capture.State, filled *capture.FillMark) (decision, error) {
 	var pending []capture.StagedFile
 	for _, f := range st.Staged {
 		if f.TXID > end.txid {
@@ -809,18 +759,12 @@ func decide(end remoteEnd, st capture.State, mark *capture.Mark, filled *capture
 		}
 	}
 	switch {
-	// A database that holds nothing is Start's also for Replace: its own
-	// state would only empty the replica.
 	case st.Empty && len(pending) > 0 && !on:
 		return 0, errApart
 	case st.Empty && (end.txid > 0 || len(pending) > 0):
 		return fill, nil
 	case st.Empty:
 		return resume, nil
-	case mark != nil && (replace || mark.End == end.txid && mark.Post == end.post):
-		return next, nil
-	case mark != nil:
-		return 0, errApart
 	case filled != nil && filled.TXID == end.txid && filled.Post == end.post:
 		return filledAt, nil
 	case end.txid == 0 && len(st.Staged) > 0 && !on:
@@ -828,36 +772,24 @@ func decide(end remoteEnd, st capture.State, mark *capture.Mark, filled *capture
 		return first, nil
 	case end.txid == 0, on:
 		return resume, nil
-	case len(pending) == 0 && replace:
-		return atOrNext, nil
 	case len(pending) == 0:
 		return at, nil
-	case replace:
-		return next, nil
 	}
 	return 0, errApart
 }
 
-// errReplaceEmpty is the error of decide for Replace of a replica that
-// holds a database with a database that has no table.
-var errReplaceEmpty = errors.New("replace with no table")
-
 // diverged is the error of a start that found the database and the replica
 // apart.
-func (r *replicator) diverged(err error, st capture.State, mark *capture.Mark) error {
+func (r *replicator) diverged(err error, st capture.State) error {
 	if !errors.Is(err, errApart) && !errors.Is(err, capture.ErrNotAt) && !errors.Is(err, capture.ErrNotEmpty) {
 		return err
 	}
-	ways := fmt.Sprintf("If the replica holds the data you want (a new machine, a database made again by a migration or a test): stop the program, "+
-		"move %[1]s, %[1]s-wal and %[1]s-replica away, and start it again with replica.Start called before anything writes to the database, "+
+	ways := fmt.Sprintf("If the replica holds the data you want (a new machine, a database made again by a migration or a test): "+
+		"stop every process that has %[1]s open, call replica.RemoveLocal, and start again with replica.Start called before anything writes to the database, "+
 		"migrations too, also those another process runs: Start restores the replica. "+
-		"Only if %[1]s is the data to keep and what the replica holds after it is to go: call replica.Replace once in place of replica.Start. "+
-		"It uploads %[1]s as the replica's newest state, and the replica's states before it can be restored for Retention more, not after.", r.name)
-	switch {
-	case mark != nil:
-		return fmt.Errorf("%w: %s was restored to TXID %s when %s ended at TXID %s, and the replica moved on since: it ends at TXID %s. %s",
-			ErrDiverged, r.name, mark.Restored, r.store.URL, mark.End, r.end.txid, ways)
-	case st.Empty:
+		"The database only goes forward: a database whose data the replica does not hold cannot become the replica's state. "+
+		"RemoveLocal keeps it, moved aside, when the replica does not hold all of it.", r.name)
+	if st.Empty {
 		return fmt.Errorf("%w: %s holds nothing, and its staging folder %s-replica holds changes that %s does not lead to (it ends at TXID %s). %s",
 			ErrDiverged, r.name, r.name, r.store.URL, r.end.txid, ways)
 	}

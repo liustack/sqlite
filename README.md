@@ -178,10 +178,10 @@ err = replica.Start(ctx, db, replica.Store{
 })
 ```
 
-A database opened with `sql.Open("sqlite", "app.db")` is replicated the same way. Call `Start` before anything writes to the database, and `db.Close()` ends replication. On a new machine the same lines bring the database back: `Start` finds it empty and restores the replica into it. After a bad deploy, stop the program, move the database away, and one call brings back how it was at an earlier time, at least a day back by default:
+A database opened with `sql.Open("sqlite", "app.db")` is replicated the same way. Call `Start` before anything writes to the database, and `db.Close()` ends replication. On a new machine the same lines bring the database back: `Start` finds it empty and restores the replica into it. After a bad deploy, one call copies the database as it was at an earlier time into a file of its own, at least a day back by default, to take back what you need with new writes:
 
 ```go
-p, err := replica.Restore(ctx, "app.db", replica.Store{URL: url}, replica.At(t))
+p, err := replica.RestoreFile(ctx, "before.db", replica.Store{URL: url}, replica.At(t))
 ```
 
 - **Writes never wait for the upload.** A slow or unreachable store never slows a write or makes it fail. Changes wait on disk next to the database and go up once the store answers.
@@ -190,7 +190,7 @@ p, err := replica.Restore(ctx, "app.db", replica.Store{URL: url}, replica.At(t))
 - **Litestream reads the same copy.** It is laid out as Litestream lays it out, and the tests have `litestream restore` rebuild it at every point and check it gives the same bytes.
 - **`replica.Sync(ctx, db)` waits until what you committed is in the store**, for the writes that must be safe before you go on.
 
-Settings, rollback, moving to another machine, how far behind the copy is, and its limits: [Replication](docs/replication.md).
+Settings, earlier states, moving to another machine, how far behind the copy is, and its limits: [Replication](docs/replication.md).
 
 ## Background jobs in your SQLite file
 

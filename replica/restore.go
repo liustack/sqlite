@@ -28,8 +28,8 @@ import (
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
-// A RestoreOption picks the state Restore, RestoreFile and Verify bring
-// back. Without one, the latest.
+// A RestoreOption picks the state RestoreFile and Verify bring back.
+// Without one, the latest.
 type RestoreOption func(*restoreOptions)
 
 type restoreOptions struct {
@@ -67,71 +67,26 @@ func restoreOpts(opts []RestoreOption) (restoreOptions, error) {
 	return o, nil
 }
 
-// ErrNoReplica is the error of Restore, RestoreFile and Verify when the
-// replica holds no file.
+// ErrNoReplica is the error of RestoreFile and Verify when the replica
+// holds no file.
 var ErrNoReplica = errors.New("replica: there is no replica at the URL")
 
-// Restore rebuilds the database name (a file name or file: URI) from the
-// replica, to go on from it: the latest state, or the one opts pick, such
-// as the state before a bad deploy. Run it with the program stopped. Every
-// file is checked: its checksum, and the checksums of the database before
-// and after it, then PRAGMA integrity_check runs. The database is put in
-// place only after every check passed.
-//
-// Restore never writes over a database, nor beside its WAL, journal or
-// staging folder: move them away first, which keeps them as they were.
-//
-// The next Start on name goes on from the replica. After a restore to an
-// earlier state, it uploads the restored database as the replica's next
-// state, once, if the replica still ends where it ended at the restore: a
-// replica another machine wrote to since fails with ErrDiverged.
-func Restore(ctx context.Context, name string, store Store, opts ...RestoreOption) (Point, error) {
-	o, err := restoreOpts(opts)
-	if err != nil {
-		return Point{}, err
-	}
-	if err := restoreTarget(name, true); err != nil {
-		return Point{}, err
-	}
-	client, path, err := store.client()
-	if err != nil {
-		return Point{}, err
-	}
-	b, err := restoreBeside(ctx, client, path, name, o)
-	if err != nil {
-		return Point{}, err
-	}
-	defer b.remove()
-	// The database goes in place first, without writing over one: once it
-	// is there, the restore is done. Its staged file and the mark follow.
-	if err := os.Link(b.tmp, name); err != nil {
-		return Point{}, fmt.Errorf("replica: placing the restored database: %w", err)
-	}
-	if err := capture.Stage(name, b.last, b.min, b.txid); err != nil {
-		os.Remove(name)
-		return Point{}, err
-	}
-	if b.txid < b.end.txid {
-		if err := capture.WriteMark(name, capture.Mark{Restored: b.txid, End: b.end.txid, Post: b.end.post}); err != nil {
-			os.Remove(name)
-			os.RemoveAll(name + "-replica")
-			return Point{}, err
-		}
-	}
-	return b.point(), nil
-}
-
 // RestoreFile rebuilds a state of the replica as the new database file
-// name, to look at or to copy, with the checks Restore makes. It never
-// writes over a file, and leaves nothing beside it: Start on it fails with
-// ErrDiverged unless it is the latest state, so a copy never takes the
-// replica over.
+// name, to look at or to copy: the latest, or the one opts pick, such as
+// the state before a bad deploy. Every file is checked: its checksum, and
+// the checksums of the database before and after it, then PRAGMA
+// integrity_check runs. The file is put in place only after every check
+// passed. It never writes over a file, and leaves nothing beside it.
+//
+// The database only goes forward: a copy of an earlier state never becomes
+// the replica's state (Start on it fails with ErrDiverged). To bring data
+// back from it, write it to the database as new writes.
 func RestoreFile(ctx context.Context, name string, store Store, opts ...RestoreOption) (Point, error) {
 	o, err := restoreOpts(opts)
 	if err != nil {
 		return Point{}, err
 	}
-	if err := restoreTarget(name, false); err != nil {
+	if err := restoreTarget(name); err != nil {
 		return Point{}, err
 	}
 	client, path, err := store.client()
@@ -150,7 +105,7 @@ func RestoreFile(ctx context.Context, name string, store Store, opts ...RestoreO
 }
 
 // Verify restores the replica into a temporary file, with every check
-// Restore makes, and removes it. It reads the replica only, and needs free
+// RestoreFile makes, and removes it. It reads the replica only, and needs free
 // space for one database in os.TempDir. A backup never restored is not
 // known to be one: run it now and then.
 func Verify(ctx context.Context, store Store, opts ...RestoreOption) (Point, error) {
@@ -271,10 +226,9 @@ func restoreFiles(ctx context.Context, c *s3.Client, path string, opt restoreOpt
 }
 
 // restoreTarget checks that nothing of a database is at name: the file,
-// its WAL (which SQLite would apply to the restored file), its journal,
-// and with staging, its staging folder holding staged files or the mark of
-// a restore. It lists all it finds.
-func restoreTarget(name string, staging bool) error {
+// its WAL (which SQLite would apply to the restored file) and its journal.
+// It lists all it finds.
+func restoreTarget(name string) error {
 	var there []string
 	for _, n := range []string{name, name + "-wal", name + "-journal"} {
 		if _, err := os.Lstat(n); err == nil {
@@ -283,43 +237,14 @@ func restoreTarget(name string, staging bool) error {
 			return err
 		}
 	}
-	if staging {
-		held, err := stagingHeld(name)
-		if err != nil {
-			return err
-		}
-		if held {
-			there = append(there, name+"-replica")
-		}
-	}
 	switch len(there) {
 	case 0:
 		return nil
 	case 1:
-		return fmt.Errorf("replica: %s is there: a restore does not write over it. Move it away first, which keeps it as it is", there[0])
+		return fmt.Errorf("replica: %s is there: a restore does not write over it", there[0])
 	}
-	return fmt.Errorf("replica: %s and %s are there: a restore does not write over them. Move them away first, which keeps them as they are",
+	return fmt.Errorf("replica: %s and %s are there: a restore does not write over them",
 		strings.Join(there[:len(there)-1], ", "), there[len(there)-1])
-}
-
-// stagingHeld says the staging folder of name holds staged files, or the
-// mark of a restore.
-func stagingHeld(name string) (bool, error) {
-	if _, ok, err := capture.ReadMark(name); err != nil || ok {
-		return ok, err
-	}
-	entries, err := os.ReadDir(capture.StageDir(name))
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".tmp") {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // restorePlan lists the files to apply, in order, to restore TXID txid

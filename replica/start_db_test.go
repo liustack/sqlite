@@ -44,7 +44,7 @@ func openApp(t *testing.T, name string) *sql.DB {
 // startOn starts replicating db with cfg.
 func startOn(t *testing.T, db *sql.DB, cfg config, opts ...Option) *replicator {
 	t.Helper()
-	r, err := start(context.Background(), db, cfg.store(), false, append(cfg.options(), opts...))
+	r, err := start(context.Background(), db, cfg.store(), append(cfg.options(), opts...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestStartNoCommitMissed(t *testing.T) {
 	}
 	waits := reported(t, name).Writes.LockWaits
 	started := make(chan error, 1)
-	go func() { _, err := start(ctx, db, cfg.store(), false, cfg.options()); started <- err }()
+	go func() { _, err := start(ctx, db, cfg.store(), cfg.options()); started <- err }()
 	waitLockWaits(t, name, waits+1)
 
 	const writers = 64
@@ -556,7 +556,7 @@ func TestStartRestoreDSNFramesInWAL(t *testing.T) {
 	if err != nil || h.MaxFrame == 0 {
 		t.Fatalf("no frame in the WAL before Start: %+v %v", h, err)
 	}
-	r, err := start(ctx, db, cfg.store(), false, cfg.options())
+	r, err := start(ctx, db, cfg.store(), cfg.options())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -711,7 +711,7 @@ func TestStartRestoreWriteDuringDownload(t *testing.T) {
 			}
 		}
 	}
-	_, err := start(context.Background(), db, cfg.store(), false, append(cfg.options(), hook))
+	_, err := start(context.Background(), db, cfg.store(), append(cfg.options(), hook))
 	if !errors.Is(err, ErrDiverged) {
 		t.Fatalf("Start: %v, want ErrDiverged", err)
 	}
@@ -1006,170 +1006,6 @@ func TestOtherDBCloseKeeps(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
-// moveAway moves the database name and what is beside it to
-// name.before*, as the docs say to before a rollback.
-func moveAway(t *testing.T, name string) {
-	t.Helper()
-	for _, s := range []string{"", "-wal", "-shm", "-replica"} {
-		if err := os.Rename(name+s, name+".before"+s); err != nil && !errors.Is(err, os.ErrNotExist) {
-			t.Fatal(err)
-		}
-	}
-}
-
-// rollbackHistory writes A, notes the time, writes B, and closes: it
-// returns the database, the time between, and the TXID the replica ends at.
-func rollbackHistory(t *testing.T, cfg config) (string, time.Time, ltx.TXID) {
-	t.Helper()
-	name := filepath.Join(t.TempDir(), "app.db")
-	db, err := sqlite.Open(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	startOn(t, db, cfg)
-	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES ('A')")
-	if _, err := Sync(context.Background(), db); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(5 * time.Millisecond)
-	between := time.Now()
-	time.Sleep(5 * time.Millisecond)
-	run(t, db, "INSERT INTO t VALUES ('B')")
-	p, err := Sync(context.Background(), db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return name, between, ltx.TXID(p.TXID)
-}
-
-// rows is the x of the rows of t, in order.
-func rows(t *testing.T, name string) string {
-	t.Helper()
-	db := openDB(t, name)
-	defer db.Close()
-	var s string
-	if err := db.QueryRow("SELECT group_concat(x, ',') FROM (SELECT x FROM t ORDER BY rowid)").Scan(&s); err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-// A rollback: stop, move the database away, Restore to a time, start as
-// usual. Start uploads the restored database as the replica's next state,
-// once, with no option.
-func TestRollback(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig(t)
-	name, between, end := rollbackHistory(t, cfg)
-	moveAway(t, name)
-	p, err := Restore(ctx, name, cfg.store(), At(between))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.TXID >= uint64(end) {
-		t.Fatalf("restored TXID %d, the replica ends at %s", p.TXID, end)
-	}
-	if _, ok, err := capture.ReadMark(name); err != nil || !ok {
-		t.Fatalf("no mark after a restore to an earlier state: %v", err)
-	}
-	db := openApp(t, name)
-	r := startOn(t, db, cfg)
-	syncNow(t, &testReplica{r, db})
-	if s := r.Status(); s.Latest.TXID != uint64(end)+1 {
-		t.Fatalf("the replica ends at %d, want %s+1", s.Latest.TXID, end)
-	}
-	if _, ok, err := capture.ReadMark(name); err != nil || ok {
-		t.Fatalf("the mark is still there: %v", err)
-	}
-	out, _ := restoreTo(t, cfg, restoreAt{})
-	if got := rows(t, out); got != "A" {
-		t.Fatalf("the replica's latest state holds %q, want A", got)
-	}
-	// What was moved away is as it was.
-	if got := rows(t, name+".before"); got != "A,B" {
-		t.Fatalf("the database moved away holds %q", got)
-	}
-
-	// The next start goes on.
-	db.Close()
-	db = openApp(t, name)
-	r = startOn(t, db, cfg)
-	run(t, db, "INSERT INTO t VALUES ('C')")
-	syncNow(t, &testReplica{r, db})
-	if n := r.c.FullCopies(); n != 0 {
-		t.Fatalf("%d full copies on the start after the rollback", n)
-	}
-	sameAs(t, cfg, name)
-}
-
-// A replica another machine wrote to after a restore to an earlier state
-// fails Start with ErrDiverged: nothing is uploaded, and the mark stays.
-func TestRollbackReplicaMoved(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig(t)
-	name, between, _ := rollbackHistory(t, cfg)
-	// The old machine: a copy of the database and its staging folder.
-	old := filepath.Join(t.TempDir(), "app.db")
-	if err := os.CopyFS(old+"-replica", os.DirFS(name+"-replica")); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(old, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	moveAway(t, name)
-	if _, err := Restore(ctx, name, cfg.store(), At(between)); err != nil {
-		t.Fatal(err)
-	}
-	r := newReplica(t, old, cfg)
-	run(t, openDB(t, old), "INSERT INTO t VALUES ('old')")
-	syncNow(t, r)
-	moved := r.uploaded()
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	db := openApp(t, name)
-	err = Start(ctx, db, cfg.store(), cfg.options()...)
-	if !errors.Is(err, ErrDiverged) || !strings.Contains(err.Error(), "moved on") {
-		t.Fatalf("Start: %v, want ErrDiverged", err)
-	}
-	if _, ok, err := capture.ReadMark(name); err != nil || !ok {
-		t.Fatalf("the mark is gone: %v", err)
-	}
-	if out, txid := restoreTo(t, cfg, restoreAt{}); txid != uint64(moved) || rows(t, out) != "A,B,old" {
-		t.Fatalf("the replica ends at %d with %q, want %s", txid, rows(t, out), moved)
-	}
-}
-
-// A restore to the latest state leaves no mark: Start goes on with no full
-// copy.
-func TestRestoreLatestNoMark(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig(t)
-	name, _, end := rollbackHistory(t, cfg)
-	moveAway(t, name)
-	p, err := Restore(ctx, name, cfg.store())
-	if err != nil || p.TXID != uint64(end) || p.Time.IsZero() {
-		t.Fatalf("Restore: %+v %v", p, err)
-	}
-	if _, ok, err := capture.ReadMark(name); err != nil || ok {
-		t.Fatalf("a mark after a restore to the latest state: %v", err)
-	}
-	db := openApp(t, name)
-	r := startOn(t, db, cfg)
-	syncNow(t, &testReplica{r, db})
-	if r.c.FullCopies() != 0 || r.uploaded() != end {
-		t.Fatalf("%d full copies, the replica at %s", r.c.FullCopies(), r.uploaded())
-	}
-}
-
 // RestoreFile makes a copy with nothing beside it, never over a file, and
 // a copy of an earlier state never takes the replica over.
 func TestRestoreFileNoStaging(t *testing.T) {
@@ -1200,39 +1036,6 @@ func TestRestoreFileNoStaging(t *testing.T) {
 	db := openApp(t, out)
 	if err := Start(ctx, db, cfg.store(), cfg.options()...); !errors.Is(err, ErrDiverged) {
 		t.Fatalf("Start on a copy of an earlier state: %v, want ErrDiverged", err)
-	}
-}
-
-// A database put in place by hand is taken by Replace: the replica ends at
-// a full copy of it, and Start goes on from there.
-func TestReplace(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig(t)
-	_, end := history0(t, cfg)
-	name := filepath.Join(t.TempDir(), "app.db")
-	setUp(t, name, "INSERT INTO t VALUES (7)")
-	db, err := sqlite.Open(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := Replace(ctx, db, cfg.store(), cfg.options()...); err != nil {
-		t.Fatal(err)
-	}
-	p, err := Sync(ctx, db)
-	if err != nil || p.TXID != uint64(end)+1 {
-		t.Fatalf("Sync: %+v %v, want TXID %s+1", p, err, end)
-	}
-	sameAs(t, cfg, name)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db = openApp(t, name)
-	r := startOn(t, db, cfg)
-	run(t, db, "INSERT INTO t VALUES (8)")
-	syncNow(t, &testReplica{r, db})
-	sameAs(t, cfg, name)
-	if n := r.c.FullCopies(); n != 0 {
-		t.Fatalf("%d full copies after Replace", n)
 	}
 }
 
@@ -1388,29 +1191,89 @@ func TestStartDropsRestoreLeftovers(t *testing.T) {
 	}
 }
 
-// Replace refuses a database with no table in the place of a replica that
-// holds one: most likely a database made again by mistake.
-func TestReplaceRefusesNoTables(t *testing.T) {
+// RemoveLocal of a database whose writes are all in the replica removes it,
+// and Start restores the latest state.
+func TestRemoveLocalConfirmed(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
-	want, end := history0(t, cfg)
 	name := filepath.Join(t.TempDir(), "app.db")
-	outside(t, name, "PRAGMA user_version=1", "CREATE VIEW v AS SELECT 1")
 	db := openApp(t, name)
-	err := Replace(ctx, db, cfg.store(), cfg.options()...)
-	if err == nil || !strings.Contains(err.Error(), "no table") {
-		t.Fatalf("Replace with no table: %v", err)
+	startOn(t, db, cfg)
+	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	// The last write is staged and not uploaded: RemoveLocal uploads it.
+	run(t, db, "INSERT INTO t VALUES (2)")
+	want2 := dump(t, name)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
 	}
-	c, path := client(t, cfg)
-	files, err := listRemote(ctx, c, path)
+	movedTo, err := RemoveLocal(ctx, name, cfg.store())
+	if err != nil || movedTo != "" {
+		t.Fatalf("RemoveLocal: %q %v", movedTo, err)
+	}
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left: %v", left)
+	}
+	db = openApp(t, name)
+	startOn(t, db, cfg)
+	if got := dump(t, name); got != want2 {
+		t.Fatalf("restored\n%s\nwant\n%s", got, want2)
+	}
+}
+
+// RemoveLocal moves the files aside, as they are, when the store cannot be
+// reached or the replica does not hold the database.
+func TestRemoveLocalMovesAside(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (7)")
+	want := dump(t, name)
+	down := Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"}
+	tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	movedTo, err := RemoveLocal(tctx, name, down)
+	if err != nil || movedTo == "" {
+		t.Fatalf("RemoveLocal with the store down: %q %v", movedTo, err)
+	}
+	if got := dump(t, filepath.Join(movedTo, "app.db")); got != want {
+		t.Fatalf("moved aside\n%s\nwant\n%s", got, want)
+	}
+	// The replica holds another database.
+	history0(t, cfg)
+	setUp(t, name, "INSERT INTO t VALUES (8)")
+	movedTo, err = RemoveLocal(ctx, name, cfg.store())
+	if err != nil || movedTo == "" {
+		t.Fatalf("RemoveLocal of a database the replica does not hold: %q %v", movedTo, err)
+	}
+	if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s is still there: %v", name, err)
+	}
+}
+
+// RemoveLocal refuses a database that a process has open, or replicates,
+// and touches nothing.
+func TestRemoveLocalRefusesOpen(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := readEnd(ctx, c, files); err != nil || got.txid != end {
-		t.Fatalf("the replica ends at %s %v, want %s", got.txid, err, end)
+	if err := raw.Exec("SELECT 1 FROM sqlite_schema"); err != nil {
+		t.Fatal(err)
 	}
-	out, _ := restoreTo(t, cfg, restoreAt{})
-	if dump(t, out) != want {
-		t.Fatal("the replica changed")
+	if _, err := RemoveLocal(ctx, name, cfg.store()); err == nil {
+		t.Fatal("RemoveLocal of a database open in another process")
+	}
+	raw.Close()
+	db := openApp(t, name)
+	startOn(t, db, cfg)
+	if _, err := RemoveLocal(ctx, name, cfg.store()); err == nil {
+		t.Fatal("RemoveLocal of a database replicated")
+	}
+	if _, err := os.Stat(name); err != nil {
+		t.Fatal(err)
 	}
 }
