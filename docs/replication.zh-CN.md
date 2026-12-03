@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 坏发布之后回滚，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 2d9f5249f862
+translatedFrom: 95db4ae66db1
 ---
 
 # 复制
@@ -106,7 +106,7 @@ p, err := replica.Sync(ctx, db)
 
 ## 健康
 
-`replica.Status` 说明数据库的复制到了哪里：副本里最新的状态，还没进副本的最早那次提交等了多久，等着上传的字节数，以及是什么让副本落后。健康检查这样写：
+`replica.Status` 返回一个 `replica.State`，说明数据库的复制到了哪里：副本里最新的状态，还没进副本的最早那次提交等了多久，等着上传的字节数，以及是什么让副本落后。健康检查这样写：
 
 ```go
 s, err := replica.Status(db)

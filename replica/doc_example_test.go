@@ -142,6 +142,9 @@ func TestDocStart(t *testing.T) {
 	}
 }
 
+// Status gives a replica.State.
+var _ func(*sql.DB) (replica.State, error) = replica.Status
+
 // health is the health check of the docs.
 func health(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

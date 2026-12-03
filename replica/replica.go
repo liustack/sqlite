@@ -151,8 +151,8 @@ type Point struct {
 	Time time.Time
 }
 
-// A StatusReport is where replication of a database is, as Status gives it.
-type StatusReport struct {
+// A State is where replication of a database is, as Status gives it.
+type State struct {
 	// Latest is the newest state in the replica.
 	Latest Point
 	// Lag is how long the oldest staged commit not in the replica yet has
@@ -218,7 +218,7 @@ type replicator struct {
 	checked time.Time
 
 	mu     sync.Mutex
-	status StatusReport
+	status State
 }
 
 // closeTime is how long db.Close takes at most to end replication: to
@@ -441,10 +441,10 @@ func Sync(ctx context.Context, db *sql.DB) (p Point, err error) {
 }
 
 // Status is where replication of the database of db is now.
-func Status(db *sql.DB) (StatusReport, error) {
+func Status(db *sql.DB) (State, error) {
 	r, err := find(context.Background(), db)
 	if err != nil {
-		return StatusReport{}, err
+		return State{}, err
 	}
 	return r.Status(), nil
 }
@@ -501,14 +501,14 @@ func (r *replicator) conflict() error {
 	return nil
 }
 
-func (r *replicator) setStatus(f func(*StatusReport)) {
+func (r *replicator) setStatus(f func(*State)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	f(&r.status)
 }
 
 // Status is where replication is now.
-func (r *replicator) Status() StatusReport {
+func (r *replicator) Status() State {
 	r.mu.Lock()
 	s := r.status
 	r.mu.Unlock()
@@ -675,7 +675,7 @@ func (r *replicator) fill(ctx context.Context, st capture.State) (capture.Plan, 
 		}
 		r.end = remoteEnd{txid: f.TXID, post: f.Post}
 		plan.Uploaded = f.TXID
-		r.setStatus(func(s *StatusReport) { s.Latest = Point{TXID: uint64(f.TXID), Time: f.Time} })
+		r.setStatus(func(s *State) { s.Latest = Point{TXID: uint64(f.TXID), Time: f.Time} })
 	}
 	if r.end.txid == 0 {
 		return plan, nil

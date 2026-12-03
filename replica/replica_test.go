@@ -114,7 +114,7 @@ func (r *testReplica) Close() error { return r.db.Close() }
 
 // testStatus is Status, with the last TXID staged and the last uploaded.
 type testStatus struct {
-	StatusReport
+	State
 	Staged, Uploaded uint64
 }
 

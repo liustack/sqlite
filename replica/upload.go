@@ -123,7 +123,7 @@ func (r *replicator) upload(ctx context.Context) error {
 // uploadHeld is upload, holding busy.
 func (r *replicator) uploadHeld(ctx context.Context) error {
 	err := r.uploadFiles(ctx)
-	r.setStatus(func(s *StatusReport) {
+	r.setStatus(func(s *State) {
 		if !errors.Is(s.Err, ErrConflict) {
 			s.Err = err
 		}
@@ -193,7 +193,7 @@ func (r *replicator) recheck(ctx context.Context) error {
 	}
 	if !ok {
 		err := fmt.Errorf("%w: the replica ends at TXID %s, not at %s where this replicator left it", ErrConflict, end, r.top)
-		r.setStatus(func(s *StatusReport) { s.Err = err })
+		r.setStatus(func(s *State) { s.Err = err })
 		return err
 	}
 	r.checked = r.sched.now()
@@ -270,7 +270,7 @@ func (r *replicator) putFile(ctx context.Context, level int, name string) error 
 		if info.Metadata[metaSHA256] != digest {
 			// At any level: the replicator stops for good.
 			err := fmt.Errorf("%w: %s has another file", ErrConflict, key)
-			r.setStatus(func(s *StatusReport) { s.Err = err })
+			r.setStatus(func(s *State) { s.Err = err })
 			return err
 		}
 	} else if err != nil {
@@ -278,7 +278,7 @@ func (r *replicator) putFile(ctx context.Context, level int, name string) error 
 	}
 	r.addFile(remoteFile{level: level, min: h.MinTXID, max: h.MaxTXID, key: key, size: st.Size(), modified: r.sched.now()})
 	r.top = max(r.top, h.MaxTXID)
-	r.setStatus(func(s *StatusReport) {
+	r.setStatus(func(s *State) {
 		if uint64(h.MaxTXID) > s.Latest.TXID {
 			s.Latest = Point{TXID: uint64(h.MaxTXID), Time: time.UnixMilli(h.Timestamp)}
 		}

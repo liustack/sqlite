@@ -106,7 +106,7 @@ A `Point` has a `TXID` and a `Time`. A TXID numbers replica files the same way L
 
 ## Health
 
-`replica.Status` says where replication of a database is: the newest state in the replica, how long the oldest commit not in the replica yet has waited, the bytes waiting, and what keeps the replica behind. For a health check:
+`replica.Status` gives a `replica.State`, where replication of a database is: the newest state in the replica, how long the oldest commit not in the replica yet has waited, the bytes waiting, and what keeps the replica behind. For a health check:
 
 ```go
 s, err := replica.Status(db)
