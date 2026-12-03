@@ -898,8 +898,11 @@ func (c *Capturer) over() bool {
 func (c *Capturer) stop() error {
 	c.full = true
 	c.lost = fmt.Errorf("%w (%d bytes, at TXID %s): staging stops until they are uploaded", ErrStagingFull, c.opt.Limit, c.txid)
-	c.stopped.Store(&c.lost)
-	return c.lost
+	// A pointer to a copy: c.lost changes under mu, and Stopped reads
+	// without it.
+	err := c.lost
+	c.stopped.Store(&err)
+	return err
 }
 
 // Stopped is the error of the stop of staging at the limit, nil while
