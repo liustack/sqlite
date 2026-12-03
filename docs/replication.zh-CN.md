@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 0339af8b7528
+translatedFrom: 452f57f39365
 ---
 
 # 复制
@@ -48,7 +48,7 @@ if err := replica.Start(ctx, db, replica.Store{URL: url}); err != nil {
 
 就这些：比不复制只多一行。库名只出现在打开它的那一行里，`db.Close()` 结束复制。打开数据库后马上调用 `Start`，放在迁移和 `queue.New` 之前：如果本进程的语句在它之前经这个驱动写过这个库文件，`Start` 会报错，这样顺序写错在程序第一次运行时就会暴露。算进去的是进程第一次打开这个文件以来、没在复制时的每一次写入，经任何一个 `*sql.DB`，包括已经关掉的，也包括 `db.Close` 结束复制之后、某个还在用的连接又写的：之后同一进程里再 `Start` 就会报错。DSN 里的 `PRAGMA` 设置，比如 `_pragma=user_version(3)`，不算写入。别的数据库的连接用 `ATTACH` 挂上这个文件、写完又 DETACH 的写入，检查不到。
 
-存储连不上、另一个进程正在复制同一个文件、库不在 WAL 模式（比如用 `_pragma=journal_mode(delete)` 打开的，`sqlite.Open` 和 `sql.Open` 默认用 WAL）、内存库或只读打开的库，`Start` 也会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。
+存储连不上（指负责上传的进程，见[几个进程](#同一台机器上的几个进程)）、库不在 WAL 模式（比如用 `_pragma=journal_mode(delete)` 打开的，`sqlite.Open` 和 `sql.Open` 默认用 WAL）、内存库或只读打开的库，`Start` 也会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。
 
 `Start` 返回之前什么都不要写。本进程在它之前写，它会报错。它把副本恢复进新库时持有写锁，每 GB 大约一秒：别的进程这时的写入要等它，等得比自己的 busy timeout 还久就会报 `database is locked`。
 
@@ -60,7 +60,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 
 明文 `http://` 地址在 `localhost`、`127.0.0.1` 和 `::1` 上直接能用，比如你笔记本上的 MinIO。别的主机，比如另一个容器里的 `http://minio:9000`，要设 `Store.AllowHTTP`。`Store.URL` 为空会报错，而不是关掉复制：不想复制就别调用 `replica.Start`。
 
-凭证默认从 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 和 `AWS_SESSION_TOKEN` 读取，也可以设 `Store.Credentials`：固定密钥用 `replica.StaticCredentials`，或者自己实现 `CredentialsProvider`（比如把 AWS SDK 的实例角色凭证包一层）。复制器的任何错误、状态和日志里都不会出现密钥或会话令牌。
+凭证默认从 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 和 `AWS_SESSION_TOKEN` 读取，也可以设 `Store.Credentials`：固定密钥用 `replica.StaticCredentials`，或者自己实现 `CredentialsProvider`（比如把 AWS SDK 的实例角色凭证包一层）。复制器的任何错误、状态和事件里都不会出现密钥或会话令牌。
 
 `Start` 可能要改的选项：
 
@@ -69,29 +69,25 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 | `replica.SyncInterval(d)` | 1s | 多久把已提交的变更复制进暂存目录一次。越长上传越少，机器没了丢的写入也越多 |
 | `replica.Retention(d)` | 24h | 恢复至少能回到多久以前。每隔 `Retention` 或每天上传一次整库快照，取更频繁的那个 |
 | `replica.StagingLimit(n)` | 1 GiB | 已暂存但没上传的变更超过这个大小时停下暂存（比如存储断开时） |
-| `replica.Logger(l)` | `slog.Default()` | 接收复制自己做的事（一次恢复、一份整库）和后台工作的错误 |
+| `replica.OnEvent(f)` | 无 | 在发生的当下接收复制自己做的事（一次恢复、一份整库）和后台工作的错误（见[健康](#健康)） |
 
 ## 新机器
 
-新机器上跑同样这几行。`sqlite.Open` 会建出一个空库，`Start` 发现库是空的、副本里有数据，就在返回之前把副本的最新状态恢复进这个库，做恢复会做的每一项核对（见[下文](#恢复成文件)）。日志里多一行：
+新机器上跑同样这几行。`sqlite.Open` 会建出一个空库，`Start` 发现库是空的、副本里有数据，就在返回之前把副本的最新状态恢复进这个库，做恢复会做的每一项核对（见[下文](#恢复成文件)）。`replica.OnEvent` 会收到一个带 TXID 的 `EventRestored`，`Status` 的 `Restores` 也会加一。
 
-```
-level=INFO msg="replica: restored the database" db=/srv/app.db url=s3://my-bucket/app.db txid=0000000000000722 took=4.1s
-```
-
-「空」指库里没有数据：连同 WAL 里的内容一起看，`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。URL 的路径写错了会指向一个空副本，`Start` 分不清这和第一次启动，会在那里开一个新副本：看一眼日志里那行的 URL。桶、endpoint 或凭证写错都会报错。
+「空」指库里没有数据：连同 WAL 里的内容一起看，`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。URL 的路径写错了会指向一个空副本，`Start` 分不清这和第一次启动，会在那里开一个新副本。新机器上 `Status` 的 `Restores` 是 0，说明这个 URL 下没有可恢复的东西：核对一下 URL。桶、endpoint 或凭证写错都会报错。
 
 迁移在每台机器上都放在 `Start` 返回之后跑：先跑的迁移会在新库里建表，`Start` 就没法再把副本恢复进来，只能报 `replica.ErrDiverged`。另一个进程跑的迁移也一样，比如服务启动前先跑的一条命令：它也要同样打开数据库并先调用 `replica.Start`，再迁移、再关掉，或者等服务的 `Start` 返回之后再跑。
 
-如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），恢复出的库用新库自己的页大小，并作为副本的下一个状态整库上传，日志里有一条警告。想保留 8192，打开数据库时加 `_pragma=page_size(8192)`。
+如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），恢复出的库用新库自己的页大小，并作为副本的下一个状态整库上传，`OnEvent` 会收到一个写明原因的 `EventFullCopy`。想保留 8192，打开数据库时加 `_pragma=page_size(8192)`。
 
 ## 对你的程序有什么变化
 
 - **写入从不等 S3。** 提交先复制进数据库旁边的暂存目录（`app.db-replica/`），再在后台上传。存储慢了或断了，写入既不变慢也不会失败。
 - **数据库保持 WAL 模式，检查点由复制器来做。** 复制运行期间，`PRAGMA wal_checkpoint`、设置 `wal_autocheckpoint`、WAL 以外的 `journal_mode` 和 `locking_mode=EXCLUSIVE` 都会报错，`Start` 之前就打开的连接和之前准备好的语句也一样。WAL 每增长 4000 帧（4 KiB 页约 16 MB），复制器做一次检查点。WAL 超过 `_wal_limit`（默认 64 MiB）后，检查点最多等读者 100 ms，好让 WAL 从头开始，和驱动对没开复制的数据库做的一样（[architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)）。读事务还在用的帧会留着，所以一个永远不结束的读会让 WAL 变长。做快照和整库拷贝时复制器会像别的读者一样把整个库读一遍，这期间的写入会让 WAL 变长。在库大或磁盘慢时，增长量会超过 4000 帧。
-- **只跟踪本进程里这个驱动的写入。** 如果别的进程（比如 sqlite3 命令行或别的程序）写了文件还做了检查点，复制器会发现自己漏掉了变化，暂存一份整库，并记进日志。数据不会丢，但整个文件得重新上传一次。
-- **WAL 或数据库同步失败要传一份整库。** 两种失败都会停掉 WAL，复制器只知道它停了。WAL 同步失败时，从 WAL 截掉的写入可能已经上传。数据库同步失败时什么都没截。不管哪种，WAL 恢复后复制器都会暂存一份整库，并记进日志（[architecture.zh-CN.md](architecture.zh-CN.md#wal-或数据库同步失败时)）。
-- **同一时刻只有一个进程能复制同一个数据库文件，**一个进程里每个文件也只能 `Start` 一次。第一个还在跑时，第二个会失败。
+- **只跟踪本进程里这个驱动的写入。** 如果别的进程（比如 sqlite3 命令行或别的程序）写了文件还做了检查点，复制器会发现自己漏掉了变化，暂存一份整库，并报告出来（`EventFullCopy`）。数据不会丢，但整个文件得重新上传一次。
+- **WAL 或数据库同步失败要传一份整库。** 两种失败都会停掉 WAL，复制器只知道它停了。WAL 同步失败时，从 WAL 截掉的写入可能已经上传。数据库同步失败时什么都没截。不管哪种，WAL 恢复后复制器都会暂存一份整库，并报告出来（[architecture.zh-CN.md](architecture.zh-CN.md#wal-或数据库同步失败时)）。
+- **同一时刻只有一个进程上传同一个数据库文件**（见[几个进程](#同一台机器上的几个进程)），一个进程里每个文件也只能 `Start` 一次：同一进程里的第二次会失败。
 - **复制中的文件不能被 ATTACH。** 无论是从别的数据库的连接还是这个文件自己的连接，对它执行 `ATTACH` 都会失败，因为通过 `ATTACH` 写入会绕过复制器。反过来，有连接 ATTACH 着这个文件时，`Start` 会失败。
 - **磁盘：**暂存目录放着没上传的变更和最近一份整库。要为 `StagingLimit`、最大的事务、一份快照和最大一次合并留出空间。等待上传的数据超过 `StagingLimit` 后暂存才停下，所以最后那次暂存（比如一个大事务）可能会超出上限。快照和合并也会临时用这个目录。一份快照需要一份整库大小。合并会先把全部输入文件（最多 256 个）下载下来，再在旁边写合并结果，所以一个每分钟都改写大部分页的数据库，每小时合并时可能需要多份整库的空间。新机器上的恢复在进行时还要多一份整库的空间。
 - **CPU：**复制每次提交，会在写入方这边多花一点。数字见[基准测试](benchmarks.zh-CN.md#复制)。
@@ -110,7 +106,7 @@ p, err := replica.Sync(ctx, db)
 
 ## 健康
 
-`replica.Status` 返回一个 `replica.State`，说明数据库的复制到了哪里：副本里最新的状态，还没进副本的最早那次提交等了多久，等着上传的字节数，以及是什么让副本落后。健康检查这样写：
+`replica.Status` 返回一个 `replica.State`，说明数据库的复制到了哪里：现在在做什么（`Phase`），本机负责上传的进程（`Replicator`），副本里最新的状态，还没进副本的最早那次提交等了多久，等着上传的字节数，是什么让副本落后，以及 `Start` 以来的恢复次数和整库次数。健康检查这样写：
 
 ```go
 s, err := replica.Status(db)
@@ -119,7 +115,17 @@ if err != nil || s.Err != nil || s.Lag > time.Minute {
 }
 ```
 
-没有东西拖住副本时 `s.Err` 是 nil。否则它是最近一次上传的错误，暂存停下时是匹配 `replica.ErrStagingFull` 的错误，上传彻底停下时是匹配 `replica.ErrConflict` 的错误。`sqlite.Stats()` 在 `Replica` 里给出同样的数字，适合整页的状态页（[stats.zh-CN.md](stats.zh-CN.md)）。
+没有东西拖住副本时 `s.Err` 是 nil。否则它是最近一次上传的错误，暂存停下时是匹配 `replica.ErrStagingFull` 的错误，上传彻底停下时是匹配 `replica.ErrConflict` 的错误（这时 `Phase` 是 `replica.PhaseStopped`）。`sqlite.Stats()` 在 `Replica` 里给出同样的数字，适合整页的状态页（[stats.zh-CN.md](stats.zh-CN.md)）。
+
+这个包什么都不打印，也不写日志。复制自己做的事，在你给了 `replica.OnEvent` 时，发生的当下交给它：一次恢复（`EventRestored`），一份整库和原因（`EventFullCopy`），上传失败（`EventUploadFailed`，第一次失败一条，之后每分钟最多一条）和上传恢复（`EventUploadsResumed`），暂存停下（`EventStagingFull`），别的复制器写了副本（`EventConflict`），从本机另一个进程接手（`EventTookOver`）。`Event` 能作为一组属性交给 `log/slog`，想要日志的程序写一行就够：
+
+```go
+replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
+	slog.Info("replica", "event", e)
+}))
+```
+
+这个函数在复制器的 goroutine 里运行，或者在 `Start` 和 `db.Close` 里：它应当很快返回，不能调 `db.Close`，也不能等某次写入。`Start`、`Sync` 和 `db.Close` 返回的错误把细节放在字段里，用 `errors.As` 取：`*replica.DivergedError`、`*replica.OtherReplicaError` 和 `*replica.CloseError`。
 
 ## 关停
 
@@ -161,9 +167,9 @@ db.Close()        // 复制跟着结束，上传剩下的
 
 ## 存储断开时
 
-写入照常进行，变更在暂存目录里累积。遇到临时错误（无响应、5xx、429）的请求会在一两秒内最多重试两次，存储偶尔断连接或短暂回 503 不会让任务失败。之后整项任务会拉长间隔重试，每次失败后等得更久，最长间隔一分钟，每次失败都记进日志。
+写入照常进行，变更在暂存目录里累积。遇到临时错误（无响应、5xx、429）的请求会在一两秒内最多重试两次，存储偶尔断连接或短暂回 503 不会让任务失败。之后整项任务会拉长间隔重试，每次失败后等得更久，最长间隔一分钟。第一次失败时 `OnEvent` 收到 `EventUploadFailed`，之后每分钟最多一条，上传恢复时收到 `EventUploadsResumed`。
 
-已暂存的变更超过 `StagingLimit` 后，暂存停下，日志里有一条匹配 `replica.ErrStagingFull` 的错误，`Status` 里也能看到。检查点照做，所以 WAL 不会因为存储断开而变长。等存储恢复、暂存文件传完，复制器会上传一份整库，然后从它接着暂存。暂存停下期间写入的变更没有各自独立的恢复点。如果存储断开期间机器也丢了，没传上去的变更就跟着丢了：存储连不上时，任何设计都保不住它们。
+已暂存的变更超过 `StagingLimit` 后，暂存停下，`OnEvent` 收到 `EventStagingFull`，`Status.Err` 匹配 `replica.ErrStagingFull`。检查点照做，所以 WAL 不会因为存储断开而变长。等存储恢复、暂存文件传完，复制器会上传一份整库，然后从它接着暂存。暂存停下期间写入的变更没有各自独立的恢复点。如果存储断开期间机器也丢了，没传上去的变更就跟着丢了：存储连不上时，任何设计都保不住它们。
 
 ## 看之前某个时候的数据
 
@@ -205,6 +211,18 @@ movedTo, err := replica.RemoveLocal(ctx, "app.db", store)
 
 它先上传已暂存还没上传的内容，只有在副本有这个库的全部写入时，才删掉库和它的 `-wal`、`-shm`、`-replica`。确认不了时（库和副本走岔了，或者存储连不上），就把它们挪进库旁边一个新目录 `app.db.removed-<时间>`，返回这个路径：什么都不会丢。有进程开着这个库或在复制它时，它会报错。之后照常启动程序，并且在任何东西写库之前调用 `Start`，迁移也算，别的进程跑的迁移也算：`Start` 会把副本的最新状态恢复回来。
 
+## 同一台机器上的几个进程
+
+每个打开这个库的进程都在打开后马上调 `Start`：服务，以及它旁边的命令，比如服务启动前跑的迁移、定时任务。同一时刻只有一个进程上传，就是持有暂存目录那把锁（`app.db-replica/lock`）的进程。这个进程结束时内核会放开锁，被杀掉也一样。
+
+- **拿到锁的进程**照本页说的做：核对副本，把副本恢复进新库，上传。它把自己的情况写进 `app.db-replica/state`，给别的进程看。
+- **没拿到锁的进程**不向存储发任何请求，也不读凭证，`Start` 里、写入时、`db.Close` 时都是。`Start` 核对持锁进程复制到的是同一个桶和路径（不是就报 `replica.ErrOtherReplica`，写明那个进程和两个 URL），等那个进程就绪（新机器上就是等它把副本恢复完），然后返回。之后这个进程的连接不做检查点，会做检查点的 PRAGMA 也被拒绝，所以它的写入留在 WAL 里，由持锁进程连同自己的一起上传。锁空出来后，它在后台拿到锁，从此由它上传，从暂存目录接着走，不传整库。第一次上传前它核对副本的末尾是不是暂存文件接着的地方：如果这期间别的机器写过副本，它什么都不传，以 `replica.ErrConflict` 停下，锁继续拿着。如果这时存储连不上，它照常暂存、做检查点，之后再追上。
+- **这种进程里的 `Status` 和 `Sync`** 只读状态文件。`Status` 给出持锁进程的数字，`Phase` 是 `replica.PhaseFollowing`，`Replicator` 是它的 pid。`Sync` 等到持锁进程把本进程最后一次提交传上去才返回。持锁进程传不上时，等到 `ctx` 结束，错误里带着那个进程的错误。
+- **从不调 `Start` 的本驱动进程**在打开连接时和每次做检查点前看一下这把锁：有别的进程持锁时，它同样不做检查点地写。没人持锁时它照常做检查点，下一个复制的进程会传一份整库：不丢东西。
+- **服务在跑时启动的定时任务或迁移**跟着服务走。如果服务先停（比如发布），任务接手上传，直到它的 `db.Close`，然后新服务再接手。任务里也调了 `Start` 时，新机器上不用管启动顺序：谁先启动谁恢复副本，别的进程等它。
+
+sqlite3 命令行和别的程序不在此列：它们的帧会和别的一起上传，它们做一次检查点就要传一份整库。
+
 ## 几个库
 
 每个文件一次 `Start`，各用自己的路径：这里 `urlOf` 给出路径，比如 `events.db` 对应 `s3://my-bucket/events.db`。
@@ -230,7 +248,7 @@ for _, name := range []string{"app.db", "events.db"} {
 
 一个副本只能有一个进程往里写。
 
-- **同一台机器上，按单个数据库文件强制保证。** 同一个文件上的第二个 `Start` 会报错。它挡不住两个不同的文件（比如数据库的一份拷贝）复制到同一个 URL。
+- **同一台机器上，按单个数据库文件强制保证。** 持有暂存目录那把锁的进程上传，别的进程跟着它（见[几个进程](#同一台机器上的几个进程)）。它挡不住两个不同的文件（比如数据库的一份拷贝）复制到同一个 URL。
 - **跨机器要靠你的程序保证。** S3 没法把写入限制在租约持有方，所以没有哪个复制器能在 S3 上保证这一点，包括 Litestream。
 - **复制器能发现的。** 每个文件只在键还不存在时才上传，所以同一段历史出来的第二个复制器第一次上传就会被拒绝，并以 `replica.ErrConflict` 停下。上传前如果已经 5 分钟没核对过，复制器还会核对副本是不是还停在它离开的位置。这两项加起来，能在正常运行时和其中一方连不上存储之后发现第二个复制器。
 - **可能漏掉的。** 某些竞争会漏过这些检查，比如新机器接管时旧机器还在跑，而新机器恰好在不巧的时刻合并并删掉了旧机器要撞上的文件。这时副本里可能混进两段历史。恢复会核对每个校验和，所以不会拼出一个混合的库，但可能报错，也可能恢复成旧机器的历史。
