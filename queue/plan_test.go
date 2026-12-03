@@ -91,6 +91,8 @@ func consumeStmts(q *Queue, dead bool) []stmt {
 		{"next", s.next, []any{"jobs", "a", 1}},
 		{"take", s.take, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
 		{"takeAhead", s.takeAhead, errs([]any{"jobs", "", 1, 2, 10, 20, 1, 1000, "error"})},
+		{"take returning", s.take + s.returning, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
+		{"takeAhead returning", s.takeAhead + s.returning, errs([]any{"jobs", "", 1, 2, 10, 20, 1, 1000, "error"})},
 		{"fetch", s.fetch, []any{"jobs", "", 1}},
 		{"release", s.release, []any{"jobs", "", 1}},
 		{"taken", s.taken, []any{"jobs", "", 1}},

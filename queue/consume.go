@@ -449,7 +449,7 @@ const nowMS = `CAST(round(unixepoch('subsec') * 1000) AS INTEGER)`
 
 // consumeSQL is the statements of Consume.
 type consumeSQL struct {
-	next, take, takeAhead, fetch, release, taken, giveBack, died, renew, done, keep, retry, again, dead string
+	next, take, takeAhead, returning, fetch, release, taken, giveBack, died, renew, done, keep, retry, again, dead string
 }
 
 // consumeSQL gives the statements of a Consume of the live messages, or of
@@ -557,6 +557,10 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 				WINDOW w AS (ORDER BY run_at, id ROWS UNBOUNDED PRECEDING)
 				) WHERE k <= ?5 AND (k <= ?7 OR upto <= ?8)) AS s
 			WHERE id = s.sid`,
+		// What take and takeAhead give of each message they change, with
+		// OnError: whether it is gone, dead or given up, and its takes and
+		// error, so that OnError hears of those gone.
+		returning: ` RETURNING id, state = 3, ` + attempt + `, coalesce(error, '')`,
 		// The messages still held for token ?3, in the order of the end of
 		// their holds, then of id: takeAhead ends them in the order it picked
 		// the messages, and take all at the same time.
@@ -1087,20 +1091,30 @@ func (c *consumer) take(ctx context.Context, free, ahead int) (int64, error) {
 		// When ctx ends as it waits for the write lock, it does not run. Once
 		// it runs, the end of ctx does not interrupt it (q.stmtCtx).
 		sctx, cancel := c.q.stmtCtx(ctx)
+		defer cancel()
 		issued := time.Now()
-		res, err := c.q.execOn(sctx, conn, query, args...)
-		cancel()
+		var r taken
+		var err error
+		if c.cfg.onError == nil {
+			var res sql.Result
+			if res, err = c.q.execOn(sctx, conn, query, args...); err == nil {
+				r.n, err = res.RowsAffected()
+			}
+		} else {
+			r, err = c.takeReturning(sctx, conn, query, args)
+		}
 		if c.cfg.trace != nil {
 			c.cfg.trace("take", issued, time.Since(issued))
 		}
-		if err != nil {
+		if err != nil && !r.cut {
 			// The take committed nothing, so there is nothing to give back,
 			// and onConn may run it on another connection.
 			return err
 		}
-		t = c.afterTake(ctx, bg, conn, token, holdEnds, res)
+		t = c.afterTake(ctx, bg, conn, token, holdEnds, r)
 		return nil
 	})
+
 	if err != nil {
 		return 0, err
 	}
@@ -1213,16 +1227,61 @@ type took struct {
 	err     error
 }
 
-// afterTake does on conn what follows the take for token, whose result is
-// res and whose hold ends at holdEnds: it reads the messages the take
-// made dead or gave up, and those it holds, or gives these back. bg never
-// ends.
-func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int64, holdEnds time.Time, res sql.Result) took {
-	n, err := res.RowsAffected()
-	if err != nil || n == 0 {
-		return took{err: err}
+// taken is what the statement of a take did: how many messages it took or
+// made dead, and, with RETURNING, those it made dead. cut says its rows
+// were cut short as its context ended: it may have taken more, and n and
+// died are what it read.
+type taken struct {
+	n    int64
+	died []goneRow
+	cut  bool
+}
+
+// takeReturning runs on conn the take query with RETURNING, for OnError: it
+// reads the messages the take made dead from the statement itself, not
+// after it, when a Consume of the dead messages may have deleted them
+// already. It is a query, which group commit does not merge with other
+// writes: a take without OnError stays a write that it merges.
+func (c *consumer) takeReturning(ctx context.Context, conn *sql.Conn, query string, args []any) (taken, error) {
+	var r taken
+	rows, err := conn.QueryContext(ctx, query+c.sql.returning, args...)
+	if err != nil {
+		return r, err
 	}
-	t := took{n: n}
+	for rows.Next() {
+		var g goneRow
+		var gone bool
+		if err := rows.Scan(&g.id, &gone, &g.attempt, &g.err); err != nil {
+			rows.Close()
+			return taken{cut: true}, err
+		}
+		r.n++
+		if gone {
+			if c.cfg.dead {
+				g.err = deadTakenOut // the row keeps why it died
+			}
+			r.died = append(r.died, g)
+		}
+	}
+	err = rows.Err()
+	if cerr := rows.Close(); err == nil {
+		err = cerr
+	}
+	// database/sql closes the rows once ctx ends: the take may have run,
+	// and committed as they closed.
+	r.cut = err != nil && ctx.Err() != nil
+	return r, err
+}
+
+// afterTake does on conn what follows the take for token, which did r and
+// whose hold ends at holdEnds: it reads the messages the take holds, or
+// gives them back, and, when its rows were cut short, those it made dead or
+// gave up. bg never ends.
+func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int64, holdEnds time.Time, r taken) took {
+	if r.n == 0 && !r.cut {
+		return took{}
+	}
+	t := took{n: r.n, died: r.died}
 	if ctx.Err() == nil {
 		start := time.Now()
 		t.jobs, t.err = c.fetch(bg, conn, token)
@@ -1230,19 +1289,28 @@ func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int6
 			c.cfg.trace("fetch", start, time.Since(start))
 		}
 	}
+	if r.cut {
+		t.n = max(t.n, int64(len(t.jobs)), 1)
+	}
 	// Some are gone, or may be: those not read.
-	if ctx.Err() != nil || t.err != nil || int(n) > len(t.jobs) {
+	if ctx.Err() != nil || t.err != nil || r.cut || int(t.n) > len(t.jobs) {
 		if !c.cfg.dead {
 			// The take committed: they read the messages that died.
 			c.q.sig.Fire()
 		}
-		if c.cfg.onError != nil {
+		if c.cfg.onError != nil && r.cut {
 			// Read now, and reported once the connection went back to the
 			// pool: OnError may write to the database, and its panic
 			// leaves no connection taken.
-			t.died, _ = c.died(bg, conn, token)
+			died, _ := c.died(bg, conn, token)
+			for _, g := range died {
+				if !slices.ContainsFunc(t.died, func(d goneRow) bool { return d.id == g.id }) {
+					t.died = append(t.died, g)
+				}
+			}
 		}
 	}
+
 	// Not handled when ctx ended, the read failed, or the hold would end
 	// before a renewal could extend it, as when the take ran for most of
 	// it: watchHold would cancel the handlers at once. They go back at once,

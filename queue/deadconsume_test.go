@@ -398,3 +398,35 @@ func TestMessageError(t *testing.T) {
 		check(t, run(t, q, 1), seen{})
 	})
 }
+
+// A message a take made dead is told to OnError, also when a Consume of
+// the dead messages handles it and deletes it at once, before the take
+// read what it did.
+func TestDeathToldWhenDeletedAtOnce(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	id := insert(t, db, "jobs", stateTaken, 3, time.Now().Add(-time.Millisecond), "last")
+	fetched, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	pause := consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, _ time.Time, _ time.Duration) {
+			if step == "fetch" {
+				once.Do(func() {
+					close(fetched)
+					<-release
+				})
+			}
+		}
+	})
+	rs := &reports{}
+	consume(t, q, func(context.Context, *Message) error { return nil }, MaxAttempts(3), rs.option(), pause)
+	recv(t, fetched, "the take read what it holds")
+	consume(t, q, func(context.Context, *Message) error { return nil }, Dead())
+	eventually(t, 5*time.Second, "the dead message is handled and deleted", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id) == 0
+	})
+	close(release)
+	eventually(t, 5*time.Second, "OnError hears the message died", func() bool {
+		return slices.Contains(rs.lines(), fmt.Sprintf(`dead queue=jobs sub= id=%d attempt=3 error=%q`, id, leaseEnded))
+	})
+}
