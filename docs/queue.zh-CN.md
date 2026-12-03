@@ -8,7 +8,7 @@ read_when:
   - 想更快清掉一大批积压的消息（Prefetch）
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 9f15b873abd0
+translatedFrom: b9a064773b15
 ---
 
 # 放在数据库里的队列
@@ -38,7 +38,7 @@ err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
 })
 ```
 
-`db` 是用 `sqlite.Open("app.db")` 打开的数据库，`"emails"` 是队列的名字。包是 `github.com/liustack/sqlite/queue`。`New` 第一次用的时候建好队列的表。`Consume` 把每条消息交给处理函数，最多同时 10 条，每条一个 goroutine，直到 ctx 结束。
+`db` 是用 `sqlite.Open("app.db")`（或 `sql.Open("sqlite", "app.db")`）打开的数据库，`"emails"` 是队列的名字。包是 `github.com/liustack/sqlite/queue`。`New` 第一次用的时候建好队列的表。`Consume` 把每条消息交给处理函数，最多同时 10 条，每条一个 goroutine，直到 ctx 结束。
 
 大多数程序要的就这些。这一页剩下的部分讲它周围会发生什么。
 
