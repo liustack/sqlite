@@ -1,122 +1,122 @@
-start 2026-12-01T13:02:36Z 4 cores, RabbitMQ 4.4.1, erts 15.2.7.15
+start 2026-12-03T09:05:07Z 4 cores, RabbitMQ 4.4.1, erts 15.2.7.15
 == queue=quorum prefetch=1
 goos: linux
 goarch: amd64
 pkg: rabbitbench
 cpu: AMD EPYC 7B13
-BenchmarkPush/goroutines=1-4         	    2067	   1636070 ns/op	       611.2 msg/s
-BenchmarkPush/goroutines=1-4         	    2289	   1717544 ns/op	       582.2 msg/s
-BenchmarkPush/goroutines=1-4         	    2084	   1696803 ns/op	       589.3 msg/s
-BenchmarkPush/goroutines=16-4        	   19017	    185170 ns/op	      5400 msg/s
-BenchmarkPush/goroutines=16-4        	   19416	    187144 ns/op	      5343 msg/s
-BenchmarkPush/goroutines=16-4        	   19368	    189916 ns/op	      5266 msg/s
-BenchmarkPush/goroutines=64-4        	   58599	     61460 ns/op	     16271 msg/s
-BenchmarkPush/goroutines=64-4        	   56734	     60993 ns/op	     16395 msg/s
-BenchmarkPush/goroutines=64-4        	   58459	     61087 ns/op	     16370 msg/s
-BenchmarkPushBatch-4                 	  138702	     26265 ns/op	     38074 msg/s
-BenchmarkPushBatch-4                 	  138270	     26981 ns/op	     37063 msg/s
-BenchmarkPushBatch-4                 	  126195	     26581 ns/op	     37621 msg/s
-BenchmarkPopAck/goroutines=1-4       	    2257	   1583375 ns/op	       631.6 msg/s
-BenchmarkPopAck/goroutines=1-4       	    2076	   1801912 ns/op	       555.0 msg/s
-BenchmarkPopAck/goroutines=1-4       	    2127	   1699025 ns/op	       588.6 msg/s
-BenchmarkPopAck/goroutines=16-4      	   19473	    191399 ns/op	      5225 msg/s
-BenchmarkPopAck/goroutines=16-4      	   19404	    188736 ns/op	      5298 msg/s
-BenchmarkPopAck/goroutines=16-4      	   18886	    182009 ns/op	      5494 msg/s
-BenchmarkPopAck/goroutines=64-4      	   58344	     66483 ns/op	     15041 msg/s
-BenchmarkPopAck/goroutines=64-4      	   57730	     62147 ns/op	     16091 msg/s
-BenchmarkPopAck/goroutines=64-4      	   58932	     60644 ns/op	     16490 msg/s
-BenchmarkThrough/goroutines=1-4      	    1288	   2801238 ns/op	       357.0 msg/s
-BenchmarkThrough/goroutines=1-4      	    1227	   2903674 ns/op	       344.4 msg/s
-BenchmarkThrough/goroutines=1-4      	    1159	   2766821 ns/op	       361.4 msg/s
-BenchmarkThrough/goroutines=16-4     	   16593	    222985 ns/op	      4485 msg/s
-BenchmarkThrough/goroutines=16-4     	   16946	    218267 ns/op	      4582 msg/s
-BenchmarkThrough/goroutines=16-4     	   16754	    221074 ns/op	      4523 msg/s
-BenchmarkThrough/goroutines=64-4     	   38931	     92849 ns/op	     10770 msg/s
-BenchmarkThrough/goroutines=64-4     	   37953	     93687 ns/op	     10674 msg/s
-BenchmarkThrough/goroutines=64-4     	   38797	     94091 ns/op	     10628 msg/s
+BenchmarkPush/goroutines=1-4         	    2480	   1446494 ns/op	       691.3 msg/s
+BenchmarkPush/goroutines=1-4         	    2526	   1490031 ns/op	       671.1 msg/s
+BenchmarkPush/goroutines=1-4         	    2254	   1533249 ns/op	       652.2 msg/s
+BenchmarkPush/goroutines=16-4        	   19339	    180595 ns/op	      5537 msg/s
+BenchmarkPush/goroutines=16-4        	   20241	    177222 ns/op	      5643 msg/s
+BenchmarkPush/goroutines=16-4        	   20128	    175661 ns/op	      5693 msg/s
+BenchmarkPush/goroutines=64-4        	   64964	     55387 ns/op	     18055 msg/s
+BenchmarkPush/goroutines=64-4        	   62980	     54658 ns/op	     18295 msg/s
+BenchmarkPush/goroutines=64-4        	   64816	     54080 ns/op	     18491 msg/s
+BenchmarkPushBatch-4                 	  144963	     23872 ns/op	     41890 msg/s
+BenchmarkPushBatch-4                 	  143802	     24617 ns/op	     40623 msg/s
+BenchmarkPushBatch-4                 	  137995	     24208 ns/op	     41309 msg/s
+BenchmarkPopAck/goroutines=1-4       	    2568	   1455157 ns/op	       687.2 msg/s
+BenchmarkPopAck/goroutines=1-4       	    2515	   1477503 ns/op	       676.8 msg/s
+BenchmarkPopAck/goroutines=1-4       	    2409	   1490853 ns/op	       670.8 msg/s
+BenchmarkPopAck/goroutines=16-4      	   20115	    177710 ns/op	      5627 msg/s
+BenchmarkPopAck/goroutines=16-4      	   20866	    168422 ns/op	      5937 msg/s
+BenchmarkPopAck/goroutines=16-4      	   20666	    176077 ns/op	      5679 msg/s
+BenchmarkPopAck/goroutines=64-4      	   64248	     52697 ns/op	     18977 msg/s
+BenchmarkPopAck/goroutines=64-4      	   66330	     53747 ns/op	     18606 msg/s
+BenchmarkPopAck/goroutines=64-4      	   68125	     52243 ns/op	     19141 msg/s
+BenchmarkThrough/goroutines=1-4      	    1437	   2344847 ns/op	       426.5 msg/s
+BenchmarkThrough/goroutines=1-4      	    1344	   2469496 ns/op	       404.9 msg/s
+BenchmarkThrough/goroutines=1-4      	    1384	   2427575 ns/op	       411.9 msg/s
+BenchmarkThrough/goroutines=16-4     	   18961	    196365 ns/op	      5093 msg/s
+BenchmarkThrough/goroutines=16-4     	   18987	    193330 ns/op	      5173 msg/s
+BenchmarkThrough/goroutines=16-4     	   18780	    194926 ns/op	      5130 msg/s
+BenchmarkThrough/goroutines=64-4     	   43105	     79090 ns/op	     12644 msg/s
+BenchmarkThrough/goroutines=64-4     	   44481	     81498 ns/op	     12270 msg/s
+BenchmarkThrough/goroutines=64-4     	   43740	     78408 ns/op	     12754 msg/s
 PASS
 == queue=quorum prefetch=100
 goos: linux
 goarch: amd64
 pkg: rabbitbench
 cpu: AMD EPYC 7B13
-BenchmarkPopAck/goroutines=1-4         	   88471	     38825 ns/op	     25756 msg/s
-BenchmarkPopAck/goroutines=1-4         	   91712	     43516 ns/op	     22980 msg/s
-BenchmarkPopAck/goroutines=1-4         	   90027	     38884 ns/op	     25718 msg/s
-BenchmarkPopAck/goroutines=16-4        	  304222	     13807 ns/op	     72428 msg/s
-BenchmarkPopAck/goroutines=16-4        	  288067	     12929 ns/op	     77344 msg/s
-BenchmarkPopAck/goroutines=16-4        	  320145	     11949 ns/op	     83688 msg/s
-BenchmarkPopAck/goroutines=64-4        	  322903	     10803 ns/op	     92570 msg/s
-BenchmarkPopAck/goroutines=64-4        	  354403	     10787 ns/op	     92701 msg/s
-BenchmarkPopAck/goroutines=64-4        	  318896	     10907 ns/op	     91683 msg/s
-BenchmarkThrough/goroutines=1-4        	    1300	   2787499 ns/op	       358.7 msg/s
-BenchmarkThrough/goroutines=1-4        	    1258	   2718984 ns/op	       367.8 msg/s
-BenchmarkThrough/goroutines=1-4        	    1263	   2817790 ns/op	       354.9 msg/s
-BenchmarkThrough/goroutines=16-4       	   17013	    199655 ns/op	      5009 msg/s
-BenchmarkThrough/goroutines=16-4       	   17596	    200880 ns/op	      4978 msg/s
-BenchmarkThrough/goroutines=16-4       	   17826	    198524 ns/op	      5037 msg/s
-BenchmarkThrough/goroutines=64-4       	   41221	     89095 ns/op	     11224 msg/s
-BenchmarkThrough/goroutines=64-4       	   38317	     94286 ns/op	     10606 msg/s
-BenchmarkThrough/goroutines=64-4       	   38586	     88395 ns/op	     11313 msg/s
+BenchmarkPopAck/goroutines=1-4         	   93668	     39385 ns/op	     25391 msg/s
+BenchmarkPopAck/goroutines=1-4         	   97459	     36106 ns/op	     27696 msg/s
+BenchmarkPopAck/goroutines=1-4         	   98173	     35860 ns/op	     27886 msg/s
+BenchmarkPopAck/goroutines=16-4        	  352910	     11607 ns/op	     86156 msg/s
+BenchmarkPopAck/goroutines=16-4        	  290698	     11716 ns/op	     85354 msg/s
+BenchmarkPopAck/goroutines=16-4        	  279847	     13314 ns/op	     75109 msg/s
+BenchmarkPopAck/goroutines=64-4        	  344190	     12229 ns/op	     81774 msg/s
+BenchmarkPopAck/goroutines=64-4        	  379461	     12008 ns/op	     83280 msg/s
+BenchmarkPopAck/goroutines=64-4        	  352216	     11536 ns/op	     86688 msg/s
+BenchmarkThrough/goroutines=1-4        	    1298	   2671105 ns/op	       374.4 msg/s
+BenchmarkThrough/goroutines=1-4        	    1312	   2574265 ns/op	       388.5 msg/s
+BenchmarkThrough/goroutines=1-4        	    1368	   2677124 ns/op	       373.5 msg/s
+BenchmarkThrough/goroutines=16-4       	   18538	    189515 ns/op	      5277 msg/s
+BenchmarkThrough/goroutines=16-4       	   18168	    203517 ns/op	      4914 msg/s
+BenchmarkThrough/goroutines=16-4       	   17920	    201171 ns/op	      4971 msg/s
+BenchmarkThrough/goroutines=64-4       	   42979	     80447 ns/op	     12431 msg/s
+BenchmarkThrough/goroutines=64-4       	   43094	     79742 ns/op	     12541 msg/s
+BenchmarkThrough/goroutines=64-4       	   40568	     82421 ns/op	     12133 msg/s
 PASS
 == queue=classic prefetch=1
 goos: linux
 goarch: amd64
 pkg: rabbitbench
 cpu: AMD EPYC 7B13
-BenchmarkPush/goroutines=1-4         	   10000	    315264 ns/op	      3172 msg/s
-BenchmarkPush/goroutines=1-4         	   10000	    326906 ns/op	      3059 msg/s
-BenchmarkPush/goroutines=1-4         	    9848	    349287 ns/op	      2863 msg/s
-BenchmarkPush/goroutines=16-4        	   56215	     64837 ns/op	     15423 msg/s
-BenchmarkPush/goroutines=16-4        	   55556	     63368 ns/op	     15781 msg/s
-BenchmarkPush/goroutines=16-4        	   58978	     62419 ns/op	     16021 msg/s
-BenchmarkPush/goroutines=64-4        	   89188	     39458 ns/op	     25343 msg/s
-BenchmarkPush/goroutines=64-4        	   86091	     41209 ns/op	     24266 msg/s
-BenchmarkPush/goroutines=64-4        	   85527	     42004 ns/op	     23807 msg/s
-BenchmarkPushBatch-4                 	  222256	     16377 ns/op	     61060 msg/s
-BenchmarkPushBatch-4                 	  223759	     16845 ns/op	     59365 msg/s
-BenchmarkPushBatch-4                 	  240447	     16306 ns/op	     61327 msg/s
-BenchmarkPopAck/goroutines=1-4       	   25144	    134183 ns/op	      7453 msg/s
-BenchmarkPopAck/goroutines=1-4       	   26001	    136917 ns/op	      7304 msg/s
-BenchmarkPopAck/goroutines=1-4       	   25290	    144945 ns/op	      6899 msg/s
-BenchmarkPopAck/goroutines=16-4      	  101325	     34077 ns/op	     29346 msg/s
-BenchmarkPopAck/goroutines=16-4      	   84211	     36391 ns/op	     27480 msg/s
-BenchmarkPopAck/goroutines=16-4      	  104661	     40915 ns/op	     24441 msg/s
-BenchmarkPopAck/goroutines=64-4      	   91990	     36711 ns/op	     27240 msg/s
-BenchmarkPopAck/goroutines=64-4      	  122052	     31882 ns/op	     31366 msg/s
-BenchmarkPopAck/goroutines=64-4      	  117122	     37329 ns/op	     26789 msg/s
-BenchmarkThrough/goroutines=1-4      	    6170	    509524 ns/op	      1963 msg/s
-BenchmarkThrough/goroutines=1-4      	    6879	    530434 ns/op	      1885 msg/s
-BenchmarkThrough/goroutines=1-4      	    6430	    529616 ns/op	      1888 msg/s
-BenchmarkThrough/goroutines=16-4     	   36355	     97341 ns/op	     10273 msg/s
-BenchmarkThrough/goroutines=16-4     	   37616	    101261 ns/op	      9875 msg/s
-BenchmarkThrough/goroutines=16-4     	   36903	     99275 ns/op	     10073 msg/s
-BenchmarkThrough/goroutines=64-4     	   48193	     67609 ns/op	     14791 msg/s
-BenchmarkThrough/goroutines=64-4     	   50304	     69381 ns/op	     14413 msg/s
-BenchmarkThrough/goroutines=64-4     	   48506	     70452 ns/op	     14194 msg/s
+BenchmarkPush/goroutines=1-4         	   10000	    311963 ns/op	      3206 msg/s
+BenchmarkPush/goroutines=1-4         	   10000	    315019 ns/op	      3174 msg/s
+BenchmarkPush/goroutines=1-4         	   10000	    313956 ns/op	      3185 msg/s
+BenchmarkPush/goroutines=16-4        	   60260	     61220 ns/op	     16335 msg/s
+BenchmarkPush/goroutines=16-4        	   54938	     63345 ns/op	     15787 msg/s
+BenchmarkPush/goroutines=16-4        	   58748	     64622 ns/op	     15475 msg/s
+BenchmarkPush/goroutines=64-4        	   93882	     37880 ns/op	     26399 msg/s
+BenchmarkPush/goroutines=64-4        	  101878	     39166 ns/op	     25532 msg/s
+BenchmarkPush/goroutines=64-4        	   82982	     39239 ns/op	     25485 msg/s
+BenchmarkPushBatch-4                 	  243446	     15062 ns/op	     66394 msg/s
+BenchmarkPushBatch-4                 	  246538	     15560 ns/op	     64269 msg/s
+BenchmarkPushBatch-4                 	  240910	     15297 ns/op	     65373 msg/s
+BenchmarkPopAck/goroutines=1-4       	   27316	    135852 ns/op	      7361 msg/s
+BenchmarkPopAck/goroutines=1-4       	   26350	    136796 ns/op	      7310 msg/s
+BenchmarkPopAck/goroutines=1-4       	   26787	    129882 ns/op	      7699 msg/s
+BenchmarkPopAck/goroutines=16-4      	  109202	     31001 ns/op	     32257 msg/s
+BenchmarkPopAck/goroutines=16-4      	  100021	     31185 ns/op	     32066 msg/s
+BenchmarkPopAck/goroutines=16-4      	   99626	     33363 ns/op	     29973 msg/s
+BenchmarkPopAck/goroutines=64-4      	  122444	     32530 ns/op	     30741 msg/s
+BenchmarkPopAck/goroutines=64-4      	  130918	     28586 ns/op	     34982 msg/s
+BenchmarkPopAck/goroutines=64-4      	  104668	     32173 ns/op	     31082 msg/s
+BenchmarkThrough/goroutines=1-4      	    7677	    494733 ns/op	      2021 msg/s
+BenchmarkThrough/goroutines=1-4      	    7604	    521504 ns/op	      1918 msg/s
+BenchmarkThrough/goroutines=1-4      	    7171	    523245 ns/op	      1911 msg/s
+BenchmarkThrough/goroutines=16-4     	   36992	     97560 ns/op	     10250 msg/s
+BenchmarkThrough/goroutines=16-4     	   37104	     93021 ns/op	     10750 msg/s
+BenchmarkThrough/goroutines=16-4     	   36175	     96819 ns/op	     10329 msg/s
+BenchmarkThrough/goroutines=64-4     	   50034	     64497 ns/op	     15505 msg/s
+BenchmarkThrough/goroutines=64-4     	   52677	     64760 ns/op	     15442 msg/s
+BenchmarkThrough/goroutines=64-4     	   60358	     56733 ns/op	     17626 msg/s
 PASS
 == queue=classic prefetch=100
 goos: linux
 goarch: amd64
 pkg: rabbitbench
 cpu: AMD EPYC 7B13
-BenchmarkPopAck/goroutines=1-4         	  149989	     24344 ns/op	     41078 msg/s
-BenchmarkPopAck/goroutines=1-4         	  148840	     23242 ns/op	     43025 msg/s
-BenchmarkPopAck/goroutines=1-4         	  153253	     19798 ns/op	     50511 msg/s
-BenchmarkPopAck/goroutines=16-4        	  222044	     15897 ns/op	     62907 msg/s
-BenchmarkPopAck/goroutines=16-4        	  192873	     20829 ns/op	     48011 msg/s
-BenchmarkPopAck/goroutines=16-4        	  221967	     21494 ns/op	     46525 msg/s
-BenchmarkPopAck/goroutines=64-4        	  186494	     19182 ns/op	     52132 msg/s
-BenchmarkPopAck/goroutines=64-4        	  193389	     15941 ns/op	     62730 msg/s
-BenchmarkPopAck/goroutines=64-4        	  222424	     17721 ns/op	     56429 msg/s
-BenchmarkThrough/goroutines=1-4        	    7639	    513884 ns/op	      1946 msg/s
-BenchmarkThrough/goroutines=1-4        	    6897	    512881 ns/op	      1950 msg/s
-BenchmarkThrough/goroutines=1-4        	    6614	    542546 ns/op	      1843 msg/s
-BenchmarkThrough/goroutines=16-4       	   34969	     97535 ns/op	     10253 msg/s
-BenchmarkThrough/goroutines=16-4       	   36442	     99176 ns/op	     10083 msg/s
-BenchmarkThrough/goroutines=16-4       	   37814	    100299 ns/op	      9970 msg/s
-BenchmarkThrough/goroutines=64-4       	   52516	     70304 ns/op	     14224 msg/s
-BenchmarkThrough/goroutines=64-4       	   46885	     70553 ns/op	     14174 msg/s
-BenchmarkThrough/goroutines=64-4       	   49821	     72429 ns/op	     13807 msg/s
+BenchmarkPopAck/goroutines=1-4         	  206701	     20591 ns/op	     48566 msg/s
+BenchmarkPopAck/goroutines=1-4         	  153504	     20998 ns/op	     47623 msg/s
+BenchmarkPopAck/goroutines=1-4         	  169206	     17929 ns/op	     55774 msg/s
+BenchmarkPopAck/goroutines=16-4        	  182888	     17131 ns/op	     58374 msg/s
+BenchmarkPopAck/goroutines=16-4        	  268107	     13139 ns/op	     76107 msg/s
+BenchmarkPopAck/goroutines=16-4        	  271977	     14343 ns/op	     69720 msg/s
+BenchmarkPopAck/goroutines=64-4        	  266068	     14314 ns/op	     69860 msg/s
+BenchmarkPopAck/goroutines=64-4        	  225786	     17776 ns/op	     56256 msg/s
+BenchmarkPopAck/goroutines=64-4        	  223926	     17261 ns/op	     57935 msg/s
+BenchmarkThrough/goroutines=1-4        	    7780	    470590 ns/op	      2125 msg/s
+BenchmarkThrough/goroutines=1-4        	    7807	    481515 ns/op	      2077 msg/s
+BenchmarkThrough/goroutines=1-4        	    7291	    483356 ns/op	      2069 msg/s
+BenchmarkThrough/goroutines=16-4       	   38739	     87265 ns/op	     11459 msg/s
+BenchmarkThrough/goroutines=16-4       	   41155	     89918 ns/op	     11121 msg/s
+BenchmarkThrough/goroutines=16-4       	   43687	     87355 ns/op	     11448 msg/s
+BenchmarkThrough/goroutines=64-4       	   58381	     56254 ns/op	     17776 msg/s
+BenchmarkThrough/goroutines=64-4       	   57657	     55644 ns/op	     17971 msg/s
+BenchmarkThrough/goroutines=64-4       	   55694	     57183 ns/op	     17488 msg/s
 PASS
-end 2026-12-01T13:12:39Z
+end 2026-12-03T09:14:46Z

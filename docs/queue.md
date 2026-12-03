@@ -200,13 +200,13 @@ By default, a worker takes its next message only after the result of its last on
 
 `queue.Prefetch(n)` lets `Consume` hold up to `n` extra messages beyond what its workers run, at most 1000. That limit combines messages taken ahead (waiting for a worker in the order they came due) and messages whose handler returned but whose result is not yet written. A worker then moves straight to the next message, already taken, while its last result is written. Messages taken ahead hold at most 16 MiB of bodies, and their holds are renewed like those of running messages. To keep their order, each hold ends a millisecond after the one before it. The first hold of a message taken ahead lasts up to `n` milliseconds longer than 30 seconds, never less.
 
-Messages a second to drain a backlog whose handler does nothing (`BenchmarkConsume` in `queue/`), on the machine from the [comparison](queue-compared.md): a Google Cloud VM with 4 cores, where a disk sync takes 0.37 ms. Each number is the middle of 10 runs, taken in turns:
+Messages a second to drain a backlog whose handler does nothing (`BenchmarkConsume` in `queue/`), on the machine from the [comparison](queue-compared.md): a Google Cloud VM with 4 cores, where a disk sync takes 0.45 ms. Each number is the middle of 10 runs, taken in turns:
 
 | Workers | Without `Prefetch` | `Prefetch(10)` | `Prefetch(100)` | `Prefetch(1000)` |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 849 | 3,500 | 13,100 | 20,396 |
-| 16 | 6,017 | 9,096 | 23,338 | 32,781 |
-| 64 | 18,414 | 19,808 | 28,947 | 33,935 |
+| 1 | 840 | 4,426 | 22,696 | 33,522 |
+| 16 | 6,099 | 9,344 | 27,488 | 38,616 |
+| 64 | 19,425 | 20,691 | 31,895 | 38,192 |
 
 What it costs:
 
@@ -217,7 +217,7 @@ What it costs:
 
 [`Stats`](#stats) counts these messages in `Held`. Even if a message waiting ahead is deleted with `Delete`, removed with its subscription, or handed to the subscriptions the queue got, it can still go to a handler until the next hold renewal, within 10 seconds. That handler's context then ends, and what it returns is not written, just as when a message is no longer held for a running handler ([What happens to a message](#what-happens-to-a-message)).
 
-Use `Prefetch` to drain a large backlog when handlers take well under a millisecond. `Prefetch(100)` is a good start. The gain is largest with few workers: with one worker, `Prefetch(10)` already drains 4 times as fast, while with 64 it gains little below 100. The maximum, 1000, gains more still, at the cost of up to 1000 messages coming again after a crash. When handlers take milliseconds, commits are a small part of their time, so more `Workers` help more.
+Use `Prefetch` to drain a large backlog when handlers take well under a millisecond. `Prefetch(100)` is a good start. The gain is largest with few workers: with one worker, `Prefetch(10)` already drains 5 times as fast, while with 64 it gains little below 100. The maximum, 1000, gains more still, at the cost of up to 1000 messages coming again after a crash. When handlers take milliseconds, commits are a small part of their time, so more `Workers` help more.
 
 ## When the program stops
 

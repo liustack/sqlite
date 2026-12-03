@@ -4,7 +4,7 @@ The numbers of [docs/queue-compared.md](../../docs/queue-compared.md) come from 
 
 | Directory | Runs | Against |
 | --- | --- | --- |
-| `liustack/` | the benchmarks of package `queue` (`queue/bench_test.go`) | this driver |
+| `liustack/` | the benchmarks of package `queue` (`queue/bench_test.go`), with a Prefetch of 0, 100 and 1000 for `Consume` and `Through` | this driver |
 | `rabbitmq/` | `rabbit_test.go` with [amqp091-go](https://github.com/rabbitmq/amqp091-go) | a RabbitMQ node on the same machine |
 | `bullmq/` | `bench.mjs` with [BullMQ](https://github.com/taskforcesh/bullmq) for Node | a Redis on the same machine |
 | `honker/` | `honker_test.go` with honker's Go binding | [honker](https://github.com/russellromney/honker)'s extension, loaded into mattn/go-sqlite3 |
@@ -18,7 +18,10 @@ Everything lives in a work directory you name. Nothing is installed on the machi
 ```sh
 go test -c -o "$W/queue.test" ./queue
 QUEUE_COMMIT=$(git rev-parse --short HEAD) bench/queue/liustack/run.sh "$W" > liustack.txt
+bench/queue/liustack/prefetch.sh "$W" > liustack-prefetch.txt
 ```
+
+`prefetch.sh` runs `BenchmarkConsume` with a Prefetch of 0, 10, 100 and 1000, in turns, for 10 rounds. It is the table of [docs/queue.md](../../docs/queue.md#prefetch).
 
 ## RabbitMQ
 
