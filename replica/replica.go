@@ -765,7 +765,9 @@ func decide(end remoteEnd, st capture.State, filled *capture.FillMark) (decision
 		return fill, nil
 	case st.Empty:
 		return resume, nil
-	case filled != nil && filled.TXID == end.txid && filled.Post == end.post:
+	case filled != nil && len(pending) == 0 && filled.TXID == end.txid && filled.Post == end.post:
+		// A copy whose start did not end: nothing was staged after it.
+		// Once something was, the staged files go on, the mark aside.
 		return filledAt, nil
 	case end.txid == 0 && len(st.Staged) > 0 && !on:
 		// Staged for another replica: nothing can go apart.

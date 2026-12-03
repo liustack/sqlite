@@ -59,6 +59,11 @@ func TestStartFrom(t *testing.T) {
 		// After a copy into the database that did not get to its end.
 		{"a copy, the replica where it was", end(4, c), nil, false, filled, filledAt, false},
 		{"a copy, the replica moved on", end(5, x), nil, false, filled, at, false},
+		// The copy went on: what was staged after it goes on from the
+		// replica's end, and the mark, left by a crash before it was
+		// dropped, is no reason for a full copy.
+		{"a copy, then staged files that go on from the replica", end(4, c), []capture.StagedFile{{Min: 5, TXID: 5, Pre: c, Post: x}}, false, filled, resume, false},
+		{"a copy, the replica's last file staged", end(4, c), uploaded, false, filled, filledAt, false},
 	} {
 		got, err := decide(tc.end, capture.State{Staged: tc.staged, Empty: tc.empty, Tables: !tc.empty}, tc.filled)
 		if (err != nil) != tc.err || err != nil && !errors.Is(err, errApart) || err == nil && got != tc.want {
