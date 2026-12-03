@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"math/rand/v2"
 	"runtime/debug"
@@ -65,12 +64,21 @@ type timing struct {
 	// stuck is how long a handler cancelled at MaxRun has to return before
 	// it counts as stuck.
 	stuck time.Duration
-	// giveUp is how long the database may fail with no success before
-	// Consume returns the error.
-	giveUp time.Duration
 	// retryWait is the first and the longest wait before a statement that
-	// failed runs again.
+	// failed runs again. Consume never gives up on the database. The first
+	// try again comes soon, as most failures are a lock held a little
+	// long. The longest wait is well inside a hold, so that a result whose
+	// write failed is tried several times before the hold of its message
+	// ends: once the database works again, it lands before another Consume
+	// may take the message and run it a second time. A try that fails
+	// writes nothing, so trying each 5 seconds costs the disk nothing.
 	retryWait [2]time.Duration
+	// quiet is how long no statement may fail, once one worked, before the
+	// database counts as working again (settle): twice the longest wait
+	// before a try again, and a wait for the write lock as long as the
+	// default busy_timeout, 5 seconds. A statement that still failed has
+	// tried again by then.
+	quiet time.Duration
 	// backoff is how long a message waits after its handler failed on
 	// attempt n.
 	backoff func(n int) time.Duration
@@ -84,8 +92,8 @@ func defaultTiming() timing {
 		shutdown:  8 * time.Second,
 		cancelled: time.Second,
 		stuck:     30 * time.Second,
-		giveUp:    time.Minute,
 		retryWait: [2]time.Duration{100 * time.Millisecond, 5 * time.Second},
+		quiet:     15 * time.Second,
 		backoff:   func(n int) time.Duration { return backoff(n, rand.Float64()) },
 	}
 }
@@ -109,7 +117,7 @@ type consumeConfig struct {
 	prefetch    int
 	maxAttempts int
 	maxRun      time.Duration
-	logger      *slog.Logger
+	onError     func(error)
 	t           timing
 	// aheadBytes is the most bytes of bodies the messages taken ahead
 	// hold. Tests make it small.
@@ -153,7 +161,7 @@ func Sub(name string) SubOption { return SubOption{name} }
 // the limits on dead messages delete it.
 //
 // A dead message keeps why it died as its error, the Error that Dead lists
-// and that h gets: the errors of h go to the Logger, if one is given, and
+// and that h gets: the errors of h go to OnError, if one is given, and
 // not to the table.
 func Dead() ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.dead = true }) }
 
@@ -199,15 +207,6 @@ func MaxAttempts(n int) ConsumeOption {
 // message is handled, and NoRetry still makes it dead.
 func MaxRun(d time.Duration) ConsumeOption {
 	return consumeFunc(func(c *consumeConfig) { c.maxRun = d })
-}
-
-// Logger has Consume write a record for each failure of a handler, each
-// panic and each message that dies, and for each result not written as its
-// message was no longer held for the handler. Without it, Consume writes
-// nothing: the last error of a live message is kept in the table either
-// way, but the errors of a handler of dead messages are written here only.
-func Logger(l *slog.Logger) ConsumeOption {
-	return consumeFunc(func(c *consumeConfig) { c.logger = l })
 }
 
 type noRetry struct{ err error }
@@ -271,8 +270,9 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // otherwise.
 //
 // A message may be handled more than once: when the process dies after h
-// did its work, or its result could not be written. Write h so that a
-// second run does no harm.
+// did its work, or when the database fails for longer than the hold of the
+// message before its result is written. Write h so that a second run does
+// no harm.
 //
 // While h runs, its message is held for it, and no other Consume takes it.
 // The context h gets ends at MaxRun, and at shutdown. It also ends once the
@@ -289,28 +289,38 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // When ctx ends, Consume takes no new message and gives the handlers up to
 // 8 seconds to return. Then it cancels their contexts, gives back the
 // messages of those that return an error, at once, or RetryIn, after its
-// wait, as if they were not taken, and returns nil. NoRetry and a panic
-// count as at any other time. The message of a handler that does not
+// wait, as if they were not taken, and returns ctx.Err(). NoRetry and a
+// panic count as at any other time. The message of a handler that does not
 // return stays held for it for up to 30 seconds more, so that two handlers
 // do not run it at once, and its goroutine stays. Once Consume returned, it
 // writes nothing to the database: what such a handler returns later is not
 // written, and its message comes again. Messages taken as ctx ended go back
-// at once, the take not counted: if that write fails, Consume returns its
+// at once, the take not counted: if that write fails, OnError gets its
 // error, and they come again once their hold ends. With Prefetch, the
 // messages taken ahead also go back at once, the take not counted, and
 // Consume waits for the results being written as it waits for the
 // handlers.
 //
-// Consume returns an error at once when its options are wrong, when the
-// subscription is not declared, and when the database is closed. When the
-// database fails, Consume tries again, and returns its error once it failed
-// for a minute with no success. It also returns an error when each worker
-// is held by a handler that ran past MaxRun and does not return, once
-// Unsubscribe removed its subscription, also when it was declared again
-// since, and once the queue of the default subscription got named ones,
-// with the error a Consume started then gets. Then it ends as when ctx
-// ends, and the contexts of the handlers that run end as their messages
-// are no longer held for them.
+// Consume returns only when it cannot go on, and never nil:
+//
+//   - ctx.Err(), once ctx ended.
+//   - An error at once, when its options are wrong or the subscription is
+//     not declared.
+//   - The error of database/sql, once the program closed the database.
+//   - An error once Unsubscribe removed its subscription, also when it was
+//     declared again since, and once the queue of the default subscription
+//     got named ones, with the error a Consume started then gets. Then it
+//     ends as when ctx ends, and the contexts of the handlers that run end
+//     as their messages are no longer held for them.
+//
+// Any other error it gives to OnError, and goes on. While the database
+// fails, as it starts too, Consume tries again, 100 ms later and then twice
+// as long each time up to 5 seconds, and takes messages again once the
+// database works. The result of a handler is tried until it is written,
+// and the holds of the messages are renewed while the database lets them.
+// While each worker is held by a handler stuck past MaxRun, Consume takes
+// no message and gives back those taken ahead, the take not counted, until
+// one returns.
 func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
 	cfg := consumeConfig{workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming(), aheadBytes: defaultAheadBytes}
 	for _, o := range opts {
@@ -330,16 +340,21 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	case cfg.named && cfg.sub == "":
 		return errors.New("queue: Sub with no name")
 	}
-	subs, declared, err := q.readSubs(ctx, cfg.t)
-	if err != nil || ctx.Err() != nil {
+	c := &consumer{
+		q: q, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
+		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}),
+		notes: newNotifier(cfg.onError),
+	}
+	// sqlite.Stats shows it from now on, as it reads the subscriptions too.
+	removed := q.reg.Consuming(c.state)
+	defer removed()
+	defer c.notes.end()
+	subs, declared, err := c.readSubs(ctx)
+	if err != nil {
 		return err
 	}
 	if err := q.checkSub(subs, cfg.named, cfg.sub); err != nil {
 		return err
-	}
-	c := &consumer{
-		q: q, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
-		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}),
 	}
 	if cfg.named {
 		c.declared = declared[slices.Index(subs, cfg.sub)]
@@ -392,29 +407,26 @@ func (c *consumer) cleanLoop(ctx context.Context) {
 
 // readSubs reads the named subscriptions of the queue as Consume starts,
 // and when each was declared. While the database fails, it tries again as
-// run does, and gives the error once the database failed for giveUp. It
-// gives nothing when ctx ends first.
-func (q *Queue) readSubs(ctx context.Context, t timing) (subs []string, declared []int64, err error) {
-	wait := t.retryWait[0]
-	var failing time.Time
+// run does. It gives the error of a database closed, and ctx.Err() once ctx
+// ends.
+func (c *consumer) readSubs(ctx context.Context) (subs []string, declared []int64, err error) {
+	wait := c.cfg.t.retryWait[0]
 	for {
-		sctx, cancel := context.WithTimeout(ctx, q.wait)
-		subs, declared, err = q.declarations(sctx)
+		sctx, cancel := context.WithTimeout(ctx, c.q.wait)
+		subs, declared, err = c.q.declarations(sctx)
 		cancel()
 		switch {
 		case err == nil:
+			c.worked(false)
 			return subs, declared, nil
 		case ctx.Err() != nil:
-			return nil, nil, nil
+			return nil, nil, ctx.Err()
 		case closedDB(err):
 			return nil, nil, err
-		case failing.IsZero():
-			failing = time.Now()
-		case time.Since(failing) >= t.giveUp:
-			return nil, nil, fmt.Errorf("queue: the database failed for %v: %w", t.giveUp, err)
 		}
+		c.failed(err, false)
 		sleep(wait, ctx.Done(), nil, nil)
-		wait = min(2*wait, t.retryWait[1])
+		wait = min(2*wait, c.cfg.t.retryWait[1])
 	}
 }
 
@@ -621,9 +633,26 @@ type consumer struct {
 	// freed gets a value when a message leaves held, or its worker.
 	freed chan struct{}
 	// failing is when the database began to fail, zero while it works,
-	// and lastErr its last error.
-	failing time.Time
-	lastErr error
+	// lastErr its last error and tries how many statements failed since.
+	// failedWrite says a write failed since then: then a read that works
+	// does not count, as reads may work while writes fail, as on a full
+	// disk.
+	failing     time.Time
+	lastErr     error
+	tries       int
+	failedWrite bool
+	// lastFail is when a statement last failed, and lastOK when one last
+	// worked while the database fails (settle).
+	lastFail, lastOK time.Time
+	// stuck is how many workers are held by a handler that is stuck
+	// (job.stuck), and stuckScan when run last looked for new ones.
+	stuck     int
+	stuckScan time.Time
+	// notes gives OnError the errors of the database and of the handlers
+	// stuck, which are added with c.mu held, so that they keep their
+	// order.
+	notes *notifier
+
 	// closed is set when Consume returns: a result that fails to be
 	// written is not tried again. writing counts the results being
 	// written that Consume waits for.
@@ -653,6 +682,9 @@ type job struct {
 	// as it gets a worker, or just before: a job that is neither ahead nor
 	// returned has them, and one that left ahead without a worker does not.
 	ahead, worker, returned bool
+	// stuck says that its handler ran past MaxRun and was found stuck
+	// (findStuck), and has not returned since.
+	stuck bool
 	// holdEnds is when the hold of the message ends at the earliest, by
 	// the clock of Go: a hold counted from just before the take or the
 	// last renewal that found the message. watch cancels the handler once
@@ -679,38 +711,86 @@ func (c *consumer) lookCtx(ctx context.Context) (context.Context, context.Cancel
 	return context.WithTimeout(ctx, c.q.wait)
 }
 
-// failed notes that the database failed with err, and worked that it
-// worked.
-func (c *consumer) failed(err error) {
-	c.mu.Lock()
-	if c.failing.IsZero() {
-		c.failing = time.Now()
-	}
-	c.lastErr = err
-	c.mu.Unlock()
-}
-
-func (c *consumer) worked() {
-	c.mu.Lock()
-	c.failing = time.Time{}
-	c.mu.Unlock()
-}
-
-// givenUp gives the error of the database once it failed for giveUp with
-// no success.
-func (c *consumer) givenUp() error {
+// failed notes that a statement failed with err, a write when write is
+// set. When the database worked until then, OnError gets a *DatabaseError.
+func (c *consumer) failed(err error, write bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.failing.IsZero() && time.Since(c.failing) >= c.cfg.t.giveUp {
-		return fmt.Errorf("queue: the database failed for %v: %w", c.cfg.t.giveUp, c.lastErr)
+	now := time.Now()
+	if c.failing.IsZero() {
+		c.failing, c.tries, c.failedWrite, c.lastOK = now, 0, false, time.Time{}
+		c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: now, Tries: 1, Err: err})
 	}
-	return nil
+	c.lastErr, c.lastFail = err, now
+	c.tries++
+	c.failedWrite = c.failedWrite || write
+}
+
+// worked notes that a statement worked, a write when write is set. While
+// the database fails, it counts unless a write failed and this is a read:
+// as on a full disk, reads may work while writes fail.
+func (c *consumer) worked(write bool) {
+	c.mu.Lock()
+	if !c.failing.IsZero() && (write || !c.failedWrite) {
+		c.lastOK = time.Now()
+	}
+	c.mu.Unlock()
+}
+
+// settle ends a failure of the database once a statement worked and none
+// failed for quiet: each that still failed has tried again by then.
+// OnError then gets a *DatabaseError that says the database works again.
+// A database that works for some statements and fails for others, as one
+// whose write lock a transaction holds for long, so fails once, and not
+// again and again.
+func (c *consumer) settle() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failing.IsZero() || !c.lastOK.After(c.lastFail) || time.Since(c.lastFail) < c.cfg.t.quiet {
+		return
+	}
+	c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: c.failing, Tries: c.tries, Err: c.lastErr, Recovered: true})
+	c.failing, c.lastErr, c.tries, c.failedWrite = time.Time{}, nil, 0, false
+}
+
+// findStuck marks the handlers that became stuck since it last looked, and
+// tells OnError of each: they ran past MaxRun, and have not returned within
+// stuck after their contexts were cancelled. It looks at most once a poll, unless
+// now is set.
+func (c *consumer) findStuck(now bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := time.Now()
+	if !now && t.Sub(c.stuckScan) < c.cfg.t.poll {
+		return
+	}
+	c.stuckScan = t
+	for _, j := range c.held {
+		// Added one by one: Time.Add stops at the latest time, and the sum
+		// of the durations could overflow.
+		if j.worker && !j.returned && !j.stuck && !t.Before(j.start.Add(c.cfg.maxRun).Add(c.cfg.t.stuck)) {
+			j.stuck = true
+			c.stuck++
+			c.notes.add(&StuckError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Started: j.start})
+		}
+	}
+}
+
+// state is how the Consume stands, for sqlite.Stats.
+func (c *consumer) state() queuehook.ConsumeState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := queuehook.ConsumeState{Sub: c.cfg.sub, Dead: c.cfg.dead, Workers: c.cfg.workers, Stuck: c.stuck, FailingSince: c.failing}
+	if c.lastErr != nil {
+		s.LastError = c.lastErr.Error()
+	}
+	return s
 }
 
 // closedDB says err is that of a database that was closed.
 func closedDB(err error) bool {
-	// database/sql does not export the error.
-	return err != nil && strings.Contains(err.Error(), "sql: database is closed")
+	// database/sql does not export the error of a closed database.
+	return err != nil && (errors.Is(err, sql.ErrConnDone) || strings.Contains(err.Error(), "sql: database is closed"))
 }
 
 // sleep waits for d, or until one of a, b and c is ready. A nil channel is
@@ -727,18 +807,23 @@ func sleep(d time.Duration, a, b, c <-chan struct{}) {
 }
 
 // run takes messages and starts their handlers until ctx ends, the
-// database fails for too long or is closed, or every worker is stuck.
+// database is closed or the subscription removed.
 func (c *consumer) run(ctx context.Context) error {
 	wait := c.cfg.t.retryWait[0]
 	for {
 		if ctx.Err() != nil {
-			return c.shutdown(nil)
+			return c.shutdown(ctx.Err())
 		}
-		if err := c.givenUp(); err != nil {
-			return c.shutdown(err)
-		}
+		c.settle()
 		free, ahead, stuck := c.slots()
-		if free == 0 && (ahead == 0 || past(stuck)) {
+		allStuck := free == 0 && past(stuck)
+		c.findStuck(allStuck)
+		if allStuck {
+			// No worker is free until a handler stuck returns: the messages
+			// taken ahead go back, and Consume takes none. It still looks
+			// whether the subscription is there, each poll.
+			c.giveBackAhead()
+		} else if free == 0 && ahead == 0 {
 			// With nothing to take, Consume still sees the database closed,
 			// also when no hold is renewed.
 			if err := c.ping(ctx); closedDB(err) {
@@ -746,13 +831,10 @@ func (c *consumer) run(ctx context.Context) error {
 			}
 			// Read again: a handler may have returned while the ping
 			// waited for a connection.
-			if free, ahead, stuck = c.slots(); free > 0 || ahead > 0 && !past(stuck) {
+			if free, ahead, stuck = c.slots(); free > 0 || ahead > 0 || past(stuck) {
 				continue
 			}
-			if past(stuck) {
-				return c.stop(fmt.Errorf("queue: each of the %d workers is held by a handler that ran past MaxRun (%v) and does not return", c.cfg.workers, c.cfg.maxRun), nil)
-			}
-			d := c.cfg.t.poll // to see whether the database failed too long
+			d := c.cfg.t.poll // to look for handlers stuck
 			if !stuck.IsZero() {
 				d = min(d, time.Until(stuck))
 			}
@@ -770,8 +852,15 @@ func (c *consumer) run(ctx context.Context) error {
 		// With each worker busy, a take is only ahead: when it takes none,
 		// Consume waits for a worker too.
 		var freed <-chan struct{}
-		if err == nil && until.IsZero() {
+		took := false
+		switch {
+		case err != nil:
+		case allStuck:
+			// Nothing to take: a worker that is free again wakes it.
+			until, fired, freed = time.Now().Add(c.cfg.t.poll), nil, c.freed
+		case until.IsZero():
 			var taken int64
+			took = true
 			if taken, err = c.take(ctx, free, ahead); err == nil && taken == 0 {
 				// next saw a message due that the take did not find. Most
 				// often another Consume took it first. It may also be that
@@ -801,17 +890,18 @@ func (c *consumer) run(ctx context.Context) error {
 			return c.shutdown(err)
 		case notGiven(err) && ctx.Err() != nil:
 			// More than the end of ctx: what the take took stays held.
-			return c.shutdown(err)
+			c.failed(err, true)
+			return c.shutdown(ctx.Err())
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
 		case err != nil:
-			c.failed(err)
+			c.failed(err, took)
 			sleep(wait, ctx.Done(), nil, nil)
 			wait = min(2*wait, c.cfg.t.retryWait[1])
 			continue
 		}
 		wait = c.cfg.t.retryWait[0]
-		c.worked()
+		c.worked(took)
 		if !until.IsZero() {
 			slept := time.Now()
 			sleep(time.Until(until), ctx.Done(), fired, freed)
@@ -975,8 +1065,8 @@ func (c *consumer) take(ctx context.Context, free, ahead int) (int64, error) {
 		c.spawn(run)
 	}
 	// Once their handlers started, so that their holds are renewed while
-	// the Logger runs.
-	c.logGone(t.died)
+	// OnError runs.
+	c.reportGone(t.died)
 	return t.n, t.err
 }
 
@@ -1082,9 +1172,9 @@ func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int6
 			// The take committed: they read the messages that died.
 			c.q.sig.Fire()
 		}
-		if c.cfg.logger != nil {
-			// Read now, and logged once the connection went back to the
-			// pool: a Logger may write to the database, and its panic
+		if c.cfg.onError != nil {
+			// Read now, and reported once the connection went back to the
+			// pool: OnError may write to the database, and its panic
 			// leaves no connection taken.
 			t.died, _ = c.died(bg, conn, token)
 		}
@@ -1158,10 +1248,10 @@ func notGiven(err error) bool {
 	return errors.As(err, &e)
 }
 
-// logGone logs the messages that a take made dead, or gave up.
-func (c *consumer) logGone(died []goneRow) {
+// reportGone gives OnError the messages that a take made dead, or gave up.
+func (c *consumer) reportGone(died []goneRow) {
 	for _, g := range died {
-		c.log(slog.LevelError, c.goneMsg(), g.id, g.attempt, g.err)
+		c.cfg.onError(&MessageError{Queue: c.q.name, Sub: c.cfg.sub, ID: g.id, Attempt: g.attempt, Err: errors.New(g.err), Dead: true})
 	}
 }
 
@@ -1193,29 +1283,20 @@ func (c *consumer) died(ctx context.Context, conn *sql.Conn, token int64) ([]gon
 	return died, rows.Err()
 }
 
-// deadTakenOut is what the record of a dead message given up as it is
+// deadTakenOut is what OnError hears of a dead message given up as it is
 // taken says: most often the hold of its last take ended, but it may also
 // be that a Consume before had a higher MaxAttempts.
 const deadTakenOut = "queue: taken MaxAttempts times as a dead message and not handled"
 
 // errArgs gives args, and then e for the statements of Consume that write
 // the error of a message: not for a dead message, which keeps why it died
-// as its error. The errors of a handler of dead messages go to the Logger
+// as its error. The errors of a handler of dead messages go to OnError
 // only.
 func (c *consumer) errArgs(e string, args ...any) []any {
 	if c.cfg.dead {
 		return args
 	}
 	return append(args, e)
-}
-
-// goneMsg is the record of a message taken as many times as it may be, or
-// whose handler returned NoRetry.
-func (c *consumer) goneMsg() string {
-	if c.cfg.dead {
-		return "queue: dead message given up"
-	}
-	return "queue: message is dead"
 }
 
 // handle runs the handler of j, which fill started, and writes its result.
@@ -1226,7 +1307,7 @@ func (c *consumer) handle(j *job) {
 	// does, has a result and frees its worker.
 	defer func() {
 		if !returned {
-			err = &panicked{stack: debug.Stack(), goexit: true}
+			err = &PanicError{Stack: debug.Stack(), Goexit: true}
 		}
 		cause := context.Cause(j.ctx) // before stop, which ends ctx
 		j.stop()
@@ -1277,7 +1358,9 @@ func (c *consumer) watchHold(j *job) {
 		c.writing.Add(1)
 		go func() {
 			defer c.writing.Done()
-			c.giveBack(back)
+			if err := c.giveBack(back); err != nil {
+				c.failed(err, true)
+			}
 		}()
 		return
 	}
@@ -1338,26 +1421,11 @@ func (c *consumer) wake() {
 	}
 }
 
-// panicked is a panic of a handler, or its call of runtime.Goexit, as an
-// error.
-type panicked struct {
-	v      any
-	stack  []byte
-	goexit bool
-}
-
-func (p *panicked) Error() string {
-	if p.goexit {
-		return fmt.Sprintf("queue: the handler called runtime.Goexit\n\n%s", p.stack)
-	}
-	return fmt.Sprintf("panic: %v\n\n%s", p.v, p.stack)
-}
-
 // call runs the handler, and gives a panic as an error.
 func (c *consumer) call(ctx context.Context, j *job) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
-			err = &panicked{v: v, stack: debug.Stack()}
+			err = &PanicError{Value: v, Stack: debug.Stack()}
 		}
 	}()
 	m := j.m // the handler may change its copy
@@ -1373,10 +1441,11 @@ const (
 )
 
 type result struct {
-	kind     int
-	at       time.Time
-	err      string // the error the row keeps
-	panicked bool
+	kind int
+	at   time.Time
+	err  string // the error the row keeps
+	// cause is what the handler returned, as OnError gets it.
+	cause error
 }
 
 // outcome is the result of the message of j, whose handler returned err,
@@ -1388,25 +1457,25 @@ func (c *consumer) outcome(j *job, err, cause error) result {
 	now := time.Now()
 	var nr *noRetry
 	var ri *retryIn
-	var p *panicked
+	var p *PanicError
 	isPanic := errors.As(err, &p)
 	switch {
 	case err == nil:
 		return result{kind: done}
 	case errors.As(err, &nr):
-		return result{kind: dead, err: cut(err.Error())}
+		return result{kind: dead, err: cut(err.Error()), cause: err}
 	case errors.Is(cause, errShutdown) && !isPanic:
 		// Given back, not counted: at once, or after the wait of RetryIn.
 		if errors.As(err, &ri) {
-			return result{kind: again, at: now.Add(ri.d)}
+			return result{kind: again, at: now.Add(ri.d), cause: err}
 		}
-		return result{kind: again, at: now}
+		return result{kind: again, at: now, cause: err}
 	case errors.Is(cause, errMaxRun):
 		err = fmt.Errorf("queue: the handler ran past MaxRun (%v): %w", c.cfg.maxRun, err)
 	case errors.As(err, &ri):
-		return result{kind: again, at: now.Add(ri.d)}
+		return result{kind: again, at: now.Add(ri.d), cause: err}
 	}
-	r := result{kind: retry, err: cut(err.Error()), panicked: isPanic && !p.goexit}
+	r := result{kind: retry, err: cut(err.Error()), cause: err}
 	if j.m.Attempt >= c.cfg.maxAttempts {
 		r.kind = dead
 	} else {
@@ -1428,14 +1497,15 @@ func cut(s string) string {
 }
 
 // finish writes the result r of the message of j, trying again while the
-// database fails, and frees its worker. It gives up once the result failed
-// for giveUp, or Consume returned: then the hold of the message is no
-// longer renewed, and the message comes again once the hold ends, the take
-// counted. Once Consume returned, it writes nothing, so that the program
-// may close the database. With Prefetch, the worker goes on to the next
-// message before the write, when Consume then holds at most Prefetch
-// messages beyond those its workers run: there is room for one more, or
-// the worker starts one taken ahead.
+// database fails, and frees its worker. It tries until the result is
+// written, the program closes the database, or Consume returns: the hold of
+// the message is renewed meanwhile, while the database lets it. Once
+// Consume returned, it writes nothing, so that the program may close the
+// database, and the message comes again once its hold ends, the take
+// counted. With Prefetch, the worker goes on to the next message before the
+// write, when Consume then holds at most Prefetch messages beyond those its
+// workers run: there is room for one more, or the worker starts one taken
+// ahead.
 func (c *consumer) finish(j *job, r result) {
 	defer func() {
 		c.mu.Lock()
@@ -1448,6 +1518,11 @@ func (c *consumer) finish(j *job, r result) {
 	j.returned = true
 	j.watch.Stop()
 	j.m.Body = nil // the handler has its own Message
+	if j.stuck {
+		j.stuck = false
+		c.stuck--
+		c.notes.add(&StuckError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Started: j.start, Returned: true})
+	}
 	var run []*job
 	released := false
 	if c.cfg.prefetch > 0 && (len(c.held)-c.busy < c.cfg.prefetch || len(c.ahead) > 0) {
@@ -1466,36 +1541,31 @@ func (c *consumer) finish(j *job, r result) {
 		c.wake()
 	}
 	defer c.writing.Done()
-	// The record comes after the write, which says whether the message was
-	// still held for j.
+	// OnError hears of it after the write, which says whether the message
+	// was still held for j.
 	if n, written := c.writeResult(j, r); written && n == 0 {
-		c.logNotHeld(j, r)
+		c.reportNotHeld(j, r)
 	} else {
-		c.logResult(j, r)
+		c.reportResult(j, r)
 	}
 }
 
 // writeResult writes the result r of the message of j, trying again while
-// the database fails, until finish gives up. It says how many rows the
-// write changed, and whether it was written.
+// the database fails, until it is written, the database is closed, or
+// Consume returns. It says how many rows the write changed, and whether it
+// was written.
 func (c *consumer) writeResult(j *job, r result) (int64, bool) {
 	wait := c.cfg.t.retryWait[0]
-	var failing time.Time
 	for {
 		n, err := changed(c.write(j, r))
 		if err == nil {
-			c.worked()
+			c.worked(true)
 			return n, true
 		}
 		if closedDB(err) {
 			return 0, false
 		}
-		c.failed(err)
-		if failing.IsZero() {
-			failing = time.Now()
-		} else if time.Since(failing) >= c.cfg.t.giveUp {
-			return 0, false
-		}
+		c.failed(err, true)
 		sleep(wait, c.quit, nil, nil)
 		c.mu.Lock()
 		closed := c.closed
@@ -1528,44 +1598,24 @@ func (c *consumer) write(j *job, r result) (sql.Result, error) {
 	}
 }
 
-// logNotHeld writes the record of a result that was not written, as the
-// message of j was no longer held for it: the message went to the
-// subscriptions the queue got, was removed or deleted, or was taken again
-// once its hold ended. Whatever the result, it says only that, with the
-// error of the handler: the message does not come again from it. A panic
-// is still an error of the program.
-func (c *consumer) logNotHeld(j *job, r result) {
-	if c.cfg.logger == nil {
+// reportNotHeld gives OnError a result that was not written, as the message
+// of j was no longer held for it: the message went to the subscriptions the
+// queue got, was removed or deleted, or was taken again once its hold
+// ended. Whatever the result, it says only that, with what the handler
+// returned: the message does not come again from it.
+func (c *consumer) reportNotHeld(j *job, r result) {
+	if c.cfg.onError == nil {
 		return
 	}
-	level := slog.LevelWarn
-	if r.panicked {
-		level = slog.LevelError
-	}
-	c.log(level, "queue: result not written: the message is no longer held for this handler", j.m.ID, j.m.Attempt, r.err)
+	c.cfg.onError(&MessageError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Err: r.cause, NotWritten: true})
 }
 
-// logResult writes a record of a failure, a panic or a death.
-func (c *consumer) logResult(j *job, r result) {
-	if c.cfg.logger == nil {
+// reportResult gives OnError a failure, a panic or a death.
+func (c *consumer) reportResult(j *job, r result) {
+	if c.cfg.onError == nil || r.kind != dead && r.kind != retry {
 		return
 	}
-	switch {
-	case r.kind == dead:
-		c.log(slog.LevelError, c.goneMsg(), j.m.ID, j.m.Attempt, r.err)
-	case r.kind == retry && r.panicked:
-		c.log(slog.LevelError, "queue: handler panicked", j.m.ID, j.m.Attempt, r.err, slog.Duration("retry_in", time.Until(r.at)))
-	case r.kind == retry:
-		c.log(slog.LevelWarn, "queue: handler failed", j.m.ID, j.m.Attempt, r.err, slog.Duration("retry_in", time.Until(r.at)))
-	}
-}
-
-func (c *consumer) log(level slog.Level, msg string, id int64, attempt int, err string, more ...slog.Attr) {
-	attrs := append([]slog.Attr{
-		slog.String("queue", c.q.name), slog.String("sub", c.cfg.sub),
-		slog.Int64("id", id), slog.Int("attempt", attempt), slog.String("error", err),
-	}, more...)
-	c.cfg.logger.LogAttrs(c.bg, level, msg, attrs...)
+	c.cfg.onError(&MessageError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Err: r.cause, Dead: r.kind == dead, RetryAt: r.at})
 }
 
 // renewLoop renews the holds of the messages held every renew, until
@@ -1622,7 +1672,7 @@ func (c *consumer) renewLoop() {
 		case closedDB(err):
 			return
 		}
-		c.failed(err)
+		c.failed(err, true)
 		next := start.Add(min(wait, c.cfg.t.renew))
 		soonest := start.Add(c.cfg.t.retryWait[0])
 		if at := c.cancelAt(soonest); !at.IsZero() && !next.Before(at) {
@@ -1747,7 +1797,7 @@ func (c *consumer) renew() (err error) {
 	// With each worker busy, a renewal is what says that the database
 	// works again. A result that cannot be written still is given up on
 	// by finish, which counts its own failures.
-	c.worked()
+	c.worked(true)
 	return nil
 }
 
@@ -1760,11 +1810,11 @@ func (j *job) renewing() bool {
 	return j.ahead || j.ctx != nil && (j.returned || j.ctx.Err() == nil)
 }
 
-// shutdown ends Consume once ctx ended, or the database failed for too
-// long (err): it waits for the handlers, cancels those that do not return,
+// shutdown ends Consume with err once ctx ended or the subscription was
+// removed: it waits for the handlers, cancels those that do not return,
 // and waits a little more for them, so that their messages are given back.
 func (c *consumer) shutdown(err error) error {
-	err = errors.Join(err, c.halt(true))
+	c.halt(true)
 	c.waitHeld(c.cfg.t.shutdown)
 	c.cancel(errShutdown)
 	c.waitHeld(c.cfg.t.cancelled)
@@ -1774,29 +1824,49 @@ func (c *consumer) shutdown(err error) error {
 // halt starts no more handlers, and gives back at once the messages taken
 // ahead, the take not counted, with one write unless write is false (the
 // database is closed): then they come again once their hold ends, the take
-// counted. It gives the error of the write, a *notGivenBack.
-func (c *consumer) halt(write bool) error {
+// counted. OnError gets the error of the write.
+func (c *consumer) halt(write bool) {
 	c.mu.Lock()
 	c.stopping = true
+	c.mu.Unlock()
+	if write {
+		c.giveBackAhead()
+		return
+	}
+	c.mu.Lock()
+	back := c.unaheadAll()
+	for _, j := range back {
+		c.drop(j)
+	}
+	c.mu.Unlock()
+	c.wake()
+}
+
+// giveBackAhead gives back at once the messages taken ahead, the take not
+// counted, with one write: as Consume stops, or as each worker is stuck, as
+// they would wait until a handler stuck returns. OnError gets the error of
+// the write.
+func (c *consumer) giveBackAhead() {
+	c.mu.Lock()
+	back := c.unaheadAll()
+	c.mu.Unlock()
+	if len(back) == 0 {
+		return
+	}
+	if err := c.giveBack(back); err != nil {
+		c.failed(err, true)
+	}
+}
+
+// unaheadAll takes each message taken ahead out of ahead (unahead), and
+// gives them. c.mu is held.
+func (c *consumer) unaheadAll() []*job {
 	back := c.ahead
 	c.ahead = nil
 	for _, j := range back {
 		c.leave(j)
 	}
-	c.mu.Unlock()
-	if len(back) == 0 {
-		return nil
-	}
-	if !write {
-		c.mu.Lock()
-		for _, j := range back {
-			c.drop(j)
-		}
-		c.mu.Unlock()
-		c.wake()
-		return nil
-	}
-	return c.giveBack(back)
+	return back
 }
 
 // cancel cancels the contexts of the handlers that run.
@@ -1829,7 +1899,7 @@ func (c *consumer) waitHeld(d time.Duration) {
 // waits for the results being written, and those that come later are not
 // written.
 func (c *consumer) stop(err, cause error) error {
-	err = errors.Join(err, c.halt(cause != errClosed))
+	c.halt(cause != errClosed)
 	if cause != nil {
 		c.cancel(cause)
 	}

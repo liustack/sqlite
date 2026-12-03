@@ -531,7 +531,7 @@ func TestStatsJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"Memory":{"InUseBytes":`, `"Files":[`, `"Writes":{"Commits":`, `"CommitTime":`, `"OtherCodes":{`, `"Queues":[]`, `"Replica":null`} {
+	for _, want := range []string{`"Memory":{"InUseBytes":`, `"Files":[`, `"Writes":{"Commits":`, `"CommitTime":`, `"OtherCodes":{`, `"Queues":[]`, `"Replica":null`, `"Consumes":[]`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("%s has no %s", b, want)
 		}

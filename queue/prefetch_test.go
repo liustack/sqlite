@@ -278,8 +278,9 @@ func TestPrefetchShutdownMany(t *testing.T) {
 	}
 }
 
-// When every worker is stuck past MaxRun, Consume returns and gives back
-// the messages taken ahead, the take not counted.
+// When every worker is stuck past MaxRun, Consume does not return: it gives
+// back the messages taken ahead, the take not counted, and takes nothing
+// until a worker is free.
 func TestPrefetchStuckGivesBack(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -287,16 +288,21 @@ func TestPrefetchStuckGivesBack(t *testing.T) {
 	publish(t, q, "b")
 	block := make(chan struct{})
 	t.Cleanup(func() { close(block) })
-	err := q.Consume(t.Context(), func(ctx context.Context, m *Message) error {
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		<-block
 		return nil
-	}, Workers(1), Prefetch(1), MaxRun(100*time.Millisecond), timed(func(t *timing) { t.stuck = 100 * time.Millisecond }))
-	if err == nil || !strings.Contains(err.Error(), "MaxRun") {
-		t.Fatalf("Consume: %v, want the error of workers stuck past MaxRun", err)
-	}
+	}, Workers(1), Prefetch(1), MaxRun(100*time.Millisecond), timed(func(t *timing) {
+		t.stuck, t.poll = 100*time.Millisecond, 20*time.Millisecond
+	}))
+	eventually(t, 5*time.Second, "b goes back", func() bool {
+		rows := rowsOf(t, db, defaultTable, "1")
+		return len(rows) == 2 && rows[0].state == stateTaken && rows[1].state == stateWaiting
+	})
+	time.Sleep(200 * time.Millisecond)
+	r.alive(t)
 	rows := rowsOf(t, db, defaultTable, "1")
 	if len(rows) != 2 || string(rows[0].body) != "a" || rows[0].state != stateTaken || string(rows[1].body) != "b" || rows[1].state != stateWaiting || rows[1].attempt != 0 {
-		t.Fatalf("after Consume returned stuck: %+v, want a held and b, taken ahead, waiting and not counted", rows)
+		t.Fatalf("with each worker stuck: %+v, want a held and b, taken ahead, waiting and not counted", rows)
 	}
 }
 
@@ -314,8 +320,8 @@ func countSteps(step string) (*atomic.Int32, ConsumeOption) {
 }
 
 // When the write that gives back the messages taken ahead fails as ctx
-// ends, Consume returns its error, a *notGivenBack, and the messages stay
-// held until their holds end.
+// ends, OnError gets its error, a *notGivenBack, Consume returns the error
+// of ctx, and the messages stay held until their holds end.
 func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -323,11 +329,12 @@ func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 		publish(t, q, b)
 	}
 	started := make(chan struct{}, 1)
+	rs := &reports{}
 	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		started <- struct{}{}
 		<-ctx.Done()
 		return nil
-	}, Workers(1), Prefetch(2), timed(func(t *timing) { t.shutdown = 100 * time.Millisecond }))
+	}, Workers(1), Prefetch(2), rs.option(), timed(func(t *timing) { t.shutdown = 100 * time.Millisecond }))
 	recv(t, started, "a runs")
 	eventually(t, 5*time.Second, "a, b and c held", func() bool { return len(heldBodies(t, q)) == 3 })
 	// A give-back takes the attempt back: this refuses it.
@@ -336,21 +343,23 @@ func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, defaultTable, stateTaken, stateWaiting)); err != nil {
 		t.Fatal(err)
 	}
-	r.cancel()
-	err := r.wait(t, 5*time.Second)
-	if ng := (*notGivenBack)(nil); !errors.As(err, &ng) || !strings.Contains(err.Error(), "no give-back") {
-		t.Fatalf("Consume: %v, want the error of the give-back, a *notGivenBack", err)
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatalf("Consume: %v, want the error of its context", err)
+	}
+	errs := databaseErrors(t, rs)
+	if ng := (*notGivenBack)(nil); len(errs) != 1 || !errors.As(errs[0], &ng) || !strings.Contains(errs[0].Error(), "no give-back") {
+		t.Fatalf("OnError got %v, want the error of the give-back, a *notGivenBack", errs)
 	}
 	if got := heldBodies(t, q); !slices.Equal(got, []string{"b", "c"}) {
 		t.Fatalf("held once Consume returned: %q, want b and c, which could not go back", got)
 	}
 }
 
-// A give-back that works is not a sign that the database works again: the
-// renewals that fail still make Consume give up. Here the first renewal
-// fails at 100ms, and b and c go back at 900ms. Then no renewal runs, a's
-// context ended and b and c gone: were the give-back counted, Consume
-// would never give up.
+// A give-back that works is not a sign that the database works again: while
+// the renewals fail, the failure goes on. Here the first renewal fails at
+// 100ms, and b and c go back at 900ms. Then no renewal runs, a's context
+// ended and b and c gone: were the give-back counted, the failure would
+// end.
 func TestPrefetchGiveBackNotWorked(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -360,19 +369,24 @@ func TestPrefetchGiveBackNotWorked(t *testing.T) {
 	block := make(chan struct{})
 	t.Cleanup(func() { close(block) })
 	refuseRenewals(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	err := q.Consume(ctx, func(ctx context.Context, m *Message) error {
+	rs := &reports{}
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		<-block // keeps the worker, its context ended or not
 		return nil
-	}, Workers(1), Prefetch(2), shortHold, timed(func(t *timing) {
-		t.poll, t.giveUp, t.shutdown, t.cancelled = 100*time.Millisecond, 1500*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond
+	}, Workers(1), Prefetch(2), shortHold, rs.option(), timed(func(t *timing) {
+		t.poll, t.shutdown, t.cancelled = 100*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond
+		shortRetry(t)
 	}))
-	if err == nil || !strings.Contains(err.Error(), "renewal refused") {
-		t.Fatalf("Consume: %v, want the error of the renewals, the database given up on", err)
+	eventually(t, 5*time.Second, "b and c go back", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 2
+	})
+	time.Sleep(500 * time.Millisecond)
+	r.alive(t)
+	if c := consumesOf(q); len(c) != 1 || c[0].FailingSince.IsZero() || !strings.Contains(c[0].LastError, "renewal refused") {
+		t.Fatalf("the Consume: %+v, want it failing", c)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting); n != 2 {
-		t.Fatalf("%d messages waiting not counted, want b and c", n)
+	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Recovered {
+		t.Fatalf("OnError got %v, want the failure as it began, and not its end", errs)
 	}
 }
 
@@ -956,7 +970,7 @@ func TestPrefetchRenewRetry(t *testing.T) {
 // ahead that left without a handler, as it goes back: a renewal then would
 // keep it held for a hold more if the give-back failed.
 func TestPrefetchRenewing(t *testing.T) {
-	c := &consumer{cfg: consumeConfig{t: timing{renew: time.Second}}, held: map[holdKey]*job{}}
+	c := &consumer{cfg: consumeConfig{t: timing{renew: time.Second}}, held: map[holdKey]*job{}, notes: newNotifier(nil)}
 	ahead := &job{token: 1, holdEnds: time.Now().Add(time.Hour)}
 	left := &job{token: 2, holdEnds: time.Now().Add(time.Hour)}
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -985,7 +999,7 @@ func TestPrefetchCancelAt(t *testing.T) {
 	ahead := &job{ahead: true, token: 1, holdEnds: now.Add(5 * time.Second)}
 	running := &job{worker: true, token: 2, ctx: ended, cancel: cancel, holdEnds: now.Add(3 * time.Second)}
 	returned := &job{returned: true, token: 3, holdEnds: now.Add(2 * time.Second)}
-	c := &consumer{cfg: consumeConfig{t: timing{renew: renew}}, held: map[holdKey]*job{}}
+	c := &consumer{cfg: consumeConfig{t: timing{renew: renew}}, held: map[holdKey]*job{}, notes: newNotifier(nil)}
 	for _, j := range []*job{ahead, running, returned} {
 		c.held[j.key()] = j
 	}
@@ -1102,6 +1116,7 @@ func TestPrefetchForgetRace(t *testing.T) {
 		held:  map[holdKey]*job{},
 		freed: make(chan struct{}, 1),
 		busy:  1,
+		notes: newNotifier(nil),
 	}
 	// Without and with a renewal that extended the hold before.
 	for _, renewed := range []bool{false, true} {

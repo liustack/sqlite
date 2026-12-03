@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -106,7 +107,7 @@ func consumeUntil(t *testing.T, q *queue.Queue, h func(context.Context, *queue.M
 	go func() { done <- q.Consume(ctx, h, opts...) }()
 	until(t, what, cond)
 	cancel()
-	if err := within(t, done, "Consume returns"); err != nil {
+	if err := within(t, done, "Consume returns"); err != context.Canceled {
 		t.Fatal(err)
 	}
 }
@@ -153,7 +154,7 @@ func TestDocUse(t *testing.T) {
 		t.Fatalf("sent to %q", to)
 	}
 	cancel()
-	if err := within(t, done, "Consume returns"); err != nil {
+	if err := within(t, done, "Consume returns"); err != context.Canceled {
 		t.Fatal(err)
 	}
 	if s := statsOf(t, newApp(t, db, "emails")); s != (queue.SubStats{}) {
@@ -166,7 +167,7 @@ func TestDocUse(t *testing.T) {
 func run(ctx context.Context, q *queue.Queue, h func(context.Context, *queue.Message) error) error {
 	consumed := make(chan error, 1)
 	go func() {
-		consumed <- q.Consume(ctx, h)
+		consumed <- q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err", err) }))
 	}()
 
 	// The rest of the program, such as an HTTP server that publishes,
@@ -174,9 +175,10 @@ func run(ctx context.Context, q *queue.Queue, h func(context.Context, *queue.Mes
 
 	select {
 	case err := <-consumed:
-		return err // Consume stopped before ctx ended: stop the program
+		return err // Consume cannot go on: the database was closed, or the subscription removed
 	case <-ctx.Done():
-		return <-consumed // nil once the handlers had their time
+		<-consumed // the handlers had their time
+		return nil
 	}
 }
 
@@ -209,6 +211,61 @@ func TestDocRun(t *testing.T) {
 	closing.Close()
 	if err := within(t, done, "run returns once the database is closed"); err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Fatalf("run once the database is closed: %v", err)
+	}
+}
+
+// slogRecords is a slog.Handler that sends each record on a channel, unless
+// it is full.
+type slogRecords chan slog.Record
+
+func (h slogRecords) Enabled(context.Context, slog.Level) bool { return true }
+func (h slogRecords) Handle(_ context.Context, r slog.Record) error {
+	select {
+	case h <- r:
+	default:
+	}
+	return nil
+}
+func (h slogRecords) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h slogRecords) WithGroup(string) slog.Handler      { return h }
+
+// Errors: OnError logs the failure of a handler with slog.
+func TestDocOnError(t *testing.T) {
+	records := make(slogRecords, 4)
+	old := slog.Default()
+	slog.SetDefault(slog.New(records))
+	defer slog.SetDefault(old)
+	db := openApp(t)
+	q := newApp(t, db, "emails")
+	if err := q.Publish(t.Context(), []byte("ada@example.com")); err != nil {
+		t.Fatal(err)
+	}
+	h := func(ctx context.Context, m *queue.Message) error { return errors.New("mail server down") }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- func() error {
+			var err error
+			err = q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err", err) }))
+			return err
+		}()
+	}()
+	r := within(t, records, "the failure is logged")
+	var got error
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == "err" {
+			got, _ = a.Value.Any().(error)
+		}
+		return true
+	})
+	var m *queue.MessageError
+	if r.Message != "queue" || !errors.As(got, &m) || m.Attempt != 1 || m.Err.Error() != "mail server down" {
+		t.Fatalf("logged %q with %v, want the failure of the handler", r.Message, got)
+	}
+	cancel()
+	if err := within(t, done, "Consume returns"); err != context.Canceled {
+		t.Fatal(err)
 	}
 }
 
@@ -430,7 +487,7 @@ func TestDocConsumeDead(t *testing.T) {
 		return n == 2 && statsOf(t, q).Dead == 0
 	})
 	cancel()
-	if err := within(t, done, "Consume returns"); err != nil {
+	if err := within(t, done, "Consume returns"); err != context.Canceled {
 		t.Fatal(err)
 	}
 }
@@ -491,7 +548,7 @@ func TestDocSubscriptions(t *testing.T) {
 		t.Fatalf("the Consume of stock returned %v, want the error of its subscription removed", err)
 	}
 	cancel()
-	if err := within(t, consumed, "the Consume of receipt returns"); err != nil {
+	if err := within(t, consumed, "the Consume of receipt returns"); err != context.Canceled {
 		t.Fatal(err)
 	}
 }

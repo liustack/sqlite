@@ -127,7 +127,7 @@ func consumeAll(ctx context.Context, b *testing.B, q *Queue, workers, n int) {
 		}
 		return nil
 	}, Workers(workers), Prefetch(benchPrefetch(b)))
-	if err != nil {
+	if err != context.Canceled {
 		b.Fatal(err)
 	}
 }

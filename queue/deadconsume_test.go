@@ -10,7 +10,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -103,7 +102,7 @@ func TestConsumeDeadRetry(t *testing.T) {
 	bad := insertDead(t, db, "jobs", "", deadAt, "bad", "")
 	var mu sync.Mutex
 	attempts := map[int64][]int{}
-	rs := &records{}
+	rs := &reports{}
 	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		mu.Lock()
 		attempts[m.ID] = append(attempts[m.ID], m.Attempt)
@@ -112,7 +111,7 @@ func TestConsumeDeadRetry(t *testing.T) {
 			return NoRetry(errors.New("bad"))
 		}
 		return fmt.Errorf("boom %d", m.Attempt)
-	}, Dead(), MaxAttempts(3), Logger(slog.New(rs)), timed(func(t *timing) { t.backoff = func(int) time.Duration { return 10 * time.Millisecond } }))
+	}, Dead(), MaxAttempts(3), rs.option(), timed(func(t *timing) { t.backoff = func(int) time.Duration { return 10 * time.Millisecond } }))
 	eventually(t, 5*time.Second, "both are given up", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 3 AND run_at = ?`, int64(never)) == 2
 	})
@@ -146,10 +145,10 @@ func TestConsumeDeadRetry(t *testing.T) {
 	got := rs.lines()
 	slices.Sort(got)
 	want := []string{
-		fmt.Sprintf(`ERROR queue: dead message given up queue=jobs sub= id=%d attempt=1 error="bad"`, bad),
-		fmt.Sprintf(`ERROR queue: dead message given up queue=jobs sub= id=%d attempt=3 error="boom 3"`, failing),
-		fmt.Sprintf(`WARN queue: handler failed queue=jobs sub= id=%d attempt=1 error="boom 1"`, failing),
-		fmt.Sprintf(`WARN queue: handler failed queue=jobs sub= id=%d attempt=2 error="boom 2"`, failing),
+		fmt.Sprintf(`dead queue=jobs sub= id=%d attempt=1 error="bad"`, bad),
+		fmt.Sprintf(`dead queue=jobs sub= id=%d attempt=3 error="boom 3"`, failing),
+		fmt.Sprintf(`failed queue=jobs sub= id=%d attempt=1 error="boom 1"`, failing),
+		fmt.Sprintf(`failed queue=jobs sub= id=%d attempt=2 error="boom 2"`, failing),
 	}
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
@@ -176,11 +175,11 @@ func TestConsumeDeadHoldEnded(t *testing.T) {
 	holdDead(t, db, ended, 1, now.Add(-time.Millisecond))
 	holdDead(t, db, last, 3, now.Add(-time.Millisecond))
 	got := make(chan Message, 2)
-	rs := &records{}
+	rs := &reports{}
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		got <- *m
 		return nil
-	}, Dead(), MaxAttempts(3), Logger(slog.New(rs)))
+	}, Dead(), MaxAttempts(3), rs.option())
 	if m := recv(t, got, "the message whose hold ended is handled"); m.ID != ended || m.Attempt != 2 || m.Error != "failed" {
 		t.Fatalf("handled %+v, want message %d at attempt 2 with why it died", m, ended)
 	}
@@ -190,7 +189,7 @@ func TestConsumeDeadHoldEnded(t *testing.T) {
 	if r := deadRowOf(t, db, last); r.state != stateDead || r.deadAttempt != 3 || r.runAt != never || r.err != "failed" {
 		t.Fatalf("the message taken for the last time: %+v, want it given up with why it died", r)
 	}
-	want := fmt.Sprintf(`ERROR queue: dead message given up queue=jobs sub= id=%d attempt=3 error=%q`, last, deadTakenOut)
+	want := fmt.Sprintf(`dead queue=jobs sub= id=%d attempt=3 error=%q`, last, deadTakenOut)
 	if l := rs.lines(); len(l) != 1 || l[0] != want {
 		t.Fatalf("records: %q, want %q", l, want)
 	}
@@ -215,11 +214,11 @@ func TestConsumeDeadStopGivesBack(t *testing.T) {
 		WHEN OLD.state = 3 AND NEW.state = 4 BEGIN SELECT block(); END`); err != nil {
 		t.Fatal(err)
 	}
-	rs := &records{}
+	rs := &reports{}
 	r := consume(t, q, func(context.Context, *Message) error {
 		t.Error("a message was handled after Consume stopped")
 		return nil
-	}, Dead(), MaxAttempts(3), Logger(slog.New(rs)))
+	}, Dead(), MaxAttempts(3), rs.option())
 	recv(t, b.in, "the take runs")
 	r.cancel()
 	close(b.release)
@@ -232,7 +231,7 @@ func TestConsumeDeadStopGivesBack(t *testing.T) {
 	if r := deadRowOf(t, db, last); r.state != stateDead || r.runAt != never {
 		t.Fatalf("the message taken for the last time: %+v, want it given up", r)
 	}
-	want := fmt.Sprintf(`ERROR queue: dead message given up queue=jobs sub= id=%d attempt=3 error=%q`, last, deadTakenOut)
+	want := fmt.Sprintf(`dead queue=jobs sub= id=%d attempt=3 error=%q`, last, deadTakenOut)
 	if l := rs.lines(); len(l) != 1 || l[0] != want {
 		t.Fatalf("records: %q, want only %q", l, want)
 	}

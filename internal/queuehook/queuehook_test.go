@@ -81,13 +81,13 @@ func TestQueues(t *testing.T) {
 	if q := s.All(); len(q) != 0 {
 		t.Fatalf("%d queues at first", len(q))
 	}
-	b := s.Of("jobs", "b")
-	a := s.Of("jobs", "a")
-	s.Of("_liustack_queue", "x")
-	if s.Of("JOBS", "b") != b {
+	b := s.Of("jobs", "b", "q.db")
+	a := s.Of("jobs", "a", "q.db")
+	s.Of("_liustack_queue", "x", "q.db")
+	if s.Of("JOBS", "b", "q.db") != b {
 		t.Fatal("the table in other cases of letters made another queue")
 	}
-	if s.Of("jobs", "B") == b {
+	if s.Of("jobs", "B", "q.db") == b {
 		t.Fatal("a name in other cases of letters is the same queue")
 	}
 	var got []string

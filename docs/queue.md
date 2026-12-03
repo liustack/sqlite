@@ -6,6 +6,7 @@ read_when:
   - Sending one event to several parts of a program
   - Asked what the queue guarantees, or what happens to a message when the process dies
   - Draining a large backlog faster (Prefetch)
+  - Handling the errors of Consume (OnError), or asked when Consume returns and what to do then
   - Changing queue/, internal/queuehook or the signal in writer.go
 audience: users
 ---
@@ -51,7 +52,7 @@ That is all most programs need. The rest of this page says what happens around i
 func run(ctx context.Context, q *queue.Queue, h func(context.Context, *queue.Message) error) error {
 	consumed := make(chan error, 1)
 	go func() {
-		consumed <- q.Consume(ctx, h)
+		consumed <- q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err", err) }))
 	}()
 
 	// The rest of the program, such as an HTTP server that publishes,
@@ -59,23 +60,25 @@ func run(ctx context.Context, q *queue.Queue, h func(context.Context, *queue.Mes
 
 	select {
 	case err := <-consumed:
-		return err // Consume stopped before ctx ended: stop the program
+		return err // Consume cannot go on: the database was closed, or the subscription removed
 	case <-ctx.Done():
-		return <-consumed // nil once the handlers had their time
+		<-consumed // the handlers had their time
+		return nil
 	}
 }
 ```
 
-When ctx ends, `Consume` stops taking new messages, gives running handlers time to finish ([When the program stops](#when-the-program-stops)), and returns nil. After it returns, it writes nothing, so the program can close the database.
+When ctx ends, `Consume` stops taking new messages, gives running handlers time to finish ([When the program stops](#when-the-program-stops)), and returns `ctx.Err()`. After it returns, it writes nothing, so the program can close the database.
 
-`Consume` returns an error at once if its options are wrong or if it names a subscription the queue does not have. Once running, it returns an error only when it cannot continue:
+`Consume` returns only when it cannot go on, and never returns nil:
 
-- **The database failed for a minute.** For example, a full disk caused every statement to fail for a minute with no success. It waits out shorter failures and tries again.
-- **The database was closed** before ctx ended.
-- **Every worker is stuck.** Each worker is held by a handler that ran past `MaxRun` and did not return within 30 seconds after its context was cancelled.
-- **Its subscription is gone.** `Unsubscribe` removed it, even if it was declared again since. Or, if `Consume` is on the default subscription, the queue got named subscriptions. In that case it returns the same error that a `Consume` on the default subscription started after that gets. Either way, `Consume` stops as it does when ctx ends, then returns the error.
+- **ctx ended.** It returns `ctx.Err()`.
+- **Its options are wrong, or it names a subscription the queue does not have.** It returns at once. Fix the call.
+- **The program closed the database** before ctx ended. It returns the error of `database/sql` (`sql: database is closed`). Nothing can work on a closed `*sql.DB`: open it again and start a new `Consume`, or stop.
+- **Its subscription is gone.** `Unsubscribe` removed it, even if it was declared again since. Or, if `Consume` is on the default subscription, the queue got named subscriptions. In that case it returns the same error that a `Consume` on the default subscription started after that gets. Either way, `Consume` stops as it does when ctx ends, then returns the error. Nothing is left for it to handle: start a `Consume` on a subscription the queue has, if you need one.
 
-After one of the first three, stop the program and let what runs it (systemd, Docker, Kubernetes) start it again. A stuck handler's goroutine ends only with the process.
+Nothing else stops it. When the database fails, as on a full disk, an I/O error or a write lock held too long, `Consume` tries again 100 ms later, then twice as long each time up to 5 seconds, and goes on by itself once the database works. When every worker is held by a handler stuck past `MaxRun`, it takes nothing until one returns, then goes on. It tells you of both through [`OnError`](#errors) and [`sqlite.Stats`](#stats), so there is nothing to restart.
+
 
 ## Publish with your own write
 
@@ -139,7 +142,7 @@ A body is at most 1 MiB, and `Publish` fails at once on anything larger. Store l
 
 **Each take counts**, even when the process dies before the handler returns. A message that crashes the process each time it is handled stops coming after 20 takes. `m.Attempt` is the take number, starting at 1. A take given back by `RetryIn` or at shutdown does not count. Neither does a message taken ahead with [`Prefetch`](#prefetch) and given back unhandled. That give-back is one write, tried once. If it fails, such as while the database is failing, the message comes again once its hold ends, and the take counts. The same happens if the write lands after the hold ended (such as when the disk is slow to sync or the write waits long for the write lock) and another Consume took the message by then: the take counts, the late write changes nothing, and that Consume handles the message as usual. `m.Error` is the error from the previous take, or `""` the first time.
 
-**A message may be handled more than once.** What the handler writes and the queue's record that the message is handled are not in one transaction. If the process dies after the handler does its work but before the queue writes it down, the message comes again. It also comes again if the queue cannot write the result for a minute, or if a handler keeps running after its context ends (below). Write handlers so a second run does no harm. `m.ID` stays the same each time the message comes to its subscription, so use it as the key for what the handler writes or as the idempotency key for the service it calls. Only one thing gives a message a new ID: a queue getting its first named subscriptions ([Subscriptions](#subscriptions)).
+**A message may be handled more than once.** What the handler writes and the queue's record that the message is handled are not in one transaction. If the process dies after the handler does its work but before the queue writes it down, the message comes again. It also comes again if the database fails for longer than the message's hold before the result is written (the hold lasts 30 seconds from its last renewal, and renewals fail too while the database fails): the queue keeps trying to write the result, and writes it once the database works if the message was not taken again by then. And it comes again if a handler keeps running after its context ends (below). Write handlers so a second run does no harm. `m.ID` stays the same each time the message comes to its subscription, so use it as the key for what the handler writes or as the idempotency key for the service it calls. Only one thing gives a message a new ID: a queue getting its first named subscriptions ([Subscriptions](#subscriptions)).
 
 A handler that gives each of these results:
 
@@ -175,7 +178,7 @@ func notify(ctx context.Context, m *queue.Message) error {
 **The handler's context** ends:
 
 - at `MaxRun`, and when the program stops.
-- within 10 seconds after the message is no longer held for it: the message went to the subscriptions the queue got, `Unsubscribe` removed its subscription, or `Delete` deleted it. Anything the handler returns after that is not written, and the `Logger` gets a record saying so.
+- within 10 seconds after the message is no longer held for it: the message went to the subscriptions the queue got, `Unsubscribe` removed its subscription, or `Delete` deleted it. Anything the handler returns after that is not written, and [`OnError`](#errors) gets a `*queue.MessageError` saying so.
 - 10 seconds before its hold ends, if the hold could not be renewed by then (such as when the database is failing or another transaction holds the write lock). A failed renewal retries at once, then less and less often, so a transaction in your program that holds the write lock for less than 10 seconds does not cancel the context. A longer transaction may, and one lasting 20 seconds or more does.
 
 In every case, the context ends at least 10 seconds before the hold does, and another handler can take the message only after the hold ends. As long as handlers stop when their context ends, two handlers never run the same message at once. Pass the handler's context to everything it calls.
@@ -188,7 +191,7 @@ In every case, the context ends at least 10 seconds before the hold does, and an
 | `queue.Prefetch(n)` | How many extra messages `Consume` may hold beyond those its workers run: messages taken ahead, or finished messages whose result is not yet written. At most 1000. See [Prefetch](#prefetch). | 0 |
 | `queue.MaxAttempts(n)` | How many times a message may be taken before it is dead. | 20 |
 | `queue.MaxRun(d)` | How long a handler may run before its context is cancelled. | 30 minutes |
-| `queue.Logger(l)` | A `*slog.Logger` that gets a record for each handler failure, each panic, each message that dies, and each result not written because the message was no longer held for the handler. | no records: the last error of a message is kept in the table |
+| `queue.OnError(f)` | A `func(error)` that gets each error `Consume` meets and goes on from: each handler failure and panic, each message that dies, each result not written, the database failing and working again, and each handler stuck. See [Errors](#errors). | nothing is reported or logged: the last error of a message is kept in the table, and `sqlite.Stats` shows the rest |
 | `queue.Sub(name)` | The [subscription](#subscriptions) to handle. | the default one |
 | `queue.Dead()` | Hands out [dead messages](#dead-messages) instead of live ones. | |
 
@@ -227,11 +230,33 @@ When ctx ends, `Consume` stops taking new messages and gives running handlers up
 - `NoRetry` and a panic count as usual, and nil handles the message.
 - A handler that does not return keeps its message held until the hold ends, up to 30 seconds, so no other handler runs it at the same time. Its goroutine stays until it returns.
 
-With `Prefetch`, messages taken ahead go back at once in one write when ctx ends, and those takes do not count. If that write fails, `Consume` returns the error, and those messages come again once their hold ends, with the take counted. Results still being written count as running handlers: `Consume` waits for them within the same 8 seconds and the one second after.
+With `Prefetch`, messages taken ahead go back at once in one write when ctx ends, and those takes do not count. If that write fails, `OnError` gets the error, and those messages come again once their hold ends, with the take counted. Results still being written count as running handlers: `Consume` waits for them within the same 8 seconds and the one second after.
 
-Then `Consume` returns nil. After it returns, it writes nothing to the database: anything a late handler returns is not written, and its message comes again with the take counted. The program can close the database as soon as `Consume` returns.
+Then `Consume` returns `ctx.Err()`. After it returns, it writes nothing to the database: anything a late handler returns is not written, and its message comes again with the take counted. The program can close the database as soon as `Consume` returns.
 
-`Consume` does not cut short a statement of its own that is already running when ctx ends: the driver may commit it together with writes from other goroutines, which would roll back with it. A statement still waiting for the write lock when ctx ends does not run, and `Consume` does not wait for it. If a take was already running when ctx ended, the messages it took go back at once, and the take does not count. If that write fails, `Consume` returns the error, and those messages come again once their hold ends, with the take counted. If a queue statement calls a Go function of the program (such as SQLite's clock replaced with `sqlite.WithFunction`), `Consume` waits for as long as that function runs.
+`Consume` does not cut short a statement of its own that is already running when ctx ends: the driver may commit it together with writes from other goroutines, which would roll back with it. A statement still waiting for the write lock when ctx ends does not run, and `Consume` does not wait for it. If a take was already running when ctx ended, the messages it took go back at once, and the take does not count. If that write fails, `OnError` gets the error, and those messages come again once their hold ends, with the take counted. If a queue statement calls a Go function of the program (such as SQLite's clock replaced with `sqlite.WithFunction`), `Consume` waits for as long as that function runs.
+
+## Errors
+
+`queue.OnError(f)` gives `f` each error `Consume` meets and goes on from. To log them:
+
+```go
+err = q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err", err) }))
+```
+
+Each error is one of three types, which `errors.As` tells apart. Each has `Queue` and `Sub`, the queue and the subscription of the `Consume`:
+
+| Type | When | What it holds |
+| --- | --- | --- |
+| `*queue.MessageError` | A handler returned an error or panicked, a message died, or a result was not written because the message was no longer held for the handler. | `ID` and `Attempt` of the message. `Err`, what the handler returned, a `*queue.PanicError` with the panic value and the stack for a panic, or why the message died when no handler ran. `Dead` when the message is dead now, `NotWritten` when the result was not written, and `RetryAt`, when the message comes again after a failure. |
+| `*queue.DatabaseError` | The database fails for `Consume`: once when it begins, and once more when it works again. | `Since`, when it began to fail. `Tries`, how many statements failed since. `Err`, the last error. `Recovered` on the second. |
+| `*queue.StuckError` | A handler ran past `MaxRun` and has not returned 30 seconds after its context was cancelled: once then, and once more when it returns. | `ID` and `Attempt` of the message, `Started`, when the handler started, and `Returned` on the second. |
+
+- **Without `OnError`, nothing is reported or logged.** The table keeps the last error of each message, and `sqlite.Stats` shows a `Consume` whose database fails and its stuck workers ([Stats](#stats)).
+- **A failure of the database is reported once, not each time a statement fails.** It counts as over once a statement worked and none failed for 15 seconds: by then each statement that failed has tried again. So a database that works for some statements and not for others, such as one whose write lock another transaction holds for long, reports one failure. While a write fails, a read that works does not count, as on a full disk reads still work.
+- **`f` never holds up `Consume`'s own work.** It runs with no lock of `Consume` held, and may run in several goroutines at once. A `*MessageError` comes in the goroutine of the worker, once the result of its message is written and before the worker takes its next message, or in `Consume`'s goroutine for a message a take found dead, once the handlers of that take started. A slow `f` slows the handling of messages, but never lets the hold of a message end. A `*DatabaseError` and a `*StuckError` come in a goroutine of their own, one at a time and in the order they happened, so that renewing the holds never waits for `f`.
+- **`f` may cancel the ctx of `Consume`,** which then stops as when ctx ends. It must not wait for `Consume` to return: `Consume` returns only once each call of `f` it started has returned, and calls `f` no more after.
+- **A panic in `f` is not recovered.** It ends the program, as a panic in any goroutine does.
 
 ## Dead messages
 
@@ -284,10 +309,10 @@ err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
 
 - When the handler returns nil, the dead message is deleted. A message with a key keeps its key for 24 hours.
 - When the handler fails, the message comes again after the same waits, with takes counted from 0 again: `m.Attempt` counts takes since it died.
-- Each time, `m.Error` is why the message died and `m.DeadAt` is when it died. The handler's own failures do not change the error kept: they go to the `Logger`, if one is given.
+- Each time, `m.Error` is why the message died and `m.DeadAt` is when it died. The handler's own failures do not change the error kept: they go to `OnError`, if one is given.
 - A dead message taken `MaxAttempts` times this way without being handled, or whose handler returns `NoRetry`, is given up. `Dead` still lists it, `Stats` still counts it, no `Consume` hands it out again, and it is still deleted 30 days after it died. `Requeue` brings it back.
 
-Nothing tells you that a message died unless you look. Give `Consume` a `Logger`, which writes a record at level Error for each message that dies, or check `Stats`.
+Nothing tells you that a message died unless you look. Give `Consume` an `OnError`, which gets a `*queue.MessageError` with `Dead` set for each message that dies, or check `Stats`.
 
 ## Subscriptions
 
@@ -358,6 +383,14 @@ func check(ctx context.Context, q *queue.Queue) error {
 `Stats` reads all subscriptions at one moment. It reads one index entry per message in the queue, so it takes longer with a large backlog: call it once a minute, not on each request.
 
 Each cleanup round (below) counts these same fields. `sqlite.Stats()` returns what the last round counted without running a query, for each queue whose `*sql.DB` currently has a connection to the file. If two `*sql.DB` values open the same queue, it appears once ([stats.md](stats.md)).
+
+`q.Stats` counts the messages in the table, those of every process. How each `Consume` of this process stands is in `Consumes` of `sqlite.Stats()`. It runs no query, and lists each `Consume` while it runs, so it answers while the database fails, also when no connection to the file can open:
+
+| Field | What it says |
+| --- | --- |
+| `Path`, `Table`, `Queue`, `Sub`, `Dead` | The file, the table and the queue of the `Consume`, its subscription, and whether it hands out dead messages. |
+| `Workers`, `StuckWorkers` | How many workers it has, and how many are held by a handler that ran past `MaxRun` and has not returned 30 seconds after its context was cancelled. When the two are equal, it takes no message. |
+| `FailingSince`, `LastError` | When the database began to fail for it, and the last error since. The zero time and `""` while the database works, which it counts as again once a statement worked and none failed for 15 seconds. |
 
 ## What the queue keeps, and for how long
 
@@ -430,4 +463,4 @@ For how the queue compares with RabbitMQ, BullMQ and honker on the same machine,
 - **No priorities.** Use two queues, and give the urgent one more `Workers`.
 - **A body is at most 1 MiB, and a queue has at most 64 subscriptions,** each with its own copy of each body.
 - **Holds follow the machine's clock.** If the clock jumps ahead, a hold can end early and its message can be handled twice. If it jumps back, messages come later.
-- **A handler that ignores its context** keeps its worker and its goroutine until it returns.
+- **A handler that ignores its context** keeps its worker and its goroutine until it returns. `OnError` and `StuckWorkers` tell you of it, and while every worker is held that way, `Consume` takes nothing.

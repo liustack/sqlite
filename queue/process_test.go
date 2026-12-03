@@ -108,7 +108,7 @@ func crashHelper(ctx context.Context, q *Queue) int {
 		os.Exit(3)
 		return nil
 	}, opts...)
-	if err != nil {
+	if err != context.Canceled {
 		say("error %v", err)
 		return 1
 	}
@@ -320,7 +320,7 @@ func busyHelper(ctx context.Context, q *Queue) int {
 			say("handled %s", m.Body)
 			return nil
 		}, Workers(8))
-		if err != nil {
+		if err != context.Canceled {
 			errs.Add(1)
 			say("error Consume: %v", err)
 		}

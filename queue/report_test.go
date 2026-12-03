@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/queuehook"
 )
 
 // reported is what sqlite.Stats says of the file path, nil when it does not
@@ -132,4 +133,35 @@ func TestReportFailedNew(t *testing.T) {
 	if f := reported(t, path); f == nil || len(f.Queues) != 0 {
 		t.Fatalf("sqlite.Stats after New failed: %+v", f)
 	}
+}
+
+// consumesOf gives how the Consumes of q stand, as sqlite.Stats has them.
+func consumesOf(q *Queue) []queuehook.ConsumeState {
+	var out []queuehook.ConsumeState
+	for _, c := range queuehook.Consumes() {
+		if c.Path == q.reg.Path && c.Table == q.reg.Table && c.Queue == q.name {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// reportedConsume is the one Consume that sqlite.Stats lists of the file
+// path, failing the test if it lists none or more.
+func reportedConsume(t *testing.T, path string) sqlite.ConsumeStats {
+	t.Helper()
+	want, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []sqlite.ConsumeStats
+	for _, c := range sqlite.Stats().Consumes {
+		if fi, err := os.Stat(c.Path); err == nil && os.SameFile(fi, want) {
+			found = append(found, c)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("sqlite.Stats lists %+v of %s, want one Consume", found, path)
+	}
+	return found[0]
 }

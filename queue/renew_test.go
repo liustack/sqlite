@@ -404,9 +404,11 @@ func TestNoRenewalAfterStop(t *testing.T) {
 		t.Cleanup(func() { renewHook.Store(nil) })
 		j := &job{m: Message{ID: 1}, token: 1, ctx: t.Context(), holdEnds: time.Now().Add(time.Hour)}
 		c := &consumer{
-			cfg:  consumeConfig{t: timing{lease: time.Hour, renew: 10 * time.Millisecond, retryWait: [2]time.Duration{5 * time.Millisecond, 50 * time.Millisecond}}},
-			held: map[holdKey]*job{j.key(): j},
-			quit: make(chan struct{}),
+			q:     &Queue{name: "jobs"},
+			cfg:   consumeConfig{t: timing{lease: time.Hour, renew: 10 * time.Millisecond, retryWait: [2]time.Duration{5 * time.Millisecond, 50 * time.Millisecond}}},
+			held:  map[holdKey]*job{j.key(): j},
+			quit:  make(chan struct{}),
+			notes: newNotifier(nil),
 		}
 		done := make(chan struct{})
 		go func() {
