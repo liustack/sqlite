@@ -4,7 +4,7 @@ The numbers of [docs/queue-compared.md](../../docs/queue-compared.md) come from 
 
 | Directory | Runs | Against |
 | --- | --- | --- |
-| `liustack/` | the benchmarks of package `queue` (`queue/bench_test.go`) | this driver |
+| `liustack/` | the benchmarks of package `queue` (`queue/bench_test.go`), with a Prefetch of 0, 100 and 1000 for `Consume` and `Through` | this driver |
 | `rabbitmq/` | `rabbit_test.go` with [amqp091-go](https://github.com/rabbitmq/amqp091-go) | a RabbitMQ node on the same machine |
 | `bullmq/` | `bench.mjs` with [BullMQ](https://github.com/taskforcesh/bullmq) for Node | a Redis on the same machine |
 | `honker/` | `honker_test.go` with honker's Go binding | [honker](https://github.com/russellromney/honker)'s extension, loaded into mattn/go-sqlite3 |
