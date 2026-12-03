@@ -18,7 +18,10 @@ Everything lives in a work directory you name. Nothing is installed on the machi
 ```sh
 go test -c -o "$W/queue.test" ./queue
 QUEUE_COMMIT=$(git rev-parse --short HEAD) bench/queue/liustack/run.sh "$W" > liustack.txt
+bench/queue/liustack/prefetch.sh "$W" > liustack-prefetch.txt
 ```
+
+`prefetch.sh` runs `BenchmarkConsume` with a Prefetch of 0, 10, 100 and 1000, in turns, for 10 rounds. It is the table of [docs/queue.md](../../docs/queue.md#prefetch).
 
 ## RabbitMQ
 
