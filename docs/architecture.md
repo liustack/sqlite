@@ -266,7 +266,7 @@ The engine is slower than the same C built by clang. On an Apple M4, work inside
 
 - **Nothing private to Go.** No `go:linkname` into the runtime, no reliance on how Go uses a register, and nothing the Go team may change in a release. Otherwise each Go version would need rechecking, and one could break the driver.
 - **The engine stays on the goroutine stack.** Running it on a stack of its own, as cgo, wazero, and purego do, would turn a C fault into a process crash instead of a panic of one call.
-- **No gain below the noise.** Any change that saves less than the 2 to 3% shift from where code lands in memory is not taken, however clean.
+- **Judged across code layouts.** Where code lands in memory moves `Scan` by up to 8% on an AMD EPYC 7B13, so one build against another can show a gain that is only a move. A change is timed across 16 layouts of the code and taken only when it holds across them ([measuring.md](measuring.md)). Every earlier speed change was timed again this way and held, some by less than first measured.
 - **The same bits on every target.** The math functions stay without fused multiply-add, so every platform gives the same result.
 - **SQLite's C stays as released.** Changes go in the generator, `engine/libc` or the Go host.
 

@@ -51,7 +51,7 @@ Each of these was tried or weighed, and left out on purpose:
 - **Checkpoint outside the write lock.** That would let writers proceed during a slow flush, but a program's own `PRAGMA wal_checkpoint` could then return busy, and fast disks got slower.
 - **Edit SQLite's C or the generated assembly by hand.** Compile options carry their reason. Everything SQLite needs from outside comes from a small libc or the Go host.
 - **Reach into Go's internals or run C on its own stack.** Both break across Go releases, and a fault on a separate C stack ends the whole process instead of one call.
-- **Take a gain smaller than noise.** A speedup under 2 to 3% is code layout noise and is not taken, no matter how clean the change.
+- **Judge a speedup on one build.** Where code lands in memory can hide a gain or invent one. On an AMD EPYC 7B13, the profile the engine is compiled with made `Scan` 1.7% faster in the build that ships and 10.5% faster across 16 layouts of the code. A speedup is taken only when it holds across those layouts ([measuring.md](measuring.md)).
 - **Ship a feature over a known bug.** Bugs are fixed when found, no matter how rare, unless every fix costs stability.
 
 ## How a change is judged
