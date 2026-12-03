@@ -820,27 +820,14 @@ func (c *consumer) run(ctx context.Context) error {
 		c.findStuck(allStuck)
 		if allStuck {
 			// No worker is free until a handler stuck returns: the messages
-			// taken ahead go back, and Consume takes none. It still looks
-			// whether the subscription is there, each poll.
+			// taken ahead go back.
 			c.giveBackAhead()
-		} else if free == 0 && ahead == 0 {
-			// With nothing to take, Consume still sees the database closed,
-			// also when no hold is renewed.
-			if err := c.ping(ctx); closedDB(err) {
-				return c.stop(err, errClosed)
-			}
-			// Read again: a handler may have returned while the ping
-			// waited for a connection.
-			if free, ahead, stuck = c.slots(); free > 0 || ahead > 0 || past(stuck) {
-				continue
-			}
-			d := c.cfg.t.poll // to look for handlers stuck
-			if !stuck.IsZero() {
-				d = min(d, time.Until(stuck))
-			}
-			sleep(d, ctx.Done(), c.freed, nil)
-			continue
 		}
+		// With no worker free and nothing to take ahead, Consume takes
+		// nothing. It still looks each poll whether the subscription is
+		// there and the database open, also while the results of handlers
+		// that returned cannot be written, and no hold is renewed.
+		look := allStuck || free == 0 && ahead == 0
 		// The signal is read before the table, so that a commit after the
 		// read ends the sleep.
 		_, fired := c.q.sig.Wait()
@@ -855,9 +842,10 @@ func (c *consumer) run(ctx context.Context) error {
 		took := false
 		switch {
 		case err != nil:
-		case allStuck:
+		case look:
 			// Nothing to take: a worker that is free again wakes it.
 			until, fired, freed = time.Now().Add(c.cfg.t.poll), nil, c.freed
+
 		case until.IsZero():
 			var taken int64
 			took = true
@@ -910,14 +898,6 @@ func (c *consumer) run(ctx context.Context) error {
 			}
 		}
 	}
-}
-
-// ping gives the error of a database that was closed. It waits for a
-// connection up to a poll: an error then says nothing of the database.
-func (c *consumer) ping(ctx context.Context) error {
-	pctx, cancel := context.WithTimeout(ctx, c.cfg.t.poll)
-	defer cancel()
-	return c.q.db.PingContext(pctx)
 }
 
 // past says that t is set and has come.
