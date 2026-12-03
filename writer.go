@@ -73,11 +73,24 @@ type writeLock struct {
 	// attached says the file is replicated (replhook.AttachOpen). Guarded by
 	// writeLocks.
 	attached bool
-	// replOn is attached, guarded by l.mu instead, for release. replGen
-	// counts the times replication of the file started and ended: a
-	// connection that last set itself up for another one does it again
-	// before its next statement (conn.checkReplication). Both change with
-	// writeLocks and l.mu held, together with attached.
+	// follow says another process replicates the file and this one called
+	// replica.Start (replhook.Follow), and probed that another process
+	// holds the lock of its staging, as the driver last looked
+	// (replhook.Held), which it does as a connection opens and before a
+	// checkpoint. started is attached or follow, read without a lock. All
+	// three change with writeLocks and l.mu held.
+	follow, probed bool
+	started        atomic.Bool
+	// probeAt and probeSalt are the WAL as it was when the driver last
+	// looked while probed. Only the holder of the lock reads and writes
+	// them.
+	probeAt   int64
+	probeSalt uint32
+	// replOn says the connections of the file are set up for replication:
+	// attached, follow or probed, guarded by l.mu, for release. replGen
+	// counts the times it changed: a connection that last set itself up
+	// for another one does it again before its next statement
+	// (conn.checkReplication). Both change with writeLocks and l.mu held.
 	replOn  bool
 	replGen atomic.Uint32
 	// attachRefs counts the references of attachments (ATTACH) among refs.
@@ -290,12 +303,11 @@ func findWriteLock(file os.FileInfo) *writeLock {
 	return nil
 }
 
-// openWriteLock is the write lock of path for c, a new connection, and
-// whether the file is replicated.
-func openWriteLock(path string, c *conn) (l *writeLock, attached bool, err error) {
+// openWriteLock is the write lock of path for c, a new connection.
+func openWriteLock(path string, c *conn) (l *writeLock, err error) {
 	file, err := fileOf(path)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	writeLocks.Lock()
 	defer writeLocks.Unlock()
@@ -305,7 +317,7 @@ func openWriteLock(path string, c *conn) (l *writeLock, attached bool, err error
 	l.refs++
 	l.conns = append(l.conns, c)
 	c.replGen = l.replGen.Load()
-	return l, l.attached, nil
+	return l, nil
 }
 
 // closeWriteLock gives back a reference to l: of c, a connection of the
@@ -421,10 +433,15 @@ func (l *writeLock) release(c *conn) {
 			l.mu.Lock()
 		}
 		l.n.walFrames.Store(int64(frames))
-		if !l.replOn && !l.wrote && !c.settingUp && c.walMoved(l, frames, salt) {
+		if !l.started.Load() && !l.wrote && !c.settingUp && c.walMoved(l, frames, salt) {
 			l.wrote = true
 			l.wroteSet.Store(true)
 			markWritten(l.path, l.file)
+		}
+		if c.probeDue(l, int64(frames), salt) {
+			l.mu.Unlock()
+			l.probe(l.path)
+			l.mu.Lock()
 		}
 		if f := l.committed.Load(); f != nil {
 			l.mu.Unlock()

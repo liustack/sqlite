@@ -28,6 +28,8 @@ func init() {
 	replhook.Lock = lockFile
 	replhook.TryLock = tryLockFile
 	replhook.SetStats = setReplicaStats
+	replhook.Follow = follow
+	replhook.LastCommit = lastCommit
 }
 
 // attachOpen is replhook.AttachOpen.
@@ -64,11 +66,13 @@ func attachOpen(ctx context.Context, path string, committed func(frames, salt ui
 	case l.wrote || before:
 		err = fmt.Errorf("%w: %s", replhook.ErrWritten, path)
 	default:
-		l.attached, l.replOn = true, true
+		// What the driver probed was this process's own lock, taken
+		// by replica.Start.
+		l.attached, l.probed = true, false
 		if committed != nil {
 			l.committed.Store(&committed)
 		}
-		l.replGen.Add(1)
+		l.setRepl()
 	}
 	l.mu.Unlock()
 	writeLocks.Unlock()
@@ -104,12 +108,137 @@ func (l *writeLock) detacher() func() {
 func (l *writeLock) unattach() {
 	writeLocks.Lock()
 	l.mu.Lock()
-	l.attached, l.replOn = false, false
-	l.replGen.Add(1)
+	l.attached = false
+	l.setRepl()
 	l.mu.Unlock()
 	l.committed.Store(nil)
 	l.n.replica.Store(nil)
 	writeLocks.Unlock()
+}
+
+// setRepl sets replOn and started from attached, follow and probed, and
+// moves replGen on, so that each connection sets itself up again before its
+// next statement. writeLocks and l.mu are held.
+func (l *writeLock) setRepl() {
+	l.replOn = l.attached || l.follow || l.probed
+	l.started.Store(l.attached || l.follow)
+	l.replGen.Add(1)
+}
+
+// follow is replhook.Follow.
+func follow(ctx context.Context, path string) (unfollow func(), err error) {
+	file, err := fileOf(path)
+	if err != nil {
+		return nil, err
+	}
+	before := wasWritten(identify(path, file))
+	writeLocks.Lock()
+	l := findWriteLock(file)
+	if l == nil {
+		l = newWriteLock(file, path)
+	}
+	l.refs++
+	writeLocks.Unlock()
+	if err := l.acquire(ctx, math.MaxInt64); err != nil {
+		closeWriteLock(l, nil)
+		return nil, err
+	}
+	writeLocks.Lock()
+	l.mu.Lock()
+	switch {
+	case l.attached || l.follow:
+		err = errors.New("sqlite: " + path + " is replicated already")
+	case l.attachRefs > 0:
+		err = errors.New("sqlite: " + path + " is attached to a connection (ATTACH): writes through it would not be replicated")
+	case l.wrote || before:
+		err = fmt.Errorf("%w: %s", replhook.ErrWritten, path)
+	default:
+		l.follow = true
+		l.setRepl()
+	}
+	l.mu.Unlock()
+	writeLocks.Unlock()
+	l.release(nil)
+	if err != nil {
+		closeWriteLock(l, nil)
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			writeLocks.Lock()
+			l.mu.Lock()
+			l.follow = false
+			l.setRepl()
+			l.mu.Unlock()
+			writeLocks.Unlock()
+			closeWriteLock(l, nil)
+		})
+	}, nil
+}
+
+// lastCommit is replhook.LastCommit.
+func lastCommit(path string) (frames, salt uint32, ok bool) {
+	file, err := fileOf(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	writeLocks.Lock()
+	l := findWriteLock(file)
+	writeLocks.Unlock()
+	if l == nil {
+		return 0, 0, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return uint32(l.walLast), l.walLastSalt, l.walKnown
+}
+
+// probe looks whether another process holds the lock of the staging of
+// the file of l (replhook.Held), unless this process replicates it or
+// follows: the connections of the file are set up for replication while
+// one does, so that what they write stays in the WAL for it. It reads the
+// file system, and is called with no lock of the driver held: as a
+// connection of the file opens, and before a checkpoint.
+func (l *writeLock) probe(path string) (held bool) {
+	if l.started.Load() {
+		return false
+	}
+	held = replhook.Held(path)
+	writeLocks.Lock()
+	l.mu.Lock()
+	if !l.attached && !l.follow && l.probed != held {
+		l.probed = held
+		l.setRepl()
+	}
+	l.mu.Unlock()
+	writeLocks.Unlock()
+	return held
+}
+
+// probeEvery is the frames the WAL grows by, while another process holds
+// the lock of the staging of the file, between two looks at that lock: as
+// often as the automatic checkpoints the driver would run with SQLite's
+// default wal_autocheckpoint.
+const probeEvery = 1000
+
+// probeDue says the driver should look at the lock of the staging again:
+// another process held it at the last look, and the WAL, of frames frames
+// and salt salt now, has grown by probeEvery frames since, or started over.
+// c holds the write lock l. l.mu is held.
+func (c *conn) probeDue(l *writeLock, frames int64, salt uint32) bool {
+	if !l.probed || l.attached || l.follow {
+		return false
+	}
+	if salt != l.probeSalt || frames < l.probeAt {
+		l.probeSalt, l.probeAt = salt, frames
+		return false
+	}
+	if frames-l.probeAt < probeEvery {
+		return false
+	}
+	l.probeAt = frames
+	return true
 }
 
 // checkReplication sets c up for the replication of its file as it is now,
@@ -165,10 +294,10 @@ func (c *conn) replicate(on bool) error {
 }
 
 // noteWAL notes the WAL as c takes the write lock, while the file is not
-// known to be written (walMoved). Once it is, or while c is set up for
-// replication, it runs nothing.
+// known to be written (walMoved). Once it is, or while this process
+// replicates the file or follows its replication, it runs nothing.
 func (c *conn) noteWAL() {
-	if c.wl == nil || c.replicated || c.wl.wroteSet.Load() {
+	if c.wl == nil || c.wl.started.Load() || c.wl.wroteSet.Load() {
 		return
 	}
 	c.holdFrames, c.holdSalt, c.holdOK = c.c.WALNow()

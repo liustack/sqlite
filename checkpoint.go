@@ -80,6 +80,9 @@ func (c *conn) walDue(l *writeLock, frames int64, salt uint32) bool {
 // again, as SQLite does at each commit past wal_autocheckpoint. Stats counts
 // it and its time all the same.
 func (c *conn) checkpoint(l *writeLock, frames int64) {
+	if l.probe(l.path) {
+		return
+	}
 	l.otherWrote.Store(false)
 	start := time.Now()
 	saw, _, err := c.c.Checkpoint(csqlite.CheckpointPassive)
@@ -131,6 +134,9 @@ func (c *conn) walMissed(l *writeLock, frames int64, salt uint32) bool {
 // the same. One that could not run is tried again at the next commit, as
 // the automatic one. It is called without l.mu.
 func (c *conn) checkpointAgain(l *writeLock) {
+	if l.probe(l.path) {
+		return
+	}
 	start := time.Now()
 	_, _, err := c.c.Checkpoint(csqlite.CheckpointPassive)
 	l.n.checkpoints.Add(1)

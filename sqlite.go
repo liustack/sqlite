@@ -282,9 +282,15 @@ func (c *Connector) setUp(conn *conn) error {
 	var attached bool
 	if path := cc.Filename("main"); path != "" {
 		var err error
-		if conn.wl, attached, err = openWriteLock(path, conn); err != nil {
+		if conn.wl, err = openWriteLock(path, conn); err != nil {
 			return err
 		}
+		// Another process may replicate the file: the connection then
+		// writes as its replicator needs.
+		conn.wl.probe(path)
+		conn.wl.mu.Lock()
+		attached, conn.replGen = conn.wl.replOn, conn.wl.replGen.Load()
+		conn.wl.mu.Unlock()
 		cc.SetBusy(conn.busyWait, conn.noteLock)
 	} else {
 		cc.SetBusy(conn.busyWait, nil)

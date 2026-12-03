@@ -11,6 +11,8 @@ package replhook
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -90,3 +92,42 @@ type Stats struct {
 // function must return soon and take no lock a write holds. SetStats fails
 // when the file is not attached.
 var SetStats func(path string, stats func() Stats) error
+
+// LockFile is the lock of the staging of the database file db, which the
+// process that replicates db holds (an flock on unix, LockFileEx on
+// windows): <db>-replica/lock. The lock goes with the process.
+func LockFile(db string) string {
+	return filepath.Join(db+"-replica", "lock")
+}
+
+// Held says another process holds the lock of the staging of the database
+// file db, LockFile(db): it replicates db. It takes a shared lock of the
+// file for a moment, so a process that tries to take the lock just then
+// fails, and tries again. It creates nothing, and a lock file that is not
+// there is held by no one.
+func Held(db string) bool {
+	f, err := os.Open(LockFile(db))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return heldFile(f)
+}
+
+// Follow sets the database file path up as a file another process
+// replicates, for every connection the driver has open to it and opens
+// from then on, until unfollow: no automatic checkpoints, and the PRAGMAs
+// that would checkpoint refused, as AttachOpen does, so that the frames of
+// this process stay in the WAL for the process that stages them. It takes
+// the file's write lock as a writer does, waiting until ctx is done, and
+// fails as AttachOpen does when a statement of this process wrote to the
+// file before (ErrWritten), or the file is attached to a connection
+// (ATTACH). AttachOpen may come while it follows, when this process takes
+// over.
+var Follow func(ctx context.Context, path string) (unfollow func(), err error)
+
+// LastCommit is the WAL of the database file path as the last writer of
+// this process that gave the file's write lock back saw it: its length in
+// frames, and its salt (csqlite.Conn.WALNow). ok is false when no writer
+// of this process did while the driver had the file open.
+var LastCommit func(path string) (frames, salt uint32, ok bool)
