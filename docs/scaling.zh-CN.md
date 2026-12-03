@@ -5,7 +5,7 @@ read_when:
   - 要决定是否把数据库拆成多个文件，怎么拆
   - 被问到 SQLite 在一台服务器上能撑到多大
   - 给有多个数据库文件的程序配置复制、队列或备份
-translatedFrom: 0ee5bb192f86
+translatedFrom: 21ffff70e0d7
 ---
 
 # 一个 SQLite 文件写不动了怎么办
@@ -119,7 +119,7 @@ Mac 上的测量还显示，CPU 没有空转，磁盘也没到上限。多花的
 - **一个事务不能跨多个文件。** `ATTACH` 能让一个连接用两个文件，但在 WAL 模式下 SQLite 对每个文件各自提交：写两个文件的提交进行到一半机器挂了，可能一个文件有这些改动，另一个没有（见 [SQLite 文档](https://www.sqlite.org/lang_attach.html)）。驱动也不会合并这样的写入。规划数据时，让每次写入都不需要同时动两个文件。
 - **外键不能跨文件。** 外键只写父表的表名，不带数据库名，所以父表必须在同一个文件里：`REFERENCES b.p(id)` 是语法错误。这个检查放在程序里做，或者把两张表放在一起。
 - **`ATTACH` 只用来读。** 执行过 `ATTACH` 的连接永远退出合并提交，它的写事务要拿所有被附加文件的写锁，那些文件的写者都得等它（见 [database-is-locked.zh-CN.md](database-is-locked.zh-CN.md#什么情况下还会碰上)）。标明只读的事务不拿写锁，所以在一个只读事务里读两个文件没问题。有复制的文件根本不能被附加。
-- **每个文件一个 `sqlite.Open`，一个 `replica.New`，一份备份。** 每个复制器有自己的 goroutine、暂存目录、URL 和到存储的连接（见 [replication.zh-CN.md](replication.zh-CN.md#开始)）。机器丢了以后每个文件各自恢复，所以各文件之间最多可能差约一秒。
+- **每个文件一个 `sqlite.Open`，一个 `replica.Start`，一份备份。** 每个复制器有自己的 goroutine、暂存目录、URL 和到存储的连接（见 [replication.zh-CN.md](replication.zh-CN.md#开始)）。机器丢了以后每个文件各自恢复，所以各文件之间最多可能差约一秒。
 - **跨文件的联表和统计在 Go 里做。** 每个文件各读一遍，在程序里把结果合起来。
 
 ## 能走多远

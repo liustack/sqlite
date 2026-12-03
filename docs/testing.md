@@ -75,7 +75,7 @@ A change to how the VFS writes or syncs must keep these tests failing when a syn
 `replica`'s `TestPowerLoss` (`replica/powerloss_test.go`, which needs a store, see [below](#the-s3-client-and-the-replica)) plays a power loss on a machine that replicates its database. Beyond the database VFS log, it records what the replicator does to its staged files (`capture.SetTrace`: each file created, written, synced, renamed and removed, plus each folder sync), and a proxy records every upload and delete the store received and answered. A power loss leaves the database files and staged files in the states described above. The store holds everything it answered for, and each upload or delete in flight either arrived or did not. Then:
 
 - The replica alone must restore a sound database at a commit, including every commit after which a `Sync` returned.
-- `New` must continue from what is on disk with no error. With `synchronous=FULL`, the database must hold every commit that returned. One more commit and a `Sync` must succeed, and the replica must then restore the database as it is.
+- `Start` must continue from what is on disk with no error. With `synchronous=FULL`, the database must hold every commit that returned. One more commit and a `Sync` must succeed, and the replica must then restore the database as it is.
 - With `synchronous=FULL`, no full copy may follow because the database is never behind the staged files. With NORMAL, commits since the last checkpoint can be lost, and a full copy brings the replica back to the database.
 
 The cases cover `synchronous` FULL, NORMAL, and FULL over two seconds while the replicator also compacts into levels 1 and 2, takes snapshots and deletes what retention lets go. `POWERLOSS_POINTS` defaults to 15 here (5 with `-short`), each played four ways, and `POWERLOSS_KEEP` works as above. A change to how the replicator stages, uploads or removes a file must keep the test failing when a step is left out: without syncing a staged file, without syncing the folder after a file is renamed, or when the last staged file is removed once uploaded, the test fails within its first moments.
@@ -176,16 +176,16 @@ The tests in `replica` rebuild the database from the files in the store and chec
 - `TestTwoReplicators`: two replicators with the same history write to one replica. The second must stop with `ErrConflict` at its first file, and the replica must hold the first replicator's database.
 - `TestStaleReplicator`: cuts the second replicator off from the store while the first uploads, compacts and deletes the level 0 files the second would write. Once back, the second must stop with `ErrConflict` and upload nothing.
 - `TestRecheckLostAnswer`: drops the answer to an upload the store took, then moves the clock past that check window. The replicator must see the file is its own and continue.
-- `TestProbeLostAnswer`: drops the answer to the first PUT of `New`'s store check. Sent again, it gets 412, and `New` must continue.
+- `TestProbeLostAnswer`: drops the answer to the first PUT of `Start`'s store check. Sent again, it gets 412, and `Start` must continue.
 - `TestCloseHoldsStaging`: starts a second replicator while `Close` uploads what it staged. It must fail until that upload finishes.
 - `TestCloseEndsSync`: closes while a Sync upload hangs. When Close returns, the Sync must have ended, and a Sync after Close must fail.
-- `TestDiverged`: checks that a replica written from another database is refused, and can be taken over with `FreshStart`.
+- `TestDiverged`: checks that a replica written from another database is refused with an error that names the replica's end, the database and `replica.Replace`, and can be taken over with `Replace`.
 - `Restore` tests: restore every TXID and the time after each, refuse a replica with a missing, damaged or wrong file (including one cut where ltx's decoder would panic, and one whose checksums all agree while `integrity_check` fails), and continue replicating from a restored database.
 - `TestRestoreLevels`: restores from a snapshot and compacted files at each TXID where a file ends and at each time.
 - `TestRestoreBadTime`: puts a later time in the last file's header while leaving its checksum as it was. Restoring to a time after every state must fail instead of returning an older one.
 - `TestRestoreBadTimeLevels`: pairs a level 0 file made after that time with a level 1 file whose time was damaged. Restore must check both and fail.
 - `TestRestoreFileGone`: deletes a file the restore planned to read right before it reads it. Restore must plan again and return the same state from the remaining files.
-- `TestCompactLeftovers`: leaves files from a killed compaction in a folder whose name contains glob characters. The next New must remove them.
+- `TestCompactLeftovers`: leaves files from a killed compaction in a folder whose name contains glob characters. The next Start must remove them.
 - `TestCompactDirMode`: checks that only the user can read the compaction folder.
 - `TestCompactLeftoversLink`: names the database through a link to its file and checks that leftovers are removed from the folder of the file.
 - `TestMergeCanceled`: merges with an ended context and checks that the merge stops with its error, since ltx's Compactor does not look at it.
@@ -196,6 +196,15 @@ The tests in `replica` rebuild the database from the files in the store and chec
 - `TestSyncStopped`: checks that Sync resumes from stopped staging at once, without waiting for background uploads.
 - `TestCloseStagingStopped`: closes while staging is stopped at `StagingLimit` with the store back up. The replica must restore the database including what was committed while staging was stopped.
 - `TestCloseStagingStoppedFails`: makes the first upload of that Close fail. Close must return `ErrStagingFull`, and the next replicator must upload the rest.
+- `TestStartFrom`: the table of what `Start` does with each database (empty or not), staging folder, replica end and rollback mark.
+- `TestStartNoCommitMissed`: holds the write lock while `Start` and 64 writers queue for it, so that the writers' statements, which started before the attach, commit after it. The replica must hold every write that returned, with no full copy.
+- `TestStartExistingConnections`, `TestStartAttachedConn`, `TestStartStmtPrepared`: connections open before `Start`, one of them with another database attached and SQLite's own automatic checkpoints, and a `PRAGMA wal_checkpoint` prepared before. None may checkpoint the file once `Start` returned: no full copy may follow.
+- `TestStartLateCheckpointFullCopy`: checkpoints the file from outside the driver after `Start`, as a statement that started before it could once. A full copy must follow, and the replica must be whole.
+- `TestStartAfterWriteFails`: a write of the program before `Start` must fail it, with nothing replicated.
+- `TestStartRestoresEmpty`, `TestStartRestoreCookie`, `TestStartRestorePageSize`, `TestStartRestoreWriteDuringDownload`: on a new machine, `Start` must restore the replica into the empty database with no upload, the connections open before must read the restored schema, a replica of another page size must be restored with the database's and uploaded whole, and a write from another process during the download must fail `Start` and leave the database as it is.
+- `TestRollback`, `TestRollbackReplicaMoved`: after a `Restore` to an earlier time, the next `Start` must upload the database as the replica's next state once, and must fail with `ErrDiverged`, uploading nothing, when another replicator wrote to the replica since.
+- `TestCloseBounded`, `TestCloseBusyConn`: `db.Close` must return within its time when the store does not answer or a connection holds a write transaction, and the next `Start` must upload what is left.
+- `TestDocExamples`: each Go block of docs/replication.md is in `replica/doc_example_test.go` as it is, and a test runs it.
 - `TestNoSecrets`: collects every error and status a program sees from a store that puts request headers in its errors, and checks that neither the secret nor the session token appears.
 
 In `replica/internal/s3`:
