@@ -464,3 +464,86 @@ func DropMark(path string) error {
 	}
 	return syncDir(filepath.Dir(markName(path)))
 }
+
+// A FillMark is what Open writes before it copies a database into an empty
+// one (Plan.Fill): the state copied, and its page 1. A database copied into
+// is that state but for page 1, whose schema cookie and change counter are
+// those of the database before (Plan.Page1).
+type FillMark struct {
+	TXID  ltx.TXID
+	Post  ltx.Checksum
+	Page1 []byte
+}
+
+// fillName is the file of the FillMark of the database path.
+func fillName(path string) string { return filepath.Join(path+"-replica", "fill") }
+
+// fillMagic starts a FillMark file.
+const fillMagic = "ltxfill1"
+
+// WriteFill writes m for the database path, durably.
+func WriteFill(path string, m FillMark) error {
+	b := make([]byte, 0, len(fillMagic)+20+len(m.Page1)+8)
+	b = append(b, fillMagic...)
+	b = binary.BigEndian.AppendUint64(b, uint64(m.TXID))
+	b = binary.BigEndian.AppendUint64(b, uint64(m.Post))
+	b = binary.BigEndian.AppendUint32(b, uint32(len(m.Page1)))
+	b = append(b, m.Page1...)
+	b = binary.BigEndian.AppendUint64(b, crc64.Checksum(b, crc64.MakeTable(crc64.ISO)))
+	name := fillName(path)
+	tmp := name + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = rename(tmp, name)
+	}
+	if err != nil {
+		remove(tmp)
+		return err
+	}
+	return syncDir(filepath.Dir(name))
+}
+
+// ReadFill reads the FillMark of the database path: ok is false when there
+// is none.
+func ReadFill(path string) (m FillMark, ok bool, err error) {
+	b, err := os.ReadFile(fillName(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return FillMark{}, false, nil
+	} else if err != nil {
+		return FillMark{}, false, err
+	}
+	bad := fmt.Errorf("capture: the mark %s is damaged", fillName(path))
+	n := len(fillMagic) + 20
+	if len(b) < n+8 || string(b[:len(fillMagic)]) != fillMagic {
+		return FillMark{}, false, bad
+	}
+	size := int(binary.BigEndian.Uint32(b[n-4:]))
+	if len(b) != n+size+8 || binary.BigEndian.Uint64(b[n+size:]) != crc64.Checksum(b[:n+size], crc64.MakeTable(crc64.ISO)) {
+		return FillMark{}, false, bad
+	}
+	m.TXID = ltx.TXID(binary.BigEndian.Uint64(b[len(fillMagic):]))
+	m.Post = ltx.Checksum(binary.BigEndian.Uint64(b[len(fillMagic)+8:]))
+	m.Page1 = b[n : n+size]
+	return m, true, nil
+}
+
+// DropFill removes the FillMark of the database path, if any, durably.
+func DropFill(path string) error {
+	err := os.Remove(fillName(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(fillName(path)))
+}

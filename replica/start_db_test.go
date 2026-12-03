@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -490,15 +491,77 @@ func TestStartRestoresEmpty(t *testing.T) {
 	if !strings.Contains(l.String(), "restored the database") || !strings.Contains(l.String(), "txid="+end.String()) {
 		t.Fatalf("logged %q", l.String())
 	}
+	// The copy is the replica's end but for page 1 (SQLite gives it the
+	// schema cookie and the change counter of the new database), which goes
+	// up alone.
 	syncNow(t, &testReplica{r, db})
-	if s := r.Status(); s.Latest.TXID != uint64(end) {
+	if s := r.Status(); s.Latest.TXID != uint64(end)+1 {
 		t.Fatalf("the replica ends at %d after a restore of %s", s.Latest.TXID, end)
+	}
+	if n := onePage(t, cfg, end+1); n != 1 {
+		t.Fatalf("TXID %s holds %d pages, want page 1 alone", end+1, n)
+	}
+	if _, ok, err := capture.ReadFill(r.name); err != nil || ok {
+		t.Fatalf("the mark of the copy is still there: %v", err)
 	}
 	run(t, db, "INSERT INTO t VALUES ('d')")
 	syncNow(t, &testReplica{r, db})
 	sameAs(t, cfg, name)
 	if n := r.c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies", n)
+	}
+}
+
+// onePage is how many pages the level 0 file of txid in the replica holds.
+func onePage(t *testing.T, cfg config, txid ltx.TXID) int {
+	t.Helper()
+	c, path := client(t, cfg)
+	body, err := c.Get(context.Background(), levelKey(path, 0, txid, txid), 0, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	dec := ltx.NewDecoder(body)
+	if err := dec.DecodeHeader(); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	data := make([]byte, dec.Header().PageSize)
+	for {
+		var ph ltx.PageHeader
+		if err := dec.DecodePage(&ph, data); errors.Is(err, io.EOF) {
+			return n
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+}
+
+// A new database whose DSN sets user_version holds nothing all the same:
+// Start restores the replica into it, user_version with it.
+func TestStartRestoreDSNUserVersion(t *testing.T) {
+	cfg := testConfig(t)
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	r0 := newReplica(t, name0, cfg)
+	run(t, openDB(t, name0), "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)", "PRAGMA user_version=5")
+	syncNow(t, r0)
+	if err := r0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(t.TempDir(), "app.db")
+	db, err := sqlite.Open(name + "?_pragma=user_version(3)&_pragma=application_id(7)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := startOn(t, db, cfg)
+	var v, n int
+	if err := db.QueryRow("SELECT user_version, (SELECT count(*) FROM t) FROM pragma_user_version").Scan(&v, &n); err != nil || v != 5 || n != 1 {
+		t.Fatalf("user_version %d, %d rows, %v: want the replica's 5 and 1", v, n, err)
+	}
+	if c := r.c.FullCopies(); c != 0 {
+		t.Fatalf("%d full copies", c)
 	}
 }
 
@@ -527,9 +590,9 @@ func TestStartRestoreCookie(t *testing.T) {
 	if got := dump(t, name); got != want {
 		t.Fatalf("restored\n%s\nwant\n%s", got, want)
 	}
-	// Staged from where the replica ends, at its checksum: a write goes
-	// on with no full copy.
-	if r.c.TXID() != end || r.c.FullCopies() != 0 {
+	// Staged from where the replica ends, at its checksum, with page 1
+	// next: a write goes on with no full copy.
+	if r.c.TXID() != end+1 || r.c.FullCopies() != 0 {
 		t.Fatalf("staging at TXID %s with %d full copies, the replica ends at %s", r.c.TXID(), r.c.FullCopies(), end)
 	}
 	run(t, db, "INSERT INTO t VALUES ('d')")

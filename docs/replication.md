@@ -77,7 +77,7 @@ On a new machine, run the same lines. `sqlite.Open` makes an empty database, and
 level=INFO msg="replica: restored the database" db=/srv/app.db url=s3://my-bucket/app.db txid=0000000000000722 took=4.1s
 ```
 
-"Empty" means the database holds nothing at all: no table, no page but the first, a schema version, `user_version` and `application_id` of 0, and nothing in the WAL. Replacing it loses nothing. A URL whose path has a typo points to an empty replica, and `Start` cannot tell that from a first start: it starts a new replica there. Check the URL in that log line. A bucket, an endpoint or credentials that are wrong are errors.
+"Empty" means the database holds no data: nothing in `sqlite_schema` (no table, index, view or trigger), no page but the first, and nothing in the WAL. `user_version` and `application_id` do not count, so a DSN may set them: the restored database has the replica's. Replacing it loses nothing. SQLite gives the restored database the schema version and change counter of the new one, so its first page differs from the replica's: `Start` uploads that one page as the replica's next state, not the database. A URL whose path has a typo points to an empty replica, and `Start` cannot tell that from a first start: it starts a new replica there. Check the URL in that log line. A bucket, an endpoint or credentials that are wrong are errors.
 
 If the replica's pages are of another size than the new database's (8192 bytes against the default 4096, say), the database is restored with its own page size and uploaded whole as the replica's next state, with a warning in the log. To keep 8192, open the database with `_pragma=page_size(8192)`.
 

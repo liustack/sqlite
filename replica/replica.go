@@ -193,6 +193,7 @@ type replicator struct {
 	restored  *restored
 	rolled    bool // it uploads the database restored to an earlier state
 	dropMark  bool // the mark of a restore is done with once start succeeds
+	dropFill  bool // the mark of a copy into the database is done with once start succeeds
 	unbind    func()
 	db        *sql.DB
 	closeOnce sync.Once
@@ -362,6 +363,11 @@ func start(ctx context.Context, db *sql.DB, store Store, replace bool, opts []Op
 		// The mark was for this start, or for a database gone: what it
 		// asked for is staged.
 		if err := capture.DropMark(name); err != nil {
+			return fail(err)
+		}
+	}
+	if r.dropFill {
+		if err := capture.DropFill(name); err != nil {
 			return fail(err)
 		}
 	}
@@ -636,11 +642,20 @@ func (r *replicator) plan(ctx context.Context, st capture.State, replace bool) (
 	if marked && !st.Empty {
 		m = &mark
 	}
-	d, err := decide(r.end, st, m, replace)
+	filled, isFilled, err := capture.ReadFill(r.name)
+	if err != nil {
+		return capture.Plan{}, err
+	}
+	var f *capture.FillMark
+	if isFilled && !st.Empty {
+		f = &filled
+	}
+	d, err := decide(r.end, st, m, f, replace)
 	if err != nil {
 		return capture.Plan{}, r.diverged(err, st, m)
 	}
 	r.dropMark = marked && (st.Empty || d == next)
+	r.dropFill = isFilled || d == fill // a fill writes one
 	end := capture.Restart{TXID: r.end.txid, Post: r.end.post}
 	switch d {
 	case resume:
@@ -654,6 +669,9 @@ func (r *replicator) plan(ctx context.Context, st capture.State, replace bool) (
 		return capture.Plan{At: &end}, nil
 	case atOrNext:
 		return capture.Plan{At: &end, AtCopy: true}, nil
+	case filledAt:
+		// A copy into this database did not get to its end.
+		return capture.Plan{At: &end, AtCopy: true, Page1: f.Page1}, nil
 	case fill:
 		return r.fill(ctx, st)
 	}
@@ -686,6 +704,10 @@ func (r *replicator) fill(ctx context.Context, st capture.State) (capture.Plan, 
 	}
 	os.Remove(p.last)
 	r.restored = &restored{tmp: p.tmp, txid: p.txid}
+	page1, err := readPage1(p.tmp, p.pageSize)
+	if err != nil {
+		return capture.Plan{}, err
+	}
 	if r.opt.restoredHook != nil {
 		r.opt.restoredHook()
 	}
@@ -709,8 +731,22 @@ func (r *replicator) fill(ctx context.Context, st capture.State) (capture.Plan, 
 		plan.Restart = &end
 		return plan, nil
 	}
-	plan.At, plan.AtCopy = &end, true
+	plan.At, plan.AtCopy, plan.Page1 = &end, true, page1
 	return plan, nil
+}
+
+// readPage1 is page 1 of the database file name, of pages of size bytes.
+func readPage1(name string, size int) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	page := make([]byte, size)
+	if _, err := f.ReadAt(page, 0); err != nil {
+		return nil, err
+	}
+	return page, nil
 }
 
 // stagedName is the file of the staged file f.
@@ -728,6 +764,7 @@ const (
 	at                       // go on from the replica's end, where the database is, else ErrDiverged
 	atOrNext                 // go on from the replica's end, where the database is, else next
 	fill                     // upload what is staged, restore the replica and copy it into the database
+	filledAt                 // go on from the replica's end, which a copy whose start did not end put in the database
 )
 
 // errApart is the error of decide when the database and the replica went
@@ -735,9 +772,9 @@ const (
 var errApart = errors.New("apart")
 
 // decide is what start does, from where the replica ends, what is staged,
-// whether the database holds nothing, and the mark of a restore to an
-// earlier state (nil for none).
-func decide(end remoteEnd, st capture.State, mark *capture.Mark, replace bool) (decision, error) {
+// whether the database holds nothing, the mark of a restore to an earlier
+// state and the mark of a copy into the database (nil for none).
+func decide(end remoteEnd, st capture.State, mark *capture.Mark, filled *capture.FillMark, replace bool) (decision, error) {
 	var pending []capture.StagedFile
 	for _, f := range st.Staged {
 		if f.TXID > end.txid {
@@ -765,6 +802,8 @@ func decide(end remoteEnd, st capture.State, mark *capture.Mark, replace bool) (
 		return next, nil
 	case mark != nil:
 		return 0, errApart
+	case filled != nil && filled.TXID == end.txid && filled.Post == end.post:
+		return filledAt, nil
 	case end.txid == 0 && len(st.Staged) > 0 && !on:
 		// Staged for another replica: nothing can go apart.
 		return first, nil

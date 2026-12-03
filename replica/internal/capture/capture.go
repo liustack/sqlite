@@ -130,10 +130,9 @@ type State struct {
 	// Staged are the staged files in TXID order (their headers and
 	// trailers, not checked).
 	Staged []StagedFile
-	// Empty says the database holds nothing: a page or none, a schema
-	// cookie, user_version and application_id of 0, and no frame in the
-	// WAL. Any table, and any write that changed the database, makes one
-	// of them other.
+	// Empty says the database holds no data: a page or none, nothing in
+	// sqlite_schema, and no frame in the WAL. user_version and
+	// application_id do not count: a Fill brings its own.
 	Empty bool
 	// PageSize is the page size of the database.
 	PageSize int
@@ -143,11 +142,14 @@ type State struct {
 // files, or stages a full copy as the first TXID when there are none.
 type Plan struct {
 	// Fill, when not "", is a database file in rollback journal mode that
-	// Open copies into the database, with the driver's write lock held,
-	// once it finds the database still empty (else ErrNotEmpty). The page
-	// sizes must be the same. The schema cookie of the database is then the
-	// one of Fill, as no connection has seen that value: each reads the
-	// schema again.
+	// Open copies into the database (SQLite's backup, one transaction), with
+	// the driver's write lock held, once it finds the database still empty
+	// (else ErrNotEmpty). The page sizes must be the same. Fill is the
+	// state At (whose page 1 is Page1), or the one Restart stages after.
+	// Before the copy, Open writes a mark with that state and Page1
+	// (WriteFill), which the caller drops once Open returned: after a
+	// crash, the next Open goes on from the mark (At with AtCopy, and
+	// Page1).
 	Fill string
 	// Restart, when set, drops the staged files and stages a full copy.
 	Restart *Restart
@@ -158,6 +160,11 @@ type Plan struct {
 	// an error under ErrNotAt when not.
 	At     *Restart
 	AtCopy bool
+	// Page1, when not nil, is page 1 of At. A database that is At but for
+	// page 1, as after a Fill (SQLite gives the copy the schema cookie and
+	// the change counter of the database it copies into), goes on from At
+	// with its page 1 staged as the next TXID.
+	Page1 []byte
 	// Uploaded, when above 0, is the last TXID uploaded now, past
 	// Options.Uploaded.
 	Uploaded ltx.TXID
@@ -390,7 +397,7 @@ func (c *Capturer) open(ctx context.Context) error {
 	defer c.goLong()()
 	c.detach, err = replhook.AttachOpen(ctx, c.path, c.committed, func() error {
 		if plan.Fill != "" {
-			if err := c.fill(plan.Fill); err != nil {
+			if err := c.fill(plan); err != nil {
 				return err
 			}
 		}
@@ -453,44 +460,51 @@ func (c *Capturer) empty() (bool, error) {
 	if h.MaxFrame > 0 || size > 1 {
 		return false, nil
 	}
-	for _, p := range []string{"schema_version", "user_version", "application_id"} {
-		if v, err := pragma(c.conn, p); err != nil || v != "0" {
-			return false, err
-		}
+	// user_version and application_id, which a PRAGMA of a DSN may set as
+	// a connection opens, hold no data: the copy brings its own.
+	s, _, err := c.conn.Prepare("SELECT 1 FROM sqlite_schema LIMIT 1")
+	if err != nil {
+		return false, err
 	}
-	return true, nil
+	defer s.Finalize()
+	row, err := s.Step()
+	return err == nil && !row, err
 }
 
-// fill copies the database name into the database, which must be empty
+// fill copies the database p.Fill into the database, which must be empty
 // (Plan.Fill). Call it holding the driver's write lock.
-func (c *Capturer) fill(name string) error {
+func (c *Capturer) fill(p Plan) error {
 	if empty, err := c.empty(); err != nil {
 		return err
 	} else if !empty {
 		return ErrNotEmpty
 	}
-	src, err := csqlite.Open(name, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+	state := p.At
+	if state == nil {
+		state = p.Restart
+	}
+	if state == nil {
+		return errors.New("capture: a Fill without its state")
+	}
+	src, err := csqlite.Open(p.Fill, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	cookie, err := pragma(src, "schema_version")
-	if err != nil {
+	if err := WriteFill(c.path, FillMark{TXID: state.TXID, Post: state.Post, Page1: p.Page1}); err != nil {
 		return err
 	}
 	if err := c.conn.Backup(src); err != nil {
 		return fmt.Errorf("capture: copying the restored database in: %w", err)
 	}
-	// The backup sets the cookie to what it was plus one, 1, which the
-	// connections may have read in between. The one of name was never in
-	// this file.
-	if cookie != "1" {
-		if err := c.conn.Exec("PRAGMA schema_version=" + cookie); err != nil {
-			return err
-		}
+	if afterFill != nil {
+		return afterFill()
 	}
 	return nil
 }
+
+// afterFill, when set by a test, runs once fill copied, as a crash there.
+var afterFill func() error
 
 // pragma is the value PRAGMA p gives.
 func pragma(c *csqlite.Conn, p string) (string, error) {
@@ -528,7 +542,7 @@ func (c *Capturer) release(hold bool) {
 func (c *Capturer) start(p Plan) error {
 	switch {
 	case p.At != nil:
-		ok, err := c.at(*p.At)
+		ok, err := c.at(*p.At, p.Page1)
 		switch {
 		case err != nil:
 			return err
@@ -1500,8 +1514,10 @@ func (c *Capturer) resume(last ltx.Header, post ltx.Checksum) (bool, error) {
 }
 
 // at goes on from r.TXID, with no file staged, if the database is at
-// r.Post now: it reads the database whole.
-func (c *Capturer) at(r Restart) (bool, error) {
+// r.Post now: it reads the database whole. With page1, the page 1 of that
+// state, a database that is there but for page 1 goes on from it too, with
+// its page 1 staged as the next TXID.
+func (c *Capturer) at(r Restart, page1 []byte) (bool, error) {
 	defer c.goLong()()
 	if err := c.beginRead(); err != nil {
 		return false, err
@@ -1519,6 +1535,7 @@ func (c *Capturer) at(r Restart) (bool, error) {
 	sums := make([]ltx.Checksum, size)
 	var now ltx.Checksum
 	page := make([]byte, c.pageSize)
+	var first []byte // page 1 as it is
 	for p := uint32(1); p <= size; p++ {
 		if p == lock {
 			continue
@@ -1526,15 +1543,52 @@ func (c *Capturer) at(r Restart) (bool, error) {
 		if err := c.conn.ReadPage(p, page); err != nil {
 			return false, err
 		}
+		if p == 1 {
+			first = slices.Clone(page)
+		}
 		sums[p-1] = c.summer.sum(p, page)
 		now ^= sums[p-1]
 	}
+	stage := false
 	if now|ltx.ChecksumFlag != r.Post {
-		return false, nil
+		if len(page1) != c.pageSize || size == 0 {
+			return false, nil
+		}
+		then := c.summer.sum(1, page1)
+		if (now^sums[0]^then)|ltx.ChecksumFlag != r.Post {
+			return false, nil
+		}
+		sums[0], stage = then, true
 	}
 	c.txid, c.post, c.sums = r.TXID, r.Post, sums
 	c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
+	if stage {
+		return true, c.stagePage1(first, size, h)
+	}
 	return true, nil
+}
+
+// stagePage1 stages data, page 1 of the database of size pages now, as the
+// next TXID: the database the WAL header h describes, where the staged
+// files are but for that page.
+func (c *Capturer) stagePage1(data []byte, size uint32, h csqlite.WALHeader) error {
+	hdr := c.header(size)
+	setWALPos(&hdr, h.Salt, h.MaxFrame, h.MaxFrame)
+	sum := c.summer.sum(1, data)
+	post := (c.post ^ c.sums[0] ^ sum) | ltx.ChecksumFlag
+	placed, n, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (ltx.Checksum, error) {
+		return post, put(1, data)
+	})
+	if !placed {
+		return err
+	}
+	c.addPending(hdr.MaxTXID, n, false, hdr.Timestamp)
+	if err == nil {
+		defer c.setDurable(hdr.MaxTXID)
+	}
+	c.sums[0] = sum
+	c.txid, c.post = hdr.MaxTXID, post
+	return err
 }
 
 // restart drops the staged files and stages a full copy as r.TXID+1. The
