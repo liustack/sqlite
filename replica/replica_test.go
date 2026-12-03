@@ -36,6 +36,9 @@ func TestMain(m *testing.M) {
 	if name := os.Getenv(killEnvDB); name != "" {
 		os.Exit(killHelper(name, os.Getenv(killEnvURL)))
 	}
+	if name := os.Getenv(syncEnvDB); name != "" {
+		os.Exit(syncHelper(name, os.Getenv(syncEnvURL)))
+	}
 	code := m.Run()
 	s3test.Stop()
 	os.Exit(code)
@@ -509,9 +512,7 @@ func TestDiverged(t *testing.T) {
 	syncNow(t, r)
 	end := r.Status().Uploaded
 
-	other := openDB(t, second)
-	run(t, other, "CREATE TABLE t(x)", "INSERT INTO t VALUES ('b')")
-	other.Close()
+	setUp(t, second, "INSERT INTO t VALUES ('b')")
 	_, err := New(context.Background(), second, cfg)
 	if !errors.Is(err, ErrDiverged) {
 		t.Fatalf("Start of another database: %v, want ErrDiverged", err)

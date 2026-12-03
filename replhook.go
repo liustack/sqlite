@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/liustack/sqlite/internal/replhook"
 )
@@ -196,6 +198,16 @@ func bind(driverConn any) (path string, onClose func(f func() error) (remove fun
 	if c.c.ReadOnly() {
 		return "", nil, errors.New("sqlite: " + c.c.Filename("main") + " is open read-only: it cannot be replicated")
 	}
+	// The replicator follows the WAL, and the driver sees a write before
+	// replication by the WAL too. Read on the connection: PRAGMA
+	// journal_mode through the pool would wait for the write lock.
+	mode, err := c.journalMode()
+	if err != nil {
+		return "", nil, err
+	}
+	if !strings.EqualFold(mode, "wal") {
+		return "", nil, fmt.Errorf("sqlite: %s is in journal mode %s: replication needs WAL mode, which sqlite.Open and sql.Open choose unless the DSN names a journal mode", c.c.Filename("main"), mode)
+	}
 	return c.c.Filename("main"), c.connector.onClose, nil
 }
 
@@ -328,4 +340,51 @@ func attachedLock(path string) (*writeLock, error) {
 		return nil, errors.New("sqlite: " + path + " is not replicated")
 	}
 	return l, nil
+}
+
+// written holds the files a statement of the program wrote to while they
+// were not replicated (writeLock.wrote), for as long as the process runs:
+// the write lock of a file goes with its last connection, and the mark must
+// not, or a program that wrote through a sql.DB it closed could start
+// replication after it. An entry goes once its path no longer names its
+// file (deleted, moved, replaced): a new file may then have its identity
+// (the inode on unix), and was never written. Its lock is taken last, after
+// any other.
+var written struct {
+	sync.Mutex
+	files []writtenFile
+}
+
+// A writtenFile is a file written and the name it was opened by.
+type writtenFile struct {
+	path string
+	file os.FileInfo
+}
+
+// markWritten notes that file, opened by path, was written while not
+// replicated.
+func markWritten(path string, file os.FileInfo) {
+	if wasWritten(file) {
+		return
+	}
+	written.Lock()
+	defer written.Unlock()
+	written.files = append(written.files, writtenFile{path, file})
+}
+
+// wasWritten says markWritten noted file, and drops the entries whose path
+// no longer names their file.
+func wasWritten(file os.FileInfo) bool {
+	written.Lock()
+	defer written.Unlock()
+	found := false
+	written.files = slices.DeleteFunc(written.files, func(w writtenFile) bool {
+		now, err := os.Stat(w.path)
+		if err != nil || !os.SameFile(now, w.file) {
+			return true
+		}
+		found = found || os.SameFile(w.file, file)
+		return false
+	})
+	return found
 }

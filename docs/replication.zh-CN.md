@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 坏发布之后回滚，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 5b8ac18a5a12
+translatedFrom: 9310e2976f9e
 ---
 
 # 复制
@@ -46,9 +46,9 @@ if err := replica.Start(ctx, db, replica.Store{URL: url}); err != nil {
 }
 ```
 
-就这些：比不复制只多一行。库名只出现在打开它的那一行里，`db.Close()` 结束复制。如果程序的语句在 `Start` 之前写过这个库，`Start` 每次都会报错，这样顺序写错在程序第一次运行时就会暴露：打开数据库后马上调用它，放在迁移和 `queue.New` 之前。DSN 里的 `PRAGMA` 设置，比如 `_pragma=user_version(3)`，不算写入。
+就这些：比不复制只多一行。库名只出现在打开它的那一行里，`db.Close()` 结束复制。打开数据库后马上调用 `Start`，放在迁移和 `queue.New` 之前：如果本进程的语句在它之前经这个驱动写过这个库文件，`Start` 会报错，这样顺序写错在程序第一次运行时就会暴露。算进去的是进程第一次打开这个文件以来、没在复制时的每一次写入，经任何一个 `*sql.DB`，包括已经关掉的，也包括 `db.Close` 结束复制之后、某个还在用的连接又写的：之后同一进程里再 `Start` 就会报错。DSN 里的 `PRAGMA` 设置，比如 `_pragma=user_version(3)`，不算写入。别的数据库的连接用 `ATTACH` 挂上这个文件、写完又 DETACH 的写入，检查不到。
 
-存储连不上、另一个进程正在复制同一个文件、内存库或只读打开的库，`Start` 也会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。
+存储连不上、另一个进程正在复制同一个文件、库不在 WAL 模式（比如用 `_pragma=journal_mode(delete)` 打开的，`sqlite.Open` 和 `sql.Open` 默认用 WAL）、内存库或只读打开的库，`Start` 也会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。
 
 `Store.URL` 的格式是 `s3://bucket/path`，每个数据库一个路径。查询参数支持 `endpoint`（默认 `https://s3.<region>.amazonaws.com`）和 `region`（默认取 `AWS_REGION`，没设就用 `us-east-1`）。R2 用 `region=auto`：
 

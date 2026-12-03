@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica"
 	"github.com/liustack/sqlite/replica/internal/s3test"
 )
@@ -261,11 +262,13 @@ func TestDocVerifyReplace(t *testing.T) {
 		t.Fatalf("Verify: %+v %v, want TXID %d", p, err, last.TXID)
 	}
 	machine(t)
-	byHand, err := sql.Open("sqlite", "app.db")
+	// Put in place by hand: by another program, as a write of this one
+	// through the driver would make Start fail.
+	byHand, err := csqlite.Open("app.db", csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := byHand.Exec("CREATE TABLE t(x); INSERT INTO t VALUES ('by hand')"); err != nil {
+	if err := byHand.Exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES ('by hand')"); err != nil {
 		t.Fatal(err)
 	}
 	byHand.Close()

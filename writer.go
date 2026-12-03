@@ -84,10 +84,11 @@ type writeLock struct {
 	// Guarded by writeLocks.
 	attachRefs int
 	// wrote says a statement of the program changed the file while it was
-	// not replicated, as far as this process saw since it opened the file:
-	// replication may not start then (replhook.AttachOpen). Guarded by
-	// l.mu, and wroteSet is the same, read without it. walKnown says
-	// walLast and walLastSalt are what a writer saw.
+	// not replicated, as far as this process saw, also through an earlier
+	// write lock of the file (written): replication may not start then
+	// (replhook.AttachOpen). Guarded by l.mu, and wroteSet is the same,
+	// read without it. walKnown says walLast and walLastSalt are what a
+	// writer saw.
 	wrote    bool
 	wroteSet atomic.Bool
 	walKnown bool
@@ -260,6 +261,10 @@ func newWriteLock(file os.FileInfo, path string) *writeLock {
 	if s := findSignal(file); s != nil {
 		l.signal.Store(s)
 	}
+	if wasWritten(file) {
+		l.wrote = true
+		l.wroteSet.Store(true)
+	}
 	writeLocks.all = append(writeLocks.all, l)
 	return l
 }
@@ -423,6 +428,7 @@ func (l *writeLock) release(c *conn) {
 		if !l.replOn && !l.wrote && !c.settingUp && c.walMoved(l, frames, salt) {
 			l.wrote = true
 			l.wroteSet.Store(true)
+			markWritten(l.path, l.file)
 		}
 		if f := l.committed.Load(); f != nil {
 			l.mu.Unlock()

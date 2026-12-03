@@ -45,6 +45,23 @@ func open(t *testing.T, name string, opt Options) *Capturer {
 	return c
 }
 
+// runOutside runs queries on the database name in WAL mode from outside the
+// driver, as a program run before or another process would: a write of
+// this process through the driver would keep Open from attaching it.
+func runOutside(t *testing.T, name string, queries ...string) {
+	t.Helper()
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for _, q := range append([]string{"PRAGMA journal_mode=WAL"}, queries...) {
+		if err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
 func openApp(t *testing.T, name string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", name)
@@ -482,9 +499,7 @@ func TestResumeElsewhere(t *testing.T) {
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
 	db.Close()
 	c.Close()
-	db = openApp(t, name)
-	run(t, db, "INSERT INTO t VALUES (2)")
-	db.Close()
+	runOutside(t, name, "INSERT INTO t VALUES (2)")
 	var reported []error
 	opt := testOptions(t)
 	opt.OnError = func(err error) { reported = append(reported, err) }
@@ -1031,17 +1046,12 @@ func TestStagingLimit(t *testing.T) {
 // also after a restart, nothing uploaded.
 func TestStagingLimitLarge(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	db := openApp(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	for range 50 {
-		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
-	}
-	db.Close()
+	runOutside(t, name, "CREATE TABLE t(x)", "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) INSERT INTO t SELECT randomblob(3000) FROM s")
 	opt := testOptions(t)
 	opt.Limit = 64 << 10
 	for range 2 {
 		c := open(t, name, opt)
-		db = openApp(t, name)
+		db := openApp(t, name)
 		for i := range 5 {
 			run(t, db, "INSERT INTO t VALUES (1)")
 			if err := c.Sync(context.Background()); err != nil {
@@ -1062,12 +1072,7 @@ func TestStagingLimitLarge(t *testing.T) {
 // full copy: past the limit staging stops all the same, the copies count.
 func TestStagingLimitLost(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	db := openApp(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	for range 50 {
-		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
-	}
-	db.Close()
+	runOutside(t, name, "CREATE TABLE t(x)", "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) INSERT INTO t SELECT randomblob(3000) FROM s")
 	opt := testOptions(t)
 	opt.Limit = 64 << 10
 	c := open(t, name, opt)
@@ -1820,12 +1825,7 @@ func TestSyncWaitsBounded(t *testing.T) {
 // copy until what is staged is uploaded.
 func TestStagingLimitReopen(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	db := openApp(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	for range 50 {
-		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
-	}
-	db.Close()
+	runOutside(t, name, "CREATE TABLE t(x)", "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) INSERT INTO t SELECT randomblob(3000) FROM s")
 	st, err := os.Stat(name)
 	if err != nil {
 		t.Fatal(err)
@@ -1899,9 +1899,7 @@ func TestStagingLimitReopen(t *testing.T) {
 // its staging.
 func TestOpenStagedElsewhere(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	db := openApp(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	db.Close()
+	runOutside(t, name, "CREATE TABLE t(x)")
 	unlock, err := lockStaging(name)
 	if err != nil {
 		t.Fatal(err)

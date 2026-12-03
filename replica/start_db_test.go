@@ -11,9 +11,11 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -61,16 +63,28 @@ func replicatorOf(t *testing.T, db *sql.DB) *replicator {
 	return r
 }
 
-// setUp makes the database name with a table t and closes it, as a
-// program run before would have.
+// setUp makes the database name with a table t, from outside the driver,
+// as a program run before would have: a write of this process through the
+// driver would make Start fail.
 func setUp(t *testing.T, name string, queries ...string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", name)
+	outside(t, name, append([]string{"CREATE TABLE t(x INTEGER)"}, queries...)...)
+}
+
+// outside runs queries on the database name in WAL mode from outside the
+// driver, as a program run before or another process would.
+func outside(t testing.TB, name string, queries ...string) {
+	t.Helper()
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	run(t, db, append([]string{"CREATE TABLE t(x INTEGER)"}, queries...)...)
+	defer raw.Close()
+	for _, q := range append([]string{"PRAGMA journal_mode=WAL"}, queries...) {
+		if err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
 }
 
 // logs is a logger that keeps what it is given.
@@ -719,6 +733,20 @@ func TestStartRefuses(t *testing.T) {
 			t.Errorf("%s: %v", dsn, err)
 		}
 	}
+	// A rollback journal: the driver would not see the writes before Start,
+	// and the replicator needs WAL.
+	rollback, err := sqlite.Open(filepath.Join(t.TempDir(), "r.db") + "?_pragma=journal_mode(delete)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollback.Close()
+	if err := Start(ctx, rollback, cfg.store(), cfg.options()...); err == nil || !strings.Contains(err.Error(), "WAL") {
+		t.Errorf("a database in rollback journal mode: %v", err)
+	}
+	var mode string
+	if err := rollback.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "delete" {
+		t.Errorf("journal mode after Start: %q %v", mode, err)
+	}
 	c, err := sqlite.NewConnector(filepath.Join(t.TempDir(), "x.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -841,14 +869,68 @@ func TestCloseBusyConn(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Close()
+	// That commit came after replication ended: a Start of this process
+	// fails, and the next process uploads it.
 	db = openApp(t, name)
-	r := startOn(t, db, cfg)
-	syncNow(t, &testReplica{r, db})
-	sameAs(t, cfg, name)
-	var n int
-	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
-		t.Fatalf("%d rows %v", n, err)
+	if err := Start(ctx, db, cfg.store(), cfg.options()...); err == nil || !strings.Contains(err.Error(), "written before replica.Start") {
+		t.Fatalf("Start in the process that wrote: %v", err)
 	}
+	db.Close()
+	syncIn(t, name, cfg)
+	sameAs(t, cfg, name)
+	if got := dump(t, name); !strings.Contains(got, "t 31,32") {
+		t.Fatalf("the database holds %q", got)
+	}
+}
+
+// The environment of the process syncIn starts.
+const (
+	syncEnvDB  = "REPLICA_TEST_SYNC_DB"
+	syncEnvURL = "REPLICA_TEST_SYNC_URL"
+)
+
+// syncIn starts a process that opens the database name, starts
+// replicating it to cfg's store, syncs and closes it.
+func syncIn(t *testing.T, name string, cfg config) {
+	t.Helper()
+	cr, err := cfg.Credentials.Credentials(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), syncEnvDB+"="+name, syncEnvURL+"="+cfg.URL,
+		"AWS_ACCESS_KEY_ID="+cr.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+cr.SecretAccessKey, "AWS_SESSION_TOKEN=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the process that syncs: %v\n%s", err, out)
+	}
+}
+
+// syncHelper is the process of syncIn.
+func syncHelper(name, url string) int {
+	ctx := context.Background()
+	db, err := sqlite.Open(name)
+	if err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	defer db.Close()
+	if err := Start(ctx, db, Store{URL: url, AllowHTTP: true}, SingleWriter()); err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	if _, err := Sync(ctx, db); err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	if err := db.Close(); err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	return 0
 }
 
 // Another sql.DB of the file closes, and replication goes on.

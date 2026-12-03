@@ -239,9 +239,13 @@ var running struct {
 // replication either way.
 //
 // Call it before the program writes to the database: Start fails when a
-// statement of this process wrote to the file since it was opened, so that
-// a program that writes first fails the first time it runs, and not on the
-// day a new machine has to restore.
+// statement of this process wrote to the file through the driver while it
+// was not replicated, since the process first opened it (through any
+// sql.DB, also one closed since), so that a program that writes first fails
+// the first time it runs, and not on the day a new machine has to restore.
+// A PRAGMA of the DSN is no such write, and a write through another
+// database's connection that attached the file (ATTACH) is not seen. The
+// database must be in WAL mode.
 //
 // When the database holds nothing (no table, no page but the first) and the
 // replica holds a database, Start restores the latest state of the replica

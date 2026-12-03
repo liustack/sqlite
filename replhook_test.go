@@ -32,6 +32,23 @@ func realName(t *testing.T, name string) string {
 	return c.Filename("main")
 }
 
+// setUpOutside runs queries on the database name, in WAL mode, from
+// outside the driver, as another program would: a write of this process
+// through the driver keeps the file from being attached for replication.
+func setUpOutside(t *testing.T, name string, queries ...string) {
+	t.Helper()
+	c, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, q := range append([]string{"PRAGMA journal_mode=WAL"}, queries...) {
+		if err := c.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
 // attachRepl attaches the file path for replication.
 func attachRepl(path string, committed func(frames, salt uint32, limit int64)) (detach func(), err error) {
 	return replhook.AttachOpen(context.Background(), path, committed, nil)
@@ -247,11 +264,7 @@ func TestAttachCommitted(t *testing.T) {
 func TestSQLAttachReplicated(t *testing.T) {
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")
-	dbb := openDB(t, b)
-	if _, err := dbb.Exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x)"); err != nil {
-		t.Fatal(err)
-	}
-	dbb.Close()
+	setUpOutside(t, b, "CREATE TABLE t(x)")
 	detach, err := attachRepl(realName(t, b), nil)
 	if err != nil {
 		t.Fatal(err)

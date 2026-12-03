@@ -46,9 +46,9 @@ if err := replica.Start(ctx, db, replica.Store{URL: url}); err != nil {
 }
 ```
 
-That is the whole setup: one line more than without replication. The name of the database is only in the line that opens it, and `db.Close()` ends replication. `Start` fails if a statement of your program wrote to the database before it, every time, so that the mistake shows the first time the program runs: call it right after opening the database, before migrations and `queue.New`. `PRAGMA` settings in the DSN, such as `_pragma=user_version(3)`, do not count as writes.
+That is the whole setup: one line more than without replication. The name of the database is only in the line that opens it, and `db.Close()` ends replication. Call `Start` right after opening the database, before migrations and `queue.New`: `Start` fails if a statement of your process wrote to the database file through this driver before it, so that the mistake shows the first time the program runs. That counts every write since the process first opened the file while it was not replicated, through any `*sql.DB`, also one closed since, and also a write after `db.Close` ended replication, by a connection that was still in use: a later `Start` in the same process fails then. `PRAGMA` settings in the DSN, such as `_pragma=user_version(3)`, do not count as writes. A write through another database's connection that attached the file (`ATTACH`) and detached it again is not seen.
 
-`Start` also fails when the store cannot be reached, when another process replicates the same file, and for a database in memory or opened read-only. It fails for a `*sql.DB` whose connector another package wraps (as tracing packages do), as `sqlite.OptimizePool` does.
+`Start` also fails when the store cannot be reached, when another process replicates the same file, for a database not in WAL mode (one opened with `_pragma=journal_mode(delete)`, say: `sqlite.Open` and `sql.Open` choose WAL), and for a database in memory or opened read-only. It fails for a `*sql.DB` whose connector another package wraps (as tracing packages do), as `sqlite.OptimizePool` does.
 
 `Store.URL` has the form `s3://bucket/path`, one path for each database. Its query parameters accept `endpoint` (default `https://s3.<region>.amazonaws.com`) and `region` (default `AWS_REGION`, or `us-east-1` if unset). R2 uses `region=auto`:
 

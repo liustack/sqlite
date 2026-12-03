@@ -457,21 +457,14 @@ func TestPowerLoss(t *testing.T) {
 			}
 			name := filepath.Join(dir, "p.db")
 			dsn := "file:" + name + "?" + tc.pragmas
-			db, err := sql.Open("sqlite", dsn+"&_pragma=journal_mode(WAL)")
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, q := range []string{
+			// From outside the driver, as a program run before: a write of
+			// this process through it would make Start fail.
+			outside(t, name,
 				`CREATE TABLE t(txn INTEGER, i INTEGER, v BLOB)`,
 				`CREATE INDEX ti ON t(txn)`,
 				`CREATE TABLE last(n INTEGER)`,
-				`INSERT INTO last VALUES (-1)`,
-			} {
-				if _, err := db.Exec(q); err != nil {
-					t.Fatal(err)
-				}
-			}
-			db.Close()
+				`INSERT INTO last VALUES (-1)`)
+			var db *sql.DB
 
 			// The run that is logged: the replicator starts on the database,
 			// which has no replica yet, and a program writes. The staged

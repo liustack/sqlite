@@ -370,14 +370,16 @@ func TestConnectorClose(t *testing.T) {
 	}
 }
 
-// Bind refuses a database in memory and one open read-only.
+// Bind refuses a database in memory, one open read-only and one not in WAL
+// mode.
 func TestBindRefuses(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	db := openDB(t, name)
 	if err := db.Ping(); err != nil {
 		t.Fatal(err)
 	}
-	for _, dsn := range []string{":memory:", "file:" + filepath.ToSlash(name) + "?mode=ro", ""} {
+	rollback := filepath.Join(t.TempDir(), "r.db") + "?_pragma=journal_mode(delete)"
+	for _, dsn := range []string{":memory:", "file:" + filepath.ToSlash(name) + "?mode=ro", "", rollback} {
 		db := openDB(t, dsn)
 		c := conns(t, db, 1)[0]
 		if err := c.Raw(func(dc any) error { _, _, err := replhook.Bind(dc); return err }); err == nil {
@@ -408,4 +410,95 @@ func BenchmarkPointReplicaOff(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// A write of the program counts for as long as the process runs, also once
+// every connection of the file closed, and after replication of it ended.
+func TestAttachOpenWrittenAfterClose(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(t.TempDir(), "x.db")
+	db, err := sqlite.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE t(x)"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	db, err = sqlite.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replhook.AttachOpen(ctx, realName(t, name), nil, nil); !errors.Is(err, replhook.ErrWritten) {
+		t.Fatalf("written, closed and opened again: %v", err)
+	}
+
+	// Written once replication ended, with every connection closed after.
+	other := filepath.Join(t.TempDir(), "y.db")
+	db2, err := sqlite.Open(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	detach, err := replhook.AttachOpen(ctx, realName(t, other), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detach()
+	if _, err := db2.Exec("CREATE TABLE t(x)"); err != nil {
+		t.Fatal(err)
+	}
+	db2.Close()
+	db2, err = sqlite.Open(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if err := db2.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replhook.AttachOpen(ctx, realName(t, other), nil, nil); !errors.Is(err, replhook.ErrWritten) {
+		t.Fatalf("written after replication ended, closed and opened again: %v", err)
+	}
+}
+
+// A connection whose first statement takes the write lock and changes
+// nothing, beside frames another program left in the WAL, wrote nothing.
+func TestAttachOpenNoWriteBesideWAL(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(t.TempDir(), "x.db")
+	other, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	// Open, the other program keeps its frames in the WAL.
+	if err := other.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x); INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sqlite.Open(name + "?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxIdleConns(0)
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, "BEGIN IMMEDIATE; ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	detach, err := replhook.AttachOpen(ctx, realName(t, name), nil, nil)
+	if err != nil {
+		t.Fatalf("a write lock taken with no write: %v", err)
+	}
+	detach()
 }

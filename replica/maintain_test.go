@@ -750,9 +750,7 @@ func TestCompactLeftoversLink(t *testing.T) {
 	}
 	dir := t.TempDir()
 	real, link := filepath.Join(dir, "real.db"), filepath.Join(dir, "link.db")
-	db := openDB(t, real)
-	run(t, db, "CREATE TABLE t(x)")
-	db.Close()
+	outside(t, real, "CREATE TABLE t(x)")
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}

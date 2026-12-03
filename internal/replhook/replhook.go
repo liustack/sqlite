@@ -60,7 +60,8 @@ var ErrWritten = errors.New("sqlite: written before replication started")
 // pool (sql.Conn.Raw): the database file, as SQLite names it, and onClose,
 // which makes f run as the pool closes (DB.Close calls the Close of its
 // connector) until remove. It fails for a connection of another driver,
-// and for a database in memory, temporary or open read-only.
+// and for a database in memory, temporary, open read-only or not in WAL
+// mode.
 var Bind func(driverConn any) (path string, onClose func(f func() error) (remove func()), err error)
 
 // Lock takes the driver's write lock of an attached file, as a writer does,
