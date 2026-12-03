@@ -2342,3 +2342,29 @@ func shortRetry(t *timing) {
 	t.retryWait = [2]time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
 	t.quiet = 150 * time.Millisecond
 }
+
+// With each worker stuck, Consume looks for its subscription once a poll,
+// not again and again.
+func TestStuckLooksEachPoll(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "a")
+	release := make(chan struct{})
+	defer close(release)
+	looks, counting := countSteps("next")
+	consume(t, q, func(context.Context, *Message) error {
+		<-release
+		return nil
+	}, Workers(1), MaxRun(20*time.Millisecond), counting, timed(func(t *timing) {
+		t.stuck, t.poll = 20*time.Millisecond, 20*time.Millisecond
+	}))
+	eventually(t, 5*time.Second, "the worker counts as stuck", func() bool {
+		c := consumesOf(q)
+		return len(c) == 1 && c[0].Stuck == 1
+	})
+	before := looks.Load()
+	time.Sleep(400 * time.Millisecond)
+	if n := looks.Load() - before; n > 40 {
+		t.Fatalf("%d looks in 400ms with a poll of 20ms, want about 20", n)
+	}
+}

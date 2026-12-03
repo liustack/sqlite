@@ -864,7 +864,9 @@ func (c *consumer) run(ctx context.Context) error {
 				}
 			}
 		}
-		if free == 0 && !stuck.IsZero() && !until.IsZero() && stuck.Before(until) {
+		// Woken when the workers count as stuck: not once they do, which
+		// would look again at once for as long as they are.
+		if free == 0 && stuck.After(time.Now()) && !until.IsZero() && stuck.Before(until) {
 			until = stuck
 		}
 		switch {
