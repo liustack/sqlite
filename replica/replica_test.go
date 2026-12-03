@@ -36,6 +36,9 @@ func TestMain(m *testing.M) {
 	if name := os.Getenv(killEnvDB); name != "" {
 		os.Exit(killHelper(name, os.Getenv(killEnvURL)))
 	}
+	if os.Getenv(procEnv) != "" {
+		os.Exit(procHelper())
+	}
 	if name := os.Getenv(syncEnvDB); name != "" {
 		os.Exit(syncHelper(name, os.Getenv(syncEnvURL)))
 	}
@@ -935,7 +938,10 @@ func TestCloseHoldsStaging(t *testing.T) {
 		}
 		tried = true
 		var s *testReplica
-		if s, newErr = New(context.Background(), name, other); newErr == nil {
+		// It waits for the lock, which Close holds while it uploads.
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		if s, newErr = New(ctx, name, other); newErr == nil {
 			s.Close()
 		}
 	}
@@ -951,7 +957,7 @@ func TestCloseHoldsStaging(t *testing.T) {
 	if !tried {
 		t.Fatal("Close uploaded nothing")
 	}
-	if newErr == nil || !strings.Contains(newErr.Error(), "another process replicates") {
+	if !errors.Is(newErr, context.DeadlineExceeded) {
 		t.Fatalf("New while Close uploads: %v, want the staging folder locked", newErr)
 	}
 	r = newReplica(t, name, cfg)

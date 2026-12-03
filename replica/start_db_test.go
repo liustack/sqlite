@@ -56,11 +56,11 @@ func replicatorOf(t *testing.T, db *sql.DB) *replicator {
 	t.Helper()
 	running.Lock()
 	defer running.Unlock()
-	r := running.dbs[db]
-	if r == nil {
+	n := running.dbs[db]
+	if n == nil || n.holder() == nil {
 		t.Fatal("not replicated")
 	}
-	return r
+	return n.holder()
 }
 
 // setUp makes the database name with a table t, from outside the driver,

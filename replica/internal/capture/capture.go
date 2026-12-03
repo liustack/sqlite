@@ -108,6 +108,10 @@ type Options struct {
 	// that the caller can upload what Close staged, and call Done, before
 	// another process stages the database.
 	Hold bool
+	// Locked, when not nil, is the lock of the staging of the database,
+	// taken by the caller, which Open uses instead of taking it: the
+	// capturer lets it go as it would its own, also when Open fails.
+	Locked *StagingLock
 }
 
 // A StagedFile is a staged LTX file, of one TXID.
@@ -298,6 +302,9 @@ func Open(ctx context.Context, name string, opt Options) (*Capturer, error) {
 	}
 	conn, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenURI|csqlite.OpenNoMutex, "")
 	if err != nil {
+		if opt.Locked != nil {
+			opt.Locked.Unlock()
+		}
 		return nil, err
 	}
 	c := &Capturer{opt: opt, conn: conn, summer: newPageSummer(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1)}
@@ -329,7 +336,9 @@ func (c *Capturer) open(ctx context.Context) error {
 	// One process stages the database: the others are refused before they
 	// touch its staging.
 	var err error
-	if c.unlock, err = lockStaging(c.path); err != nil {
+	if c.opt.Locked != nil {
+		c.unlock = c.opt.Locked.Unlock
+	} else if c.unlock, err = lockStaging(c.path); err != nil {
 		return err
 	}
 	// The capturer never waits for a lock: what is busy is tried again at

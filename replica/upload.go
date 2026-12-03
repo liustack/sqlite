@@ -122,7 +122,11 @@ func (r *replicator) upload(ctx context.Context) error {
 
 // uploadHeld is upload, holding busy.
 func (r *replicator) uploadHeld(ctx context.Context) error {
-	err := r.uploadFiles(ctx)
+	err := r.verify(ctx)
+	if err == nil {
+		err = r.uploadFiles(ctx)
+	}
+	defer r.saveState()
 	r.setStatus(func(s *State) {
 		if !errors.Is(s.Err, ErrConflict) {
 			s.Err = err
@@ -275,6 +279,9 @@ func (r *replicator) putFile(ctx context.Context, level int, name string) error 
 		}
 	} else if err != nil {
 		return err
+	}
+	if level == 0 {
+		r.mark(h)
 	}
 	r.addFile(remoteFile{level: level, min: h.MinTXID, max: h.MaxTXID, key: key, size: st.Size(), modified: r.sched.now()})
 	r.top = max(r.top, h.MaxTXID)

@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/superfly/ltx"
+
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // The staging folder holds the LTX files captured and not yet uploaded, as
@@ -312,12 +314,16 @@ func Verify(r io.Reader) (h ltx.Header, t ltx.Trailer, err error) {
 	return dec.Header(), dec.Trailer(), nil
 }
 
-var errStagedElsewhere = errors.New("capture: another process replicates the database")
+// ErrStagedElsewhere is the error of TryLockStaging, and under the error
+// of Open, when another process holds the lock of the staging.
+var ErrStagedElsewhere = errors.New("capture: another process replicates the database")
+
+var errStagedElsewhere = ErrStagedElsewhere
 
 // Replicated says a process holds the lock of the staging of the database
 // path, this one too: it replicates the database.
 func Replicated(path string) bool {
-	f, err := os.OpenFile(filepath.Join(path+"-replica", "lock"), os.O_RDWR, 0)
+	f, err := os.OpenFile(replhook.LockFile(path), os.O_RDWR, 0)
 	if err != nil {
 		return false
 	}
@@ -325,15 +331,32 @@ func Replicated(path string) bool {
 	return errors.Is(lockFile(f), errStagedElsewhere)
 }
 
+// A StagingLock is the lock of the staging of a database, which one
+// process holds while it stages (replhook.LockFile).
+type StagingLock struct{ unlock func() }
+
+// Unlock lets the lock go.
+func (l *StagingLock) Unlock() { l.unlock() }
+
+// TryLockStaging takes the lock of the staging of the database path,
+// without waiting: the error is under ErrStagedElsewhere when another
+// process holds it. Options.Locked gives it to Open.
+func TryLockStaging(path string) (*StagingLock, error) {
+	unlock, err := lockStaging(path)
+	if err != nil {
+		return nil, err
+	}
+	return &StagingLock{unlock}, nil
+}
+
 // lockStaging takes the lock of the staging of the database path, which
 // one process holds while it stages: <path>-replica/lock. The lock goes
 // with the process.
 func lockStaging(path string) (unlock func(), err error) {
-	dir := path + "-replica"
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(path+"-replica", 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(replhook.LockFile(path), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -456,3 +479,15 @@ func DropFill(path string) error {
 	}
 	return syncDir(filepath.Dir(fillName(path)))
 }
+
+// WALEnd is where in the WAL the staged file of header h ends: the salt of
+// the WAL generation as the driver reads it (csqlite.Conn.WALNow), and the
+// last frame of that generation the file holds.
+func WALEnd(h ltx.Header) (salt, frame uint32) {
+	s, end := walPos(h)
+	return binary.NativeEndian.Uint32(s[:4]), end
+}
+
+// StagedFiles are the staged files of the capturer, in TXID order (their
+// headers and trailers, not checked).
+func (c *Capturer) StagedFiles() ([]StagedFile, error) { return stagedFiles(c.dir) }
