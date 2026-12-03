@@ -185,17 +185,22 @@ type QueueSubStats struct {
 	OldestWaitTime               time.Duration
 }
 
-// ReplicaStats is how replication of a file stands, as the Status of
-// package replica says.
+// ReplicaStats is how replication of a file stands, as Status of package
+// replica says.
 type ReplicaStats struct {
-	// StagedTXID is the last TXID in the staging folder.
-	StagedTXID uint64
-	// UploadedTXID is the last TXID in the replica.
-	UploadedTXID uint64
+	// LatestTXID is the newest state in the replica.
+	LatestTXID uint64
+	// LatestTime is when it was staged, by the clock of the machine that
+	// staged it.
+	LatestTime time.Time
+	// LagTime is how long the oldest staged commit not in the replica yet
+	// has waited, 0 when there is none. A gauge.
+	LagTime time.Duration
 	// PendingBytes is what is staged and not uploaded yet. A gauge.
 	PendingBytes int64
-	// UploadError is the error of the last upload, "" once one succeeds.
-	UploadError string
+	// Error is what keeps the replica behind (Status.Err), "" when nothing
+	// does.
+	Error string
 }
 
 // Stats gives the numbers of the driver in this process. It runs no SQL and
@@ -310,7 +315,7 @@ func (l *writeLock) report(hits, misses int64, queues []*queuehook.Queues) FileS
 	}
 	if g := n.replica.Load(); g != nil {
 		s := (*g)()
-		f.Replica = &ReplicaStats{StagedTXID: s.Staged, UploadedTXID: s.Uploaded, PendingBytes: s.Pending, UploadError: s.Err}
+		f.Replica = &ReplicaStats{LatestTXID: s.LatestTXID, LatestTime: s.LatestTime, LagTime: s.Lag, PendingBytes: s.Pending, Error: s.Err}
 	}
 	return f
 }

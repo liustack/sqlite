@@ -6,7 +6,7 @@ read_when:
   - 被问到 sqlite.Stats 有没有开销，会不会等写入
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 59b91d0265a9
+translatedFrom: 0208f948bb61
 ---
 
 # 驱动的运行数据
@@ -51,7 +51,7 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 | `Errors.Other`、`OtherCodes` | 其他所有错误，以及每种错误码各有多少，用 `codes.go` 里的名字：`{"BUSY": 2, "ERROR": 5}`。 |
 | `Statements.Hits`、`Misses` | `Query` 和 `Exec` 的调用里，找到连接留着的语句的次数，和重新预编译的次数（[query-cache.zh-CN.md](query-cache.zh-CN.md)）。 |
 | `Queues` | 这个进程用某个 `*sql.DB` 在这个文件上打开的 `queue` 包的队列，只列此刻还有连接连着这个文件的 `*sql.DB` 的，先按表再按名字排序。两个 `*sql.DB` 都打开了的同一个队列只列一次，用较晚的那次计数。 |
-| `Replica` | 这个文件的复制情况，和 `replica` 包的 `Status` 说的一样。进程没有复制这个文件时是 `null`。 |
+| `Replica` | 这个文件的复制情况，和 `replica.Status` 说的一样：`LatestTXID` 和 `LatestTime` 是副本里最新的状态和它暂存的时间，`LagTime` 是还没进副本的最早那次提交等了多久（当前值，没有时为 0），`PendingBytes` 是已暂存还没上传的字节数（当前值），`Error` 是拖住副本的原因（没有时为 `""`）。进程没有复制这个文件时是 `null`。 |
 
 `Errors` 只数 SQLite 的错误。context 结束导致的错误不算，驱动自己的错误也不算，比如事务已经结束了，或者参数绑不上。
 
@@ -67,7 +67,7 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 - `Misses` 和 `Hits` 涨得一样快，说明查询的 SQL 每次都不一样，比如长度不同的 `IN` 列表。
 - `WAL.SizeBytes` 一直在涨，说明有读占着 WAL：见 [wal-growth.zh-CN.md](wal-growth.zh-CN.md)。
 - 队列的 `OldestWaitTime` 一直在涨，说明没有哪个 `Consume` 跟得上这个订阅。
-- 副本的 `UploadedTXID` 一直落后于 `StagedTXID`，`PendingBytes` 又一直在涨，说明连不上存储：`UploadError` 会说原因。
+- 副本的 `LagTime` 和 `PendingBytes` 一直在涨，说明连不上存储，或者上传比数据库写入慢：是存储的问题时 `Error` 会说原因。
 
 ## 它不包括什么
 

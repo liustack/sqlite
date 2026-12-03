@@ -452,7 +452,7 @@ func Status(db *sql.DB) (StatusReport, error) {
 // stats is Status for sqlite.Stats.
 func (r *replicator) stats() replhook.Stats {
 	s := r.Status()
-	out := replhook.Stats{Staged: uint64(r.c.Durable()), Uploaded: s.Latest.TXID, Pending: s.Pending}
+	out := replhook.Stats{LatestTXID: s.Latest.TXID, LatestTime: s.Latest.Time, Lag: s.Lag, Pending: s.Pending}
 	if s.Err != nil {
 		out.Err = s.Err.Error()
 	}

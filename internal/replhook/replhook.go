@@ -72,13 +72,16 @@ var Lock func(ctx context.Context, path string) (unlock func(), err error)
 // holds it: ok is false when a writer does.
 var TryLock func(path string) (unlock func(), ok bool, err error)
 
-// Stats is how replication of a file stands, for sqlite.Stats: the last
-// TXID staged and the last uploaded, the bytes staged and not uploaded, and
-// the error of the last upload, "" once one succeeds.
+// Stats is how replication of a file stands, for sqlite.Stats: the newest
+// state in the replica and its time, how long the oldest staged commit not
+// uploaded has waited, the bytes staged and not uploaded, and what keeps
+// the replica behind, "" when nothing does.
 type Stats struct {
-	Staged, Uploaded uint64
-	Pending          int64
-	Err              string
+	LatestTXID uint64
+	LatestTime time.Time
+	Lag        time.Duration
+	Pending    int64
+	Err        string
 }
 
 // SetStats gives the driver the function it calls for the Stats of the

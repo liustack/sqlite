@@ -1136,6 +1136,11 @@ func TestStatusLag(t *testing.T) {
 	if s, _ := Status(db); !errors.Is(s.Err, ErrStagingFull) {
 		t.Fatalf("Err %v, want ErrStagingFull", s.Err)
 	}
+	// sqlite.Stats says the same.
+	if f := reported(t, name); f == nil || f.Replica == nil || f.Replica.LagTime <= 0 || f.Replica.PendingBytes == 0 ||
+		!strings.Contains(f.Replica.Error, "StagingLimit") {
+		t.Fatalf("sqlite.Stats with the store down: %+v", f)
+	}
 	cnt.down.Store(0)
 	syncNow(t, &testReplica{r, db})
 	if s, err := Status(db); err != nil || s.Lag != 0 || s.Pending != 0 || s.Err != nil {
