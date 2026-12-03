@@ -866,6 +866,12 @@ func (s *Stmt) Step() (bool, error) {
 		return true, nil
 	case Done:
 		return false, nil
+	case sqliteAuth:
+		// SQLite prepared the statement again, and refused it.
+		if err := s.c.guardErr(r); err != nil {
+			return false, err
+		}
+		fallthrough
 	default:
 		return false, s.c.err(int(r))
 	}

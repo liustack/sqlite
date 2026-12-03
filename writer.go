@@ -73,6 +73,24 @@ type writeLock struct {
 	// attached says the file is replicated (replhook.Attach). Guarded by
 	// writeLocks.
 	attached bool
+	// replOn is attached, guarded by l.mu instead, for release. replGen
+	// counts the times replication of the file started and ended: a
+	// connection that last set itself up for another one does it again
+	// before its next statement (conn.checkReplication). Both change with
+	// writeLocks and l.mu held, together with attached.
+	replOn  bool
+	replGen atomic.Uint32
+	// attachRefs counts the references of attachments (ATTACH) among refs.
+	// Guarded by writeLocks.
+	attachRefs int
+	// wrote says a statement of the program changed the file while it was
+	// not replicated, as far as this process saw since it opened the file:
+	// replication may not start then (replhook.AttachOpen). Guarded by
+	// l.mu, and wroteSet is the same, read without it. walKnown says
+	// walLast and walLastSalt are what a writer saw.
+	wrote    bool
+	wroteSet atomic.Bool
+	walKnown bool
 	// committed is the replicator's, called as a writer gives the lock
 	// back (replhook.Attach).
 	committed atomic.Pointer[func(frames, salt uint32, limit int64)]
@@ -285,6 +303,7 @@ func openWriteLock(path string, c *conn) (l *writeLock, attached bool, err error
 	}
 	l.refs++
 	l.conns = append(l.conns, c)
+	c.replGen = l.replGen.Load()
 	return l, l.attached, nil
 }
 
@@ -401,6 +420,10 @@ func (l *writeLock) release(c *conn) {
 			l.mu.Lock()
 		}
 		l.n.walFrames.Store(int64(frames))
+		if !l.replOn && !l.wrote && !c.settingUp && c.walMoved(l, frames, salt) {
+			l.wrote = true
+			l.wroteSet.Store(true)
+		}
 		if f := l.committed.Load(); f != nil {
 			l.mu.Unlock()
 			(*f)(frames, salt, c.walLimit)
@@ -424,7 +447,7 @@ func (l *writeLock) release(c *conn) {
 			c.checkpointAgain(l)
 			l.mu.Lock()
 		}
-		l.walLast, l.walLastSalt = int64(frames), salt
+		l.walLast, l.walLastSalt, l.walKnown = int64(frames), salt, true
 	}
 	// The connections the writer kept out of the file try again now,
 	// beside the next writer: which of them runs first is the
@@ -521,6 +544,7 @@ func (l *writeLock) take(c *conn, batch []*request) []*request {
 // handed the lock does not take a commit of its own. It reports false when
 // c cannot run req that way, which then runs alone.
 func (l *writeLock) lead(c *conn, req *request) bool {
+	c.noteWAL()
 	req.handed = false
 	req.done = make(chan struct{}) // runBatch closes it again
 	req.state.Store(reqWaiting)    // and starts it

@@ -60,7 +60,7 @@ func (c *conn) takeCheckpoints() {
 // ran. salt changes when the WAL starts over (csqlite.Conn.WALNow). c holds
 // the write lock l and has just committed. l.mu is held.
 func (c *conn) walDue(l *writeLock, frames int64, salt uint32) bool {
-	if c.walEvery <= 0 || c.walSQLite || c.closed || c.bad {
+	if l.replOn || c.walEvery <= 0 || c.walSQLite || c.closed || c.bad {
 		return false
 	}
 	if salt != l.walSalt || frames < l.walAt {
@@ -119,7 +119,7 @@ func (c *conn) checkpoint(l *writeLock, frames int64) {
 // c holds the write lock l and has given up SQLite's, and walDue has looked
 // at the WAL. l.mu is held.
 func (c *conn) walMissed(l *writeLock, frames int64, salt uint32) bool {
-	if c.walEvery <= 0 || c.walSQLite || c.closed || c.bad {
+	if l.replOn || c.walEvery <= 0 || c.walSQLite || c.closed || c.bad {
 		return false
 	}
 	moved := frames != l.walLast || salt != l.walLastSalt

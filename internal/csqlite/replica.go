@@ -29,12 +29,21 @@ const guarded = 8
 // SetGuard makes the connection refuse the PRAGMAs that would take the
 // checkpoints of its main database from the replicator: wal_checkpoint,
 // wal_autocheckpoint, journal_mode other than WAL and locking_mode other
-// than NORMAL.
+// than NORMAL. SQLite refuses them as it prepares them, so a change expires
+// the statements of the connection: each is prepared again before it next
+// starts (one running goes on to its end), and one that is refused then
+// fails with the error of a refused PRAGMA.
 func (c *Conn) SetGuard(on bool) {
 	w := (*int32)(at(c.classifyWord() + 16))
+	was := *w != 0
 	*w = 0
 	if on {
 		*w = 1
+	}
+	if was != on && c.brokenErr() == nil {
+		// Installing the authorizer again expires the statements
+		// (sqlite3_set_authorizer).
+		go_classify(c.sp, c.db, c.classifyWord())
 	}
 }
 

@@ -59,7 +59,7 @@ func walNow(c *conn) (frames, salt uint32, ok bool) {
 // which holds the write lock l and has just committed: restartWAL then
 // looks closer. l.mu is held.
 func (c *conn) walOver(l *writeLock, frames int64) bool {
-	if c.walLimit <= 0 || c.replicated || c.closed || c.bad {
+	if c.walLimit <= 0 || l.replOn || c.closed || c.bad {
 		return false
 	}
 	size := l.walPage

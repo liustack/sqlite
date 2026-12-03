@@ -127,6 +127,9 @@ func named(args []driver.Value) []driver.NamedValue {
 
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	defer s.c.unmark()
+	if err := s.c.checkReplication(); err != nil {
+		return nil, s.c.noteErr(err)
+	}
 	r, err := s.exec(ctx, args)
 	if err != nil {
 		return nil, s.c.noteErr(err)
@@ -256,6 +259,9 @@ func (s *stmt) step(ctx context.Context) (res *result, stepped bool, err error) 
 
 func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
 	defer s.c.unmark()
+	if err := s.c.checkReplication(); err != nil {
+		return nil, s.c.noteErr(err)
+	}
 	r, err := s.query(ctx, args)
 	if err != nil {
 		return nil, s.c.noteErr(err)

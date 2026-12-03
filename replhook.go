@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/liustack/sqlite/internal/replhook"
@@ -20,6 +21,8 @@ import (
 
 func init() {
 	replhook.Attach = attach
+	replhook.AttachOpen = attachOpen
+	replhook.Bind = bind
 	replhook.Lock = lockFile
 	replhook.TryLock = tryLockFile
 	replhook.SetStats = setReplicaStats
@@ -44,14 +47,183 @@ func attach(path string, committed func(frames, salt uint32, limit int64)) (deta
 	if committed != nil {
 		l.committed.Store(&committed)
 	}
-	return func() {
-		writeLocks.Lock()
-		l.attached = false
-		l.committed.Store(nil)
-		l.n.replica.Store(nil)
-		writeLocks.Unlock()
+	l.mu.Lock()
+	l.replOn = true
+	l.replGen.Add(1)
+	l.mu.Unlock()
+	return l.detacher(), nil
+}
+
+// attachOpen is replhook.AttachOpen.
+func attachOpen(ctx context.Context, path string, committed func(frames, salt uint32, limit int64), held func() error) (detach func(), err error) {
+	file, err := fileOf(path)
+	if err != nil {
+		return nil, err
+	}
+	writeLocks.Lock()
+	l := findWriteLock(file)
+	if l == nil {
+		l = newWriteLock(file, path)
+	}
+	// The reference of the attachment, taken now so that the lock stays
+	// while it is waited for.
+	l.refs++
+	writeLocks.Unlock()
+	if err := l.acquire(ctx, math.MaxInt64); err != nil {
 		closeWriteLock(l, nil)
-	}, nil
+		return nil, err
+	}
+	// Every commit of this process to the file is before this hold or after
+	// it, and so are the checkpoints the driver runs.
+	writeLocks.Lock()
+	l.mu.Lock()
+	switch {
+	case l.attached:
+		err = errors.New("sqlite: " + path + " is replicated already")
+	case l.attachRefs > 0:
+		err = errors.New("sqlite: " + path + " is attached to a connection (ATTACH): writes through it would not be replicated")
+	case l.wrote:
+		err = fmt.Errorf("%w: %s", replhook.ErrWritten, path)
+	default:
+		l.attached, l.replOn = true, true
+		if committed != nil {
+			l.committed.Store(&committed)
+		}
+		l.replGen.Add(1)
+	}
+	l.mu.Unlock()
+	writeLocks.Unlock()
+	if err != nil {
+		l.release(nil)
+		closeWriteLock(l, nil)
+		return nil, err
+	}
+	if held != nil {
+		if err := held(); err != nil {
+			// Detached before the writers that wait go on: what they
+			// write is not replicated.
+			l.unattach()
+			l.release(nil)
+			closeWriteLock(l, nil)
+			return nil, err
+		}
+	}
+	l.release(nil)
+	return l.detacher(), nil
+}
+
+// detacher is the detach of replhook.Attach and AttachOpen for l, attached.
+func (l *writeLock) detacher() func() {
+	return func() {
+		l.unattach()
+		closeWriteLock(l, nil)
+	}
+}
+
+// unattach ends the replication of l. The connections open then set
+// themselves up as before it before their next statement.
+func (l *writeLock) unattach() {
+	writeLocks.Lock()
+	l.mu.Lock()
+	l.attached, l.replOn = false, false
+	l.replGen.Add(1)
+	l.mu.Unlock()
+	l.committed.Store(nil)
+	l.n.replica.Store(nil)
+	writeLocks.Unlock()
+}
+
+// checkReplication sets c up for the replication of its file as it is now,
+// when that changed since c last did (writeLock.replGen): before each
+// statement, at the cost of one atomic load when nothing changed. A
+// connection opened before replication started gets no automatic
+// checkpoints and refuses the PRAGMAs that would checkpoint from its next
+// statement on, as one opened after it (setUp), and back after it ended.
+// What a statement that started before does is the replicator's to find
+// (replica/internal/capture).
+func (c *conn) checkReplication() error {
+	if c.wl == nil || c.wl.replGen.Load() == c.replGen {
+		return nil
+	}
+	l := c.wl
+	l.mu.Lock()
+	on, gen := l.replOn, l.replGen.Load()
+	l.mu.Unlock()
+	if on != c.replicated {
+		if err := c.replicate(on); err != nil {
+			return err
+		}
+	}
+	c.replGen = gen
+	return nil
+}
+
+// replicate sets c up for replication of its file, or back as before it.
+// SetGuard expires the statements of c, so that one prepared before is
+// prepared again, and refused if it is guarded.
+func (c *conn) replicate(on bool) error {
+	if on {
+		was, err := pragmaInt(c.c, "wal_autocheckpoint")
+		if err != nil {
+			return err
+		}
+		// The replicator runs every checkpoint, after it has read the
+		// frames, also against the PRAGMAs of the connector.
+		if err := c.c.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+			return err
+		}
+		c.walWas = was
+		c.c.SetGuard(true)
+	} else {
+		c.c.SetGuard(false)
+		if err := c.c.Exec("PRAGMA wal_autocheckpoint=" + strconv.FormatInt(c.walWas, 10)); err != nil {
+			return err
+		}
+	}
+	c.replicated = on
+	c.takeCheckpoints()
+	return nil
+}
+
+// noteWAL notes the WAL as c takes the write lock, while the file is not
+// known to be written (walMoved). Once it is, or while c is set up for
+// replication, it runs nothing.
+func (c *conn) noteWAL() {
+	if c.wl == nil || c.replicated || c.wl.wroteSet.Load() {
+		return
+	}
+	c.holdFrames, c.holdSalt, c.holdOK = c.c.WALNow()
+}
+
+// walMoved says the WAL, of frames frames and salt salt now, is not as it
+// was when c took the write lock l (noteWAL): c wrote to the file. When c
+// had not read the WAL then, it is compared with the WAL as the last writer
+// of the process left it, and with none, any frame counts. That last guess
+// can take a write that changed nothing, in a WAL another process left, for
+// a write. l.mu is held.
+func (c *conn) walMoved(l *writeLock, frames, salt uint32) bool {
+	switch {
+	case c.holdOK:
+		return frames != c.holdFrames || salt != c.holdSalt
+	case l.walKnown:
+		return int64(frames) != l.walLast || salt != l.walLastSalt
+	}
+	return frames > 0
+}
+
+// bind is replhook.Bind.
+func bind(driverConn any) (path string, onClose func(f func() error) (remove func()), err error) {
+	c, ok := driverConn.(*conn)
+	if !ok {
+		return "", nil, errors.New("sqlite: not a connection of this driver: a database opened with sqlite.Open, or sql.Open(\"sqlite\", ...), can be replicated")
+	}
+	if c.wl == nil {
+		return "", nil, errors.New("sqlite: a database in memory or temporary cannot be replicated")
+	}
+	if c.c.ReadOnly() {
+		return "", nil, errors.New("sqlite: " + c.c.Filename("main") + " is open read-only: it cannot be replicated")
+	}
+	return c.c.Filename("main"), c.connector.onClose, nil
 }
 
 // attachment is a file attached to a connection (ATTACH), and the reference
@@ -111,6 +283,7 @@ func (c *conn) syncAttached() error {
 				fallthrough
 			default:
 				l.refs++
+				l.attachRefs++
 				kept = append(kept, attachment{schemas[i], names[i], l})
 			}
 			writeLocks.Unlock()
@@ -121,7 +294,7 @@ func (c *conn) syncAttached() error {
 		}
 	}
 	for _, a := range drop {
-		closeWriteLock(a.l, nil)
+		dropAttachment(a.l)
 	}
 	c.attached = kept
 	for _, schema := range detach {
@@ -134,6 +307,14 @@ func (c *conn) syncAttached() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// dropAttachment gives back the reference of an attachment to l.
+func dropAttachment(l *writeLock) {
+	writeLocks.Lock()
+	l.attachRefs--
+	writeLocks.Unlock()
+	closeWriteLock(l, nil)
 }
 
 // lockFile is replhook.Lock.

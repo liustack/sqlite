@@ -106,8 +106,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -160,6 +162,9 @@ type Connector struct {
 	// queues are the queues opened on the database of the connector, for
 	// Stats (queuehook.Register).
 	queues queuehook.Queues
+	// closers are run by Close, in order (onClose).
+	closeMu sync.Mutex
+	closers []*func() error
 }
 
 // NewConnector parses dsn, for sql.OpenDB. Its connections get what
@@ -246,11 +251,12 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn := &conn{c: cc, begin: c.begin, key: c.key, walLimit: c.walLimit, sharedMemory: c.sharedMemory(), queues: &c.queues}
+	conn := &conn{c: cc, begin: c.begin, key: c.key, walLimit: c.walLimit, sharedMemory: c.sharedMemory(), queues: &c.queues, connector: c}
 	// A PRAGMA of the DSN may wait for a lock.
 	conn.waitCtx = ctx
+	conn.settingUp = true
 	err = c.setUp(conn)
-	conn.waitCtx = nil
+	conn.waitCtx, conn.settingUp = nil, false
 	if err != nil {
 		err = ctxErr(ctx, err)
 		cc.Close()
@@ -259,7 +265,7 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 			closeWriteLock(conn.wl, conn)
 		}
 		for _, a := range conn.attached {
-			closeWriteLock(a.l, nil)
+			dropAttachment(a.l)
 		}
 		return nil, err
 	}
@@ -287,11 +293,9 @@ func (c *Connector) setUp(conn *conn) error {
 		// The replicator runs every checkpoint, after it has read the
 		// frames (replhook.Attach), also against the PRAGMAs of the
 		// connector.
-		if err := cc.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+		if err := conn.replicate(true); err != nil {
 			return err
 		}
-		cc.SetGuard(true)
-		conn.replicated = true
 	}
 	if err := c.opts.setUp(cc); err != nil {
 		return err
@@ -627,6 +631,34 @@ func pragmaInt(c *csqlite.Conn, name string) (int64, error) {
 		return 0, err
 	}
 	return s.ColumnInt64(0), nil
+}
+
+// Close runs what package replica set to run as the database closes, as it
+// ends replication: database/sql calls it from DB.Close, once the
+// connections that are not in use are closed.
+func (c *Connector) Close() error {
+	c.closeMu.Lock()
+	fs := c.closers
+	c.closers = nil
+	c.closeMu.Unlock()
+	var errs []error
+	for _, f := range fs {
+		errs = append(errs, (*f)())
+	}
+	return errors.Join(errs...)
+}
+
+// onClose makes Close run f, until remove.
+func (c *Connector) onClose(f func() error) (remove func()) {
+	p := &f
+	c.closeMu.Lock()
+	c.closers = append(c.closers, p)
+	c.closeMu.Unlock()
+	return func() {
+		c.closeMu.Lock()
+		c.closers = slices.DeleteFunc(c.closers, func(q *func() error) bool { return q == p })
+		c.closeMu.Unlock()
+	}
 }
 
 // Driver is the driver of the connector.

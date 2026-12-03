@@ -418,6 +418,7 @@ func clock() time.Duration { return time.Since(started) }
 func (c *conn) hold() {
 	c.writing = true
 	c.noteHeld()
+	c.noteWAL()
 }
 
 // noteHeld notes the rows c changed and the transactions it rolled back so

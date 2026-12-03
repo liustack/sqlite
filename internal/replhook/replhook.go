@@ -10,6 +10,7 @@ package replhook
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -37,6 +38,32 @@ const WALWait = 100 * time.Millisecond
 // it started over, 0 for never (its _wal_limit): on an attached file the
 // driver leaves that to committed.
 var Attach func(path string, committed func(frames, salt uint32, limit int64)) (detach func(), err error)
+
+// AttachOpen is Attach for a file the driver may have open already. It
+// takes the file's write lock as a writer does, waiting until ctx is done,
+// so that every commit of this process to the file comes before it or after
+// it, and holding the lock: it fails when the file is attached already, or
+// attached to a connection of the process (ATTACH), or when a statement of
+// this process wrote to it since the driver opened it, while it was not
+// attached (an error under ErrWritten), a PRAGMA of a DSN run as a
+// connection opens aside. Then it attaches the file as Attach does: each
+// connection open now does without automatic checkpoints, and refuses the
+// PRAGMAs that would checkpoint, from its next statement on. It runs held,
+// and gives the lock back. When held fails, the file is detached again and
+// its error returned. A statement that started before may still checkpoint
+// once: the WAL then goes on in a way the replicator did not see.
+var AttachOpen func(ctx context.Context, path string, committed func(frames, salt uint32, limit int64), held func() error) (detach func(), err error)
+
+// ErrWritten is under the error of AttachOpen when a statement of this
+// process wrote to the file before it.
+var ErrWritten = errors.New("sqlite: written before replication started")
+
+// Bind is what package replica gets from a connection of a database/sql
+// pool (sql.Conn.Raw): the database file, as SQLite names it, and onClose,
+// which makes f run as the pool closes (DB.Close calls the Close of its
+// connector) until remove. It fails for a connection of another driver,
+// and for a database in memory, temporary or open read-only.
+var Bind func(driverConn any) (path string, onClose func(f func() error) (remove func()), err error)
 
 // Lock takes the driver's write lock of an attached file, as a writer does,
 // waiting until ctx is done: until unlock, no connection of this process
