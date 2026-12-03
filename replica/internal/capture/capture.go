@@ -188,6 +188,20 @@ var ErrNotAt = errors.New("capture: the database is not at the state given")
 // the database is not where the staged files end.
 var ErrFullCopy = errors.New("capture: staged a full copy of the database")
 
+// A FullCopyError is the error reported for a full copy, under
+// ErrFullCopy: the TXID and the time of the copy, and why it was staged.
+type FullCopyError struct {
+	TXID ltx.TXID
+	Time time.Time
+	Why  error
+}
+
+func (e *FullCopyError) Error() string {
+	return fmt.Sprintf("%v (TXID %s): %v", ErrFullCopy, e.TXID, e.Why)
+}
+
+func (e *FullCopyError) Unwrap() []error { return []error{ErrFullCopy, e.Why} }
+
 // ErrStagingFull is under the error reported when staging stops at
 // Options.Limit, and the error of Sync while it is stopped.
 var ErrStagingFull = errors.New("capture: the staged files not uploaded reached the limit")
@@ -1446,7 +1460,7 @@ func (c *Capturer) fullCopy(why error) error {
 	c.lost = nil
 	if why != nil {
 		c.fullCopies++
-		c.note(fmt.Errorf("%w (TXID %s): %w", ErrFullCopy, hdr.MaxTXID, why))
+		c.note(&FullCopyError{TXID: hdr.MaxTXID, Time: time.UnixMilli(hdr.Timestamp), Why: why})
 	}
 	return err
 }

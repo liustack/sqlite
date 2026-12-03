@@ -112,7 +112,9 @@ func (l *writeLock) unattach() {
 	l.setRepl()
 	l.mu.Unlock()
 	l.committed.Store(nil)
-	l.n.replica.Store(nil)
+	if !l.follow {
+		l.n.replica.Store(nil)
+	}
 	writeLocks.Unlock()
 }
 
@@ -170,6 +172,9 @@ func follow(ctx context.Context, path string) (unfollow func(), err error) {
 			l.mu.Lock()
 			l.follow = false
 			l.setRepl()
+			if !l.attached {
+				l.n.replica.Store(nil)
+			}
 			l.mu.Unlock()
 			writeLocks.Unlock()
 			closeWriteLock(l, nil)

@@ -58,7 +58,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -108,13 +107,13 @@ type options struct {
 	syncInterval time.Duration
 	retention    time.Duration
 	stagingLimit int64
-	logger       *slog.Logger
 	singleWriter bool
+	onEvent      func(Event)
 
 	schedule         func(*schedule) // set by tests: changes the schedule
 	checkpointFrames uint32          // set by tests: capture.Options.CheckpointFrames
 	manual           bool            // set by tests: nothing runs in the background, only Sync and Close upload
-	onError          func(error)     // set by tests: gets each error of the background as it is logged
+	onError          func(error)     // set by tests: gets each error of the background as it is reported
 	restoredHook     func()          // set by tests: runs once Start restored the replica beside the database
 	takeoverHook     func()          // set by tests: runs once a process that waited took the lock, before it opens the staging
 }
@@ -138,10 +137,6 @@ func Retention(d time.Duration) Option { return func(o *options) { o.retention =
 // one database more. Default 1 GiB.
 func StagingLimit(bytes int64) Option { return func(o *options) { o.stagingLimit = bytes } }
 
-// Logger gets what replication does on its own (a restore, a full copy)
-// and the errors of its work in the background. Default slog.Default().
-func Logger(l *slog.Logger) Option { return func(o *options) { o.logger = l } }
-
 // SingleWriter says the program makes sure only one process replicates to
 // the replica, so Start does not check that the store refuses a second
 // write of a key. Without it, such a store fails with
@@ -160,6 +155,12 @@ type Point struct {
 
 // A State is where replication of a database is, as Status gives it.
 type State struct {
+	// Phase is what replication does now.
+	Phase Phase
+	// Replicator is the process of this machine that uploads the
+	// database: os.Getpid() when it is this one, 0 when none does now.
+	// Another process uploads what this one writes, and Sync waits for it.
+	Replicator int
 	// Latest is the newest state in the replica.
 	Latest Point
 	// Lag is how long the oldest staged commit not in the replica yet has
@@ -172,13 +173,21 @@ type State struct {
 	// error of the last upload, under ErrStagingFull while staging is
 	// stopped, under ErrConflict once uploads stopped for good.
 	Err error
-	// Replicator is the process of this machine that uploads the
-	// database: os.Getpid() when it is this one, 0 when none does now.
-	// Another process uploads what this one writes, and Sync waits for it.
-	Replicator int
+	// Lease is how the lease of the replica stands, nil without one.
+	Lease *LeaseStatus
+	// Restores counts the restores of the replica into the database by
+	// this process since Start, the last at LastRestore.
+	Restores    int64
+	LastRestore time.Time
+	// FullCopies counts the full copies of the database this process
+	// staged since Start, the last at LastFullCopy: after a WAL another
+	// program checkpointed, a failed sync, or staging stopped at
+	// StagingLimit.
+	FullCopies   int64
+	LastFullCopy time.Time
 }
 
-// ErrStagingFull is under Status.Err, and logged, while staging is
+// ErrStagingFull is under Status.Err, and of EventStagingFull, while staging is
 // stopped at StagingLimit.
 var ErrStagingFull = errors.New("replica: staging stopped at StagingLimit")
 
@@ -192,17 +201,17 @@ var ErrDiverged = errors.New("replica: the database and the replica went apart")
 type replicator struct {
 	opt    options
 	store  Store
-	log    *slog.Logger
 	client *s3.Client
 	path   string // of the replica in the bucket
 	name   string // the database, as SQLite names it
 	file   os.FileInfo
 	c      *capture.Capturer
 
-	// What start found and did, for its log.
+	// What start found and did.
 	end       remoteEnd // where the replica ended, or ends once the staged files it uploads are in
 	restored  *restored
-	dropFill  bool // the mark of a copy into the database is done with once start succeeds
+	resized   error // why the restored database is staged whole: its page size changed
+	dropFill  bool  // the mark of a copy into the database is done with once start succeeds
 	db        *sql.DB
 	closeOnce sync.Once
 	closeErr  error
@@ -235,6 +244,10 @@ type replicator struct {
 	// marks is how far each of the last generations of the WAL was
 	// uploaded, for the state file, under mu.
 	marks []walMark
+	// failing says the last upload failed, and failedAt is when the last
+	// EventUploadFailed went, under mu.
+	failing  bool
+	failedAt time.Time
 
 	// What the state file says of this process, under stateMu, which
 	// writes of the file hold.
@@ -333,9 +346,6 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if o.syncInterval <= 0 || o.retention <= 0 || o.stagingLimit <= 0 {
 		return nil, errors.New("replica: SyncInterval, Retention and StagingLimit take a value above 0")
 	}
-	if o.logger == nil {
-		o.logger = slog.Default()
-	}
 	// Only the process that holds the lock makes a client of the store.
 	if err := store.check(); err != nil {
 		return nil, err
@@ -376,6 +386,13 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 		if err := n.follow(ctx); err != nil {
 			return nil, err
 		}
+		if n.r == nil {
+			// sqlite.Stats reports Status while the file is followed.
+			if err := replhook.SetStats(name, n.stats); err != nil {
+				n.unfollow()
+				return nil, err
+			}
+		}
 	default:
 		return nil, err
 	}
@@ -402,7 +419,7 @@ func errWrittenBefore(name string) error {
 
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
-	r := &replicator{opt: n.opt, store: n.store, log: n.opt.logger, name: n.name, file: n.file, db: n.db, id: newID(),
+	r := &replicator{opt: n.opt, store: n.store, name: n.name, file: n.file, db: n.db, id: newID(),
 		sched: defaultSchedule(n.opt.retention), done: make(chan struct{}), busy: make(chan struct{}, 1)}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
@@ -437,8 +454,8 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 	}
 	r.client, r.path, r.files, r.end = client, path, files, end
 	r.status.Latest = Point{TXID: uint64(end.txid), Time: end.time}
+	r.status.Phase = PhaseReplicating
 	r.top, r.checked, r.verified = end.txid, r.sched.now(), true
-	began := time.Now()
 	r.c, err = capture.Open(ctx, n.name, capture.Options{
 		Interval:         n.opt.syncInterval,
 		CheckpointFrames: n.opt.checkpointFrames,
@@ -460,7 +477,7 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 	case errors.Is(err, capture.ErrNotAt), errors.Is(err, capture.ErrNotEmpty):
 		// The database is not where the replica ends, or was written to
 		// while the replica was restored for it.
-		return nil, r.diverged(errApart, capture.State{})
+		return nil, r.diverged(err, capture.State{})
 	case err != nil:
 		return nil, err
 	}
@@ -481,7 +498,15 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 		return fail(err)
 	}
 	if r.restored != nil {
-		r.log.Info("replica: restored the database", "db", n.name, "url", n.store.URL, "txid", ltx.TXID(r.restored.txid), "took", time.Since(began).Round(time.Millisecond))
+		p := Point{TXID: uint64(r.restored.txid), Time: time.Now()}
+		r.setStatus(func(s *State) {
+			s.Restores++
+			s.LastRestore = p.Time
+		})
+		r.emit(Event{Kind: EventRestored, Point: p})
+		if r.resized != nil {
+			r.fullCopy(Point{TXID: uint64(r.restored.txid) + 1, Time: p.Time}, r.resized)
+		}
 	}
 	if err := r.writeState(phaseReady); err != nil {
 		return fail(err)
@@ -508,7 +533,7 @@ func (n *node) follow(ctx context.Context) error {
 		if live {
 			if !sameReplica(st.URL, n.store.URL) {
 				unfollow()
-				return fmt.Errorf("replica: %s is replicated by pid %d to %s, not %s", n.name, st.PID, st.URL, n.store.URL)
+				return &OtherReplicaError{Path: n.name, PID: st.PID, HolderURL: st.URL, URL: n.store.URL}
 			}
 			if st.Phase == phaseReady {
 				n.unfollow = unfollow
@@ -572,6 +597,7 @@ func (n *node) wait() {
 		n.unfollow = nil
 		n.mu.Unlock()
 		unfollow()
+		r.emit(Event{Kind: EventTookOver})
 		return
 	}
 }
@@ -595,6 +621,7 @@ func (r *replicator) resume(ctx context.Context, lk *capture.StagingLock) error 
 		r.status.Latest = Point{TXID: old.Latest, Time: old.LatestTime}
 		r.marks = old.WAL
 	}
+	r.status.Phase = PhaseReplicating
 	if err := r.writeState(phaseStarting); err != nil {
 		lk.Unlock()
 		return err
@@ -793,6 +820,7 @@ func (n *node) status() State {
 	}
 	st, ok, err := readStateFile(n.name)
 	var s State
+	s.Phase = PhaseFollowing
 	switch {
 	case err != nil:
 		s.Err = err
@@ -861,31 +889,83 @@ func (r *replicator) mark(h ltx.Header) {
 }
 
 // stats is Status for sqlite.Stats.
-func (r *replicator) stats() replhook.Stats {
-	s := r.Status()
-	out := replhook.Stats{LatestTXID: s.Latest.TXID, LatestTime: s.Latest.Time, Lag: s.Lag, Pending: s.Pending}
+func (r *replicator) stats() replhook.Stats { return statsOf(r.Status()) }
+
+// stats is Status for sqlite.Stats, in a process that follows.
+func (n *node) stats() replhook.Stats { return statsOf(n.status()) }
+
+// statsOf is s for sqlite.Stats.
+func statsOf(s State) replhook.Stats {
+	out := replhook.Stats{Phase: s.Phase.String(), Replicator: s.Replicator, LatestTXID: s.Latest.TXID, LatestTime: s.Latest.Time,
+		Lag: s.Lag, Pending: s.Pending, Restores: s.Restores, LastRestore: s.LastRestore, FullCopies: s.FullCopies, LastFullCopy: s.LastFullCopy}
 	if s.Err != nil {
 		out.Err = s.Err.Error()
+	}
+	if s.Lease != nil {
+		out.LeaseHolder, out.LeaseRenewed, out.LeaseRefusing = s.Lease.Holder, s.Lease.Renewed, s.Lease.Refusing
 	}
 	return out
 }
 
-// report logs an error of the work in the background.
+// report takes an error of the work in the background, or a full copy the
+// capturer staged, to Status and OnEvent.
 func (r *replicator) report(err error) {
 	if r.opt.onError != nil {
 		r.opt.onError(fromCapture(err))
 	}
-	attrs := []any{"db", r.name, "url", r.store.URL}
+	var full *capture.FullCopyError
 	switch {
-	case errors.Is(err, capture.ErrFullCopy):
-		r.log.Info("replica: uploading a full copy of the database", append(attrs, "why", err)...)
+	case errors.As(err, &full):
+		r.fullCopy(Point{TXID: uint64(full.TXID), Time: full.Time}, full.Why)
 	case errors.Is(err, capture.ErrStagingFull):
-		r.log.Error("replica: staging stopped at StagingLimit until what is staged is uploaded", append(attrs, "err", fromCapture(err))...)
+		r.emit(Event{Kind: EventStagingFull, Err: fromCapture(err)})
 	case errors.Is(err, ErrConflict):
-		r.log.Error("replica: another process replicates to the replica: uploads stopped", append(attrs, "err", err)...)
+		r.emit(Event{Kind: EventConflict, Err: err})
 	default:
-		r.log.Error("replica: replication failed, and is tried again", append(attrs, "err", err)...)
+		now := time.Now()
+		r.mu.Lock()
+		send := !r.failing || now.Sub(r.failedAt) >= time.Minute
+		r.failing = true
+		if send {
+			r.failedAt = now
+		}
+		r.mu.Unlock()
+		if send {
+			r.emit(Event{Kind: EventUploadFailed, Time: now, Err: err})
+		}
 	}
+}
+
+// succeeded notes that an upload went through, after failures.
+func (r *replicator) succeeded() {
+	r.mu.Lock()
+	was := r.failing
+	r.failing = false
+	r.mu.Unlock()
+	if was {
+		r.emit(Event{Kind: EventUploadsResumed})
+	}
+}
+
+// fullCopy counts a full copy staged as p, for why.
+func (r *replicator) fullCopy(p Point, why error) {
+	r.setStatus(func(s *State) {
+		s.FullCopies++
+		s.LastFullCopy = p.Time
+	})
+	r.emit(Event{Kind: EventFullCopy, Point: p, Err: why})
+}
+
+// emit gives e to OnEvent, if set.
+func (r *replicator) emit(e Event) {
+	if r.opt.onEvent == nil {
+		return
+	}
+	e.Path = r.name
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
+	r.opt.onEvent(e)
 }
 
 // fromCapture is err with ErrStagingFull under it when the capturer
@@ -926,6 +1006,9 @@ func (r *replicator) Status() State {
 	s.Pending = r.c.Pending()
 	s.Lag = r.c.Lag(time.Now())
 	s.Replicator = os.Getpid()
+	if errors.Is(s.Err, ErrConflict) && s.Phase == PhaseReplicating {
+		s.Phase = PhaseStopped
+	}
 	if stopped := r.c.Stopped(); stopped != nil && !errors.Is(s.Err, ErrConflict) {
 		s.Err = fromCapture(stopped)
 	}
@@ -989,8 +1072,9 @@ func (r *replicator) closeNow() error {
 	}
 	r.closed = true
 	if uerr := r.uploadHeld(ctx); uerr != nil {
-		err = errors.Join(err, fmt.Errorf("replica: %d bytes staged and not uploaded stay in %s for the next replica.Start: %w", r.c.Pending(), r.c.Dir(), uerr))
+		err = errors.Join(err, &CloseError{Path: r.name, Pending: r.c.Pending(), Dir: r.c.Dir(), Err: uerr})
 	}
+	r.setStatus(func(s *State) { s.Phase = PhaseClosed })
 	// The processes that follow take over.
 	r.writeState(phaseClosed)
 	r.c.Unlock()
@@ -1126,9 +1210,7 @@ func (r *replicator) fill(ctx context.Context, st capture.State) (capture.Plan, 
 		if err := setPageSize(p.tmp, st.PageSize); err != nil {
 			return capture.Plan{}, err
 		}
-		r.log.Warn("replica: the replica has another page size than the new database: it was restored with the page size of the database, and is uploaded whole",
-			"db", r.name, "url", r.store.URL, "replica_page_size", p.pageSize, "page_size", st.PageSize,
-			"keep", fmt.Sprintf("open the database with _pragma=page_size(%d) to keep %d", p.pageSize, p.pageSize))
+		r.resized = fmt.Errorf("the replica has pages of %d bytes and the new database of %d: it was restored with the page size of the database, and is uploaded whole (open the database with _pragma=page_size(%d) to keep %d)", p.pageSize, st.PageSize, p.pageSize, p.pageSize)
 		plan.Restart = &end
 		return plan, nil
 	}
@@ -1217,16 +1299,7 @@ func (r *replicator) diverged(err error, st capture.State) error {
 	if !errors.Is(err, errApart) && !errors.Is(err, capture.ErrNotAt) && !errors.Is(err, capture.ErrNotEmpty) {
 		return err
 	}
-	ways := fmt.Sprintf("If the replica holds the data you want (a new machine, a database made again by a migration or a test): "+
-		"stop every process that has %[1]s open, call replica.RemoveLocal, and start again with replica.Start called before anything writes to the database, "+
-		"migrations too, also those another process runs: Start restores the replica. "+
-		"The database only goes forward: a database whose data the replica does not hold cannot become the replica's state. "+
-		"RemoveLocal keeps it, moved aside, when the replica does not hold all of it.", r.name)
-	if st.Empty {
-		return fmt.Errorf("%w: %s holds nothing, and its staging folder %s-replica holds changes that %s does not lead to (it ends at TXID %s). %s",
-			ErrDiverged, r.name, r.name, r.store.URL, r.end.txid, ways)
-	}
-	return fmt.Errorf("%w: %s ends at TXID %s, and %s holds data it does not lead to. %s", ErrDiverged, r.store.URL, r.end.txid, r.name, ways)
+	return &DivergedError{Path: r.name, URL: r.store.URL, TXID: uint64(r.end.txid), Staged: st.Empty, Written: errors.Is(err, capture.ErrNotEmpty)}
 }
 
 // dropLeftovers removes what a restore into the database name killed on

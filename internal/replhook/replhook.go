@@ -75,22 +75,33 @@ var Lock func(ctx context.Context, path string) (unlock func(), err error)
 // holds it: ok is false when a writer does.
 var TryLock func(path string) (unlock func(), ok bool, err error)
 
-// Stats is how replication of a file stands, for sqlite.Stats: the newest
-// state in the replica and its time, how long the oldest staged commit not
-// uploaded has waited, the bytes staged and not uploaded, and what keeps
-// the replica behind, "" when nothing does.
+// Stats is how replication of a file stands, for sqlite.Stats, as
+// replica.State says: the phase, the process that uploads, the newest state
+// in the replica and its time, how long the oldest staged commit not
+// uploaded has waited, the bytes staged and not uploaded, what keeps the
+// replica behind ("" when nothing does), the lease, and the restores and
+// full copies since Start.
 type Stats struct {
-	LatestTXID uint64
-	LatestTime time.Time
-	Lag        time.Duration
-	Pending    int64
-	Err        string
+	Phase         string
+	Replicator    int
+	LatestTXID    uint64
+	LatestTime    time.Time
+	Lag           time.Duration
+	Pending       int64
+	Err           string
+	LeaseHolder   string
+	LeaseRenewed  time.Duration
+	LeaseRefusing bool
+	Restores      int64
+	LastRestore   time.Time
+	FullCopies    int64
+	LastFullCopy  time.Time
 }
 
 // SetStats gives the driver the function it calls for the Stats of the
-// attached file path, from any goroutine, until the file is detached. The
-// function must return soon and take no lock a write holds. SetStats fails
-// when the file is not attached.
+// file path, attached or followed, from any goroutine, until the file is
+// neither. The function must return soon and take no lock a write holds.
+// SetStats fails when the file is neither.
 var SetStats func(path string, stats func() Stats) error
 
 // LockFile is the lock of the staging of the database file db, which the

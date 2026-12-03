@@ -132,6 +132,9 @@ func (r *replicator) uploadHeld(ctx context.Context) error {
 			s.Err = err
 		}
 	})
+	if err == nil {
+		r.succeeded()
+	}
 	return err
 }
 

@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -74,8 +73,6 @@ func (c config) store() Store {
 func (c config) options() []Option {
 	opts := []Option{func(o *options) {
 		o.schedule, o.checkpointFrames, o.manual, o.onError = c.schedule, c.checkpointFrames, c.manual, c.OnError
-		// The errors go to OnError, which the tests log.
-		o.logger = slog.New(slog.DiscardHandler)
 	}}
 	if c.SyncInterval > 0 {
 		opts = append(opts, SyncInterval(c.SyncInterval))

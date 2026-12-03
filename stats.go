@@ -71,7 +71,8 @@ type FileStats struct {
 	// listed once, with the later count.
 	Queues []QueueStats
 	// Replica is how replication of the file stands, nil when this process
-	// does not replicate it.
+	// did not call replica.Start for it. In a process that follows another,
+	// it is what the process that uploads wrote in its state file.
 	Replica *ReplicaStats
 }
 
@@ -188,6 +189,12 @@ type QueueSubStats struct {
 // ReplicaStats is how replication of a file stands, as Status of package
 // replica says.
 type ReplicaStats struct {
+	// Phase is what replication does now: "starting", "waiting-lease",
+	// "replicating", "following", "stopped" or "closed".
+	Phase string
+	// Replicator is the process of this machine that uploads the file, 0
+	// when none does now.
+	Replicator int
 	// LatestTXID is the newest state in the replica.
 	LatestTXID uint64
 	// LatestTime is when it was staged, by the clock of the machine that
@@ -201,6 +208,21 @@ type ReplicaStats struct {
 	// Error is what keeps the replica behind (Status.Err), "" when nothing
 	// does.
 	Error string
+	// LeaseHolder is the holder of the lease of the replica, host:pid,
+	// LeaseRenewedTime how long ago this machine last saw it renewed, and
+	// LeaseRefusing says writes are refused for the lease. Zero without a
+	// lease.
+	LeaseHolder      string
+	LeaseRenewedTime time.Duration
+	LeaseRefusing    bool
+	// Restores counts the restores of the replica into the file since
+	// replica.Start, the last at LastRestore. A counter.
+	Restores    int64
+	LastRestore time.Time
+	// FullCopies counts the full copies of the file staged since
+	// replica.Start, the last at LastFullCopy. A counter.
+	FullCopies   int64
+	LastFullCopy time.Time
 }
 
 // Stats gives the numbers of the driver in this process. It runs no SQL and
@@ -315,7 +337,9 @@ func (l *writeLock) report(hits, misses int64, queues []*queuehook.Queues) FileS
 	}
 	if g := n.replica.Load(); g != nil {
 		s := (*g)()
-		f.Replica = &ReplicaStats{LatestTXID: s.LatestTXID, LatestTime: s.LatestTime, LagTime: s.Lag, PendingBytes: s.Pending, Error: s.Err}
+		f.Replica = &ReplicaStats{Phase: s.Phase, Replicator: s.Replicator, LatestTXID: s.LatestTXID, LatestTime: s.LatestTime,
+			LagTime: s.Lag, PendingBytes: s.Pending, Error: s.Err, LeaseHolder: s.LeaseHolder, LeaseRenewedTime: s.LeaseRenewed,
+			LeaseRefusing: s.LeaseRefusing, Restores: s.Restores, LastRestore: s.LastRestore, FullCopies: s.FullCopies, LastFullCopy: s.LastFullCopy}
 	}
 	return f
 }
@@ -461,7 +485,7 @@ func setReplicaStats(path string, stats func() replhook.Stats) error {
 	writeLocks.Lock()
 	defer writeLocks.Unlock()
 	l := findWriteLock(file)
-	if l == nil || !l.attached {
+	if l == nil || !l.attached && !l.follow {
 		return errors.New("sqlite: " + path + " is not replicated")
 	}
 	l.n.replica.Store(&stats)

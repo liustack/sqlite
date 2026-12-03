@@ -119,6 +119,7 @@ func (p *proc) exit() {
 
 // procStatus is State as a proc prints it.
 type procStatus struct {
+	Phase      string
 	Replicator int
 	TXID       uint64
 	Err        string
@@ -181,7 +182,7 @@ func procHelper() int {
 		case "status":
 			var s State
 			if s, err = Status(db); err == nil {
-				ps := procStatus{Replicator: s.Replicator, TXID: s.Latest.TXID, Conflict: errors.Is(s.Err, ErrConflict)}
+				ps := procStatus{Phase: s.Phase.String(), Replicator: s.Replicator, TXID: s.Latest.TXID, Conflict: errors.Is(s.Err, ErrConflict)}
 				if s.Err != nil {
 					ps.Err = s.Err.Error()
 				}
@@ -379,7 +380,7 @@ func TestNonHolderStatus(t *testing.T) {
 	if err := json.Unmarshal([]byte(b.must("status")), &s); err != nil {
 		t.Fatal(err)
 	}
-	if s.Replicator != os.Getpid() || s.TXID < p.TXID || s.Err != "" {
+	if s.Replicator != os.Getpid() || s.TXID < p.TXID || s.Err != "" || s.Phase != "following" {
 		t.Fatalf("status %+v, want replicator %d, TXID %d or more", s, os.Getpid(), p.TXID)
 	}
 	if mine, err := Status(db); err != nil || mine.Replicator != os.Getpid() {
@@ -447,7 +448,8 @@ func TestTakeoverAfterClose(t *testing.T) {
 	a.must("start " + cfg.URL)
 	a.must("exec CREATE TABLE a(x)")
 	db := openApp(t, name)
-	if err := Start(context.Background(), db, cfg.store(), cfg.options()...); err != nil {
+	var got events
+	if err := Start(context.Background(), db, cfg.store(), append(cfg.options(), OnEvent(got.add))...); err != nil {
 		t.Fatal(err)
 	}
 	if !following(t, db) {
@@ -459,6 +461,7 @@ func TestTakeoverAfterClose(t *testing.T) {
 	a.exit()
 	r := holderOf(t, db, 5*time.Second)
 	run(t, db, "INSERT INTO b VALUES (2)")
+	got.wait(t, EventTookOver)
 	if _, err := Sync(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +551,8 @@ func TestTakeoverDiverged(t *testing.T) {
 	a.must("sync 10000")
 	db := openApp(t, name)
 	took := make(chan struct{})
-	if err := Start(context.Background(), db, cfg.store(), append(cfg.options(), func(o *options) {
+	var got events
+	if err := Start(context.Background(), db, cfg.store(), append(cfg.options(), OnEvent(got.add), func(o *options) {
 		o.takeoverHook = func() { <-took }
 	})...); err != nil {
 		t.Fatal(err)
@@ -580,6 +584,10 @@ func TestTakeoverDiverged(t *testing.T) {
 	}
 	if top := r.uploaded(); top > ltx.TXID(p.TXID) {
 		t.Fatalf("uploaded TXID %d over the other machine's %d", top, p.TXID)
+	}
+	got.wait(t, EventConflict)
+	if s, _ := Status(db); s.Phase != PhaseStopped {
+		t.Fatalf("Phase %s after a conflict", s.Phase)
 	}
 	if !capture.Replicated(name) {
 		t.Fatal("the lock was let go")

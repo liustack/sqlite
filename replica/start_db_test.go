@@ -494,16 +494,16 @@ func TestStartRestoresEmpty(t *testing.T) {
 	want, end := history0(t, cfg)
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
-	var l logs
-	r := startOn(t, db, cfg, Logger(l.logger()))
+	var got events
+	r := startOn(t, db, cfg, OnEvent(got.add))
 	if got := dump(t, name); got != want {
 		t.Fatalf("restored\n%s\nwant\n%s", got, want)
 	}
 	if n := r.c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies", n)
 	}
-	if !strings.Contains(l.String(), "restored the database") || !strings.Contains(l.String(), "txid="+end.String()) {
-		t.Fatalf("logged %q", l.String())
+	if ev := got.wait(t, EventRestored); ev.Point.TXID != uint64(end) {
+		t.Fatalf("Restored %+v, want TXID %s", ev, end)
 	}
 	// The copy is the replica's end but for page 1 (SQLite gives it the
 	// schema cookie and the change counter of the new database), which goes
@@ -672,8 +672,8 @@ func TestStartRestorePageSize(t *testing.T) {
 	want, end := history0(t, big)
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
-	var l logs
-	r := startOn(t, db, cfg, Logger(l.logger()))
+	var got events
+	r := startOn(t, db, cfg, OnEvent(got.add))
 	var size int
 	if err := db.QueryRow("PRAGMA page_size").Scan(&size); err != nil || size != 4096 {
 		t.Fatalf("page_size %d %v", size, err)
@@ -681,8 +681,8 @@ func TestStartRestorePageSize(t *testing.T) {
 	if got := dump(t, name); got != want {
 		t.Fatalf("restored\n%s\nwant\n%s", got, want)
 	}
-	if !strings.Contains(l.String(), "level=WARN") || !strings.Contains(l.String(), "8192") || !strings.Contains(l.String(), "4096") {
-		t.Fatalf("logged %q", l.String())
+	if ev := got.wait(t, EventFullCopy); ev.Err == nil || !strings.Contains(ev.Err.Error(), "8192") || !strings.Contains(ev.Err.Error(), "4096") {
+		t.Fatalf("FullCopy %+v", ev)
 	}
 	syncNow(t, &testReplica{r, db})
 	if s := r.Status(); s.Latest.TXID != uint64(end)+1 {
@@ -1075,28 +1075,6 @@ func TestSyncStatusNotStarted(t *testing.T) {
 	if _, err := Status(db); err == nil || !strings.Contains(err.Error(), "replica.Start") {
 		t.Errorf("Status: %v", err)
 	}
-}
-
-// Without Logger, the errors of the background go to slog.Default.
-func TestErrorsToDefaultLogger(t *testing.T) {
-	cfg, cnt := countingStore(t, testConfig(t))
-	var l logs
-	was := slog.Default()
-	slog.SetDefault(l.logger())
-	defer slog.SetDefault(was)
-	name := filepath.Join(t.TempDir(), "app.db")
-	db := openApp(t, name)
-	if err := Start(context.Background(), db, cfg.store(), SyncInterval(10*time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	cnt.down.Store(1)
-	run(t, db, "CREATE TABLE t(x)")
-	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(l.String(), "level=ERROR"); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("nothing logged: %q", l.String())
-		}
-	}
-	cnt.down.Store(0)
 }
 
 // Lag grows while the store is down and is 0 once it caught up, and Err is

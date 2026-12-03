@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -403,5 +404,26 @@ func TestDocExamples(t *testing.T) {
 		if !slices.Equal(en, cn) {
 			t.Errorf("Go block %d of docs/replication.zh-CN.md is not the code of docs/replication.md:\n%s", i+1, strings.Join(cn, "\n"))
 		}
+	}
+}
+
+// The events of replication go to the log of the program in one line.
+func TestDocOnEvent(t *testing.T) {
+	ctx := t.Context()
+	_, store := docStore(t)
+	var b bytes.Buffer
+	was := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil)))
+	defer slog.SetDefault(was)
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
+		slog.Info("replica", "event", e)
+	}))
+	if s, err := replica.Status(db); err != nil || s.Phase != replica.PhaseReplicating {
+		t.Fatalf("Status: %+v %v", s, err)
 	}
 }
