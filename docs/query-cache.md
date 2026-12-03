@@ -58,6 +58,7 @@ A caller's own `*sql.Stmt` is not managed by the driver: the caller controls its
 ## 6. How a kept statement differs from one prepared each time
 
 17. **Results do not differ.** SQLite automatically re-prepares a kept statement after a schema change, and the driver reads its column names and declared types again afterward (`stmt.columns`).
+    Two exceptions, both after a table the statement reads was dropped, and both from SQLite, not from the driver. (a) A statement with two errors at once (the wrong number of arguments, and the table gone) may report the other one when it was kept: the kept statement checks the arguments first. Both fail. (b) A kept statement that fails on its first step because its table was dropped has already started a read transaction in SQLite. If another statement of the connection is open, SQLite keeps that transaction until they are all done, and `PRAGMA wal_checkpoint` on the connection returns `SQLITE_LOCKED` meanwhile. A statement prepared there and then fails earlier and starts none.
 18. **Memory:** each connection may hold up to 64 more query statements and 64 write statements (at most 512 KiB for each cache), plus 64 batch statements. Once its rows close, a kept statement holds no read snapshot and no lock.
 
 ## 7. What a change to this code must keep
