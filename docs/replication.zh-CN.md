@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 坏发布之后回滚，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 9310e2976f9e
+translatedFrom: c71ac6096506
 ---
 
 # 复制
@@ -50,6 +50,8 @@ if err := replica.Start(ctx, db, replica.Store{URL: url}); err != nil {
 
 存储连不上、另一个进程正在复制同一个文件、库不在 WAL 模式（比如用 `_pragma=journal_mode(delete)` 打开的，`sqlite.Open` 和 `sql.Open` 默认用 WAL）、内存库或只读打开的库，`Start` 也会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。
 
+`Start` 返回之前什么都不要写。本进程在它之前写，它会报错。它把副本恢复进新库时持有写锁，每 GB 大约一秒：别的进程这时的写入要等它，等得比自己的 busy timeout 还久就会报 `database is locked`。
+
 `Store.URL` 的格式是 `s3://bucket/path`，每个数据库一个路径。查询参数支持 `endpoint`（默认 `https://s3.<region>.amazonaws.com`）和 `region`（默认取 `AWS_REGION`，没设就用 `us-east-1`）。R2 用 `region=auto`：
 
 ```
@@ -78,6 +80,8 @@ level=INFO msg="replica: restored the database" db=/srv/app.db url=s3://my-bucke
 ```
 
 「空」指库里没有数据：`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页，WAL 里没有帧。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。URL 的路径写错了会指向一个空副本，`Start` 分不清这和第一次启动，会在那里开一个新副本：看一眼日志里那行的 URL。桶、endpoint 或凭证写错都会报错。
+
+迁移在每台机器上都放在 `Start` 返回之后跑：先跑的迁移会在新库里建表，`Start` 就没法再把副本恢复进来，只能报 `replica.ErrDiverged`。另一个进程跑的迁移也一样，比如服务启动前先跑的一条命令：它也要同样打开数据库并先调用 `replica.Start`，再迁移、再关掉，或者等服务的 `Start` 返回之后再跑。
 
 如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），恢复出的库用新库自己的页大小，并作为副本的下一个状态整库上传，日志里有一条警告。想保留 8192，打开数据库时加 `_pragma=page_size(8192)`。
 
@@ -207,13 +211,17 @@ p, err := replica.Verify(ctx, store)
 
 ## 手工放进来的库
 
-数据库和副本走岔了时，`Start` 报 `replica.ErrDiverged`，错误里写明两边各在哪里，以及接下来的两条路。这发生在库被手工导入、修复或拷进来之后，或者另一台机器写过副本时。想保留本地的库，用 `replica.Replace` 代替 `replica.Start` 调用一次：
+数据库和副本走岔了时，`Start` 报 `replica.ErrDiverged`，错误里写明两边各在哪里，以及接下来的两条路。这发生在新机器上有东西在 `Start` 之前写了库（迁移、测试、别的进程），库被手工导入、修复或拷进来之后，或者另一台机器写过副本时。
+
+多数时候你要的数据在副本里。那就停掉程序，把库、它的 `-wal` 和 `-replica` 目录挪开，再启动，并且在任何东西写库之前调用 `Start`，迁移也算，别的进程跑的迁移也算：`Start` 会把副本恢复回来。
+
+只有确定要以本地这个库为准、丢掉副本里在它之后的内容时，才用 `replica.Replace` 代替 `replica.Start` 调用一次：
 
 ```go
 err := replica.Replace(ctx, db, store)
 ```
 
-它把整个库作为副本的下一个状态上传。之前的状态在副本里保留 `Retention` 那么久。副本本来就能导出这个库时，`Replace` 就是 `Start`，所以留在代码里的 `Replace` 不会再多传什么。想要副本的状态，就停掉程序，把库、它的 `-wal` 和 `-replica` 目录挪开，再启动。
+它把整个库作为副本最新的状态上传。副本里之前的状态在 `Retention` 之内还能恢复，过了就没了。副本本来就能导出这个库时，`Replace` 就是 `Start`，所以留在代码里的 `Replace` 不会再多传什么。本地库一张表都没有、而副本里的库不止一页时，`Replace` 会拒绝：这多半是误建了一个新库。
 
 ## 几个库
 

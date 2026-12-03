@@ -517,7 +517,8 @@ func TestDiverged(t *testing.T) {
 	if !errors.Is(err, ErrDiverged) {
 		t.Fatalf("Start of another database: %v, want ErrDiverged", err)
 	}
-	for _, want := range []string{ltx.TXID(end).String(), realPath(t, second), "replica.Replace", cfg.URL} {
+	for _, want := range []string{ltx.TXID(end).String(), realPath(t, second), "replica.Replace", cfg.URL,
+		"before anything writes to the database, migrations too", "Only if", "Retention"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error does not say %s: %v", want, err)
 		}

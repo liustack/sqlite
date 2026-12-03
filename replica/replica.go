@@ -660,6 +660,11 @@ func (r *replicator) plan(ctx context.Context, st capture.State, replace bool) (
 		f = &filled
 	}
 	d, err := decide(r.end, st, m, f, replace)
+	if errors.Is(err, errReplaceEmpty) {
+		return capture.Plan{}, fmt.Errorf("replica: Replace refuses to put %s, which has no table, in the place of %s, a database of %d pages at TXID %s: "+
+			"its states would be gone once Retention passes. To take the replica's state, move %[1]s, %[1]s-wal and %[1]s-replica away and call replica.Start",
+			r.name, r.store.URL, r.end.pages, r.end.txid)
+	}
 	if err != nil {
 		return capture.Plan{}, r.diverged(err, st, m)
 	}
@@ -784,6 +789,11 @@ var errApart = errors.New("apart")
 // whether the database holds nothing, the mark of a restore to an earlier
 // state and the mark of a copy into the database (nil for none).
 func decide(end remoteEnd, st capture.State, mark *capture.Mark, filled *capture.FillMark, replace bool) (decision, error) {
+	if replace && !st.Empty && !st.Tables && end.pages > 1 {
+		// Most likely a database made again by mistake, which would take
+		// the replica's place.
+		return 0, errReplaceEmpty
+	}
 	var pending []capture.StagedFile
 	for _, f := range st.Staged {
 		if f.TXID > end.txid {
@@ -828,14 +838,21 @@ func decide(end remoteEnd, st capture.State, mark *capture.Mark, filled *capture
 	return 0, errApart
 }
 
+// errReplaceEmpty is the error of decide for Replace of a replica that
+// holds a database with a database that has no table.
+var errReplaceEmpty = errors.New("replace with no table")
+
 // diverged is the error of a start that found the database and the replica
 // apart.
 func (r *replicator) diverged(err error, st capture.State, mark *capture.Mark) error {
 	if !errors.Is(err, errApart) && !errors.Is(err, capture.ErrNotAt) && !errors.Is(err, capture.ErrNotEmpty) {
 		return err
 	}
-	ways := fmt.Sprintf("To take the replica's state, stop the program, move %[1]s, %[1]s-wal and %[1]s-replica away, and start again: Start restores the replica. "+
-		"To keep %[1]s as the replica's next state, call replica.Replace in place of replica.Start once.", r.name)
+	ways := fmt.Sprintf("If the replica holds the data you want (a new machine, a database made again by a migration or a test): stop the program, "+
+		"move %[1]s, %[1]s-wal and %[1]s-replica away, and start it again with replica.Start called before anything writes to the database, "+
+		"migrations too, also those another process runs: Start restores the replica. "+
+		"Only if %[1]s is the data to keep and what the replica holds after it is to go: call replica.Replace once in place of replica.Start. "+
+		"It uploads %[1]s as the replica's newest state, and the replica's states before it can be restored for Retention more, not after.", r.name)
 	switch {
 	case mark != nil:
 		return fmt.Errorf("%w: %s was restored to TXID %s when %s ended at TXID %s, and the replica moved on since: it ends at TXID %s. %s",

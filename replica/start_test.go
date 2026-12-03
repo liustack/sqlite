@@ -73,9 +73,20 @@ func TestStartFrom(t *testing.T) {
 		{"a copy, the replica where it was, Replace", end(4, c), nil, false, nil, filled, true, filledAt, false},
 		{"a copy, the replica moved on", end(5, x), nil, false, nil, filled, false, at, false},
 	} {
-		got, err := decide(tc.end, capture.State{Staged: tc.staged, Empty: tc.empty}, tc.mark, tc.filled, tc.replace)
+		got, err := decide(tc.end, capture.State{Staged: tc.staged, Empty: tc.empty, Tables: !tc.empty}, tc.mark, tc.filled, tc.replace)
 		if (err != nil) != tc.err || err != nil && !errors.Is(err, errApart) || err == nil && got != tc.want {
 			t.Errorf("%s: %v %v, want %v (error %t)", tc.name, got, err, tc.want, tc.err)
 		}
+	}
+	// Replace of a replica that holds a database by one with no table.
+	big := remoteEnd{txid: 4, post: c, pages: 3}
+	if _, err := decide(big, capture.State{}, nil, nil, true); !errors.Is(err, errReplaceEmpty) {
+		t.Errorf("Replace with no table: %v", err)
+	}
+	if _, err := decide(big, capture.State{Tables: true}, nil, nil, true); err != nil {
+		t.Errorf("Replace with a table: %v", err)
+	}
+	if _, err := decide(big, capture.State{}, nil, nil, false); !errors.Is(err, errApart) && err != nil {
+		t.Errorf("Start with no table: %v", err)
 	}
 }

@@ -50,6 +50,8 @@ That is the whole setup: one line more than without replication. The name of the
 
 `Start` also fails when the store cannot be reached, when another process replicates the same file, for a database not in WAL mode (one opened with `_pragma=journal_mode(delete)`, say: `sqlite.Open` and `sql.Open` choose WAL), and for a database in memory or opened read-only. It fails for a `*sql.DB` whose connector another package wraps (as tracing packages do), as `sqlite.OptimizePool` does.
 
+Write nothing to the database until `Start` returned. A write of your process before it makes it fail. While it restores the replica into a new database, it holds the write lock for about a second per GB: a write of another process waits for it, and fails with `database is locked` if that takes longer than its busy timeout.
+
 `Store.URL` has the form `s3://bucket/path`, one path for each database. Its query parameters accept `endpoint` (default `https://s3.<region>.amazonaws.com`) and `region` (default `AWS_REGION`, or `us-east-1` if unset). R2 uses `region=auto`:
 
 ```
@@ -78,6 +80,8 @@ level=INFO msg="replica: restored the database" db=/srv/app.db url=s3://my-bucke
 ```
 
 "Empty" means the database holds no data: nothing in `sqlite_schema` (no table, index, view or trigger), no page but the first, and nothing in the WAL. `user_version` and `application_id` do not count, so a DSN may set them: the restored database has the replica's. Replacing it loses nothing. SQLite gives the restored database the schema version and change counter of the new one, so its first page differs from the replica's: `Start` uploads that one page as the replica's next state, not the database. A URL whose path has a typo points to an empty replica, and `Start` cannot tell that from a first start: it starts a new replica there. Check the URL in that log line. A bucket, an endpoint or credentials that are wrong are errors.
+
+Run migrations after `Start` returned, on every machine: a migration that runs first makes tables in the new database, `Start` can no longer restore into it and fails with `replica.ErrDiverged`. The same goes for a migration that another process runs, such as a command that runs before the server starts: open the database the same way and call `replica.Start` first, then migrate and close it, or run it only once the server's `Start` returned.
 
 If the replica's pages are of another size than the new database's (8192 bytes against the default 4096, say), the database is restored with its own page size and uploaded whole as the replica's next state, with a warning in the log. To keep 8192, open the database with `_pragma=page_size(8192)`.
 
@@ -207,13 +211,17 @@ The next `Start` goes on from the restored database: with no upload after a rest
 
 ## A database put in place by hand
 
-When the database and the replica went apart, `Start` fails with `replica.ErrDiverged` and an error that says where each is and the two ways on. That happens after a database was imported, repaired or copied in by hand, or when another machine wrote to the replica. To keep the local database, call `replica.Replace` in place of `replica.Start`, once:
+When the database and the replica went apart, `Start` fails with `replica.ErrDiverged` and an error that says where each is and the two ways on. It happens on a new machine where something wrote to the database before `Start` (a migration, a test, another process), after a database was imported, repaired or copied in by hand, and when another machine wrote to the replica.
+
+Most often the replica holds the data you want. Then stop the program, move the database, its `-wal` and its `-replica` folder away, and start again, with `Start` called before anything writes to the database, migrations too, also those another process runs: `Start` restores the replica.
+
+Only when the local database is the one to keep, and what the replica holds after it is to go, call `replica.Replace` in place of `replica.Start`, once:
 
 ```go
 err := replica.Replace(ctx, db, store)
 ```
 
-It uploads the database whole as the replica's next state. The states before it stay in the replica for `Retention`. Where the replica already leads to the database, `Replace` is `Start`, so a `Replace` left in the code uploads nothing more. To take the replica's state instead, stop the program, move the database, its `-wal` and its `-replica` folder away, and start again.
+It uploads the database whole as the replica's newest state. The replica's states before it can still be restored for `Retention`, and are gone after that. Where the replica already leads to the database, `Replace` is `Start`, so a `Replace` left in the code uploads nothing more. `Replace` refuses a database with no table in the place of a replica of more than one page, which is most often a database made again by mistake.
 
 ## Several databases
 

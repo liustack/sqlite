@@ -483,20 +483,26 @@ func madeAfter(ctx context.Context, c *s3.Client, f remoteFile, at time.Time) er
 
 // fileTime is the time in the header of the LTX file key.
 func fileTime(ctx context.Context, c *s3.Client, key string) (time.Time, error) {
+	h, err := fileHeader(ctx, c, key)
+	return time.UnixMilli(h.Timestamp), err
+}
+
+// fileHeader is the header of the LTX file key.
+func fileHeader(ctx context.Context, c *s3.Client, key string) (ltx.Header, error) {
 	body, err := c.Get(ctx, key, 0, ltx.HeaderSize)
 	if err != nil {
-		return time.Time{}, err
+		return ltx.Header{}, err
 	}
 	defer body.Close()
 	var hb [ltx.HeaderSize]byte
 	if _, err := io.ReadFull(body, hb[:]); err != nil {
-		return time.Time{}, fmt.Errorf("replica: %s: %w", key, err)
+		return ltx.Header{}, fmt.Errorf("replica: %s: %w", key, err)
 	}
 	var h ltx.Header
 	if err := h.UnmarshalBinary(hb[:]); err != nil {
-		return time.Time{}, fmt.Errorf("replica: %s: %w", key, err)
+		return ltx.Header{}, fmt.Errorf("replica: %s: %w", key, err)
 	}
-	return time.UnixMilli(h.Timestamp), nil
+	return h, nil
 }
 
 // An applier applies LTX files to the database it restores, checking them.

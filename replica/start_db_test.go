@@ -1338,3 +1338,30 @@ func TestStartDropsRestoreLeftovers(t *testing.T) {
 		}
 	}
 }
+
+// Replace refuses a database with no table in the place of a replica that
+// holds one: most likely a database made again by mistake.
+func TestReplaceRefusesNoTables(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	want, end := history0(t, cfg)
+	name := filepath.Join(t.TempDir(), "app.db")
+	outside(t, name, "PRAGMA user_version=1", "CREATE VIEW v AS SELECT 1")
+	db := openApp(t, name)
+	err := Replace(ctx, db, cfg.store(), cfg.options()...)
+	if err == nil || !strings.Contains(err.Error(), "no table") {
+		t.Fatalf("Replace with no table: %v", err)
+	}
+	c, path := client(t, cfg)
+	files, err := listRemote(ctx, c, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readEnd(ctx, c, files); err != nil || got.txid != end {
+		t.Fatalf("the replica ends at %s %v, want %s", got.txid, err, end)
+	}
+	out, _ := restoreTo(t, cfg, restoreAt{})
+	if dump(t, out) != want {
+		t.Fatal("the replica changed")
+	}
+}

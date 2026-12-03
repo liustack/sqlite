@@ -134,6 +134,8 @@ type State struct {
 	// sqlite_schema, and no frame in the WAL. user_version and
 	// application_id do not count: a Fill brings its own.
 	Empty bool
+	// Tables says sqlite_schema holds a table.
+	Tables bool
 	// PageSize is the page size of the database.
 	PageSize int
 }
@@ -382,7 +384,11 @@ func (c *Capturer) open(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if plan, err = c.opt.Start(State{Staged: files, Empty: empty, PageSize: c.pageSize}); err != nil {
+		tables, err := c.tables()
+		if err != nil {
+			return err
+		}
+		if plan, err = c.opt.Start(State{Staged: files, Empty: empty, Tables: tables, PageSize: c.pageSize}); err != nil {
 			return err
 		}
 		if plan.Uploaded > c.opt.Uploaded {
@@ -469,6 +475,20 @@ func (c *Capturer) empty() (bool, error) {
 	defer s.Finalize()
 	row, err := s.Step()
 	return err == nil && !row, err
+}
+
+// tables says sqlite_schema holds a table (State.Tables).
+func (c *Capturer) tables() (bool, error) {
+	if err := c.beginRead(); err != nil {
+		return false, err
+	}
+	defer c.endRead()
+	s, _, err := c.conn.Prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1")
+	if err != nil {
+		return false, err
+	}
+	defer s.Finalize()
+	return s.Step()
 }
 
 // fill copies the database p.Fill into the database, which must be empty
