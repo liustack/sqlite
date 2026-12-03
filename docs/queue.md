@@ -37,7 +37,7 @@ err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
 })
 ```
 
-`db` is a database opened with `sqlite.Open("app.db")`, and `"emails"` is the queue name. The package is `github.com/liustack/sqlite/queue`. `New` creates the queue tables on first use. `Consume` hands each message to the handler, up to 10 at once, each in its own goroutine, until ctx ends.
+`db` is a database opened with `sqlite.Open("app.db")` (or `sql.Open("sqlite", "app.db")`), and `"emails"` is the queue name. The package is `github.com/liustack/sqlite/queue`. `New` creates the queue tables on first use. `Consume` hands each message to the handler, up to 10 at once, each in its own goroutine, until ctx ends.
 
 That is all most programs need. The rest of this page says what happens around it.
 

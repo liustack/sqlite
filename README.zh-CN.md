@@ -1,4 +1,4 @@
-<!-- translatedFrom: 362cb2a553ae -->
+<!-- translatedFrom: 9bfac35d6858 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -247,7 +247,23 @@ db, err := sqlite.Open("app.db")
 - **`synchronous=FULL`**，SQLite 自己的设置：提交同步到磁盘以后调用才返回。在 macOS 上，同步不会让硬盘把缓存写出去，要它写出去用 `_pragma=fullfsync(1)`。
 - **最多 128 个连接的连接池**，空闲时留着，空闲满 5 分钟才关。`database/sql` 自己只留 2 个，也不设上限，所以 goroutine 一多它就不停地关连接再开，一阵突发的请求会各开一个连接，每个带着最多 2 MB 的页缓存。
 
-`sql.Open("sqlite", "app.db")` 打开的是同一个数据库，连接池是 `database/sql` 的。`*sql.DB` 是某个库替你打开的话，`sqlite.OptimizePool(db)` 给它配上 `Open` 的连接池。
+按 `database/sql` 平常的写法，打开的也是同一个数据库，设置一样：
+
+```go
+import (
+	"database/sql"
+
+	"github.com/liustack/sqlite"
+)
+
+db, err := sql.Open("sqlite", "app.db")
+if err != nil {
+	return err
+}
+err = sqlite.OptimizePool(db) // 上面说的连接池
+```
+
+不调 `OptimizePool`，连接池就是 `database/sql` 自己的。`OptimizePool` 还会先连一次，打不开的名字在这里就报错，和 `sqlite.Open` 一样，`sqlite.Open` 就是把这几行合成一行。`*sql.DB` 是某个库替你打开的话，`sqlite.OptimizePool(db)` 也给它配上同样的连接池。
 
 名字可以是文件名、`:memory:` 或 [SQLite URI](https://sqlite.org/uri.html)。想选别的，就在名字里写：`_pragma=name(value)` 在每个新连接上执行一条 PRAGMA（`file:app.db?_pragma=synchronous(NORMAL)`，或者用 `_pragma=journal_mode(delete)` 要回滚日志），`_txlock=deferred` 让事务像 SQLite 那样开始。之后在 `db` 上设的也算数：同时到达的写要各有一个连接才会一起提交，所以同时写的 goroutine 超过 128 个的程序，把连接池调大（`db.SetMaxOpenConns(256)` 和 `db.SetMaxIdleConns(256)`）能写得更多，代价是每个读过数据的连接多占 2 MB。其余见 [pkg.go.dev](https://pkg.go.dev/github.com/liustack/sqlite)。
 

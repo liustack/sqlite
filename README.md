@@ -246,7 +246,23 @@ db, err := sqlite.Open("app.db")
 - **`synchronous=FULL`**, SQLite's own setting: a commit is synced to the disk before the call returns. On macOS a sync does not make the drive write out its cache, which `_pragma=fullfsync(1)` does.
 - **A pool of up to 128 connections**, kept when idle and closed after 5 idle minutes. `database/sql` on its own keeps 2 and has no limit, so with more goroutines it closes and opens connections all the time, and a burst of requests opens a connection each, with a page cache of up to 2 MB each.
 
-`sql.Open("sqlite", "app.db")` opens the same database with the pool of `database/sql`. When a library opens the `*sql.DB` for you, `sqlite.OptimizePool(db)` gives it the pool of `Open`.
+The usual `database/sql` way opens the same database with the same settings:
+
+```go
+import (
+	"database/sql"
+
+	"github.com/liustack/sqlite"
+)
+
+db, err := sql.Open("sqlite", "app.db")
+if err != nil {
+	return err
+}
+err = sqlite.OptimizePool(db) // the pool above
+```
+
+Without `OptimizePool`, the pool is the one of `database/sql`. `OptimizePool` also connects once, so a name that cannot be opened fails there, as it does in `sqlite.Open`, which is these lines in one. When a library opens the `*sql.DB` for you, `sqlite.OptimizePool(db)` gives it the same pool.
 
 The name is a file, `:memory:` or a [SQLite URI](https://sqlite.org/uri.html). To choose otherwise, say so in the name: `_pragma=name(value)` runs a PRAGMA on every new connection (`file:app.db?_pragma=synchronous(NORMAL)`, or `_pragma=journal_mode(delete)` for a rollback journal), and `_txlock=deferred` starts transactions as SQLite does. What you set on `db` afterwards holds too: writes that come at the same time are committed together only when each has a connection, so a program with more than 128 goroutines writing at once writes more with a larger pool (`db.SetMaxOpenConns(256)` and `db.SetMaxIdleConns(256)`), at 2 MB more for each connection that reads. The rest is on [pkg.go.dev](https://pkg.go.dev/github.com/liustack/sqlite).
 
