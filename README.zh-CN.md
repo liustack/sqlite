@@ -1,4 +1,4 @@
-<!-- translatedFrom: 723c0eaf8ce7 -->
+<!-- translatedFrom: c8f1fb34c7c0 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -218,7 +218,7 @@ err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
 
 - **和你自己的写入一起发布。** `q.PublishTx(ctx, tx, body)` 把消息放进你的事务里提交：订单和它的邮件要么都在，要么都不在。消息中间件做不到这一点。
 - **崩溃不丢东西。** 发布了的消息和任何一次提交一样牢靠。处理函数失败或 panic，过一会儿再跑一遍，试满 20 次的消息成为死信，`Dead` 列出来，`Requeue` 放回去。一个进程死了，下一个进程在 30 秒内接手它的消息。
-- **同样安全时和 RabbitMQ 一个速度级别，不是处处更快。** 单条发布更多，取走的差不多，每个消费者一次拿 100 条时，RabbitMQ 清积压快五倍（[对比](docs/queue-compared.zh-CN.md)）。
+- **同样安全时和 RabbitMQ 一个速度级别，不是处处更快。** 单条发布更多，取走的差不多。消费者一次拿很多条时，RabbitMQ 清积压更快。这个队列用 [`Prefetch`](docs/queue.zh-CN.md#prefetch) 也能一次多拿，差距会缩小（[对比](docs/queue-compared.zh-CN.md)）。
 - **只在一台机器上。** 队列是一个文件里的一张表。程序跑在多台机器上，就得用消息中间件。
 
 订阅、死信、队列留什么、有哪些限制：[放在数据库里的队列](docs/queue.zh-CN.md)。

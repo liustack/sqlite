@@ -217,7 +217,7 @@ err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
 
 - **Published with your own write.** `q.PublishTx(ctx, tx, body)` commits the message in your transaction: the order and its email are both there, or neither is. A broker cannot do that.
 - **A crash loses nothing.** A published message is as durable as any commit. A handler that fails or panics runs again later, and after 20 tries the message is kept as dead, for `Dead` to list and `Requeue` to give back. When a process dies, the next one picks up its messages within 30 seconds.
-- **RabbitMQ's speed at the same safety, not faster everywhere.** More single publishes, about as many takes, and RabbitMQ empties a backlog five times as fast when each consumer holds 100 messages ([compared](docs/queue-compared.md)).
+- **RabbitMQ's speed at the same safety, not faster everywhere.** More single publishes, about as many takes, and RabbitMQ empties a backlog faster when consumers hold many messages at once. [`Prefetch`](docs/queue.md#prefetch) does the same here and narrows the gap ([compared](docs/queue-compared.md)).
 - **One machine.** The queue is a table in one file. Programs on many machines need a broker.
 
 Subscriptions, dead messages, what the queue keeps and its limits: [A queue in the database](docs/queue.md).
