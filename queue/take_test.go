@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,8 +131,8 @@ func TestStopGivesBackOnTakeConn(t *testing.T) {
 
 // When the messages of a take that ran as ctx ended cannot be given back,
 // Consume returns the error of ctx, and they come again once their hold
-// ends, the take counted. OnError gets the error, a *notGivenBack, unless
-// Consume returned first.
+// ends, the take counted. OnError hears of each, with the error, a
+// *notGivenBack.
 func TestStopGiveBackFails(t *testing.T) {
 	db, b := blockingDB(t)
 	q := newQueue(t, db, "jobs")
@@ -152,10 +153,8 @@ func TestStopGiveBackFails(t *testing.T) {
 	if err := r.wait(t, 5*time.Second); err != nil {
 		t.Fatalf("Consume returned %v, want the error of its context", err)
 	}
-	// Consume may return before OnError hears of it: then it is dropped.
-	errs := databaseErrors(t, rs)
-	if ng := (*notGivenBack)(nil); len(errs) > 1 || len(errs) == 1 && (!errors.As(errs[0], &ng) || !strings.Contains(errs[0].Error(), "cannot give back")) {
-		t.Fatalf("OnError got %v, want the error of the give back, or nothing", errs)
+	if ids := notGivenBackOf(t, rs, "cannot give back"); !slices.Equal(ids, []int64{1}) {
+		t.Fatalf("OnError told of messages %v not given back, want 1", ids)
 	}
 	if state, attempt := stateOf(t, db, 1); state != stateTaken || attempt != 1 {
 		t.Fatalf("the message is in state %d, attempt %d, want taken (1) once", state, attempt)

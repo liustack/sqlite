@@ -449,7 +449,7 @@ const nowMS = `CAST(round(unixepoch('subsec') * 1000) AS INTEGER)`
 
 // consumeSQL is the statements of Consume.
 type consumeSQL struct {
-	next, take, takeAhead, fetch, release, giveBack, died, renew, done, keep, retry, again, dead string
+	next, take, takeAhead, fetch, release, taken, giveBack, died, renew, done, keep, retry, again, dead string
 }
 
 // consumeSQL gives the statements of a Consume of the live messages, or of
@@ -565,6 +565,9 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// not taken.
 		release: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
 			WHERE queue = ?1 AND sub = ?2 AND state = ` + held + ` AND token = ?3`,
+		// The messages still held for token ?3, as release left them when it
+		// failed.
+		taken: `SELECT id, ` + attempt + in + held + ` AND token = ?3 ORDER BY run_at, id`,
 		// Gives back the messages of ?1, a JSON array of [id, token], still
 		// held for their tokens, as if they were not taken.
 		giveBack: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
@@ -711,14 +714,13 @@ func (c *consumer) lookCtx(ctx context.Context) (context.Context, context.Cancel
 type stmtKind int
 
 const (
-	readStmt     stmtKind = 1 << iota // next, or the subscriptions as Consume starts
-	takeStmt                          // a take
-	renewStmt                         // a renewal of the holds
-	giveBackStmt                      // a give-back of messages taken ahead
+	readStmt  stmtKind = 1 << iota // next, or the subscriptions as Consume starts
+	takeStmt                       // a take
+	renewStmt                      // a renewal of the holds
 	// writeStmts are the writes that any write that works ends: they are
 	// statements alike on the same table. The result of a handler is apart
 	// (job.failedResult): it is over only once that result is written.
-	writeStmts = takeStmt | renewStmt | giveBackStmt
+	writeStmts = takeStmt | renewStmt
 )
 
 // failed notes that a statement of kind k failed with err. When the
@@ -941,8 +943,8 @@ func (c *consumer) run(ctx context.Context) error {
 			// write finds no row.
 			return c.shutdown(err)
 		case notGiven(err) && ctx.Err() != nil:
-			// More than the end of ctx: what the take took stays held.
-			c.failed(err, giveBackStmt)
+			// More than the end of ctx: what the take took stays held, and
+			// OnError heard of each.
 			return c.shutdown(ctx.Err())
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
@@ -1122,6 +1124,9 @@ func (c *consumer) take(ctx context.Context, free, ahead int) (int64, error) {
 	// Once their handlers started, so that their holds are renewed while
 	// OnError runs.
 	c.reportGone(t.died)
+	if len(t.back) > 0 {
+		c.reportNotGivenBack(t.back, t.backErr)
+	}
 	return t.n, t.err
 }
 
@@ -1201,7 +1206,11 @@ type took struct {
 	n    int64
 	jobs []*job
 	died []goneRow
-	err  error
+	// back is the messages a release failed to give back with backErr,
+	// to be told.
+	back    []goneRow
+	backErr error
+	err     error
 }
 
 // afterTake does on conn what follows the take for token, whose result is
@@ -1240,7 +1249,8 @@ func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int6
 	// the take not counted. Those the take made dead stay dead.
 	if ctx.Err() != nil || t.err != nil || time.Until(holdEnds) <= c.cfg.t.renew {
 		t.jobs = nil
-		t.err = errors.Join(t.err, c.release(conn, token))
+		t.back, t.backErr = c.release(conn, token)
+		t.err = errors.Join(t.err, t.backErr)
 	}
 	return t
 }
@@ -1275,16 +1285,50 @@ func (c *consumer) fetch(ctx context.Context, conn *sql.Conn, token int64) ([]*j
 	return jobs, rows.Err()
 }
 
-// release gives back on ex the messages still held for token, as if they
+// release gives back on conn the messages still held for token, as if they
 // were not taken. If it fails, they come again once the hold ends, with the
-// take counted, and its error is a *notGivenBack.
-func (c *consumer) release(ex execer, token int64) error {
+// take counted: it gives them, read on conn, to tell OnError of each, and
+// its error, a *notGivenBack.
+func (c *consumer) release(conn *sql.Conn, token int64) ([]goneRow, error) {
 	sctx, cancel := c.q.stmtCtx(c.bg)
 	defer cancel()
-	if _, err := c.q.execOn(sctx, ex, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{}); err != nil {
-		return &notGivenBack{err}
+	_, err := c.q.execOn(sctx, conn, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{})
+	if err == nil {
+		return nil, nil
 	}
-	return nil
+	err = &notGivenBack{err}
+	if c.cfg.onError == nil {
+		return nil, err
+	}
+	rows, rerr := conn.QueryContext(c.bg, c.sql.taken, c.q.name, c.cfg.sub, token)
+	if rerr != nil {
+		return []goneRow{{}}, err
+	}
+	defer rows.Close()
+	var back []goneRow
+	for rows.Next() {
+		var g goneRow
+		if rows.Scan(&g.id, &g.attempt) == nil {
+			back = append(back, g)
+		}
+	}
+	if rows.Err() != nil && len(back) == 0 {
+		back = []goneRow{{}}
+	}
+	return back, err
+}
+
+// reportNotGivenBack tells OnError of each message of back, taken and not
+// run, that a give-back failed to give back with err: it comes again once
+// its hold ends, the take counted. A message of ID 0 stands for those of a
+// take that could not be read.
+func (c *consumer) reportNotGivenBack(back []goneRow, err error) {
+	if c.cfg.onError == nil {
+		return
+	}
+	for _, g := range back {
+		c.cfg.onError(&MessageError{Queue: c.q.name, Sub: c.cfg.sub, ID: g.id, Attempt: g.attempt, Err: err, NotGivenBack: true})
+	}
 }
 
 // notGivenBack is the error of messages taken that could not be given
@@ -1413,9 +1457,7 @@ func (c *consumer) watchHold(j *job) {
 		c.writing.Add(1)
 		go func() {
 			defer c.writing.Done()
-			if err := c.giveBack(back); err != nil {
-				c.failed(err, giveBackStmt)
-			}
+			c.giveBack(back)
 		}()
 		return
 	}
@@ -1425,10 +1467,12 @@ func (c *consumer) watchHold(j *job) {
 // giveBack gives back with one write the messages of js, taken ahead and
 // out of ahead (unahead), as if they were not taken, and drops them. If
 // the write fails, they come again once their hold ends, the take counted,
-// and the error is a *notGivenBack. The write is tried once: the renewals
-// failed, or Consume stops. A success does not count as the database
-// working (worked), so that renewals that fail still do.
-func (c *consumer) giveBack(js []*job) error {
+// and OnError hears of each: no handler ran them. The write is tried once:
+// the renewals failed, or Consume stops. Its success or failure is not
+// one of the database (worked, failed): renewals that fail still do, and a
+// message not given back is told on its own, not hidden in a failure
+// OnError heard of already.
+func (c *consumer) giveBack(js []*job) {
 	pairs := make([][2]int64, len(js))
 	for i, j := range js {
 		pairs[i] = [2]int64{j.m.ID, j.token}
@@ -1448,9 +1492,12 @@ func (c *consumer) giveBack(js []*job) error {
 	c.mu.Unlock()
 	c.wake()
 	if err != nil {
-		return &notGivenBack{err}
+		back := make([]goneRow, len(js))
+		for i, j := range js {
+			back[i] = goneRow{id: j.m.ID, attempt: j.m.Attempt}
+		}
+		c.reportNotGivenBack(back, &notGivenBack{err})
 	}
-	return nil
 }
 
 // drop takes j out of the messages held. If it held a worker, it gives the
@@ -1921,9 +1968,7 @@ func (c *consumer) giveBackAhead() {
 	if len(back) == 0 {
 		return
 	}
-	if err := c.giveBack(back); err != nil {
-		c.failed(err, giveBackStmt)
-	}
+	c.giveBack(back)
 }
 
 // unaheadAll takes each message taken ahead out of ahead (unahead), and

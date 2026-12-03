@@ -321,8 +321,7 @@ func countSteps(step string) (*atomic.Int32, ConsumeOption) {
 
 // When the write that gives back the messages taken ahead fails as ctx
 // ends, Consume returns the error of ctx, and the messages stay held until
-// their holds end. OnError gets the error, a *notGivenBack, unless Consume
-// returned first.
+// their holds end. OnError hears of each, with the error, a *notGivenBack.
 func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -347,10 +346,8 @@ func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatalf("Consume: %v, want the error of its context", err)
 	}
-	// Consume may return before OnError hears of it: then it is dropped.
-	errs := databaseErrors(t, rs)
-	if ng := (*notGivenBack)(nil); len(errs) > 1 || len(errs) == 1 && (!errors.As(errs[0], &ng) || !strings.Contains(errs[0].Error(), "no give-back")) {
-		t.Fatalf("OnError got %v, want the error of the give-back, a *notGivenBack, or nothing", errs)
+	if ids := notGivenBackOf(t, rs, "no give-back"); !slices.Equal(ids, []int64{2, 3}) {
+		t.Fatalf("OnError told of messages %v not given back, want b and c (2 and 3)", ids)
 	}
 	if got := heldBodies(t, q); !slices.Equal(got, []string{"b", "c"}) {
 		t.Fatalf("held once Consume returned: %q, want b and c, which could not go back", got)
@@ -1141,5 +1138,49 @@ func TestPrefetchForgetRace(t *testing.T) {
 		if len(c.held) != 0 || len(c.ahead) != 0 || c.aheadBytes != 0 {
 			t.Fatalf("held %d, ahead %d, %d bytes, want none", len(c.held), len(c.ahead), c.aheadBytes)
 		}
+	}
+}
+
+// A message taken ahead that cannot be given back at shutdown comes again
+// with its take counted, though no handler ran it: OnError hears of it as
+// a *MessageError of its own, also while the database already failed.
+func TestNotGivenBackTold(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for _, b := range []string{"a", "b"} {
+		publish(t, q, b)
+	}
+	started := make(chan struct{}, 1)
+	rs := &reports{}
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil
+	}, Workers(1), Prefetch(1), rs.option(), timed(func(t *timing) {
+		t.shutdown, t.cancelled, t.renew = 100*time.Millisecond, 100*time.Millisecond, 50*time.Millisecond
+		shortRetry(t)
+	}))
+	recv(t, started, "a runs")
+	eventually(t, 5*time.Second, "a and b held", func() bool { return len(heldBodies(t, q)) == 2 })
+	// The database fails first: a renewal fails.
+	refuseRenewals(t)
+	eventually(t, 5*time.Second, "OnError hears the database fails", func() bool { return len(rs.errors()) > 0 })
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER no_give_back BEFORE UPDATE OF state ON %s
+		WHEN OLD.state = %d AND NEW.state = %d AND NEW.attempt = OLD.attempt - 1
+		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, defaultTable, stateTaken, stateWaiting)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var told []int64
+	for _, err := range rs.errors() {
+		var m *MessageError
+		if errors.As(err, &m) && m.NotGivenBack && strings.Contains(fmt.Sprint(m.Err), "no give-back") {
+			told = append(told, m.ID)
+		}
+	}
+	if !slices.Equal(told, []int64{2}) {
+		t.Fatalf("OnError told of messages %v not given back, want b (2): %v", told, rs.errors())
 	}
 }

@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: e2b04a861a7a
+translatedFrom: 70ccc4d8fac0
 ---
 
 # 放在数据库里的队列
@@ -231,11 +231,11 @@ ctx 结束时，`Consume` 不再取新消息，给正在跑的处理函数最多
 - `NoRetry` 和 panic 和平时一样算，返回 nil 就是处理完了。
 - 一直不返回的处理函数，它的消息继续为它占着，直到占用到期，最多 30 秒，这样就不会有两个处理函数同时处理它。它的 goroutine 会一直留到它返回为止。
 
-用了 `Prefetch` 时，ctx 一结束，先拿着的消息马上用一次写入还回去，这次取走不算数。这次写失败的话，`OnError` 会收到这个错误，这些消息要等占用到期才会再来，这次取走算数。正在写的结果和正在跑的处理函数一样算：`Consume` 在同样的 8 秒和之后的 1 秒里等它们。
+用了 `Prefetch` 时，ctx 一结束，先拿着的消息马上用一次写入还回去，这次取走不算数。这次写失败的话，这些消息要等占用到期才会再来，这次取走算数，虽然没有处理函数跑过它们，`OnError` 会为每一条收到一个 `NotGivenBack` 为真的 `*queue.MessageError`。正在写的结果和正在跑的处理函数一样算：`Consume` 在同样的 8 秒和之后的 1 秒里等它们。
 
 然后 `Consume` 返回 `ctx.Err()`。它返回以后，不再往数据库写任何东西：返回得晚的处理函数，它的结果不会写进去，它的消息会再来，这次取走算数。所以 `Consume` 一返回，程序就可以关数据库了。
 
-ctx 结束时，`Consume` 自己正在跑的语句不会被打断：驱动可能把它和别的 goroutine 的写入一起提交，打断它，那些写入也会跟着回滚。ctx 结束时还在等写锁的语句不会再跑，`Consume` 也不等它。ctx 结束时正在跑的取消息会跑完，取到的消息马上还回去，这次取走不算数。还回去这一步写失败的话，`OnError` 会收到这个错误，这些消息要等占用到期才会再来，这次取走算数。另外，队列的语句会调用程序的 Go 函数（程序用 `sqlite.WithFunction` 换掉了 SQLite 的时钟时），它跑多久，`Consume` 就等多久。
+ctx 结束时，`Consume` 自己正在跑的语句不会被打断：驱动可能把它和别的 goroutine 的写入一起提交，打断它，那些写入也会跟着回滚。ctx 结束时还在等写锁的语句不会再跑，`Consume` 也不等它。ctx 结束时正在跑的取消息会跑完，取到的消息马上还回去，这次取走不算数。还回去这一步写失败的话，这些消息要等占用到期才会再来，这次取走算数，`OnError` 会为每一条收到一个 `NotGivenBack` 为真的 `*queue.MessageError`。另外，队列的语句会调用程序的 Go 函数（程序用 `sqlite.WithFunction` 换掉了 SQLite 的时钟时），它跑多久，`Consume` 就等多久。
 
 ## 错误
 
@@ -249,7 +249,7 @@ err = q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err
 
 | 类型 | 什么时候来 | 带着什么 |
 | --- | --- | --- |
-| `*queue.MessageError` | 处理函数返回了错误或者 panic 了，一条消息成了死信，或者结果没写进去：消息不再为处理函数占着，或者数据库还没收下结果，`Consume` 就停了。 | 消息的 `ID` 和 `Attempt`。`Err`，也就是处理函数返回的错误，panic 时是一个带着 panic 的值和调用栈的 `*queue.PanicError`，没有处理函数跑过就成了死信时是它的死因。消息现在是死信时 `Dead` 为真，结果没写进去时 `NotWritten` 为真，`RetryAt` 是失败后消息再来的时间。 |
+| `*queue.MessageError` | 处理函数返回了错误或者 panic 了，一条消息成了死信，取走了还没跑的消息还不回去，或者结果没写进去：消息不再为处理函数占着，或者数据库还没收下结果，`Consume` 就停了。 | 消息的 `ID` 和 `Attempt`。`Err`，也就是处理函数返回的错误，panic 时是一个带着 panic 的值和调用栈的 `*queue.PanicError`，没有处理函数跑过就成了死信时是它的死因。消息现在是死信时 `Dead` 为真，结果没写进去时 `NotWritten` 为真，取走了还没跑的消息还不回去时 `NotGivenBack` 为真（这次取走算数），`RetryAt` 是失败后消息再来的时间。 |
 | `*queue.DatabaseError` | 数据库对这个 `Consume` 出错了：开始出错时来一次，好了再来一次。 | `Since`，开始出错的时间。`Tries`，从那以后失败了几条语句。`Err`，最近一次的错误。第二次来时 `Recovered` 为真。 |
 | `*queue.StuckError` | 一个处理函数超过了 `MaxRun`，context 被取消 30 秒后还没返回：这时来一次，它返回了再来一次。 | 消息的 `ID` 和 `Attempt`，`Started`，处理函数开始的时间，第二次来时 `Returned` 为真。 |
 

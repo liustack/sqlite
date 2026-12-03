@@ -650,6 +650,8 @@ func (r *reports) lines() []string {
 		what := "failed"
 		var p *PanicError
 		switch {
+		case m.NotGivenBack:
+			what = "not given back"
 		case m.NotWritten:
 			what = "not written"
 		case m.Dead:
@@ -661,7 +663,7 @@ func (r *reports) lines() []string {
 		if m.Err != nil {
 			e, _, _ = strings.Cut(m.Err.Error(), "\n")
 		}
-		if m.Dead != m.RetryAt.IsZero() && !m.NotWritten {
+		if m.Dead != m.RetryAt.IsZero() && !m.NotWritten && !m.NotGivenBack {
 			what += " (RetryAt wrong)"
 		}
 		out = append(out, fmt.Sprintf("%s queue=%s sub=%s id=%d attempt=%d error=%q", what, m.Queue, m.Sub, m.ID, m.Attempt, e))
@@ -2466,4 +2468,24 @@ func TestFailureOverWhenNothingToTake(t *testing.T) {
 			t.Fatalf("a Consume still fails: %+v", c)
 		}
 	}
+}
+
+// notGivenBackOf gives the IDs of the messages OnError heard were not given
+// back with an error that has want, and fails the test on any error of
+// another type.
+func notGivenBackOf(t *testing.T, rs *reports, want string) []int64 {
+	t.Helper()
+	var ids []int64
+	for _, err := range rs.errors() {
+		var m *MessageError
+		switch {
+		case errors.As(err, &m) && m.NotGivenBack && strings.Contains(fmt.Sprint(m.Err), want):
+			ids = append(ids, m.ID)
+		case errors.As(err, new(*DatabaseError)):
+		default:
+			t.Fatalf("OnError got %v", err)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }

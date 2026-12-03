@@ -81,6 +81,12 @@ type MessageError struct {
 	// come again from this result: in the last case it comes again once its
 	// hold ends, the take counted.
 	NotWritten bool
+	// NotGivenBack says that the message was taken, and no handler ran it:
+	// taken ahead with Prefetch, or taken as Consume stopped. The write that
+	// gives it back, the take not counted, failed with Err, and it comes
+	// again once its hold ends, the take counted. ID is 0 for the messages
+	// of a take that Consume could not read.
+	NotGivenBack bool
 	// RetryAt is when the message comes again after a handler that
 	// failed, the zero time when it does not.
 	RetryAt time.Time
@@ -92,6 +98,8 @@ type MessageError struct {
 func (e *MessageError) Error() string {
 	var what string
 	switch {
+	case e.NotGivenBack:
+		what = "taken and not given back: it comes again once its hold ends, the take counted, and no handler ran it"
 	case e.NotWritten && e.stopped:
 		what = "result not written: Consume stopped before the database took it"
 	case e.NotWritten:
