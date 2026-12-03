@@ -42,7 +42,7 @@ func killHelper(name, url string) int {
 		fmt.Println("error:", err)
 		return 1
 	}
-	r, err := New(context.Background(), name, Config{
+	r, err := New(context.Background(), name, config{
 		URL:          url,
 		AllowHTTP:    true,
 		SyncInterval: 20 * time.Millisecond,
@@ -224,7 +224,7 @@ func TestKill(t *testing.T) {
 			}
 		}
 
-		out, txid := restoreTo(t, cfg, RestoreOptions{})
+		out, txid := restoreTo(t, cfg, restoreAt{})
 		k := checkKill(t, out)
 		if uploaded == 0 {
 			t.Fatalf("round %d: no commit reported %v before the kill", round, safe)
@@ -245,7 +245,7 @@ func TestKill(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Close checkpointed: the file is the database.
-	out, _ := restoreTo(t, cfg, RestoreOptions{})
+	out, _ := restoreTo(t, cfg, restoreAt{})
 	sameFile(t, out, name)
 	checkKill(t, name)
 }

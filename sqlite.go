@@ -291,7 +291,7 @@ func (c *Connector) setUp(conn *conn) error {
 	}
 	if attached {
 		// The replicator runs every checkpoint, after it has read the
-		// frames (replhook.Attach), also against the PRAGMAs of the
+		// frames (replhook.AttachOpen), also against the PRAGMAs of the
 		// connector.
 		if err := conn.replicate(true); err != nil {
 			return err

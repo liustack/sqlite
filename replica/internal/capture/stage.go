@@ -242,26 +242,25 @@ func readStaged(name string) (StagedFile, error) {
 	if err := t.UnmarshalBinary(tb[:]); err != nil {
 		return StagedFile{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
-	return StagedFile{Min: h.MinTXID, TXID: h.MaxTXID, Pre: h.PreApplyChecksum, Post: t.PostApplyChecksum}, nil
+	return StagedFile{Min: h.MinTXID, TXID: h.MaxTXID, Pre: h.PreApplyChecksum, Post: t.PostApplyChecksum, Time: time.UnixMilli(h.Timestamp)}, nil
 }
 
-// isFullCopy says whether the staged file name holds a full copy of the
-// database, which holds no frames of the WAL (setWALPos).
-func isFullCopy(name string) (bool, error) {
+// readHeader reads the header of the staged file name.
+func readHeader(name string) (ltx.Header, error) {
 	f, err := os.Open(name)
 	if err != nil {
-		return false, err
+		return ltx.Header{}, err
 	}
 	defer f.Close()
 	var hb [ltx.HeaderSize]byte
 	if err := readFull(f, hb[:], 0); err != nil {
-		return false, err
+		return ltx.Header{}, err
 	}
 	var h ltx.Header
 	if err := h.UnmarshalBinary(hb[:]); err != nil {
-		return false, fmt.Errorf("the staged file %s: %w", name, err)
+		return ltx.Header{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
-	return h.WALSize == 0, nil
+	return h, nil
 }
 
 // dropStaged removes the staged files of dir whose TXID drop says, and the
@@ -391,4 +390,77 @@ func dropCompactions(path string) error {
 		}
 	}
 	return nil
+}
+
+// A Mark is what Restore leaves beside the staged file it places when it
+// restores a state before the replica's end: the restored TXID, and the
+// TXID and checksum the replica ended with then. It counts once: the next
+// start uploads the database as the replica's next state if the replica
+// still ends there, and drops it.
+type Mark struct {
+	Restored, End ltx.TXID
+	Post          ltx.Checksum
+}
+
+// markName is the file of the mark of the database path.
+func markName(path string) string { return filepath.Join(path+"-replica", "rollback") }
+
+// WriteMark writes m for the database path, durably.
+func WriteMark(path string, m Mark) error {
+	name := markName(path)
+	tmp := name + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(f, "restored %s\nend %s\npost %s\n", m.Restored, m.End, m.Post)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = rename(tmp, name)
+	}
+	if err != nil {
+		remove(tmp)
+		return err
+	}
+	return syncDir(filepath.Dir(name))
+}
+
+// ReadMark reads the mark of the database path: ok is false when there is
+// none.
+func ReadMark(path string) (m Mark, ok bool, err error) {
+	b, err := os.ReadFile(markName(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return Mark{}, false, nil
+	} else if err != nil {
+		return Mark{}, false, err
+	}
+	var restored, end, post string
+	if _, err := fmt.Sscanf(string(b), "restored %s\nend %s\npost %s\n", &restored, &end, &post); err != nil {
+		return Mark{}, false, fmt.Errorf("capture: the mark %s: %w", markName(path), err)
+	}
+	if m.Restored, err = ltx.ParseTXID(restored); err == nil {
+		if m.End, err = ltx.ParseTXID(end); err == nil {
+			m.Post, err = ltx.ParseChecksum(post)
+		}
+	}
+	if err != nil {
+		return Mark{}, false, fmt.Errorf("capture: the mark %s: %w", markName(path), err)
+	}
+	return m, true, nil
+}
+
+// DropMark removes the mark of the database path, if any, durably.
+func DropMark(path string) error {
+	err := os.Remove(markName(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(markName(path)))
 }

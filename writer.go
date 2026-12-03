@@ -70,7 +70,7 @@ type writeLock struct {
 	refs int         // connections of the file, and 1 while attached
 	file os.FileInfo // the file, whatever name it is opened by
 	path string      // the name it was first opened by, for Stats
-	// attached says the file is replicated (replhook.Attach). Guarded by
+	// attached says the file is replicated (replhook.AttachOpen). Guarded by
 	// writeLocks.
 	attached bool
 	// replOn is attached, guarded by l.mu instead, for release. replGen
@@ -92,7 +92,7 @@ type writeLock struct {
 	wroteSet atomic.Bool
 	walKnown bool
 	// committed is the replicator's, called as a writer gives the lock
-	// back (replhook.Attach).
+	// back (replhook.AttachOpen).
 	committed atomic.Pointer[func(frames, salt uint32, limit int64)]
 	stats     batchStats
 	// walSkip is the length of the WAL in frames below which no connection
@@ -771,7 +771,7 @@ func (c *conn) endWrite() {
 	}
 	// Still in its transaction: it committed nothing since it took the
 	// lock, as a commit would have ended the transaction. So there is no
-	// commit to report (replhook.Attach), no batch to run on it and no
+	// commit to report (replhook.AttachOpen), no batch to run on it and no
 	// WAL of its own to look at: its snapshot would stop a checkpoint.
 	c.runTime = 0
 	c.wl.release(nil)

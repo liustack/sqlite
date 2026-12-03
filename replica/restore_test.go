@@ -27,10 +27,10 @@ import (
 
 // restoreTo restores the replica of cfg into a new file and returns its
 // name and the TXID restored.
-func restoreTo(t *testing.T, cfg Config, opt RestoreOptions) (string, uint64) {
+func restoreTo(t *testing.T, cfg config, opt restoreAt) (string, uint64) {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "restored.db")
-	txid, err := Restore(context.Background(), out, cfg, opt)
+	txid, err := restore(context.Background(), out, cfg, opt)
 	if err != nil {
 		t.Fatalf("Restore %+v: %v", opt, err)
 	}
@@ -47,7 +47,7 @@ type point struct {
 
 // history writes rounds to a replicated database, one uploaded file each,
 // and returns the points after each. A VACUUM makes the database shrink.
-func history(t *testing.T, cfg Config) (string, []point) {
+func history(t *testing.T, cfg config) (string, []point) {
 	t.Helper()
 	name := filepath.Join(t.TempDir(), "x.db")
 	r := newReplica(t, name, cfg)
@@ -79,7 +79,7 @@ func TestRestore(t *testing.T) {
 	name, points := history(t, cfg)
 	last := points[len(points)-1]
 
-	out, txid := restoreTo(t, cfg, RestoreOptions{})
+	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != last.txid {
 		t.Fatalf("restored TXID %d, the replica ends at %d", txid, last.txid)
 	}
@@ -108,14 +108,14 @@ func TestRestore(t *testing.T) {
 	}
 
 	for _, p := range points {
-		out, txid := restoreTo(t, cfg, RestoreOptions{TXID: p.txid})
+		out, txid := restoreTo(t, cfg, restoreAt{TXID: p.txid})
 		if txid != p.txid {
 			t.Fatalf("restored TXID %d, asked for %d", txid, p.txid)
 		}
 		if got := dump(t, out); got != p.dump {
 			t.Fatalf("restored at TXID %d\n%s\nthen\n%s", p.txid, got, p.dump)
 		}
-		out, txid = restoreTo(t, cfg, RestoreOptions{At: p.at})
+		out, txid = restoreTo(t, cfg, restoreAt{At: p.at})
 		if txid != p.txid {
 			t.Fatalf("restored TXID %d at %v, want %d", txid, p.at, p.txid)
 		}
@@ -125,13 +125,13 @@ func TestRestore(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	for _, opt := range []RestoreOptions{
+	for _, opt := range []restoreAt{
 		{TXID: last.txid + 1},
 		{At: time.Now().Add(-time.Hour)},
 		{TXID: 1, At: time.Now()},
 	} {
 		out := filepath.Join(t.TempDir(), "restored.db")
-		if _, err := Restore(ctx, out, cfg, opt); err == nil {
+		if _, err := restore(ctx, out, cfg, opt); err == nil {
 			t.Fatalf("Restore %+v: no error", opt)
 		}
 		if entries, _ := os.ReadDir(filepath.Dir(out)); len(entries) != 0 {
@@ -146,7 +146,7 @@ func TestRestoreRefuses(t *testing.T) {
 	cfg := testConfig(t)
 	ctx := context.Background()
 	out := filepath.Join(t.TempDir(), "restored.db")
-	if _, err := Restore(ctx, out, cfg, RestoreOptions{}); !errors.Is(err, ErrNoReplica) {
+	if _, err := restore(ctx, out, cfg, restoreAt{}); !errors.Is(err, ErrNoReplica) {
 		t.Fatalf("Restore of an empty replica: %v", err)
 	}
 	history(t, cfg)
@@ -160,7 +160,7 @@ func TestRestoreRefuses(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := filepath.Join(dir, "restored.db")
-		if _, err := Restore(ctx, out, cfg, RestoreOptions{}); err == nil {
+		if _, err := restore(ctx, out, cfg, restoreAt{}); err == nil {
 			t.Fatalf("Restore with %s there: no error", there)
 		}
 		if b, err := os.ReadFile(keep); err != nil || string(b) != "keep" {
@@ -327,9 +327,9 @@ func TestRestoreBad(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, opt := range []RestoreOptions{{TXID: uint64(bad)}, {}} {
+			for _, opt := range []restoreAt{{TXID: uint64(bad)}, {}} {
 				out := filepath.Join(t.TempDir(), "restored.db")
-				_, err := Restore(ctx, out, cfg, opt)
+				_, err := restore(ctx, out, cfg, opt)
 				if err == nil {
 					t.Fatalf("Restore %+v: no error", opt)
 				}
@@ -344,7 +344,7 @@ func TestRestoreBad(t *testing.T) {
 			}
 			// Before the bad file, the replica is fine.
 			before := points[tc.point-1]
-			out, txid := restoreTo(t, cfg, RestoreOptions{TXID: before.txid})
+			out, txid := restoreTo(t, cfg, restoreAt{TXID: before.txid})
 			if txid != before.txid || dump(t, out) != before.dump {
 				t.Fatalf("restored TXID %d before the bad file", txid)
 			}
@@ -357,7 +357,7 @@ func TestRestoreBad(t *testing.T) {
 func TestRestoreResume(t *testing.T) {
 	cfg := testConfig(t)
 	history(t, cfg)
-	out, txid := restoreTo(t, cfg, RestoreOptions{})
+	out, txid := restoreTo(t, cfg, restoreAt{})
 	r := newReplica(t, out, cfg)
 	if n := r.c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies", n)
@@ -376,18 +376,8 @@ func TestRestoreResume(t *testing.T) {
 	}
 }
 
-// A database restored to an earlier point is not where the replica ends.
-func TestRestorePast(t *testing.T) {
-	cfg := testConfig(t)
-	_, points := history(t, cfg)
-	out, _ := restoreTo(t, cfg, RestoreOptions{TXID: points[1].txid})
-	if _, err := New(context.Background(), out, cfg); !errors.Is(err, ErrDiverged) {
-		t.Fatalf("New after a restore to the past: %v", err)
-	}
-}
-
 // compactNow merges level from into level to, as the background work does.
-func compactNow(t *testing.T, r *Replica, from, to int) {
+func compactNow(t *testing.T, r *testReplica, from, to int) {
 	t.Helper()
 	r.busy <- struct{}{}
 	defer func() { <-r.busy }()
@@ -426,7 +416,7 @@ func TestRestoreLevels(t *testing.T) {
 		}
 	}
 	// A TXID before the snapshot comes from the level 0 files.
-	if out, txid := restoreTo(t, cfg, RestoreOptions{TXID: points[1].txid}); txid != points[1].txid || dump(t, out) != points[1].dump {
+	if out, txid := restoreTo(t, cfg, restoreAt{TXID: points[1].txid}); txid != points[1].txid || dump(t, out) != points[1].dump {
 		t.Fatalf("restored TXID %d, want %d", txid, points[1].txid)
 	}
 	compactNow(t, r, 0, 1)
@@ -459,7 +449,7 @@ func TestRestoreLevels(t *testing.T) {
 	t.Logf("files: %v", ends)
 
 	// The latest state comes from the snapshot and the compacted files.
-	plan, err := restorePlan(ctx, c, path, 0, time.Time{})
+	plan, _, err := restorePlan(ctx, c, path, 0, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +458,7 @@ func TestRestoreLevels(t *testing.T) {
 			t.Fatalf("plan: %+v", plan)
 		}
 	}
-	out, txid := restoreTo(t, cfg, RestoreOptions{})
+	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != uint64(last) {
 		t.Fatalf("restored TXID %d, the replica ends at %s", txid, last)
 	}
@@ -483,7 +473,7 @@ func TestRestoreLevels(t *testing.T) {
 			}
 		}
 		out := filepath.Join(t.TempDir(), "restored.db")
-		_, err := Restore(ctx, out, cfg, RestoreOptions{TXID: p.txid})
+		_, err := restore(ctx, out, cfg, restoreAt{TXID: p.txid})
 		switch {
 		case !ends[p.txid] && err == nil:
 			t.Fatalf("Restore TXID %d, which no file ends at: no error", p.txid)
@@ -497,7 +487,7 @@ func TestRestoreLevels(t *testing.T) {
 		if reached == 0 {
 			continue
 		}
-		out, txid := restoreTo(t, cfg, RestoreOptions{At: p.at})
+		out, txid := restoreTo(t, cfg, restoreAt{At: p.at})
 		if txid != reached {
 			t.Fatalf("restored TXID %d at the time of TXID %d, want %d", txid, p.txid, reached)
 		}
@@ -520,7 +510,7 @@ func TestRestoreLevels(t *testing.T) {
 	// From the database restored from the compacted file, replication goes
 	// on without a full copy.
 	r.Close()
-	out, txid = restoreTo(t, cfg, RestoreOptions{})
+	out, txid = restoreTo(t, cfg, restoreAt{})
 	staged, err := os.ReadDir(capture.StageDir(out))
 	if err != nil {
 		t.Fatal(err)
@@ -535,7 +525,7 @@ func TestRestoreLevels(t *testing.T) {
 	db2 := openDB(t, out)
 	run(t, db2, "INSERT INTO t VALUES (42)")
 	syncNow(t, r2)
-	again, txid2 := restoreTo(t, cfg, RestoreOptions{})
+	again, txid2 := restoreTo(t, cfg, restoreAt{})
 	if txid2 != txid+1 || dump(t, again) != dump(t, out) {
 		t.Fatalf("restored TXID %d after going on from %d", txid2, txid)
 	}
@@ -565,7 +555,7 @@ func TestRestoreBadTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "restored.db")
-	_, err = Restore(ctx, out, cfg, RestoreOptions{At: time.Now().Add(time.Minute)})
+	_, err = restore(ctx, out, cfg, restoreAt{At: time.Now().Add(time.Minute)})
 	if err == nil {
 		t.Fatal("Restore: no error")
 	}
@@ -609,7 +599,7 @@ func TestRestoreFileGone(t *testing.T) {
 		}
 	}
 	cnt.get.Store(&get)
-	out, txid := restoreTo(t, cfg, RestoreOptions{})
+	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != uint64(last) {
 		t.Fatalf("restored TXID %d, want %d", txid, last)
 	}
@@ -662,7 +652,7 @@ func TestRestoreBadTimeLevels(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "restored.db")
-	if txid, err := Restore(ctx, out, cfg, RestoreOptions{At: time.Now().Add(time.Minute)}); err == nil {
+	if txid, err := restore(ctx, out, cfg, restoreAt{At: time.Now().Add(time.Minute)}); err == nil {
 		t.Fatalf("Restore: TXID %d, no error", txid)
 	} else {
 		t.Logf("Restore: %v", err)

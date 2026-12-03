@@ -33,7 +33,7 @@ import (
 
 // maintainNow does the work on the replica that is due, as the background
 // work does.
-func maintainNow(t *testing.T, r *Replica) {
+func maintainNow(t *testing.T, r *testReplica) {
 	t.Helper()
 	r.busy <- struct{}{}
 	defer func() { <-r.busy }()
@@ -87,7 +87,7 @@ func TestRetention(t *testing.T) {
 		// The database as it was retention ago restores.
 		for j := len(stamps) - 1; j >= 0; j-- {
 			if s := stamps[j]; !s.at.After(line) {
-				out, got := restoreTo(t, cfg, RestoreOptions{TXID: s.txid})
+				out, got := restoreTo(t, cfg, restoreAt{TXID: s.txid})
 				if got != s.txid || dump(t, out) != dumps[s.txid] {
 					t.Fatalf("pass %d: the restore of TXID %d, retention ago", i, s.txid)
 				}
@@ -140,7 +140,7 @@ func TestRetention(t *testing.T) {
 			if ltx.TXID(txid) < from || !ends[ltx.TXID(txid)] {
 				continue
 			}
-			out, got := restoreTo(t, cfg, RestoreOptions{TXID: txid})
+			out, got := restoreTo(t, cfg, restoreAt{TXID: txid})
 			if got != txid || dump(t, out) != want {
 				t.Fatalf("pass %d: restore of TXID %d", i, txid)
 			}
@@ -164,7 +164,7 @@ func TestRetention(t *testing.T) {
 	if dropped == 0 {
 		t.Fatal("no snapshot was dropped")
 	}
-	out, txid := restoreTo(t, cfg, RestoreOptions{})
+	out, txid := restoreTo(t, cfg, restoreAt{})
 	if dump(t, out) != dumps[txid] {
 		t.Fatal("the latest restore is not the database")
 	}
@@ -201,7 +201,7 @@ func (cnt *counter) takeLose() bool {
 	}
 }
 
-func countingStore(t *testing.T, cfg Config) (Config, *counter) {
+func countingStore(t *testing.T, cfg config) (config, *counter) {
 	t.Helper()
 	u, err := url.Parse(cfg.URL)
 	if err != nil {
@@ -265,7 +265,7 @@ func countingStore(t *testing.T, cfg Config) (Config, *counter) {
 	cfg.URL = u.String()
 	// The requests are signed for the proxy's host: a store that checks the
 	// host a request was signed for, as R2 and AWS do, refuses them.
-	c, path, err := cfg.client()
+	c, path, err := cfg.store().client()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestIdle(t *testing.T) {
 	}
 	name := filepath.Join(t.TempDir(), "x.db")
 	// What a probe that did not finish left goes after a snapshot.
-	c, path, err := cfg.client()
+	c, path, err := cfg.store().client()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestIdle(t *testing.T) {
 		}
 		t.Fatalf("%s is left", o.Key)
 	}
-	out, txid := restoreTo(t, cfg, RestoreOptions{})
+	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != r.Status().Uploaded || dump(t, out) != dump(t, name) {
 		t.Fatal("the replica does not restore the database")
 	}
@@ -369,7 +369,7 @@ func TestRetainWhole(t *testing.T) {
 	file := func(level int, min, max ltx.TXID, at time.Time) remoteFile {
 		return remoteFile{level: level, min: min, max: max, key: levelKey("p", level, min, max), modified: at}
 	}
-	r := &Replica{sched: defaultSchedule(24 * time.Hour)}
+	r := &replicator{sched: defaultSchedule(24 * time.Hour)}
 	r.files = []remoteFile{
 		file(0, 14, 14, young), file(0, 15, 15, young),
 		file(1, 1, 3, old), file(1, 4, 12, young), // 13 is missing
@@ -399,13 +399,13 @@ func TestRetainWhole(t *testing.T) {
 
 // deleteStore is a Replica on a store that takes DELETE requests only, and
 // the keys deleted.
-func deleteStore(t *testing.T) (*Replica, *[]string) {
+func deleteStore(t *testing.T) (*replicator, *[]string) {
 	return failingDeleteStore(t, -1)
 }
 
 // failingDeleteStore is deleteStore, but the store answers 503 from the
 // delete after the first ok on, and ok < 0 never.
-func failingDeleteStore(t *testing.T, ok int) (*Replica, *[]string) {
+func failingDeleteStore(t *testing.T, ok int) (*replicator, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
 	deleted := new([]string)
@@ -423,16 +423,16 @@ func failingDeleteStore(t *testing.T, ok int) (*Replica, *[]string) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(srv.Close)
-	cfg := Config{
+	cfg := config{
 		URL:         "s3://bucket/p?endpoint=" + url.QueryEscape(srv.URL),
 		Credentials: StaticCredentials(Credentials{AccessKeyID: "key", SecretAccessKey: "secret"}),
 		AllowHTTP:   true,
 	}
-	c, _, err := cfg.client()
+	c, _, err := cfg.store().client()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Replica{client: c, sched: defaultSchedule(24 * time.Hour)}, deleted
+	return &replicator{client: c, sched: defaultSchedule(24 * time.Hour)}, deleted
 }
 
 func testFile(level int, min, max ltx.TXID, at time.Time) remoteFile {
@@ -550,14 +550,14 @@ func TestDropLevel0Restore(t *testing.T) {
 	tick(r.sched.keepL0 - 30*time.Second)
 	drop()
 	for _, p := range points {
-		if out, txid := restoreTo(t, cfg, RestoreOptions{At: p.at}); txid != p.txid || dump(t, out) != p.dump {
+		if out, txid := restoreTo(t, cfg, restoreAt{At: p.at}); txid != p.txid || dump(t, out) != p.dump {
 			t.Fatalf("restored TXID %d at the time after TXID %d", txid, p.txid)
 		}
 	}
 	tick(time.Minute)
 	drop()
 	for _, p := range points {
-		if out, txid := restoreTo(t, cfg, RestoreOptions{At: p.at}); txid > p.txid || dump(t, out) != dumps[txid] {
+		if out, txid := restoreTo(t, cfg, restoreAt{At: p.at}); txid > p.txid || dump(t, out) != dumps[txid] {
 			t.Fatalf("restored TXID %d at the time after TXID %d", txid, p.txid)
 		}
 	}
@@ -689,7 +689,7 @@ func TestCompactOverlap(t *testing.T) {
 		t.Fatalf("compacted again: %t %v", did, err)
 	}
 	cfg.schedule = nil
-	out, txid := restoreTo(t, cfg, RestoreOptions{})
+	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != uint64(r.last(1)) || dump(t, out) != dump(t, name) {
 		t.Fatal("the replica does not restore the database")
 	}

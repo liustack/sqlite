@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
-	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // writesAtOnce says a write of w goes through now, while something else of
@@ -126,7 +125,7 @@ func TestRefusedWriteIsNoCommit(t *testing.T) {
 	}
 	setup.Close()
 	var calls atomic.Int64
-	detach, err := replhook.Attach(filepath.FromSlash(path), func(frames, salt uint32, limit int64) { calls.Add(1) })
+	detach, err := attachRepl(filepath.FromSlash(path), func(frames, salt uint32, limit int64) { calls.Add(1) })
 	if err != nil {
 		t.Fatal(err)
 	}

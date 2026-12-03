@@ -31,7 +31,7 @@ const maxCompactInputs = 256
 // over. Each file is downloaded whole and checked before it is merged, and
 // the merged file is checked against them before it is uploaded. Call it
 // holding busy.
-func (r *Replica) compact(ctx context.Context, from, to int) (bool, error) {
+func (r *replicator) compact(ctx context.Context, from, to int) (bool, error) {
 	done := r.last(to)
 	end := done
 	if done == 0 {
@@ -103,7 +103,7 @@ func (r *Replica) compact(ctx context.Context, from, to int) (bool, error) {
 
 // download downloads the file f into dir, checks it, and returns it open
 // at its start, with its header and trailer.
-func (r *Replica) download(ctx context.Context, f remoteFile, dir string) (*os.File, ltx.Header, ltx.Trailer, error) {
+func (r *replicator) download(ctx context.Context, f remoteFile, dir string) (*os.File, ltx.Header, ltx.Trailer, error) {
 	fail := func(err error) (*os.File, ltx.Header, ltx.Trailer, error) {
 		return nil, ltx.Header{}, ltx.Trailer{}, err
 	}

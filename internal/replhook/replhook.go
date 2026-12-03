@@ -19,13 +19,26 @@ import (
 // a file that is not replicated, by the replicator for one that is.
 const WALWait = 100 * time.Millisecond
 
-// Attach makes every connection the driver opens to the database file path
-// from then on ready for replication: no automatic checkpoints, and the
-// PRAGMAs that would checkpoint refused (csqlite.Conn.SetGuard). The file
-// must exist. It is found by what it is, so a connection that names it
-// another way (case, a short windows name) is covered too. It fails when the
-// driver has a connection to the file open, or the file is attached already.
-// detach ends it: connections opened after it are as before.
+// AttachOpen makes the database file path ready for replication, for
+// every connection the driver has open to it and opens from then on: no
+// automatic checkpoints, and the PRAGMAs that would checkpoint refused
+// (csqlite.Conn.SetGuard). The file must exist. It is found by what it is,
+// so a connection that names it another way (case, a short windows name) is
+// covered too.
+//
+// It takes the file's write lock as a writer does, waiting until ctx is
+// done, so that every commit of this process to the file comes before it or
+// after it, and holding the lock: it fails when the file is attached
+// already, or attached to a connection of the process (ATTACH), or when a
+// statement of this process wrote to it since the driver opened it, while
+// it was not attached (an error under ErrWritten), a PRAGMA of a DSN run as
+// a connection opens aside. Then it attaches the file: a connection open
+// now sets itself up before its next statement, one opened later as it
+// opens. It runs held, and gives the lock back. When held fails, the file is
+// detached again and its error returned. A statement that started before
+// may still checkpoint once: the WAL then goes on in a way the replicator
+// did not see. detach ends it: each connection is as before from its next
+// statement on.
 //
 // committed, if not nil, is called each time a connection of the driver that
 // held the file's write lock ends its transaction, before the lock goes to
@@ -37,21 +50,6 @@ const WALWait = 100 * time.Millisecond
 // limit is the length of the WAL in bytes past which that connection wants
 // it started over, 0 for never (its _wal_limit): on an attached file the
 // driver leaves that to committed.
-var Attach func(path string, committed func(frames, salt uint32, limit int64)) (detach func(), err error)
-
-// AttachOpen is Attach for a file the driver may have open already. It
-// takes the file's write lock as a writer does, waiting until ctx is done,
-// so that every commit of this process to the file comes before it or after
-// it, and holding the lock: it fails when the file is attached already, or
-// attached to a connection of the process (ATTACH), or when a statement of
-// this process wrote to it since the driver opened it, while it was not
-// attached (an error under ErrWritten), a PRAGMA of a DSN run as a
-// connection opens aside. Then it attaches the file as Attach does: each
-// connection open now does without automatic checkpoints, and refuses the
-// PRAGMAs that would checkpoint, from its next statement on. It runs held,
-// and gives the lock back. When held fails, the file is detached again and
-// its error returned. A statement that started before may still checkpoint
-// once: the WAL then goes on in a way the replicator did not see.
 var AttachOpen func(ctx context.Context, path string, committed func(frames, salt uint32, limit int64), held func() error) (detach func(), err error)
 
 // ErrWritten is under the error of AttachOpen when a statement of this

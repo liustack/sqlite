@@ -20,38 +20,11 @@ import (
 )
 
 func init() {
-	replhook.Attach = attach
 	replhook.AttachOpen = attachOpen
 	replhook.Bind = bind
 	replhook.Lock = lockFile
 	replhook.TryLock = tryLockFile
 	replhook.SetStats = setReplicaStats
-}
-
-// attach is replhook.Attach.
-func attach(path string, committed func(frames, salt uint32, limit int64)) (detach func(), err error) {
-	file, err := fileOf(path)
-	if err != nil {
-		return nil, err
-	}
-	writeLocks.Lock()
-	defer writeLocks.Unlock()
-	switch l := findWriteLock(file); {
-	case l != nil && l.attached:
-		return nil, errors.New("sqlite: " + path + " is replicated already")
-	case l != nil:
-		return nil, errors.New("sqlite: " + path + " is open: replication starts before the database is opened")
-	}
-	l := newWriteLock(file, path)
-	l.refs, l.attached = 1, true
-	if committed != nil {
-		l.committed.Store(&committed)
-	}
-	l.mu.Lock()
-	l.replOn = true
-	l.replGen.Add(1)
-	l.mu.Unlock()
-	return l.detacher(), nil
 }
 
 // attachOpen is replhook.AttachOpen.
@@ -112,7 +85,7 @@ func attachOpen(ctx context.Context, path string, committed func(frames, salt ui
 	return l.detacher(), nil
 }
 
-// detacher is the detach of replhook.Attach and AttachOpen for l, attached.
+// detacher is the detach of replhook.AttachOpen for l, attached.
 func (l *writeLock) detacher() func() {
 	return func() {
 		l.unattach()
@@ -227,7 +200,7 @@ func bind(driverConn any) (path string, onClose func(f func() error) (remove fun
 }
 
 // attachment is a file attached to a connection (ATTACH), and the reference
-// to its write lock that makes the file open to replhook.Attach.
+// to its write lock, which replhook.AttachOpen refuses.
 type attachment struct {
 	schema, name string
 	l            *writeLock

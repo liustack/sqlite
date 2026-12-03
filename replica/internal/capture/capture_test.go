@@ -37,7 +37,7 @@ func testOptions(t *testing.T) Options {
 
 func open(t *testing.T, name string, opt Options) *Capturer {
 	t.Helper()
-	c, err := Open(name, opt)
+	c, err := Open(context.Background(), name, opt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +625,7 @@ func TestCheckpointLost(t *testing.T) {
 // it is, staged.
 func TestCloseBusy(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	c, err := Open(name, testOptions(t))
+	c, err := Open(context.Background(), name, testOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -722,9 +722,9 @@ func TestStartRestart(t *testing.T) {
 
 	var seen []StagedFile
 	opt := testOptions(t)
-	opt.Start = func(files []StagedFile) (*Restart, error) {
-		seen = files
-		return nil, nil
+	opt.Start = func(st State) (Plan, error) {
+		seen = st.Staged
+		return Plan{}, nil
 	}
 	c = open(t, name, opt)
 	if len(seen) != 4 {
@@ -743,12 +743,12 @@ func TestStartRestart(t *testing.T) {
 	}
 
 	stop := errors.New("refused")
-	opt.Start = func([]StagedFile) (*Restart, error) { return nil, stop }
-	if _, err := Open(name, opt); !errors.Is(err, stop) {
+	opt.Start = func(State) (Plan, error) { return Plan{}, stop }
+	if _, err := Open(context.Background(), name, opt); !errors.Is(err, stop) {
 		t.Fatalf("Open with a Start that fails: %v", err)
 	}
 
-	opt.Start = func([]StagedFile) (*Restart, error) { return &Restart{TXID: 10, Post: post}, nil }
+	opt.Start = func(State) (Plan, error) { return Plan{Restart: &Restart{TXID: 10, Post: post}}, nil }
 	c = open(t, name, opt)
 	entries, err := os.ReadDir(c.Dir())
 	if err != nil {
@@ -792,7 +792,7 @@ func TestRestartStopped(t *testing.T) {
 
 	const post = ltx.ChecksumFlag | 12345
 	opt := testOptions(t)
-	opt.Start = func([]StagedFile) (*Restart, error) { return &Restart{TXID: 2, Post: post}, nil }
+	opt.Start = func(State) (Plan, error) { return Plan{Restart: &Restart{TXID: 2, Post: post}}, nil }
 	fail := errors.New("no sync")
 	n := 0 // the first sync is of the drop of the files after TXID 2
 	syncDir = func(string) error {
@@ -801,7 +801,7 @@ func TestRestartStopped(t *testing.T) {
 		}
 		return fail
 	}
-	_, err := Open(name, opt)
+	_, err := Open(context.Background(), name, opt)
 	syncDir = syncDirFS
 	if !errors.Is(err, fail) {
 		t.Fatalf("Open: %v", err)
@@ -1849,7 +1849,7 @@ func TestStagingLimitReopen(t *testing.T) {
 	}
 	var c *Capturer
 	for i := range 5 {
-		c, err = Open(name, opt)
+		c, err = Open(context.Background(), name, opt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1911,7 +1911,7 @@ func TestOpenStagedElsewhere(t *testing.T) {
 	if err := os.MkdirAll(snap, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Open(name, testOptions(t))
+	c, err := Open(context.Background(), name, testOptions(t))
 	if err == nil {
 		c.Close()
 		t.Fatal("Open while another process stages")
@@ -1934,7 +1934,7 @@ func TestCloseHolds(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if d, err := Open(name, testOptions(t)); err == nil {
+	if d, err := Open(context.Background(), name, testOptions(t)); err == nil {
 		d.Close()
 		t.Fatal("Open while the staging folder is held")
 	} else if !errors.Is(err, errStagedElsewhere) {

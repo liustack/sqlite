@@ -32,14 +32,19 @@ func realName(t *testing.T, name string) string {
 	return c.Filename("main")
 }
 
+// attachRepl attaches the file path for replication.
+func attachRepl(path string, committed func(frames, salt uint32, limit int64)) (detach func(), err error) {
+	return replhook.AttachOpen(context.Background(), path, committed, nil)
+}
+
 func TestAttach(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	path := realName(t, name)
-	detach, err := replhook.Attach(path, nil)
+	detach, err := attachRepl(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replhook.Attach(path, nil); err == nil {
+	if _, err := attachRepl(path, nil); err == nil {
 		t.Fatal("attached twice")
 	}
 	db := openDB(t, name)
@@ -103,11 +108,17 @@ func TestAttachOpen(t *testing.T) {
 	if err := db.Ping(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replhook.Attach(realName(t, name), nil); err == nil {
-		t.Fatal("attached a file the driver has open")
+	// Open, not written: attached, and its connection is guarded.
+	detach, err := attachRepl(realName(t, name), nil)
+	if err != nil {
+		t.Fatalf("attach a file the driver has open: %v", err)
 	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, csqlite.ErrGuarded) {
+		t.Errorf("PRAGMA wal_checkpoint on a connection open before: %v", err)
+	}
+	detach()
 	db.Close()
-	detach, err := replhook.Attach(realName(t, name), nil)
+	detach, err = attachRepl(realName(t, name), nil)
 	if err != nil {
 		t.Fatalf("attach once closed: %v", err)
 	}
@@ -116,8 +127,9 @@ func TestAttachOpen(t *testing.T) {
 
 // One file spelled two ways (case on a file system that ignores it, a short
 // 8.3 name on windows) is one file to the driver: attached under one name,
-// its connections under the other are guarded, and attaching it under the
-// other name while open fails.
+// its connections under the other are guarded, attaching it under the other
+// name while attached fails, and so does attaching it once written under the
+// other name.
 func TestAttachAlias(t *testing.T) {
 	dir := t.TempDir()
 	name := filepath.Join(dir, "x.db")
@@ -128,7 +140,7 @@ func TestAttachAlias(t *testing.T) {
 	if errA != nil || errB != nil || !os.SameFile(a, b) {
 		t.Skip("the file system tells case apart")
 	}
-	detach, err := replhook.Attach(path, nil)
+	detach, err := attachRepl(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,18 +151,18 @@ func TestAttachAlias(t *testing.T) {
 	if _, err := db.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, csqlite.ErrGuarded) {
 		t.Errorf("a connection under the other name: %v", err)
 	}
-	if _, err := replhook.Attach(realName(t, alias), nil); err == nil {
+	if _, err := attachRepl(realName(t, alias), nil); err == nil {
 		t.Error("attached under the other name")
 	}
 	db.Close()
 	detach()
 
 	db = openDB(t, alias)
-	if err := db.Ping(); err != nil {
+	if _, err := db.Exec("CREATE TABLE u(x)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replhook.Attach(path, nil); err == nil {
-		t.Error("attached a file open under the other name")
+	if _, err := attachRepl(path, nil); !errors.Is(err, replhook.ErrWritten) {
+		t.Errorf("attached a file written under the other name: %v", err)
 	}
 }
 
@@ -158,7 +170,7 @@ func TestAttachAlias(t *testing.T) {
 // it is exactly wal: one that SQLite reads as wal (w, wa) is refused too.
 func TestAttachJournalMode(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	detach, err := replhook.Attach(realName(t, name), nil)
+	detach, err := attachRepl(realName(t, name), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +197,7 @@ func TestAttachCommitted(t *testing.T) {
 	path := realName(t, name)
 	var calls []uint32
 	var lockErr error
-	detach, err := replhook.Attach(path, func(frames, salt uint32, limit int64) {
+	detach, err := attachRepl(path, func(frames, salt uint32, limit int64) {
 		calls = append(calls, frames)
 		if len(calls) == 1 {
 			// The lock is held: taking it again waits.
@@ -240,7 +252,7 @@ func TestSQLAttachReplicated(t *testing.T) {
 		t.Fatal(err)
 	}
 	dbb.Close()
-	detach, err := replhook.Attach(realName(t, b), nil)
+	detach, err := attachRepl(realName(t, b), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +305,7 @@ func TestSQLAttachedFirst(t *testing.T) {
 	if _, err := db.Exec("ATTACH ? AS other", b); err != nil {
 		t.Fatal(err)
 	}
-	if detach, err := replhook.Attach(realName(t, b), nil); err == nil {
+	if detach, err := attachRepl(realName(t, b), nil); err == nil {
 		detach()
 		t.Fatal("attached a file a connection has attached")
 	}
@@ -306,12 +318,12 @@ func TestSQLAttachedFirst(t *testing.T) {
 	if err := other.Ping(); err != nil {
 		t.Fatal(err)
 	}
-	if detach, err := replhook.Attach(realName(t, b), nil); err == nil {
+	if detach, err := attachRepl(realName(t, b), nil); err == nil {
 		detach()
 		t.Fatal("attached a file the DSN of a connection attached")
 	}
 	other.Close()
-	detach, err := replhook.Attach(realName(t, b), nil)
+	detach, err := attachRepl(realName(t, b), nil)
 	if err != nil {
 		t.Fatalf("once detached: %v", err)
 	}

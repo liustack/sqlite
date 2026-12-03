@@ -131,7 +131,7 @@ read:
 
 	out := filepath.Join(t.TempDir(), "restored.db")
 	start := time.Now()
-	if _, err := replica.Restore(context.Background(), out, replica.Config{URL: url}, replica.RestoreOptions{}); err != nil {
+	if _, err := replica.Restore(context.Background(), out, replica.Store{URL: url}); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
 	took := time.Since(start)
@@ -165,16 +165,12 @@ read:
 // and reports what was acknowledged.
 func lostWrite(t *testing.T) {
 	path, url := os.Getenv("LOST_CHILD"), os.Getenv("LOST_CHILD_URL")
-	r, err := replica.New(context.Background(), path, replica.Config{
-		URL:     url,
-		OnError: func(err error) { fmt.Fprintln(os.Stderr, "replica:", err) },
-	})
+	db, err := sql.Open(DriverName, DSN(path, "NORMAL"))
 	if err != nil {
 		fmt.Println("error:", err)
 		os.Exit(1)
 	}
-	db, err := sql.Open(DriverName, DSN(path, "NORMAL"))
-	if err != nil {
+	if err := replica.Start(context.Background(), db, replica.Store{URL: url}); err != nil {
 		fmt.Println("error:", err)
 		os.Exit(1)
 	}
@@ -185,7 +181,7 @@ func lostWrite(t *testing.T) {
 		fmt.Println("error:", err)
 		os.Exit(1)
 	}
-	if err := r.Sync(context.Background()); err != nil {
+	if _, err := replica.Sync(context.Background(), db); err != nil {
 		fmt.Println("error:", err)
 		os.Exit(1)
 	}
@@ -217,7 +213,11 @@ func lostWrite(t *testing.T) {
 	}
 	w := bufio.NewWriter(os.Stdout)
 	for range time.Tick(10 * time.Millisecond) {
-		st := r.Status()
+		st, err := replica.Status(db)
+		if err != nil {
+			fmt.Println("error:", err)
+			os.Exit(1)
+		}
 		fmt.Fprintf(w, "acked %d pending %d\n", acked.Load(), st.Pending)
 		w.Flush()
 	}

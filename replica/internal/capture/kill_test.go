@@ -44,7 +44,7 @@ func killHelper(name string) int {
 		fmt.Println("error:", err)
 		return 1
 	}
-	c, err := Open(name, Options{
+	c, err := Open(context.Background(), name, Options{
 		Interval:         5 * time.Millisecond,
 		CheckpointFrames: 64,
 		OnError: func(err error) {

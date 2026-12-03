@@ -169,3 +169,30 @@ func (c *Conn) Checkpoint(mode int) (log, ckpt int, err error) {
 	log, ckpt = int(*(*int32)(at(pLog))), int(*(*int32)(at(pCkpt)))
 	return log, ckpt, c.errOf(int(r)) // not c.err: see Spent
 }
+
+// Backup copies the main database of src into the main database of c, all
+// of it in one step (sqlite3_backup_step with -1). In WAL mode it is one
+// write transaction of c: a reader of c's database sees the database before
+// it or after it. SQLite gives the schema cookie of c's database the value
+// it had plus one, not the one of src. It fails when c has a transaction
+// open, and in WAL mode when the page sizes of the two differ.
+func (c *Conn) Backup(src *Conn) error {
+	if err := c.brokenErr(); err != nil {
+		return err
+	}
+	if err := src.brokenErr(); err != nil {
+		return err
+	}
+	a := c.args()
+	main := a.str("main")
+	b := sqlite3_backup_init(a.top, c.db, main, src.db, main)
+	if b == 0 {
+		return c.err(int(int32(sqlite3_extended_errcode(a.top, c.db))))
+	}
+	r := int32(sqlite3_backup_step(a.top, b, ^uintptr(0)))
+	f := int32(sqlite3_backup_finish(a.top, b))
+	if r != Done {
+		return c.err(int(r))
+	}
+	return c.err(int(f))
+}

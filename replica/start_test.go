@@ -14,39 +14,62 @@ import (
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
+// What Start does with each database, staging folder and replica it finds.
 func TestStartFrom(t *testing.T) {
 	const a, b, c, x = ltx.ChecksumFlag | 1, ltx.ChecksumFlag | 2, ltx.ChecksumFlag | 3, ltx.ChecksumFlag | 9
 	chain := []capture.StagedFile{{Min: 3, TXID: 3, Pre: a, Post: b}, {Min: 4, TXID: 4, Pre: b, Post: c}}
 	from1 := []capture.StagedFile{{Min: 1, TXID: 1, Post: a}, {Min: 2, TXID: 2, Pre: a, Post: b}}
-	restart := func(txid ltx.TXID, post ltx.Checksum) *capture.Restart {
-		return &capture.Restart{TXID: txid, Post: post}
-	}
+	uploaded := []capture.StagedFile{{Min: 4, TXID: 4, Pre: b, Post: c}}
+	restored := []capture.StagedFile{{Min: 1, TXID: 3, Post: b}}
+	end := func(txid ltx.TXID, post ltx.Checksum) remoteEnd { return remoteEnd{txid: txid, post: post} }
+	mark := &capture.Mark{Restored: 3, End: 4, Post: c}
 	for _, tc := range []struct {
-		name   string
-		end    remoteEnd
-		staged []capture.StagedFile
-		fresh  bool
-		want   *capture.Restart
-		err    error
+		name    string
+		end     remoteEnd
+		staged  []capture.StagedFile
+		empty   bool
+		mark    *capture.Mark
+		replace bool
+		want    decision
+		err     bool
 	}{
-		{"empty replica, nothing staged", remoteEnd{}, nil, false, nil, nil},
-		{"empty replica, staged from 1", remoteEnd{}, from1, false, nil, nil},
-		{"empty replica, staged for another", remoteEnd{}, chain, false, restart(0, 0), nil},
-		{"replica at the last staged", remoteEnd{4, c}, chain, false, nil, nil},
-		{"replica inside the staged", remoteEnd{3, b}, chain, false, nil, nil},
-		{"replica just before the staged", remoteEnd{2, a}, chain, false, nil, nil},
-		{"replica after the staged", remoteEnd{5, x}, chain, false, nil, ErrDiverged},
-		{"replica before the staged, a gap", remoteEnd{1, x}, chain, false, nil, ErrDiverged},
-		{"same TXID, another checksum", remoteEnd{4, x}, chain, false, nil, ErrDiverged},
-		{"next TXID, another checksum", remoteEnd{2, x}, chain, false, nil, ErrDiverged},
-		{"nothing staged", remoteEnd{4, c}, nil, false, nil, ErrDiverged},
-		{"apart, fresh start", remoteEnd{5, x}, chain, true, restart(5, x), nil},
-		{"nothing staged, fresh start", remoteEnd{4, c}, nil, true, restart(4, c), nil},
-		{"on, with fresh start", remoteEnd{4, c}, chain, true, nil, nil},
+		// A database that holds nothing.
+		{"empty, empty replica, nothing staged", remoteEnd{}, nil, true, nil, false, resume, false},
+		{"empty, replica, nothing staged", end(4, c), nil, true, nil, false, fill, false},
+		{"empty, replica, the last uploaded staged", end(4, c), uploaded, true, nil, false, fill, false},
+		{"empty, replica, staged going on from it", end(2, a), chain, true, nil, false, fill, false},
+		{"empty, empty replica, staged from 1", remoteEnd{}, from1, true, nil, false, fill, false},
+		{"empty, replica, staged not going on from it", end(2, x), chain, true, nil, false, 0, true},
+		{"empty, replica after what is staged", end(5, x), chain, true, nil, false, fill, false},
+		{"empty, empty replica, staged for another", remoteEnd{}, chain, true, nil, false, 0, true},
+		{"empty, replica, staged not going on from it, Replace", end(2, x), chain, true, nil, true, 0, true},
+		{"empty, a mark: it counts for a database only", end(4, c), nil, true, nil, false, fill, false},
+		// A database that holds data.
+		{"empty replica, nothing staged", remoteEnd{}, nil, false, nil, false, resume, false},
+		{"empty replica, staged from 1", remoteEnd{}, from1, false, nil, false, resume, false},
+		{"empty replica, staged for another", remoteEnd{}, chain, false, nil, false, first, false},
+		{"empty replica, a restore of another", remoteEnd{}, restored, false, nil, false, first, false},
+		{"replica at the last staged", end(4, c), chain, false, nil, false, resume, false},
+		{"replica inside the staged", end(3, b), chain, false, nil, false, resume, false},
+		{"replica just before the staged", end(2, a), chain, false, nil, false, resume, false},
+		{"replica at a restore", end(3, b), restored, false, nil, false, resume, false},
+		{"replica after the staged", end(5, x), chain, false, nil, false, at, false},
+		{"replica after the staged, Replace", end(5, x), chain, false, nil, true, atOrNext, false},
+		{"replica before the staged, a gap", end(1, x), chain, false, nil, false, 0, true},
+		{"same TXID, another checksum", end(4, x), chain, false, nil, false, at, false},
+		{"next TXID, another checksum", end(2, x), chain, false, nil, false, 0, true},
+		{"nothing staged", end(4, c), nil, false, nil, false, at, false},
+		{"apart, Replace", end(2, x), chain, false, nil, true, next, false},
+		{"nothing staged, Replace", end(4, c), nil, false, nil, true, atOrNext, false},
+		{"on, with Replace", end(4, c), chain, false, nil, true, resume, false},
+		// After a restore to an earlier state.
+		{"a mark, the replica where it was", end(4, c), restored, false, mark, false, next, false},
+		{"a mark, the replica moved on", end(5, x), restored, false, mark, false, 0, true},
+		{"a mark, the replica moved on, Replace", end(5, x), restored, false, mark, true, next, false},
 	} {
-		got, err := startFrom(tc.end, tc.staged, tc.fresh)
-		if !errors.Is(err, tc.err) || (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
-			t.Errorf("%s: %+v %v, want %+v %v", tc.name, got, err, tc.want, tc.err)
+		got, err := decide(tc.end, capture.State{Staged: tc.staged, Empty: tc.empty}, tc.mark, tc.replace)
+		if (err != nil) != tc.err || err != nil && !errors.Is(err, errApart) || err == nil && got != tc.want {
+			t.Errorf("%s: %v %v, want %v (error %t)", tc.name, got, err, tc.want, tc.err)
 		}
 	}
 }
