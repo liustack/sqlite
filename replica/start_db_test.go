@@ -526,6 +526,55 @@ func TestStartRestoresEmpty(t *testing.T) {
 	}
 }
 
+// A new database whose WAL holds frames that the DSN wrote, one transaction
+// for each connection the pool opened before Start, holds no data all the
+// same: Start restores the replica into it.
+func TestStartRestoreDSNFramesInWAL(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	want, end := history0(t, cfg)
+	name := filepath.Join(t.TempDir(), "app.db")
+	db, err := sqlite.Open(name + "?_pragma=user_version(3)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Each connection after the first writes user_version into the WAL.
+	for _, c := range heldConns(t, db, 4) {
+		c.Close()
+	}
+	raw, err := csqlite.Open(name, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Exec("BEGIN; SELECT 1 FROM sqlite_schema"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := raw.WALHeader()
+	raw.Exec("ROLLBACK")
+	raw.Close()
+	if err != nil || h.MaxFrame == 0 {
+		t.Fatalf("no frame in the WAL before Start: %+v %v", h, err)
+	}
+	r, err := start(ctx, db, cfg.store(), false, cfg.options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dump(t, name); got != want {
+		t.Fatalf("restored\n%s\nwant\n%s", got, want)
+	}
+	if n := r.c.FullCopies(); n != 0 {
+		t.Fatalf("%d full copies", n)
+	}
+	syncNow(t, &testReplica{r, db})
+	if r.uploaded() != end+1 || onePage(t, cfg, end+1) != 1 {
+		t.Fatalf("the replica ends at %s, want page 1 alone at %s", r.uploaded(), end+1)
+	}
+	run(t, db, "INSERT INTO t VALUES ('d')")
+	syncNow(t, &testReplica{r, db})
+	sameAs(t, cfg, name)
+}
+
 // onePage is how many pages the level 0 file of txid in the replica holds.
 func onePage(t *testing.T, cfg config, txid ltx.TXID) int {
 	t.Helper()

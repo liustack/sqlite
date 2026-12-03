@@ -7,6 +7,7 @@ package capture
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -40,6 +41,22 @@ func TestFillStopped(t *testing.T) {
 	app := openApp(t, name+"?_pragma=user_version(3)")
 	if err := app.Ping(); err != nil {
 		t.Fatal(err)
+	}
+	// More connections: each writes user_version into the WAL, which the
+	// copy goes on top of.
+	var conns []*sql.Conn
+	for range 3 {
+		c, err := app.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	for _, c := range conns {
+		c.Close()
+	}
+	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() == 0 {
+		t.Fatalf("no frame in the WAL before the copy: %v", err)
 	}
 	stop := errors.New("stopped")
 	afterFill = func() error { return stop }

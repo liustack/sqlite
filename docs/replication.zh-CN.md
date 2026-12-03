@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 坏发布之后回滚，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: c71ac6096506
+translatedFrom: 3e8f337658ec
 ---
 
 # 复制
@@ -79,7 +79,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 level=INFO msg="replica: restored the database" db=/srv/app.db url=s3://my-bucket/app.db txid=0000000000000722 took=4.1s
 ```
 
-「空」指库里没有数据：`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页，WAL 里没有帧。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。URL 的路径写错了会指向一个空副本，`Start` 分不清这和第一次启动，会在那里开一个新副本：看一眼日志里那行的 URL。桶、endpoint 或凭证写错都会报错。
+「空」指库里没有数据：连同 WAL 里的内容一起看，`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。URL 的路径写错了会指向一个空副本，`Start` 分不清这和第一次启动，会在那里开一个新副本：看一眼日志里那行的 URL。桶、endpoint 或凭证写错都会报错。
 
 迁移在每台机器上都放在 `Start` 返回之后跑：先跑的迁移会在新库里建表，`Start` 就没法再把副本恢复进来，只能报 `replica.ErrDiverged`。另一个进程跑的迁移也一样，比如服务启动前先跑的一条命令：它也要同样打开数据库并先调用 `replica.Start`，再迁移、再关掉，或者等服务的 `Start` 返回之后再跑。
 

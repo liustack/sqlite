@@ -130,9 +130,9 @@ type State struct {
 	// Staged are the staged files in TXID order (their headers and
 	// trailers, not checked).
 	Staged []StagedFile
-	// Empty says the database holds no data: a page or none, nothing in
-	// sqlite_schema, and no frame in the WAL. user_version and
-	// application_id do not count: a Fill brings its own.
+	// Empty says the database holds no data: a page or none and nothing in
+	// sqlite_schema, read with the WAL. user_version, application_id and
+	// the frames that wrote them do not count: a Fill brings its own.
 	Empty bool
 	// Tables says sqlite_schema holds a table.
 	Tables bool
@@ -455,19 +455,18 @@ func (c *Capturer) empty() (bool, error) {
 		return false, err
 	}
 	defer c.endRead()
-	h, err := c.conn.WALHeader()
-	if err != nil {
-		return false, err
-	}
+	// Read in a transaction, so the frames of the WAL count. A frame there
+	// that leaves a page and nothing in sqlite_schema changed the header of
+	// page 1 alone: user_version and application_id, which a PRAGMA of a
+	// DSN may set as each connection opens, hold no data, and the copy
+	// brings its own.
 	size, err := c.conn.PageCount()
 	if err != nil {
 		return false, err
 	}
-	if h.MaxFrame > 0 || size > 1 {
+	if size > 1 {
 		return false, nil
 	}
-	// user_version and application_id, which a PRAGMA of a DSN may set as
-	// a connection opens, hold no data: the copy brings its own.
 	s, _, err := c.conn.Prepare("SELECT 1 FROM sqlite_schema LIMIT 1")
 	if err != nil {
 		return false, err
