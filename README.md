@@ -29,7 +29,7 @@ It is for Go programs that keep their data in SQLite and want to stay plain Go: 
 | :-- | :-- |
 | `database is locked` | 256 goroutines writing for 30 s: 0 locked, mattn 295 ([how](docs/database-is-locked.md)) |
 | One writer at a time | 64 goroutines, `synchronous=FULL`: 54,149 writes/s, mattn 804 ([group commit](docs/group-commit.md)) |
-| Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and a bad deploy rewinds to the second before it ([replication](docs/replication.md)) |
+| Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and if a deploy deletes the wrong rows, a copy from just before it is one call away ([replication](docs/replication.md)) |
 | Background jobs need Redis or RabbitMQ | Every message on the disk before the call returns: 64 goroutines publish 37,780 a second, a RabbitMQ quorum queue 18,295, and take about as many as it ([queue](docs/queue-compared.md)) |
 | cgo | No cgo, no C compiler, and reading one row by key takes 3.87 µs, mattn (cgo) 7.53 µs ([benchmarks](#benchmarks)) |
 
@@ -163,7 +163,7 @@ A transaction here reads two rows and updates them, and the work inside it holds
 
 ## Real-time backup to S3
 
-Your data outlives the machine. Every commit is in R2 about a second later, so if the VPS disappears, a new one is back where it stopped, and if a deploy deletes the wrong rows, you rewind to the second before it. On R2 it usually stays in the free tier.
+Your data outlives the machine. Every commit is in R2 about a second later, so if the VPS disappears, a new one is back where it stopped, and if a deploy deletes the wrong rows, a copy from just before it is one call away. On R2 it usually stays in the free tier.
 
 Open the database, start replication on it, and every commit goes to S3, Cloudflare R2 or MinIO about a second later:
 
