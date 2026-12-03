@@ -5,7 +5,7 @@ read_when:
   - 被问到这个队列和 RabbitMQ、BullMQ、honker 或别的队列比怎么样
   - 改队列时可能动到这些数字，或者要重新发布它们
 audience: users
-translatedFrom: a99eb995356b
+translatedFrom: 9c311b4c8b81
 ---
 
 # 队列和 RabbitMQ、BullMQ、honker 放在一起比
@@ -19,7 +19,7 @@ translatedFrom: a99eb995356b
 - **同样安全时，这个队列和 RabbitMQ 是一个速度级别，不是处处更快：** 单条推送更多，取走大约持平，比一次拿 100 条的 RabbitMQ 消费者少。
 - **每条消息都落盘再返回时，一条一条推的话，这个队列每秒推进去的消息是 RabbitMQ quorum 队列或 BullMQ 的两到三倍。** 取出来的和 RabbitMQ 差不多，64 个 goroutine 时是 BullMQ 的两倍。
 - **BullMQ 按平常的跑法，是四家里最不安全的。** 用它的指南推荐的 Redis 设置时，Redis 崩溃可能丢掉它已经收下的任务。这个队列和 honker 在任何设置下，程序崩溃都不丢东西，RabbitMQ 的 quorum 队列也一样。见[下一节](#每种设置有多安全)。
-- **RabbitMQ 的消费者一次拿 100 条时，清积压更快：** 64 个消费者时是这个队列的五倍，消费者越少差得越多。代价是最多 100 条压在一个消费者手里，排在慢的处理函数后面，别的消费者却闲着。这个队列的 `Consume` 用一次写入领走和空闲 worker 一样多的消息，每条的结果各写一次。见[下文](#rabbitmq-平常的跑法)。
+- **RabbitMQ 的消费者一次拿很多条时，清积压更快。** [`Prefetch`](queue.zh-CN.md#prefetch) 让 `Consume` 也一次多拿，差距会缩小。两边的代价一样：最多那么多条压在一个消费者手里，排在慢的处理函数后面，别的消费者却闲着。见[下文](#rabbitmq-平常的跑法)。
 - **RabbitMQ 和 BullMQ 能服务很多台机器上的程序。** 这个队列是一台机器上一个文件里的一张表。
 - **放在数据库里的队列，消息能和你自己的写入一起提交。** 这个队列和 honker 都能做到，broker 和 Redis 做不到。
 - **honker 加 goroutine 不会变快**：它的每次写入都要自己付一次提交。64 个 goroutine、用 honker 自己的设置时，这个队列每秒推的消息是它的 8 倍，取的是 42 倍。
@@ -100,7 +100,7 @@ translatedFrom: a99eb995356b
 | RabbitMQ quorum 队列，prefetch 1 | 588 / 5,298 / 16,091 | 357 / 4,523 / 10,674 |
 | RabbitMQ quorum 队列，prefetch 100 | 25,718 / 77,344 / 92,570 | 358 / 5,009 / 11,224 |
 
-prefetch 为 100、64 个消费者时，RabbitMQ 清积压的速度差不多是 prefetch 为 1 时的六倍，是这个队列的五倍。单独一个消费者是 44 倍。和第一张表一样，RabbitMQ 的消费者把确认发出去，不逐个等应答。持续的流量快不了多少：那时候卡在推上。代价是：一个消费者手上最多放着 100 条消息。消费者死了它们不会丢，会重新发出去，但是别的消费者闲着的时候，它们得排在一个慢的处理函数后面等，被处理两次的消息也更多。`Prefetch(100)` 让一个 `Consume` 付同样的代价，在同型号的机器上，1、16、64 个 worker 时清积压的速度分别是不加设置时的 15 倍、3.9 倍和 1.6 倍，每个结果写完了照样在盘上（[Prefetch](queue.zh-CN.md#prefetch)）。
+prefetch 为 100、64 个消费者时，RabbitMQ 清积压的速度差不多是 prefetch 为 1 时的六倍，是不加 `Prefetch` 的 `Consume` 的五倍。单独一个消费者是 44 倍。和第一张表一样，RabbitMQ 的消费者把确认发出去，不逐个等应答。持续的流量快不了多少：那时候卡在推上。代价是：一个消费者手上最多放着 100 条消息。消费者死了它们不会丢，会重新发出去，但是别的消费者闲着的时候，它们得排在一个慢的处理函数后面等，被处理两次的消息也更多。`Prefetch(100)` 让一个 `Consume` 付同样的代价，在同型号的机器上，1、16、64 个 worker 时清积压的速度分别是不加设置时的 15 倍、3.9 倍和 1.6 倍，每个结果写完了照样在盘上（[Prefetch](queue.zh-CN.md#prefetch)）。
 
 **classic 队列。** RabbitMQ 的文档说 [classic 队列](https://www.rabbitmq.com/docs/classic-queues)适合数据安全不是首要考虑的场合。一个生产者每秒拿到了 3,059 个确认，而这块盘上一次刷盘至少 0.37 ms，也就是每秒最多刷 2,700 次。所以这些确认并不是每个都等了一次刷盘，这些数字不在第 1 档：
 
