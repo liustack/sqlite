@@ -10,7 +10,7 @@ audience: developers
 
 # Measuring a change across code layouts
 
-Moving the engine by bytes that never run changes how fast the same code is. On a GCP machine (AMD EPYC 7B13), padding after the first engine function moved `Scan` by about 8%, in a period of 128 bytes, while `Point` did not move. On an AMD EPYC 9354P the same layouts move `Scan` far less (see [A baseline](#a-baseline)): how much the layout matters depends on the CPU. So one build timed against another can show a change that is only a move, and a change of a few percent is judged here over 16 layouts of the code, never over one build.
+Moving the engine by bytes that never run changes how fast the same code is. On a GCP machine (AMD EPYC 7B13), padding after the first engine function moved `Scan` by about 8%, in a period of 128 bytes, while `Point` did not move. On an AMD EPYC 9354P the same layouts move `Scan` far less (see [A baseline](#a-baseline)): how much the layout matters depends on the CPU. On the EPYC 7B13 the swing comes from where `database/sql` lands, not the engine: moving the engine alone, or any part of it, changed `Scan` by under 2.5%, while moving `database/sql` alone by 32 or 64 bytes made it about 7% faster. The linker places `database/sql` in each program by the order and size of its packages, so no alignment of the engine can pin it. So one build timed against another can show a change that is only a move, and a change of a few percent is judged here over 16 layouts of the code, never over one build.
 
 The tool is `bench/cmd/positions`, linux/amd64 only. It sits beside `benchrun` and does not touch what `benchrun` publishes.
 
