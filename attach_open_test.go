@@ -398,7 +398,7 @@ func BenchmarkPointReplicaOff(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t SELECT value, 'v' FROM generate_series(1, 1000)"); err != nil {
+	if _, err := db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000) INSERT INTO t SELECT i, 'v' FROM s"); err != nil {
 		b.Fatal(err)
 	}
 	var v string
