@@ -16,7 +16,6 @@ import (
 	"runtime/debug"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -414,7 +413,7 @@ func (c *consumer) readSubs(ctx context.Context) (subs []string, declared []int6
 			return subs, declared, nil
 		case ctx.Err() != nil:
 			return nil, nil, ctx.Err()
-		case closedDB(err):
+		case c.closedDB(err):
 			return nil, nil, err
 		}
 		c.failed(err, readStmt)
@@ -856,10 +855,37 @@ func (c *consumer) state() queuehook.ConsumeState {
 	return s
 }
 
-// closedDB says err is that of a database that was closed.
-func closedDB(err error) bool {
-	// database/sql does not export the error of a closed database.
-	return err != nil && (errors.Is(err, sql.ErrConnDone) || strings.Contains(err.Error(), "sql: database is closed"))
+// closedDB says err is that of a database the program closed. err must be
+// sql.ErrConnDone, or have the error database/sql gives for a database
+// closed, which it does not export: compared whole, so that an error of
+// SQLite that holds its text, as one a trigger raises, is not taken for it.
+// A ping of the database then confirms it: it fails the same way only once
+// the database is closed.
+func (c *consumer) closedDB(err error) bool {
+	if !isClosed(err) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(c.bg, c.q.wait)
+	defer cancel()
+	return isClosed(c.q.db.PingContext(ctx))
+}
+
+// isClosed says whether err is, or wraps, sql.ErrConnDone or the error of
+// database/sql for a database closed.
+func isClosed(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == sql.ErrConnDone || err.Error() == "sql: database is closed" {
+		return true
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		return isClosed(u.Unwrap())
+	case interface{ Unwrap() []error }:
+		return slices.ContainsFunc(u.Unwrap(), isClosed)
+	}
+	return false
 }
 
 // sleep waits for d, or until one of a, b and c is ready. A nil channel is
@@ -938,7 +964,7 @@ func (c *consumer) run(ctx context.Context) error {
 			until = stuck
 		}
 		switch {
-		case closedDB(err):
+		case c.closedDB(err):
 			return c.stop(err, errClosed)
 		case errors.Is(err, errRemoved):
 			// As when ctx ends, but the messages went with the subscription,
@@ -1742,7 +1768,7 @@ func (c *consumer) writeResult(j *job, r result) (int64, bool) {
 			c.wroteResult(j)
 			return n, true
 		}
-		if closedDB(err) {
+		if c.closedDB(err) {
 			c.dropResult(j)
 			return 0, false
 		}
@@ -1852,7 +1878,7 @@ func (c *consumer) renewLoop() {
 			wait = c.cfg.t.retryWait[0]
 			t.Reset(time.Until(start.Add(c.cfg.t.renew)))
 			continue
-		case closedDB(err):
+		case c.closedDB(err):
 			return
 		}
 		c.failed(err, renewStmt)

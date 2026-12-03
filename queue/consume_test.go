@@ -2489,3 +2489,27 @@ func notGivenBackOf(t *testing.T, rs *reports, want string) []int64 {
 	slices.Sort(ids)
 	return ids
 }
+
+// An error of SQLite whose text holds that of a closed database, as one a
+// trigger raises, is a failure to try again: Consume returns only when the
+// program closed the database.
+func TestClosedLookalike(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	if _, err := db.Exec(`CREATE TRIGGER lookalike BEFORE UPDATE ON ` + defaultTable + `
+		WHEN NEW.state = 1 BEGIN SELECT RAISE(ABORT, 'upstream sql: database is closed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "m")
+	handled := make(chan struct{}, 1)
+	r := consume(t, q, func(context.Context, *Message) error {
+		handled <- struct{}{}
+		return nil
+	}, timed(shortRetry))
+	time.Sleep(300 * time.Millisecond)
+	r.alive(t)
+	if _, err := db.Exec(`DROP TRIGGER lookalike`); err != nil {
+		t.Fatal(err)
+	}
+	recv(t, handled, "the message is handled once the take works")
+}
