@@ -449,25 +449,50 @@ func (c *Capturer) unpin() {
 	}
 }
 
-// empty says the database holds nothing (State.Empty).
-func (c *Capturer) empty() (bool, error) {
-	if err := c.beginRead(); err != nil {
+// emptyAt says the database path holds nothing (State.Empty), read on a
+// connection of its own.
+func emptyAt(path string) (bool, error) {
+	conn, err := csqlite.Open(path, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+	if err != nil {
 		return false, err
 	}
-	defer c.endRead()
+	defer conn.Close()
+	return emptyOn(conn)
+}
+
+// empty says the database holds nothing (State.Empty).
+func (c *Capturer) empty() (bool, error) {
+	if c.pinned {
+		return emptyIn(c.conn)
+	}
+	return emptyOn(c.conn)
+}
+
+// emptyOn says the database of conn holds nothing (State.Empty), read in a
+// read transaction.
+func emptyOn(conn *csqlite.Conn) (bool, error) {
+	if err := beginRead(conn); err != nil {
+		return false, err
+	}
+	defer conn.Exec("ROLLBACK")
+	return emptyIn(conn)
+}
+
+// emptyIn says the database of conn, in a read transaction, holds nothing.
+func emptyIn(conn *csqlite.Conn) (bool, error) {
 	// Read in a transaction, so the frames of the WAL count. A frame there
 	// that leaves a page and nothing in sqlite_schema changed the header of
 	// page 1 alone: user_version and application_id, which a PRAGMA of a
 	// DSN may set as each connection opens, hold no data, and the copy
 	// brings its own.
-	size, err := c.conn.PageCount()
+	size, err := conn.PageCount()
 	if err != nil {
 		return false, err
 	}
 	if size > 1 {
 		return false, nil
 	}
-	s, _, err := c.conn.Prepare("SELECT 1 FROM sqlite_schema LIMIT 1")
+	s, _, err := conn.Prepare("SELECT 1 FROM sqlite_schema LIMIT 1")
 	if err != nil {
 		return false, err
 	}
@@ -513,7 +538,24 @@ func (c *Capturer) fill(p Plan) error {
 	if err := WriteFill(c.path, FillMark{TXID: state.TXID, Post: state.Post, Page1: p.Page1}); err != nil {
 		return err
 	}
-	if err := c.conn.Backup(src); err != nil {
+	if fillWindow != nil {
+		fillWindow()
+	}
+	// The write lock of the driver keeps this process out, not another
+	// program: the backup takes SQLite's write lock of the database first,
+	// copying nothing, and another connection makes sure the database is
+	// still empty before it copies. A write that came in between stays.
+	err = c.conn.Backup(src, func() error {
+		if empty, err := emptyAt(c.path); err != nil {
+			return err
+		} else if !empty {
+			return ErrNotEmpty
+		}
+		return nil
+	})
+	if errors.Is(err, ErrNotEmpty) {
+		return err
+	} else if err != nil {
 		return fmt.Errorf("capture: copying the restored database in: %w", err)
 	}
 	if afterFill != nil {
@@ -524,6 +566,10 @@ func (c *Capturer) fill(p Plan) error {
 
 // afterFill, when set by a test, runs once fill copied, as a crash there.
 var afterFill func() error
+
+// fillWindow, when set by a test, runs once fill found the database empty
+// and before it copies.
+var fillWindow func()
 
 // pragma is the value PRAGMA p gives.
 func pragma(c *csqlite.Conn, p string) (string, error) {

@@ -110,3 +110,40 @@ func TestFillStopped(t *testing.T) {
 		t.Fatalf("the database's checksum %s, the staged files end at %s", got, last[len(last)-1].Post)
 	}
 }
+
+// A write of another program to the new database after it was found empty
+// and before the copy is never written over: the copy gives up with
+// ErrNotEmpty, and the write stays.
+func TestRestoreWindowWrite(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.db")
+	db := openApp(t, src)
+	run(t, db, "PRAGMA journal_mode=DELETE", "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	db.Close()
+	page1 := make([]byte, 4096)
+	f, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := fileChecksum(t, f, 4096)
+	f.ReadAt(page1, 0)
+	f.Close()
+	name := filepath.Join(dir, "app.db")
+	app := openApp(t, name)
+	if err := app.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	fillWindow = func() { runOutside(t, name, "CREATE TABLE theirs(x)") }
+	defer func() { fillWindow = nil }()
+	opt := testOptions(t)
+	opt.Start = func(State) (Plan, error) {
+		return Plan{Fill: src, At: &Restart{TXID: 3, Post: post}, AtCopy: true, Page1: page1}, nil
+	}
+	if _, err := Open(context.Background(), name, opt); !errors.Is(err, ErrNotEmpty) {
+		t.Fatalf("Open: %v, want ErrNotEmpty", err)
+	}
+	var tables string
+	if err := app.QueryRow("SELECT group_concat(name) FROM sqlite_schema").Scan(&tables); err != nil || tables != "theirs" {
+		t.Fatalf("tables %q %v", tables, err)
+	}
+}

@@ -176,7 +176,12 @@ func (c *Conn) Checkpoint(mode int) (log, ckpt int, err error) {
 // it or after it. SQLite gives the schema cookie of c's database the value
 // it had plus one, not the one of src. It fails when c has a transaction
 // open, and in WAL mode when the page sizes of the two differ.
-func (c *Conn) Backup(src *Conn) error {
+//
+// held, when not nil, runs once the backup holds the write transaction of
+// c's database, before it copies anything: no connection, of any process,
+// can commit to it meanwhile. An error of held gives up the backup, which
+// wrote nothing, and is returned.
+func (c *Conn) Backup(src *Conn, held func() error) error {
 	if err := c.brokenErr(); err != nil {
 		return err
 	}
@@ -188,6 +193,17 @@ func (c *Conn) Backup(src *Conn) error {
 	b := sqlite3_backup_init(a.top, c.db, main, src.db, main)
 	if b == 0 {
 		return c.err(int(int32(sqlite3_extended_errcode(a.top, c.db))))
+	}
+	if held != nil {
+		// Zero pages: it begins the write transaction and copies nothing.
+		if r := int32(sqlite3_backup_step(a.top, b, 0)); r != OK {
+			sqlite3_backup_finish(a.top, b)
+			return c.err(int(r))
+		}
+		if err := held(); err != nil {
+			sqlite3_backup_finish(a.top, b)
+			return err
+		}
 	}
 	r := int32(sqlite3_backup_step(a.top, b, ^uintptr(0)))
 	f := int32(sqlite3_backup_finish(a.top, b))
