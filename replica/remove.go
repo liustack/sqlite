@@ -343,6 +343,14 @@ func moveAside(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) erro
 			lk.Unlock()
 		}
 	}()
+	// A RemoveLocal stopped between its note and the folder left no folder:
+	// a rename into it would fail as if the file were gone.
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		if db != nil {
+			db.Close()
+		}
+		return err
+	}
 	if db != nil && runtime.GOOS == "windows" {
 		// An open file cannot be moved there.
 		db.Close()
@@ -360,8 +368,7 @@ func moveAside(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) erro
 				unlocked = true
 			}
 		}
-		err := moveFile(f, filepath.Join(dir, filepath.Base(f)))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := moveFile(f, filepath.Join(dir, filepath.Base(f))); err != nil {
 			if db != nil {
 				db.Close()
 			}
@@ -378,15 +385,18 @@ func moveAside(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) erro
 }
 
 // moveFile moves the file or folder from to to, which it never writes
-// over. A staging folder already moved, by a move that stopped, leaves at
-// from only what this RemoveLocal made there, its locks: those go.
+// over, and does nothing when there is no from: a move that stopped moved
+// it already, or there never was one. A staging folder already moved leaves
+// at from only what this RemoveLocal made there, its locks: those go.
 func moveFile(from, to string) error {
 	if movingHook != nil {
 		if err := movingHook(from); err != nil {
 			return err
 		}
 	}
-	if _, err := os.Lstat(from); err != nil {
+	if _, err := os.Lstat(from); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	if _, err := os.Lstat(to); err == nil {

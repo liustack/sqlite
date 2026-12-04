@@ -280,3 +280,23 @@ func TestRemoveLocalHoldsTheDatabase(t *testing.T) {
 func openOutside(name string) (*csqlite.Conn, error) {
 	return csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
 }
+
+// A RemoveLocal stopped once it wrote the note of its move, before it made
+// the folder, goes on the next time: the folder is made, and the files
+// moved into it. A rename that fails because the folder is not there is
+// not a file already moved.
+func TestRemoveLocalFolderNotMade(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (8)")
+	want := dump(t, name)
+	dir := name + ".removed-stopped"
+	if err := os.WriteFile(intentName(name), []byte(filepath.Base(dir)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	movedTo, err := RemoveLocal(context.Background(), name, cfg.store())
+	if movedTo != dir {
+		t.Fatalf("RemoveLocal moved into %q, the note says %q (%v)", movedTo, dir, err)
+	}
+	movedAside(t, name, movedTo, err, want)
+}
