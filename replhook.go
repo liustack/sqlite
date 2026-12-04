@@ -410,7 +410,10 @@ func (c *conn) syncAttached() error {
 			writeLocks.Lock()
 			l := findWriteLock(file)
 			switch {
-			case l != nil && l.attached:
+			case l != nil && (l.attached || l.follow):
+				// Also in a process that follows: writes through it would take
+				// no write lock of the file, and the attachment would keep the
+				// process from taking over (AttachOpen).
 				err = fmt.Errorf("sqlite: %s is replicated: only a connection that opens it can write to it, ATTACH cannot", names[i])
 			case l == nil:
 				l = newWriteLock(file, names[i])

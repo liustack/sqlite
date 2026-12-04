@@ -745,3 +745,30 @@ func TestUnstartedProcessFollows(t *testing.T) {
 		t.Fatalf("%d rows", n)
 	}
 }
+
+// A process that follows refuses ATTACH of the file, as the holder does:
+// writes through it would take no write lock of the file in the process,
+// and the attachment would keep the process from taking over.
+func TestFollowerRefusesAttach(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	a := startProc(t, cfg)
+	a.must("open " + name)
+	a.must("start " + cfg.URL)
+	db := openApp(t, name)
+	if r := startOn(t, db, cfg); r != nil {
+		t.Fatal("this process holds the lock")
+	}
+	other := openApp(t, filepath.Join(t.TempDir(), "other.db"))
+	ctx := context.Background()
+	c, err := other.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, "ATTACH ? AS r", name); err == nil {
+		c.ExecContext(ctx, "CREATE TABLE r.v(x)")
+		t.Fatal("ATTACH of a followed file")
+	}
+}
