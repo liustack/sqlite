@@ -592,9 +592,8 @@ func probeIfMatch(ctx context.Context, c *s3.Client, path string) error {
 	if err != nil {
 		return err
 	}
-	// Within ctx: a probe object left behind is removed with the others
-	// after a while (dropProbes).
-	defer c.Delete(ctx, key)
+	// The object stays, as the ones of probe: dropProbes deletes it after
+	// a while.
 	if etag == "" {
 		// A write with no ETag to give If-Match would have no condition.
 		return unsupported("answers a PUT with no ETag, which a write over an object with its ETag needs")

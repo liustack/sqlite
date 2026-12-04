@@ -483,3 +483,25 @@ func TestLeaseLostStarterUploadsNoFence(t *testing.T) {
 		t.Fatalf("%d rows in the replica, want 2", n)
 	}
 }
+
+// The check of If-Match leaves its object, as the check of If-None-Match
+// does (probe): on MinIO, deleting the last object under path/probe/
+// removes the folder as another process's check writes into it.
+func TestLeaseProbeKept(t *testing.T) {
+	cfg := testConfig(t)
+	c, path := client(t, cfg)
+	ctx := context.Background()
+	if err := probeIfMatch(ctx, c, path); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, err := range c.List(ctx, path+"/probe/", "") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	if n != 1 {
+		t.Fatalf("%d objects of the check left, want 1", n)
+	}
+}
