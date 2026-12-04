@@ -147,3 +147,48 @@ func TestStuckPairsByRun(t *testing.T) {
 		t.Fatalf("f got %q, want %q", got, want)
 	}
 }
+
+// Folding keeps the order in which things happened across the errors of
+// the database and of handlers stuck: a failure that ended, began again
+// and ended again while f did not return reaches f as one failure that
+// ended at the last end, after a handler stuck in between.
+func TestFoldKeepsOrder(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	out := make(chan error, 8)
+	first := true
+	n := newNotifier(func(err error) {
+		out <- err
+		if first {
+			first = false
+			close(started)
+			<-release
+		}
+	})
+	defer n.end()
+	a := time.Now()
+	b, c := a.Add(time.Second), a.Add(2*time.Second)
+	n.add(&DatabaseError{Queue: "jobs", Since: a, Tries: 1})
+	recv(t, started, "f gets the failure")
+	n.add(&DatabaseError{Queue: "jobs", Since: a, Tries: 1, Recovered: true, at: b})
+	n.add(&DatabaseError{Queue: "jobs", Since: b, Tries: 1})
+	n.add(&StuckError{Queue: "jobs", ID: 7, Started: b, run: holdKey{7, 1}})
+	n.add(&DatabaseError{Queue: "jobs", Since: b, Tries: 1, Recovered: true, at: c})
+	close(release)
+	var got []string
+	for range 3 {
+		switch e := recv(t, out, "f gets the next").(type) {
+		case *DatabaseError:
+			if e.Recovered {
+				got = append(got, fmt.Sprintf("failure from %v recovered at %v", e.Since.Sub(a), e.at.Sub(a)))
+			} else {
+				got = append(got, fmt.Sprintf("failure from %v", e.Since.Sub(a)))
+			}
+		case *StuckError:
+			got = append(got, fmt.Sprintf("stuck %d", e.ID))
+		}
+	}
+	want := []string{"failure from 0s", "stuck 7", "failure from 0s recovered at 2s"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("f got %q, want %q", got, want)
+	}
+}

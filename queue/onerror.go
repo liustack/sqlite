@@ -274,13 +274,14 @@ func (n *notifier) fold(err error) {
 			n.list = append(n.list, e)
 		case second != nil && first.Recovered:
 			// Recovered, began and recovered again while f did not hear: the
-			// failure f heard of goes on until now.
+			// failure f heard of goes on until now. Its end goes where the
+			// last end came, after what came in between, as a handler stuck.
 			r := *first
 			r.Tries += e.Tries
 			r.Err, r.at = e.Err, e.at
-			n.list[i] = &r
 			n.began = r.Since
-			n.list = slices.DeleteFunc(n.list, func(w error) bool { return w == error(second) })
+			n.list = slices.DeleteFunc(n.list, func(w error) bool { return w == error(first) || w == error(second) })
+			n.list = append(n.list, &r)
 		default:
 			r := *e
 			r.Since = n.began
