@@ -303,7 +303,10 @@ func (r *replicator) retain(ctx context.Context, now time.Time) (time.Time, erro
 	if err := r.remove(ctx, func(f remoteFile) bool { return f.level != snapshotLevel && drop(f) }); err != nil {
 		return time.Time{}, err
 	}
-	return next, r.remove(ctx, drop)
+	err := r.remove(ctx, drop)
+	// What is left of a fence below the oldest snapshot is not read again.
+	r.dropKept()
+	return next, err
 }
 
 // chainEnd follows the files from TXID from, each the one that goes on

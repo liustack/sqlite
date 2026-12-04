@@ -260,7 +260,7 @@ func restorePlan(ctx context.Context, c *s3.Client, path string, txid ltx.TXID, 
 	if len(files) == 0 {
 		return nil, nil, ErrNoReplica
 	}
-	plan, err = planFiles(ctx, c, files, txid, at)
+	plan, err = planFiles(ctx, c, leftOut(files, nil), txid, at)
 	return plan, files, err
 }
 

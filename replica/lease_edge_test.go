@@ -8,6 +8,7 @@ package replica
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -346,5 +347,56 @@ func TestLeaseReleaseAfterStoppedRenewal(t *testing.T) {
 	}
 	if rec, _ := lockRecord(t, cfg); !rec.released() {
 		t.Fatalf("lock.json after db.Close: %+v, want released", rec)
+	}
+}
+
+// The level 0 file of a fence, kept once retention let go of the files
+// around it, neither stops nor misleads the work on the replica: the next
+// compactions, snapshots and retention go on, and a restore to a time
+// before the oldest snapshot kept finds no state, as without the file.
+func TestLeaseFenceAfterRetention(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.manual, cfg.lease = true, true
+	cfg.schedule = nil // levels of 1 minute and 1 hour
+	db := openApp(t, onMachine(t))
+	r := startOn(t, db, cfg)
+	early := time.Now()
+	time.Sleep(10 * time.Millisecond)
+	// The Start of an empty replica took TXID 1 as its fence.
+	for i := range 2 {
+		run(t, db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		syncNow(t, &testReplica{r, db})
+		if did, err := r.compact(ctx, 0, 1); err != nil || !did {
+			t.Fatalf("compacting into level 1: %v, %v", did, err)
+		}
+		if did, err := r.compact(ctx, 1, 2); err != nil || !did {
+			t.Fatalf("compacting into level 2: %v, %v", did, err)
+		}
+		if _, err := r.snapshot(ctx, time.Now().Add(time.Duration(2*(i+1))*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := time.Now().Add(6 * 24 * time.Hour)
+	if _, err := r.retain(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	c, path := client(t, cfg)
+	if _, err := c.Head(ctx, levelKey(path, 0, 1, 1)); err != nil {
+		t.Fatalf("the level 0 file of the fence: %v", err)
+	}
+	run(t, db, "INSERT INTO t VALUES (3)")
+	syncNow(t, &testReplica{r, db})
+	for i := range 3 {
+		r.sched.now = func() time.Time { return later.Add(time.Duration(i+1) * time.Hour) }
+		if _, err := r.maintain(ctx); err != nil {
+			t.Fatalf("maintain %d after retention: %v", i, err)
+		}
+	}
+	if _, err := restore(ctx, filepath.Join(t.TempDir(), "early.db"), cfg, restoreAt{At: early}); err == nil {
+		t.Fatal("a restore to a time before the oldest snapshot kept found a state")
+	}
+	if n := count(t, cfg, "t"); n != 3 {
+		t.Fatalf("%d rows in the replica, want 3", n)
 	}
 }

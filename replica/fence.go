@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/superfly/ltx"
@@ -253,4 +254,41 @@ func listFences(ctx context.Context, c *s3.Client, path string) (map[ltx.TXID]bo
 // fenced says f is the level 0 file of a fence, which stays (markFence).
 func (r *replicator) fenced(f remoteFile) bool {
 	return f.level == 0 && f.min == f.max && r.fences[f.max]
+}
+
+// leftOut is files without those left below the oldest snapshot with
+// nothing that goes on from them: a level 0 file, at or before the end of
+// the oldest snapshot, whose next TXID no file of levels 0 to 2 holds. Such
+// a file can neither lead a restore past itself nor be a state a restore
+// to its time should give, as the files after it, which retention deleted,
+// changed the database since. The level 0 file of a fence is left so once
+// retention let go of the files around it (fenced). With keep not nil,
+// only the files keep says are left out.
+func leftOut(files []remoteFile, keep func(remoteFile) bool) []remoteFile {
+	var oldest ltx.TXID
+	for _, f := range files {
+		if f.level == snapshotLevel && (oldest == 0 || f.max < oldest) {
+			oldest = f.max
+		}
+	}
+	if oldest == 0 {
+		return files
+	}
+	out := files[:0:0]
+	for _, f := range files {
+		if f.level == 0 && f.max < oldest && (keep == nil || keep(f)) && !slices.ContainsFunc(files, func(g remoteFile) bool {
+			return g.level < snapshotLevel && g.min <= f.max+1 && f.max+1 <= g.max
+		}) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// dropKept takes the level 0 files of fences that retention let go of the
+// files around off r.files: they stay in the replica, and no work on the
+// replica reads or deletes them again (leftOut).
+func (r *replicator) dropKept() {
+	r.files = leftOut(r.files, r.fenced)
 }

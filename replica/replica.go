@@ -660,6 +660,7 @@ func (r *replicator) readReplica(ctx context.Context) error {
 		return err
 	}
 	r.files, r.end = files, end
+	r.dropKept()
 	r.setStatus(func(s *State) {
 		s.Latest = Point{TXID: uint64(end.txid), Time: end.time}
 		s.Phase = PhaseReplicating
@@ -1007,6 +1008,7 @@ func (r *replicator) verify(ctx context.Context) error {
 		return errors.Join(err, r.c.Done(r.c.Durable()))
 	}
 	r.files, r.end, r.top, r.checked = files, end, end.txid, r.sched.now()
+	r.dropKept()
 	r.setStatus(func(s *State) { s.Latest = Point{TXID: uint64(end.txid), Time: end.time} })
 	r.verified = true
 	return r.c.Done(end.txid)
