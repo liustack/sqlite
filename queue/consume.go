@@ -840,6 +840,7 @@ func sleep(d time.Duration, a, b, c <-chan struct{}) {
 // database is closed or the subscription removed.
 func (c *consumer) run(ctx context.Context) error {
 	wait := c.cfg.t.retryWait[0]
+	var lastNext time.Time // when next last ran
 	for {
 		if ctx.Err() != nil {
 			return c.shutdown(ctx.Err())
@@ -857,10 +858,23 @@ func (c *consumer) run(ctx context.Context) error {
 		// there and the database open, also while the results of handlers
 		// that returned cannot be written, and no hold is renewed.
 		look := allStuck || free == 0 && ahead == 0
+		if look && time.Since(lastNext) < c.cfg.t.poll {
+			// Looked less than a poll ago, most often by the take that made
+			// the last worker busy: wait for a worker, the poll or the
+			// workers to count as stuck, so that a busy worker costs no
+			// statement per message.
+			d := time.Until(lastNext.Add(c.cfg.t.poll))
+			if !allStuck && stuck.After(time.Now()) {
+				d = min(d, time.Until(stuck))
+			}
+			sleep(d, ctx.Done(), c.freed, nil)
+			continue
+		}
 		// The signal is read before the table, so that a commit after the
 		// read ends the sleep.
 		_, fired := c.q.sig.Wait()
 		looked := time.Now()
+		lastNext = looked
 		until, err := c.next(ctx)
 		if c.cfg.trace != nil {
 			c.cfg.trace("next", looked, time.Since(looked))

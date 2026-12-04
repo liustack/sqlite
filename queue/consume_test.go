@@ -2599,3 +2599,28 @@ func TestConsumeErrorsLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// With one worker and no prefetch, the worker is busy after each take:
+// Consume waits for it and looks at the table once per message, not twice.
+func TestBusyWorkerNoExtraLook(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	const n = 200
+	for range n {
+		publish(t, q, "x")
+	}
+	looks, traced := countSteps("next")
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		return nil
+	}, Workers(1), traced)
+	eventually(t, 10*time.Second, "every message handled", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+	})
+	r.cancel()
+	if err := r.wait(t, 5*time.Second); err != nil {
+		t.Fatalf("Consume: %v", err)
+	}
+	if got := looks.Load(); got > n+n/10 {
+		t.Fatalf("Consume looked at the table %d times for %d messages, want about one each", got, n)
+	}
+}
