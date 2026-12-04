@@ -110,8 +110,9 @@ type Stats struct {
 var SetStats func(path string, stats func() Stats) error
 
 // LockFile is the lock of the staging of the database file db, which the
-// process that replicates db holds (an flock on unix, LockFileEx on
-// windows): <db>-replica/lock. The lock goes with the process.
+// process that replicates db holds (an flock on unix, LockFileEx of a byte
+// past the end on windows): <db>-replica/lock. The lock goes with the
+// process. A lock file holds no data and stays readable while it is held.
 func LockFile(db string) string {
 	return filepath.Join(db+"-replica", "lock")
 }
