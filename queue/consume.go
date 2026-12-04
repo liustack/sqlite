@@ -6,6 +6,7 @@
 package queue
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -844,14 +845,26 @@ func (c *consumer) findStuck(now bool) {
 		return
 	}
 	c.stuckScan = t
+	var found []*job
 	for _, j := range c.held {
 		// Added one by one: Time.Add stops at the latest time, and the sum
 		// of the durations could overflow.
 		if j.worker && !j.returned && !j.stuck && !t.Before(j.start.Add(c.cfg.maxRun).Add(c.cfg.t.stuck)) {
-			j.stuck = true
-			c.stuck++
-			c.notes.add(&StuckError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Started: j.start, run: j.key()})
+			found = append(found, j)
 		}
+	}
+	// In the order their time ran out: each has the same MaxRun, so the
+	// oldest start first.
+	slices.SortFunc(found, func(a, b *job) int {
+		if d := a.start.Compare(b.start); d != 0 {
+			return d
+		}
+		return cmp.Or(cmp.Compare(a.m.ID, b.m.ID), cmp.Compare(a.token, b.token))
+	})
+	for _, j := range found {
+		j.stuck = true
+		c.stuck++
+		c.notes.add(&StuckError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Started: j.start, run: j.key()})
 	}
 }
 

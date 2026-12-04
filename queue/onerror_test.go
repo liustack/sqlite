@@ -192,3 +192,31 @@ func TestFoldKeepsOrder(t *testing.T) {
 		t.Fatalf("f got %q, want %q", got, want)
 	}
 }
+
+// Handlers found stuck by one look reach OnError in the order their time
+// ran out, the oldest first, whatever the order of the map that holds them.
+func TestStuckInOrder(t *testing.T) {
+	const n = 8
+	out := make(chan error, n)
+	c := &consumer{
+		q:     &Queue{name: "jobs"},
+		cfg:   consumeConfig{workers: n, maxRun: time.Minute, t: timing{stuck: time.Second, poll: time.Second}},
+		held:  map[holdKey]*job{},
+		notes: newNotifier(func(err error) { out <- err }),
+	}
+	defer c.notes.end()
+	t0 := time.Now().Add(-time.Hour)
+	for i := range n {
+		// The IDs go the other way from the starts.
+		j := &job{m: Message{ID: int64(n - i), Attempt: 1}, token: int64(i + 1), start: t0.Add(time.Duration(i) * time.Second), worker: true}
+		c.held[j.key()] = j
+	}
+	c.findStuck(true)
+	var got []int64
+	for range n {
+		got = append(got, recv(t, out, "OnError gets the next handler stuck").(*StuckError).ID)
+	}
+	if want := []int64{8, 7, 6, 5, 4, 3, 2, 1}; !slices.Equal(got, want) {
+		t.Fatalf("OnError got the handlers stuck %v, want %v, the oldest start first", got, want)
+	}
+}
