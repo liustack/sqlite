@@ -187,29 +187,9 @@ func TestMergeCorrupt(t *testing.T) {
 	p := mPath(t)
 	db := mOpen(t, "file:"+p+"?_pragma=journal_mode(delete)")
 	mExec(t, db, `CREATE TABLE good(x); CREATE TABLE bad(x)`)
-	root := mCount(t, db, `SELECT rootpage FROM sqlite_schema WHERE name = 'bad'`)
-	size := mCount(t, db, `PRAGMA page_size`)
 	db.Close()
-	f, err := os.OpenFile(p, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// An unknown page type: reading the page gives SQLITE_CORRUPT.
-	if _, err := f.WriteAt(binary.BigEndian.AppendUint32(nil, 0xffffffff), int64((root-1)*size)); err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-
-	cn, err := NewConnector("file:" + p + "?_pragma=journal_mode(delete)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dc, err := cn.Connect(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := dc.(*conn)
-	defer c.Close()
+	corruptRoot(t, p, "bad")
+	c := corruptConn(t, p)
 	if err := c.c.Exec(`INSERT INTO bad VALUES (0)`); extCode(err) != "11" {
 		t.Fatalf("alone, the insert into the corrupt table: %v, want SQLITE_CORRUPT", err)
 	}
@@ -233,5 +213,90 @@ func TestMergeCorrupt(t *testing.T) {
 	}
 	if got := queryOne(t, c, `SELECT group_concat(x) FROM good`)[0]; fmt.Sprint(got) != "3" {
 		t.Errorf("good holds %v, want 3", got)
+	}
+}
+
+// corruptRoot gives the root page of table an unknown page type: reading
+// the page gives SQLITE_CORRUPT.
+func corruptRoot(t *testing.T, p, table string) {
+	t.Helper()
+	db := mOpen(t, "file:"+p+"?_pragma=journal_mode(delete)")
+	root := mCount(t, db, `SELECT rootpage FROM sqlite_schema WHERE name = '`+table+`'`)
+	size := mCount(t, db, `PRAGMA page_size`)
+	db.Close()
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(binary.BigEndian.AppendUint32(nil, 0xffffffff), int64((root-1)*size)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func corruptConn(t *testing.T, p string) *conn {
+	t.Helper()
+	cn, err := NewConnector("file:" + p + "?_pragma=journal_mode(delete)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc, err := cn.Connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dc.(*conn)
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// TestMergeCorruptPrepare: SQLite runs statements of its own as it prepares
+// one, and FTS5 reads its config table as the connection first uses the
+// table. When that read finds the database corrupt, SQLite refuses the
+// other writes of the transaction as after a step that did: the prepare
+// ends the batch, the write before it gets SQLITE_ABORT_ROLLBACK, and the
+// one after it goes back to the queue and succeeds on its own. With nothing
+// after it, the write before it gets SQLITE_ABORT_ROLLBACK too, not the
+// error of a COMMIT.
+func TestMergeCorruptPrepare(t *testing.T) {
+	for _, after := range []bool{true, false} {
+		t.Run(fmt.Sprintf("write after it %v", after), func(t *testing.T) {
+			p := mPath(t)
+			db := mOpen(t, "file:"+p+"?_pragma=journal_mode(delete)")
+			mExec(t, db, `CREATE TABLE good(x); CREATE VIRTUAL TABLE ft USING fts5(b)`)
+			db.Close()
+			corruptRoot(t, p, "ft_config")
+			if err := corruptConn(t, p).c.Exec(`INSERT INTO ft VALUES ('x')`); extCode(err) != "11" {
+				t.Fatalf("alone, the insert into ft: %v, want SQLITE_CORRUPT", err)
+			}
+
+			c := corruptConn(t, p)
+			r1, r2, r3 := batchReq(`INSERT INTO good VALUES (1)`), batchReq(`INSERT INTO ft VALUES ('x')`), batchReq(`INSERT INTO good VALUES (3)`)
+			batch := []*request{r1, r2}
+			if after {
+				batch = append(batch, r3)
+			}
+			back := c.runBatch(batch)
+			if got := extCode(r2.err); got != "11" {
+				t.Errorf("the insert into ft: %v, want SQLITE_CORRUPT", r2.err)
+			}
+			if got := extCode(r1.err); got != strconv.Itoa(ABORT_ROLLBACK) {
+				t.Errorf("the write before it: %v, want SQLITE_ABORT_ROLLBACK", r1.err)
+			}
+			if !after {
+				if len(back) != 0 {
+					t.Errorf("%d requests back to the queue, want none", len(back))
+				}
+				return
+			}
+			if len(back) != 1 || back[0] != r3 {
+				t.Fatalf("back to the queue: %d requests, want the write after it (it got %v)", len(back), r3.err)
+			}
+			if back := c.runBatch(back); len(back) != 0 || r3.err != nil {
+				t.Errorf("the write after it, run again from the queue: %v (%d back)", r3.err, len(back))
+			}
+			if got := queryOne(t, c, `SELECT group_concat(x) FROM good`)[0]; fmt.Sprint(got) != "3" {
+				t.Errorf("good holds %v, want 3", got)
+			}
+		})
 	}
 }

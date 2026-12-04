@@ -950,6 +950,13 @@ func (c *conn) runOne(r *request) (outcome, error) {
 			// around it, each statement committed by its RELEASE.
 			return ended, err
 		}
+		if c.c.CorruptTx() {
+			// One of those found the database corrupt: SQLite refuses the
+			// other writes of the transaction and its COMMIT, as after a
+			// step that did (CorruptTx below).
+			r.err = c.abandon(err)
+			return ended, r.err
+		}
 		return skipped, nil
 	}
 	if err := s.s.Sort(); err != nil {
@@ -958,6 +965,10 @@ func (c *conn) runOne(r *request) (outcome, error) {
 			// that prepare ended the transaction, as the one above can.
 			r.err = err
 			return ended, err
+		}
+		if c.c.CorruptTx() {
+			r.err = c.abandon(err) // as for the prepare above
+			return ended, r.err
 		}
 		// It runs on its caller's connection. Mergeable would sort it
 		// again, and that prepare too could end the transaction.
