@@ -79,7 +79,7 @@ func noRound(t *testing.T, q *Queue) {
 	if !ok {
 		t.Fatal("a round of cleanup runs")
 	}
-	q.cl.end(done)
+	q.cl.end(done, false)
 }
 
 // stateOf gives the state and the attempt of the message id.

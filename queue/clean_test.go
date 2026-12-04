@@ -179,7 +179,7 @@ func TestCleanerPerDB(t *testing.T) {
 		t.Fatal("a database opened again cleans up with the cleaner of the first")
 	}
 	if done, ok := b.cl.claim(b.lim.every, false); ok {
-		b.cl.end(done)
+		b.cl.end(done, false)
 		t.Fatal("a round may start within every of the first use of the database opened again")
 	}
 }

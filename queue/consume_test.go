@@ -2088,7 +2088,7 @@ func TestWriteWaitsForConnection(t *testing.T) {
 	// would fail, and its failure would be over only with the next round.
 	q.cl.wait()
 	if done, ok := q.cl.claim(time.Hour, true); ok {
-		q.cl.end(done)
+		q.cl.end(done, false)
 	}
 	db.SetMaxOpenConns(2)
 	publish(t, q, "x")
@@ -2562,6 +2562,43 @@ func TestTakeFailureNotOverByRenewal(t *testing.T) {
 		t.Fatalf("%d messages wait untaken, want b", n)
 	}
 	r.stop(t, 5*time.Second)
+}
+
+// A round of cleanup that failed is over once a round of the queue works,
+// whichever Consume of the same database runs it: they take turns with the
+// rounds. OnError of the Consume whose round failed hears that the
+// failure is over, and Stats no longer shows it.
+func TestCleanFailureOverByAnyRound(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = time.Hour }))
+	peer := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 25 * time.Millisecond }))
+	insertDead(t, db, "jobs", "", time.Now().Add(-365*24*time.Hour), "old", "")
+	if _, err := db.Exec(`CREATE TRIGGER no_clean BEFORE UPDATE ON ` + defaultTable + `
+		WHEN NEW.state = 2 BEGIN SELECT RAISE(ABORT, 'no cleanup'); END`); err != nil {
+		t.Fatal(err)
+	}
+	rs := &reports{}
+	consume(t, q, func(context.Context, *Message) error { return nil }, rs.option())
+	eventually(t, 5*time.Second, "the round of cleanup fails", func() bool { return len(rs.errors()) == 1 })
+	if _, err := db.Exec(`DROP TRIGGER no_clean`); err != nil {
+		t.Fatal(err)
+	}
+	// Its first round comes as it starts, past the hour of q, once its own
+	// 25ms since the last round passed.
+	time.Sleep(50 * time.Millisecond)
+	consume(t, peer, func(context.Context, *Message) error { return nil })
+	eventually(t, 5*time.Second, "the other Consume cleans up", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+	})
+	eventually(t, 5*time.Second, "OnError hears the failure is over", func() bool {
+		errs := databaseErrors(t, rs)
+		return len(errs) == 2 && errs[1].Recovered
+	})
+	for _, c := range consumesOf(q) {
+		if !c.FailingSince.IsZero() {
+			t.Fatalf("a Consume still fails: %+v", c)
+		}
+	}
 }
 
 // notGivenBackOf gives the IDs of the messages OnError heard were not given

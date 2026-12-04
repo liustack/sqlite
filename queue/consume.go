@@ -341,6 +341,11 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	removed := q.reg.Consuming(c.state)
 	defer removed()
 	defer c.notes.end()
+	// The rounds of cleanup are shared by the Consumes and the Publish of
+	// the queue on db: a round that one of them runs and that works ends a
+	// round of this one that failed.
+	unwatch := q.cl.watch(func() { c.worked(cleanStmt) })
+	defer unwatch()
 	subs, declared, err := c.readSubs(ctx)
 	if err != nil {
 		return err
@@ -386,13 +391,12 @@ func (c *consumer) cleanLoop(ctx context.Context) {
 		}
 		if ok {
 			err := c.q.round(ctx, "consume")
-			c.q.cl.end(done)
-			switch {
-			case err == nil:
-				c.worked(cleanStmt)
-			case ctx.Err() == nil:
+			if err != nil && ctx.Err() == nil {
 				c.failed(err, cleanStmt)
 			}
+			// A round that worked ends the failed rounds of each Consume of
+			// the queue (watch), this one too.
+			c.q.cl.end(done, err == nil)
 		}
 		select {
 		case <-c.quit:
