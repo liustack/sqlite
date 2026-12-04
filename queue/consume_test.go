@@ -2258,51 +2258,74 @@ func TestConsumeClosedBusy(t *testing.T) {
 // A result that cannot be written is tried again until it is, while the
 // holds are renewed: the message is not taken again, and is handled once.
 // OnError gets the first failure of the result and none of the others,
-// which come within errorEvery, and sqlite.Stats counts each.
+// which come within errorEvery, and sqlite.Stats counts each. The message
+// comes again only once a hold that could not be renewed in time ended
+// (trials).
 func TestResultNotWritten(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
-		t.Fatal(err)
-	}
-	publish(t, q, "x")
-	attempts := make(chan int, 8)
-	rs := &reports{}
-	r := consume(t, q, func(ctx context.Context, m *Message) error {
-		attempts <- m.Attempt
-		return nil
-	}, Workers(2), rs.option(), timed(func(t *timing) {
-		t.lease, t.renew, t.shutdown = 300*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond
-		shortRetry(t)
-	}))
-	if a := recv(t, attempts, "the first attempt"); a != 1 {
-		t.Fatalf("attempt %d, want 1", a)
-	}
-	time.Sleep(time.Second) // more than three holds
-	r.alive(t)
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1 AND attempt = 1`); n != 1 {
-		t.Fatalf("%d messages held at attempt 1, want the message whose result waits", n)
-	}
-	if _, err := db.Exec(`DROP TRIGGER fail`); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, 5*time.Second, "the result is written", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+			t.Fatal(err)
+		}
+		publish(t, q, "x")
+		type call struct {
+			attempt int
+			at      time.Time
+		}
+		calls := make(chan call, 8)
+		rs := &reports{}
+		const lease, renew = 300 * time.Millisecond, 50 * time.Millisecond
+		r := consume(t, q, func(ctx context.Context, m *Message) error {
+			calls <- call{m.Attempt, time.Now()}
+			return nil
+		}, Workers(2), rs.option(), timed(func(t *timing) {
+			t.lease, t.renew, t.shutdown = lease, renew, 100*time.Millisecond
+			shortRetry(t)
+		}))
+		if c := recv(t, calls, "the first attempt"); c.attempt != 1 {
+			t.Fatalf("attempt %d, want 1", c.attempt)
+		}
+		// again tells of a second attempt, which came as the message was
+		// taken again once its hold ended.
+		again := func(c call) {
+			tr.holdEnded(fmt.Sprintf("attempt %d, want none after the first", c.attempt), c.at, lease, renew)
+		}
+		time.Sleep(time.Second) // more than three holds
+		r.alive(t)
+		if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1 AND attempt = 1`); n != 1 {
+			// The take of a second attempt commits before its handler runs.
+			select {
+			case c := <-calls:
+				again(c)
+			case <-time.After(5 * time.Second):
+				tr.fail("%d messages held at attempt 1, want the message whose result waits", n)
+			}
+			return
+		}
+		if _, err := db.Exec(`DROP TRIGGER fail`); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, 5*time.Second, "the result is written", func() bool {
+			return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		})
+		select {
+		case c := <-calls:
+			again(c)
+			return
+		default:
+		}
+		// The result failed for a second, each 50ms at most: OnError got the
+		// first, and none of the others within errorEvery.
+		time.Sleep(200 * time.Millisecond)
+		if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Op != "result" || errs[0].Skipped != 0 {
+			t.Fatalf("OnError got %v, want the first result that failed", errs)
+		}
+		if c := consumesOf(q); len(c) != 1 || c[0].Errors < 10 {
+			t.Fatalf("the Consume: %+v, want 10 errors or more", c)
+		}
 	})
-	select {
-	case a := <-attempts:
-		t.Fatalf("attempt %d, want none after the first", a)
-	default:
-	}
-	// The result failed for a second, each 50ms at most: OnError got the
-	// first, and none of the others within errorEvery.
-	time.Sleep(200 * time.Millisecond)
-	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Op != "result" || errs[0].Skipped != 0 {
-		t.Fatalf("OnError got %v, want the first result that failed", errs)
-	}
-	if c := consumesOf(q); len(c) != 1 || c[0].Errors < 10 {
-		t.Fatalf("the Consume: %+v, want 10 errors or more", c)
-	}
 }
 
 // A handler that calls runtime.Goexit, as t.Fatal does, fails as one that
