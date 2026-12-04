@@ -13,19 +13,23 @@ import (
 )
 
 // mapLease maps the lease file name, shared, for as long as the process
-// runs.
-func mapLease(name string) (*[leaseSize / 8]int64, error) {
-	f, err := os.OpenFile(name, os.O_RDWR, 0)
+// runs: for writing when writable, else read-only.
+func mapLease(name string, writable bool) (*[leaseSize / 8]int64, error) {
+	flag, page, view := os.O_RDONLY, uint32(windows.PAGE_READONLY), uint32(windows.FILE_MAP_READ)
+	if writable {
+		flag, page, view = os.O_RDWR, windows.PAGE_READWRITE, windows.FILE_MAP_WRITE
+	}
+	f, err := os.OpenFile(name, flag, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	m, err := windows.CreateFileMapping(windows.Handle(f.Fd()), nil, windows.PAGE_READWRITE, 0, leaseSize, nil)
+	m, err := windows.CreateFileMapping(windows.Handle(f.Fd()), nil, page, 0, leaseSize, nil)
 	if err != nil {
 		return nil, os.NewSyscallError("CreateFileMapping", err)
 	}
 	defer windows.CloseHandle(m)
-	addr, err := windows.MapViewOfFile(m, windows.FILE_MAP_WRITE, 0, 0, leaseSize)
+	addr, err := windows.MapViewOfFile(m, view, 0, 0, leaseSize)
 	if err != nil {
 		return nil, os.NewSyscallError("MapViewOfFile", err)
 	}

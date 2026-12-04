@@ -205,9 +205,8 @@ func (l *writeLock) probe(path string) (held bool) {
 		return false
 	}
 	held = replhook.Held(path)
-	if held {
-		l.probeLease(path)
-	}
+	// Under a lease, also while no process holds it.
+	l.probeLease(path)
 	writeLocks.Lock()
 	l.mu.Lock()
 	if !l.attached && !l.follow && l.probed != held {
@@ -265,7 +264,7 @@ func (c *conn) checkReplication() error {
 			return err
 		}
 	}
-	if (lease != nil) != c.gated {
+	if lease != c.leased {
 		if err := c.gate(lease); err != nil {
 			return err
 		}

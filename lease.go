@@ -61,9 +61,24 @@ func (l *writeLock) setLease(f *replhook.LeaseFile) {
 	l.mu.Unlock()
 }
 
-// probeLease gives l the lease file of its file, if there is one, once
-// another process was found to replicate it (probe). It reads the file
-// system, with no lock of the driver held.
+// refused is the error of a write of the program to the file of l now, nil
+// when it goes: a lease ended, as its lease file says. A lease file that
+// says the replicator takes no lease anymore is let go, and so are the
+// commit hooks of the connections. l.mu is held.
+func (l *writeLock) refused() error {
+	if l.lease.Off() {
+		l.lease = nil
+		l.replGen.Add(1)
+		return nil
+	}
+	return l.lease.Refused()
+}
+
+// probeLease gives l the lease file of its file when there is one, as a
+// connection of the file opens and when another process was found to
+// replicate it (probe): every process of the machine writes under the
+// lease. A lease file that cannot be read refuses every write. It reads the
+// file system, with no lock of the driver held.
 func (l *writeLock) probeLease(path string) {
 	l.mu.Lock()
 	has := l.lease != nil
@@ -72,10 +87,11 @@ func (l *writeLock) probeLease(path string) {
 		return
 	}
 	f, ok, err := replhook.OpenLease(path, false)
-	if err != nil || !ok {
-		// A lease file that cannot be read: the replicator's commit hook
-		// is all there is. One that is not there yet is found at the next
-		// look.
+	switch {
+	case err != nil:
+		f = replhook.BrokenLease(path, err)
+	case !ok || f.Off():
+		// None, or one that says the replicator takes no lease.
 		return
 	}
 	writeLocks.Lock()
@@ -83,8 +99,7 @@ func (l *writeLock) probeLease(path string) {
 	writeLocks.Unlock()
 }
 
-// gate puts the commit hook of the lease of its file on c, or takes it
-// away, as lease says.
+// gate puts the commit hook of lease on c, or takes it away for nil.
 func (c *conn) gate(lease *replhook.LeaseFile) error {
 	var h uintptr
 	if lease != nil {
@@ -93,7 +108,7 @@ func (c *conn) gate(lease *replhook.LeaseFile) error {
 	if err := c.c.SetCommitGate(h); err != nil {
 		return err
 	}
-	c.gated = lease != nil
+	c.leased = lease
 	return nil
 }
 
@@ -104,12 +119,7 @@ func (c *conn) leaseErr(err error) error {
 	if !errors.As(err, &e) || e.ExtendedCode() != constraintCommitHook {
 		return err
 	}
-	c.wl.mu.Lock()
-	f := c.wl.lease
-	c.wl.mu.Unlock()
-	if f == nil {
-		return err
-	}
+	f := c.leased
 	if lerr := f.Refused(); lerr != nil {
 		return lerr
 	}

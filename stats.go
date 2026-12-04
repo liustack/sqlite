@@ -475,7 +475,7 @@ func codeName(code int) string {
 func (c *conn) noteErr(err error) error {
 	if err != nil && c.wl != nil {
 		c.countErr(err)
-		if c.gated {
+		if c.leased != nil {
 			err = c.leaseErr(err)
 		}
 	}

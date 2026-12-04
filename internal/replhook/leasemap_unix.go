@@ -15,14 +15,18 @@ import (
 )
 
 // mapLease maps the lease file name, shared, for as long as the process
-// runs.
-func mapLease(name string) (*[leaseSize / 8]int64, error) {
-	f, err := os.OpenFile(name, os.O_RDWR, 0)
+// runs: for writing when writable, else read-only.
+func mapLease(name string, writable bool) (*[leaseSize / 8]int64, error) {
+	flag, prot := os.O_RDONLY, unix.PROT_READ
+	if writable {
+		flag, prot = os.O_RDWR, unix.PROT_READ|unix.PROT_WRITE
+	}
+	f, err := os.OpenFile(name, flag, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	b, err := unix.Mmap(int(f.Fd()), 0, leaseSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	b, err := unix.Mmap(int(f.Fd()), 0, leaseSize, prot, unix.MAP_SHARED)
 	if err != nil {
 		return nil, err
 	}

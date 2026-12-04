@@ -6,11 +6,13 @@
 package replhook
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,10 +46,15 @@ type LeaseLostError struct {
 	Path  string        // the database
 	Since time.Duration // since the last renewal that went through, 0 when none did
 	Taken bool          // another machine took the lease: writes stay refused
+	// Err is why the lease file of the database could not be read, nil when
+	// it could.
+	Err error
 }
 
 func (e *LeaseLostError) Error() string {
 	switch {
+	case e.Err != nil:
+		return fmt.Sprintf("%v: writes to %s are refused: its lease file %s cannot be read: %v", ErrLeaseLost, e.Path, LeaseFileName(e.Path), e.Err)
 	case e.Taken:
 		return fmt.Sprintf("%v: writes to %s are refused for good: another machine took the lease of its replica (start the program again to wait for it)", ErrLeaseLost, e.Path)
 	case e.Since > 0:
@@ -64,7 +71,7 @@ func (e *LeaseLostError) Unwrap() error { return ErrLeaseLost }
 // takes a lease.
 func LeaseFileName(db string) string { return filepath.Join(db+"-replica", "lease") }
 
-// leaseSize is the size of the lease file: words of 8 bytes, the first four
+// leaseSize is the size of the lease file: words of 8 bytes, the first five
 // used.
 const leaseSize = 64
 
@@ -74,6 +81,7 @@ const (
 	wordGeneration        // of the lease, as lock.json says
 	wordRenewed           // Clock as the last renewal that went through was sent, 0 for none
 	wordFlags             // leaseTaken
+	wordBoot              // the boot of the machine (BootID) the Clock values are of
 )
 
 // leaseTaken says another machine took the lease: writes stay refused.
@@ -90,30 +98,37 @@ const noLease = math.MaxInt64
 type LeaseFile struct {
 	db    string
 	words *[leaseSize / 8]int64
+	// broken, when not nil, is why the lease file could not be read:
+	// every write is refused.
+	broken error
 	// Gate is what the driver keeps for the file (its commit hook): set
 	// once, by the driver.
 	Gate uintptr
 }
 
-// The lease files this process mapped, by file.
+// The lease files this process mapped, by file and by access.
 var leases struct {
 	sync.Mutex
 	files []mappedLease
 }
 
 type mappedLease struct {
-	file os.FileInfo
-	f    *LeaseFile
+	file     os.FileInfo
+	name     string
+	writable bool
+	f        *LeaseFile
 }
 
 // OpenLease is the lease file of the database db, mapped: ok is false
-// while there is none whole. create makes it when it is not there, as the
-// replicator does, with no deadline.
+// while there is none. create opens it for writing, as the replicator
+// does, and makes it when it is not there, with no deadline and the mode of
+// the database, so that each process that can write the database reads
+// it. A process that only reads it maps it read-only.
 func OpenLease(db string, create bool) (f *LeaseFile, ok bool, err error) {
 	name := LeaseFileName(db)
 	st, err := os.Stat(name)
-	if errors.Is(err, os.ErrNotExist) && create {
-		if err := createLease(name); err != nil {
+	if create && (errors.Is(err, os.ErrNotExist) || err == nil && st.Size() < leaseSize) {
+		if err := createLease(db, name, err == nil); err != nil {
 			return nil, false, err
 		}
 		st, err = os.Stat(name)
@@ -125,32 +140,65 @@ func OpenLease(db string, create bool) (f *LeaseFile, ok bool, err error) {
 		return nil, false, err
 	}
 	if st.Size() < leaseSize {
+		// Being made, as createLease does not: none yet.
 		return nil, false, nil
 	}
 	leases.Lock()
 	defer leases.Unlock()
 	for _, m := range leases.files {
-		if os.SameFile(m.file, st) {
+		if m.writable == create && os.SameFile(m.file, st) {
 			return m.f, true, nil
 		}
 	}
-	words, err := mapLease(name)
+	words, err := mapLease(name, create)
 	if err != nil {
 		return nil, false, err
 	}
 	f = &LeaseFile{db: db, words: words}
-	leases.files = append(leases.files, mappedLease{st, f})
+	leases.files = append(leases.files, mappedLease{st, name, create, f})
 	return f, true, nil
 }
 
-// createLease makes the lease file name whole, under a name of its own
-// first: a process never maps a file shorter than leaseSize.
-func createLease(name string) error {
+// BrokenLease is a lease file of the database db that could not be read,
+// for err: it refuses every write.
+func BrokenLease(db string, err error) *LeaseFile {
+	return &LeaseFile{db: db, words: new([leaseSize / 8]int64), broken: err}
+}
+
+// Mapped says this process mapped the lease file of the database db.
+func Mapped(db string) bool {
+	st, err := os.Stat(LeaseFileName(db))
+	if err != nil {
+		return false
+	}
+	leases.Lock()
+	defer leases.Unlock()
+	for _, m := range leases.files {
+		if os.SameFile(m.file, st) {
+			return true
+		}
+	}
+	return false
+}
+
+// createLease makes the lease file name of the database db whole, under a
+// name of its own first, with the mode of the database: a process never
+// maps a file shorter than leaseSize. A short file there (short says so)
+// was left half made, and is replaced.
+func createLease(db, name string, short bool) error {
+	mode := os.FileMode(0o644)
+	if st, err := os.Stat(db); err == nil {
+		mode = st.Mode().Perm()
+	}
 	tmp := name + ".new"
-	if err := os.WriteFile(tmp, make([]byte, leaseSize), 0o644); err != nil {
+	if err := os.WriteFile(tmp, make([]byte, leaseSize), mode); err != nil {
 		return err
 	}
-	if _, err := os.Stat(name); err == nil {
+	// WriteFile takes the umask off the mode.
+	if err := os.Chmod(tmp, mode); err != nil {
+		return err
+	}
+	if _, err := os.Stat(name); err == nil && !short {
 		// Made meanwhile: the one that is there stays, as processes may
 		// have it mapped.
 		return os.Remove(tmp)
@@ -160,15 +208,28 @@ func createLease(name string) error {
 
 // RemoveLease ends the lease file of the database db, when a replicator
 // takes no lease: the processes that mapped it never refuse a write for it
-// again, and it is removed.
+// again, and it is removed. It writes the file with no mapping of its own,
+// which windows would not let it remove. Where another process has it
+// mapped, windows refuses the removal: the file stays, saying no lease.
 func RemoveLease(db string) error {
-	f, ok, err := OpenLease(db, false)
-	if err != nil || !ok {
+	name := LeaseFileName(db)
+	file, err := os.OpenFile(name, os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
 		return err
 	}
-	atomic.StoreInt64(&f.words[wordDeadline], noLease)
-	err = os.Remove(LeaseFileName(db))
-	if errors.Is(err, os.ErrNotExist) {
+	var b [8]byte
+	binary.NativeEndian.PutUint64(b[:], noLease)
+	_, err = file.WriteAt(b[:], wordDeadline*8)
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	err = os.Remove(name)
+	if errors.Is(err, os.ErrNotExist) || err != nil && runtime.GOOS == "windows" {
 		err = nil
 	}
 	return err
@@ -176,13 +237,16 @@ func RemoveLease(db string) error {
 
 // Set writes how the lease stands: writes go until the Clock deadline (0
 // for none), under generation, renewed is the Clock of the last renewal
-// sent that went through, and taken says another machine took it.
+// sent that went through, and taken says another machine took it. The
+// values are of this boot of the machine.
 func (f *LeaseFile) Set(deadline, generation, renewed int64, taken bool) {
 	flags := int64(0)
 	if taken {
 		flags = leaseTaken
 		deadline = 0
 	}
+	atomic.StoreInt64(&f.words[wordDeadline], 0)
+	atomic.StoreInt64(&f.words[wordBoot], BootID())
 	atomic.StoreInt64(&f.words[wordGeneration], generation)
 	atomic.StoreInt64(&f.words[wordRenewed], renewed)
 	atomic.StoreInt64(&f.words[wordFlags], flags)
@@ -195,20 +259,35 @@ func (f *LeaseFile) Read() (deadline, generation, renewed int64, taken bool) {
 		atomic.LoadInt64(&f.words[wordRenewed]), atomic.LoadInt64(&f.words[wordFlags])&leaseTaken != 0
 }
 
+// Off says the replicator takes no lease anymore (RemoveLease).
+func (f *LeaseFile) Off() bool {
+	return f.broken == nil && atomic.LoadInt64(&f.words[wordDeadline]) == noLease
+}
+
+// Boot is the boot the values of the file are of, and SetBoot sets it, for
+// tests.
+func (f *LeaseFile) Boot() int64     { return atomic.LoadInt64(&f.words[wordBoot]) }
+func (f *LeaseFile) SetBoot(b int64) { atomic.StoreInt64(&f.words[wordBoot], b) }
+
 // Refused is the error of a write to the database now: nil before the
-// deadline, else a *LeaseLostError. It reads one word and the clock.
+// deadline, else a *LeaseLostError. A deadline of another boot of the
+// machine, or of another clock (a time namespace), has ended. It reads two
+// words and the clock.
 func (f *LeaseFile) Refused() error {
+	if f.broken != nil {
+		return &LeaseLostError{Path: f.db, Err: f.broken}
+	}
 	d := atomic.LoadInt64(&f.words[wordDeadline])
 	if d == noLease {
 		return nil
 	}
 	now := Clock()
-	if d != 0 && now < d {
+	if d != 0 && now < d && atomic.LoadInt64(&f.words[wordBoot]) == BootID() {
 		return nil
 	}
 	_, _, renewed, taken := f.Read()
 	e := &LeaseLostError{Path: f.db, Taken: taken}
-	if renewed > 0 && !taken {
+	if renewed > 0 && !taken && atomic.LoadInt64(&f.words[wordBoot]) == BootID() {
 		e.Since = time.Duration(now - renewed)
 	}
 	return e

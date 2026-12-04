@@ -368,7 +368,7 @@ func (l *writeLock) acquireOwn(ctx context.Context, timeout time.Duration) error
 func (l *writeLock) takeLock(ctx context.Context, timeout time.Duration, gated bool) error {
 	l.mu.Lock()
 	if gated && l.lease != nil {
-		if err := l.lease.Refused(); err != nil {
+		if err := l.refused(); err != nil {
 			l.mu.Unlock()
 			return err
 		}
@@ -616,7 +616,7 @@ func (l *writeLock) lead(c *conn, req *request) bool {
 func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.NamedValue) (*result, error) {
 	l.mu.Lock()
 	if l.lease != nil {
-		if err := l.lease.Refused(); err != nil {
+		if err := l.refused(); err != nil {
 			l.mu.Unlock()
 			return nil, err
 		}

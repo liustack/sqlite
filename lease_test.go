@@ -195,8 +195,82 @@ func TestNoLeaseNoGate(t *testing.T) {
 	writeLocks.Lock()
 	defer writeLocks.Unlock()
 	for _, c := range l.conns {
-		if c.gated {
+		if c.leased != nil {
 			t.Fatal("a connection with the commit hook of a lease")
 		}
+	}
+}
+
+// A connection follows the lease file of its file as it is now: once the
+// lease file was ended and made again, a transaction of a connection that
+// was open all along is refused by the new one, and a connection of a file
+// whose lease ended has no commit hook from its next statement on.
+func TestLeaseGateFollowsFile(t *testing.T) {
+	ctx := context.Background()
+	name := mPath(t)
+	db := mOpen(t, name)
+	db.SetMaxOpenConns(1)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	leased(t, name)
+	mExec(t, db, `INSERT INTO t VALUES (1)`)
+	if err := replhook.RemoveLease(name); err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, db, `INSERT INTO t VALUES (2)`)
+	countRows(t, db) // the next statement drops the hook
+	l := lockOf(t, name)
+	writeLocks.Lock()
+	for _, c := range l.conns {
+		if c.leased != nil {
+			t.Error("a connection keeps the commit hook of a lease that ended")
+		}
+	}
+	writeLocks.Unlock()
+	f := leased(t, name)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO t VALUES (3)`); err != nil {
+		t.Fatal(err)
+	}
+	expire(f)
+	wantLeaseLost(t, "the commit under the new lease file", tx.Commit())
+	if n := countRows(t, db); n != 2 {
+		t.Fatalf("%d rows, want 2", n)
+	}
+}
+
+// A deadline written on another boot of the machine, or in another time
+// namespace, says nothing of this clock: writes are refused.
+func TestLeaseOtherBoot(t *testing.T) {
+	name := mPath(t)
+	db := mOpen(t, name)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	f := leased(t, name)
+	mExec(t, db, `INSERT INTO t VALUES (1)`)
+	f.SetBoot(f.Boot() + 1)
+	_, err := db.Exec(`INSERT INTO t VALUES (2)`)
+	wantLeaseLost(t, "a write under a deadline of another boot", err)
+}
+
+// RemoveLease ends a lease file without mapping it: on windows a mapped
+// file cannot be deleted.
+func TestRemoveLeaseNoMap(t *testing.T) {
+	name := mPath(t)
+	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replhook.LeaseFileName(name), make([]byte, 64), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := replhook.RemoveLease(name); err != nil {
+		t.Fatal(err)
+	}
+	if replhook.Mapped(name) {
+		t.Fatal("RemoveLease mapped the lease file")
+	}
+	if _, err := os.Stat(replhook.LeaseFileName(name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the lease file: %v", err)
 	}
 }
