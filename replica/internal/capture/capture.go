@@ -823,6 +823,15 @@ func (c *Capturer) close(ctx context.Context) ([]error, error) {
 	return later, err
 }
 
+// Base is the TXID of the last staged file, or the state Open went on
+// from (Plan.At) while none is staged, and the checksum of the database
+// there.
+func (c *Capturer) Base() (ltx.TXID, ltx.Checksum) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.txid, c.post
+}
+
 // TXID is the TXID of the last staged file.
 func (c *Capturer) TXID() ltx.TXID {
 	c.mu.Lock()

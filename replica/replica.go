@@ -208,7 +208,12 @@ type replicator struct {
 	c      *capture.Capturer
 
 	// What start found and did.
-	end       remoteEnd // where the replica ended, or ends once the staged files it uploads are in
+	end remoteEnd // where the replica ended, or ends once the staged files it uploads are in
+	// at is the state of the replica the database was at with no file
+	// staged, when start went on from there (capture.Plan.At), for the
+	// state file: a process that takes over with nothing staged goes on
+	// from it.
+	at        *capture.Restart
 	restored  *restored
 	resized   error // why the restored database is staged whole: its page size changed
 	dropFill  bool  // the mark of a copy into the database is done with once start succeeds
@@ -667,6 +672,9 @@ func (r *replicator) resume(ctx context.Context, lk *capture.StagingLock) error 
 		// What the other process uploaded, until verify knows.
 		uploaded = ltx.TXID(old.Latest)
 		r.status.Latest = Point{TXID: old.Latest, Time: old.LatestTime}
+		if old.AtTXID > 0 {
+			r.at = &capture.Restart{TXID: ltx.TXID(old.AtTXID), Post: ltx.Checksum(old.AtPost)}
+		}
 	}
 	r.status.Phase = PhaseReplicating
 	if err := r.writeState(phaseStarting); err != nil {
@@ -681,6 +689,15 @@ func (r *replicator) resume(ctx context.Context, lk *capture.StagingLock) error 
 		OnError:          r.report,
 		Hold:             true,
 		Locked:           lk,
+		Start: func(st capture.State) (capture.Plan, error) {
+			if len(st.Staged) > 0 || r.at == nil {
+				return capture.Plan{}, nil
+			}
+			// The other process staged nothing: the database is where
+			// the replica ended as it started, or a full copy goes on
+			// from there. Not the first TXID: the replica goes on.
+			return capture.Plan{At: r.at, AtCopy: true}, nil
+		},
 	})
 	if err != nil {
 		return err
@@ -728,7 +745,16 @@ func (r *replicator) verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if d, err := decide(end, capture.State{Staged: staged}, nil); err != nil || d != resume {
+	on := false
+	if len(staged) == 0 {
+		// Nothing staged: the capturer went on from a state of the
+		// replica (capture.Plan.At).
+		txid, post := r.c.Base()
+		on = txid == end.txid && post == end.post
+	} else if d, err := decide(end, capture.State{Staged: staged}, nil); err == nil && d == resume {
+		on = true
+	}
+	if !on {
 		err := fmt.Errorf("%w: %s ends at TXID %s, which the staging of %s does not go on from: another process wrote to the replica before this one took over", ErrConflict, r.store.URL, end.txid, r.name)
 		r.setStatus(func(s *State) { s.Err = err })
 		// What is staged can no longer go to the replica.
@@ -896,6 +922,9 @@ func (r *replicator) saveState() {
 
 func (r *replicator) writeStateHeld() error {
 	s := stateFile{PID: os.Getpid(), ID: r.id, Phase: r.phase, URL: r.store.URL}
+	if r.at != nil {
+		s.AtTXID, s.AtPost = uint64(r.at.TXID), uint64(r.at.Post)
+	}
 	var st State
 	if r.c != nil {
 		st = r.Status()
@@ -1197,11 +1226,13 @@ func (r *replicator) plan(ctx context.Context, st capture.State) (capture.Plan, 
 	case first:
 		return capture.Plan{Restart: &capture.Restart{}}, nil
 	case at:
+		r.at = &end
 		return capture.Plan{At: &end}, nil
 	case filledAt:
 		// A copy into this database did not get to its end: the database
 		// is the state copied, but for page 1. Anything else was written by
 		// another writer, and is never taken for the next state.
+		r.at = &end
 		return capture.Plan{At: &end, Page1: f.Page1}, nil
 	case fill:
 		return r.fill(ctx, st)

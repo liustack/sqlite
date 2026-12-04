@@ -33,6 +33,12 @@ type stateFile struct {
 	Phase string `json:"phase"` // phaseStarting, phaseReady or phaseClosed
 	URL   string `json:"url"`   // of the replica, which holds no secret
 
+	// AtTXID and AtPost are the state of the replica the database was at,
+	// with nothing staged, as the holder started (replicator.at), 0 for
+	// none.
+	AtTXID uint64 `json:"at_txid,omitempty"`
+	AtPost uint64 `json:"at_post,omitempty"`
+
 	// Latest is the newest state uploaded.
 	Latest     uint64    `json:"latest_txid,omitempty"`
 	LatestTime time.Time `json:"latest_time,omitzero"`

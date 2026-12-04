@@ -880,3 +880,40 @@ func TestStartIgnoresReadyOfAnother(t *testing.T) {
 		t.Fatal("Start returned while the process that holds the lock restores")
 	}
 }
+
+// A process that takes over from a holder that staged nothing, as when its
+// Start found the database where the replica ends, goes on from that end:
+// no conflict, and its writes are uploaded.
+func TestTakeoverEmptyStaging(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	r := newReplica(t, name, cfg)
+	run(t, openDB(t, name), "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(capture.StageDir(r.name)); err != nil {
+		t.Fatal(err)
+	}
+	a := startProc(t, cfg)
+	a.must("open " + name)
+	a.must("start " + cfg.URL)
+	db := openApp(t, name)
+	if r := startOn(t, db, cfg); r != nil {
+		t.Fatal("this process holds the lock")
+	}
+	a.must("close")
+	a.exit()
+	holderOf(t, db, 5*time.Second)
+	run(t, db, "INSERT INTO t VALUES (2)")
+	if _, err := Sync(context.Background(), db); err != nil {
+		t.Fatalf("Sync after taking over: %v", err)
+	}
+	if n := count(t, cfg, "t"); n != 2 {
+		t.Fatalf("%d rows in the replica", n)
+	}
+	if s, _ := Status(db); s.Err != nil || s.FullCopies != 0 {
+		t.Fatalf("Status: %+v", s)
+	}
+}
