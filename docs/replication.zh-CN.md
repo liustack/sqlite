@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 6ea4230116e3
+translatedFrom: 9d79cea25642
 ---
 
 # 复制
@@ -70,6 +70,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 | `replica.Retention(d)` | 24h | 恢复至少能回到多久以前。每隔 `Retention` 或每天上传一次整库快照，取更频繁的那个 |
 | `replica.StagingLimit(n)` | 1 GiB | 已暂存但没上传的变更超过这个大小时停下暂存（比如存储断开时） |
 | `replica.OnEvent(f)` | 无 | 在发生的当下接收复制自己做的事（一次恢复、一份整库）和后台工作的错误（见[健康](#健康)） |
+| `replica.Lease()` | 关 | 同一时刻只有一台机器写这个库，就是在存储里持有租约的那台（见[同一时刻只有一台机器写](#同一时刻只有一台机器写)） |
 
 ## 新机器
 
@@ -118,7 +119,7 @@ if err != nil || s.Err != nil || s.Lag > time.Minute {
 
 没有东西拖住副本时 `s.Err` 是 nil。否则它是最近一次上传的错误，暂存停下时是匹配 `replica.ErrStagingFull` 的错误，上传彻底停下时是匹配 `replica.ErrConflict` 的错误（这时 `Phase` 是 `replica.PhaseStopped`），或者最近一次往暂存目录复制失败的错误（比如目录写不进去），直到有一次成功。`sqlite.Stats()` 在 `Replica` 里给出同样的数字，适合整页的状态页（[stats.zh-CN.md](stats.zh-CN.md)）。
 
-这个包什么都不打印，也不写日志。复制自己做的事，在你给了 `replica.OnEvent` 时，发生的当下交给它：一次恢复（`EventRestored`），一份整库和原因（`EventFullCopy`），上传失败（`EventUploadFailed`，第一次失败一条，之后每分钟最多一条）和上传恢复（`EventUploadsResumed`），暂存停下（`EventStagingFull`），别的复制器写了副本（`EventConflict`），从本机另一个进程接手（`EventTookOver`），接手失败（`EventTakeoverFailed`，第一次失败一条，之后每分钟最多一条）。`OnEvent` 在它自己的 goroutine 里运行，一次一个事件，调用时不持有复制的任何锁，所以它可以调 `Sync` 或 `Status`。它没返回时，每种事件只留最新的一条等它，`db.Close` 等它收完这些才返回。`Event` 能作为一组属性交给 `log/slog`，想要日志的程序写一行就够：
+这个包什么都不打印，也不写日志。复制自己做的事，在你给了 `replica.OnEvent` 时，发生的当下交给它：一次恢复（`EventRestored`），一份整库和原因（`EventFullCopy`），上传失败（`EventUploadFailed`，第一次失败一条，之后每分钟最多一条）和上传恢复（`EventUploadsResumed`），暂存停下（`EventStagingFull`），别的复制器写了副本（`EventConflict`），从本机另一个进程接手（`EventTookOver`），接手失败（`EventTakeoverFailed`，第一次失败一条，之后每分钟最多一条），以及用了 `Lease` 时租约的等待、拿到、失去和失去后的续上（见[同一时刻只有一台机器写](#同一时刻只有一台机器写)）。`OnEvent` 在它自己的 goroutine 里运行，一次一个事件，调用时不持有复制的任何锁，所以它可以调 `Sync` 或 `Status`。它没返回时，每种事件只留最新的一条等它，`db.Close` 等它收完这些才返回。`Event` 能作为一组属性交给 `log/slog`，想要日志的程序写一行就够：
 
 ```go
 replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
@@ -186,7 +187,7 @@ p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 
 先停掉旧机器上的程序：它的 `db.Close` 会把最后的写入传完。然后在没有这个库的新机器上启动程序：`Start` 会把副本恢复进来，和[新机器](#新机器)一样。
 
-如果新程序起来时旧程序还在跑，两边中的一个下次上传时会被拒绝，并以 `replica.ErrConflict` 停止上传（见[边界](#一个副本只能有一个复制器)）。它的写入留在它本地的库里。
+如果新程序起来时旧程序还在跑，两边中的一个下次上传时会被拒绝，并以 `replica.ErrConflict` 停止上传（见[边界](#一个副本只能有一个复制器)）。它的写入留在它本地的库里。用了 `replica.Lease()` 时，新程序会在 `Start` 里等，直到旧程序停下，或者 30 秒没续租（见[同一时刻只有一台机器写](#同一时刻只有一台机器写)）。
 
 ## 确认备份能恢复
 
@@ -224,6 +225,45 @@ movedTo, err := replica.RemoveLocal(ctx, "app.db", store)
 
 sqlite3 命令行和别的程序不在此列：它们的帧会和别的一起上传，它们做一次检查点就要传一份整库。
 
+## 同一时刻只有一台机器写
+
+不加选项时，一个副本只能有一台机器往里写，要靠你的发布方式保证：先停旧机器，再起新机器（见[换机器](#换机器)）。用 `replica.Lease()`，就由复制器来保证。适合绝不能有第二个写者的库，哪怕只有几秒：
+
+```go
+if err := replica.Start(ctx, db, store, replica.Lease()); err != nil {
+	return err
+}
+```
+
+**它保证什么。**
+
+- **只有一台机器写。** 上传的进程在存储里持有一个租约 `<path>/lock.json`，每 10 秒续一次。别的机器持有租约时，`Start` 一直等，程序也不对外服务，因为 `Start` 还没返回。持有方放开租约后它马上接手，`db.Close` 会在传完最后的写入后放开。持有方没放开时，它看到租约 30 秒没变才接手。
+- **续不上租约的机器先停写。** 从它发出最后一次成功续租的请求算起，25 秒后这个库的每次写入都报 `replica.ErrLeaseLost`（是 `*replica.LeaseLostError`，带着上次续租是多久以前），直到再次续租成功。读照常。写入在提交前就被拒绝：开始写时，或者在截止前开始的事务的 `COMMIT` 时，这时 SQLite 把事务回滚。所以程序拿到的是错误，不会是一次其实丢了的成功写入。[group commit](group-commit.zh-CN.md) 的一批整批拒绝。两台机器都只用自己的时钟量时长，从不比较两台机器的时间，所以只要两边时钟走得差不多快（30 秒里差不到 5 秒），持有方一定在另一台接手前停写。机器睡眠时这个时钟照样走。
+- **接手后，旧持有方的东西不会再进副本。** `Start` 返回前，新持有方先往副本的下一个 TXID 传一个文件（没有别的可传时只传第 1 页，不改变任何东西）。冻结后醒来的旧持有方下次上传时撞上这个已被占的 TXID：它停下上传、合并和删除，从此拒绝一切写入，`Status.Err` 匹配 `replica.ErrConflict`。要再等租约，重启程序。过了截止时间的机器也不会发起合并、快照或删除。
+- **同一台机器上的每个进程都照这个规则。** 跟随上传进程的进程（见[几个进程](#同一台机器上的几个进程)），以及在别的进程复制这个文件时写入的本驱动进程，都同样拒绝写入：它们读 `app.db-replica/lease` 里的截止时间。所以旧服务停下、新服务还没起来的那几秒里，定时任务的写入会报 `ErrLeaseLost`，因为这时本机没有进程持有租约。过一会重试即可。同样的道理，`db.Close` 之后还在用的连接写入也会报错：租约已经放开了。
+
+**它挡不住什么。** 被宿主机暂停的虚拟机，如果暂停期间它的时钟不走，恢复后在读到时钟过了截止时间之前，可能还会接受少量写入，而这期间另一台机器已经接手。这些写入不会进副本：旧机器下次上传就会撞上新持有方占下的 TXID，从此拒绝写入。它们只留在旧机器的本地库里。Lease 也不管你的程序在机器之间怎么分请求：还没就绪（`Start` 没返回）的机器不要对外服务。
+
+**发布：先停后起。** 先停旧版本再起新版本的发布方式直接可用：systemd 重启服务、`docker compose up`、Kubernetes 的 `strategy: Recreate` 或 StatefulSet。旧进程的 `db.Close` 传完最后的写入并放开租约，新的 `Start` 马上拿到。先起新版本、等新版本就绪再停旧版本的发布方式（Kubernetes `RollingUpdate` 加 `maxUnavailable: 0`、Docker Swarm 的 `order: start-first`、Kamal）会一直卡住：新的 `Start` 在等旧进程手里的租约，而旧进程永远等不到被停。Kubernetes 过了 `progressDeadlineSeconds`（默认 600）会把这次发布标为失败，旧版本照常服务。用 Lease 就选先停后起。
+
+**代价。**
+
+- **请求数。** 每个库每 10 秒一次 PUT，每月约 26 万次。在 R2 上是每月免费 100 万次 A 类请求的四分之一，超出免费额度后每月约 1.2 美元。等待的机器每 2 秒发一次 HEAD，只在发布时有。
+- **崩溃后要等。** 没放开租约就死掉的机器，约 32 秒后才被接手。`db.Close` 之后马上就能接手。
+- **存储断开时写入会停。** 最后一次续租 25 秒后，写入报错，直到存储重新应答。不用 Lease 时，存储断开写入照常。
+- **存储要支持 If-Match。** `Start` 会检查存储是否只凭 ETag 覆盖 `lock.json`（`If-Match`），不支持就报 `replica.ErrNoConditionalWrites`。AWS S3、R2 和 MinIO 都支持。`Lease` 和 `SingleWriter` 一起用会报错。
+
+`Status` 会说明租约的情况，`Start` 还在等时也一样：`Phase` 是 `replica.PhaseWaitingLease`，`Lease` 里有持有方（`host:pid`，和 `lock.json` 里一样）、租约的 generation、本机多久前看到它续过租，以及写入是否被拒绝。健康检查页可以这样写：
+
+```go
+s, _ := replica.Status(db)
+if s.Phase == replica.PhaseWaitingLease {
+	fmt.Fprintf(w, "waiting for the lease of %s, renewed %s ago", s.Lease.Holder, s.Lease.Renewed)
+}
+```
+
+如果上下文先结束，`Start` 返回 `*replica.LeaseHeldError`（带持有方、generation 和多久前续过租），它匹配 `replica.ErrConflict`。`OnEvent` 在 `Start` 开始等时收到 `EventLeaseWait`，之后每 30 秒一条，拿到租约时收到 `EventLeaseTaken`，写入停下时收到 `EventLeaseLost`，恢复写入时收到 `EventLeaseRenewed`。`lock.json` 用的是 Litestream 租约的格式，所以对同一路径拿租约的 Litestream 会等这边，反过来也一样。
+
 ## 几个库
 
 每个文件一次 `Start`，各用自己的路径：这里 `urlOf` 给出路径，比如 `events.db` 对应 `s3://my-bucket/events.db`。
@@ -250,7 +290,7 @@ for _, name := range []string{"app.db", "events.db"} {
 一个副本只能有一个进程往里写。
 
 - **同一台机器上，按单个数据库文件强制保证。** 持有暂存目录那把锁的进程上传，别的进程跟着它（见[几个进程](#同一台机器上的几个进程)）。它挡不住两个不同的文件（比如数据库的一份拷贝）复制到同一个 URL。
-- **跨机器要靠你的程序保证。** S3 没法把写入限制在租约持有方，所以没有哪个复制器能在 S3 上保证这一点，包括 Litestream。
+- **跨机器由 `replica.Lease()` 保证**（见[同一时刻只有一台机器写](#同一时刻只有一台机器写)）。不用它时要靠你的程序保证，下面是复制器能发现的。
 - **复制器能发现的。** 每个文件只在键还不存在时才上传，所以同一段历史出来的第二个复制器第一次上传就会被拒绝，并以 `replica.ErrConflict` 停下。上传前如果已经 5 分钟没核对过，复制器还会核对副本是不是还停在它离开的位置。这两项加起来，能在正常运行时和其中一方连不上存储之后发现第二个复制器。
 - **可能漏掉的。** 某些竞争会漏过这些检查，比如新机器接管时旧机器还在跑，而新机器恰好在不巧的时刻合并并删掉了旧机器要撞上的文件。这时副本里可能混进两段历史。恢复会核对每个校验和，所以不会拼出一个混合的库，但可能报错，也可能恢复成旧机器的历史。
 - **把数据库搬到另一台机器时：**先停掉旧程序，再启动新的（见[上文](#换机器)）。
@@ -281,4 +321,4 @@ for _, name := range []string{"app.db", "events.db"} {
 
 ## 存储
 
-复制器在 MinIO 上测试过。AWS S3 和 Cloudflare R2 支持它要的条件写入。任何讲 S3 API、用 SigV4 签名，且 PUT 和分片上传完成请求都支持 `If-None-Match: *` 的存储都一样能用。不支持条件写入的存储，传 `replica.SingleWriter()`，自己保证只有一个进程在复制。
+复制器在 MinIO 上测试过。AWS S3 和 Cloudflare R2 支持它要的条件写入。任何讲 S3 API、用 SigV4 签名，且 PUT 和分片上传完成请求都支持 `If-None-Match: *` 的存储都一样能用。`replica.Lease()` 还需要 PUT 支持 `If-Match`，AWS S3、R2 和 MinIO 都支持。不支持条件写入的存储，传 `replica.SingleWriter()`，自己保证只有一个进程在复制。

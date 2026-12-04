@@ -70,6 +70,7 @@ Options of `Start` you may want to change:
 | `replica.Retention(d)` | 24h | How far back a restore can go at least. A snapshot of the database is uploaded every `Retention` or once a day, whichever is more often |
 | `replica.StagingLimit(n)` | 1 GiB | Staging stops once staged changes not uploaded pass this size (for example, while the store is down) |
 | `replica.OnEvent(f)` | none | Gets what replication does on its own (a restore, a full copy) and the errors of its work in the background, as they happen ([health](#health)) |
+| `replica.Lease()` | off | One machine at a time writes to the database, the one that holds a lease in the store ([one machine at a time](#one-machine-at-a-time)) |
 
 ## A new machine
 
@@ -118,7 +119,7 @@ if err != nil || s.Err != nil || s.Lag > time.Minute {
 
 `s.Err` is nil when nothing keeps the replica behind. It is the error of the last upload, an error matching `replica.ErrStagingFull` while staging is stopped, one matching `replica.ErrConflict` once uploads stopped for good (`Phase` is then `replica.PhaseStopped`), or the error of the last copy into the staging folder that failed, such as a folder that cannot be written, until one goes through. `sqlite.Stats()` reports the same numbers in `Replica`, for a status page with everything ([stats.md](stats.md)).
 
-The package prints nothing and logs nothing. What replication does on its own goes to `replica.OnEvent`, if you give it, as it happens: a restore (`EventRestored`), a full copy and why (`EventFullCopy`), a failed upload (`EventUploadFailed`, the first and then at most one a minute) and the uploads that go through again (`EventUploadsResumed`), staging stopped (`EventStagingFull`), another replicator (`EventConflict`), a takeover from another process (`EventTookOver`), and a takeover that failed (`EventTakeoverFailed`, the first and then at most one a minute). `OnEvent` runs in a goroutine of its own, one event at a time, with no lock of the replication held, so it may call `Sync` or `Status`. While it has not returned, only the latest event of each kind waits for it, and `db.Close` returns once it got those that wait. An `Event` logs as a group with `log/slog`, so a program that wants a log line writes one line:
+The package prints nothing and logs nothing. What replication does on its own goes to `replica.OnEvent`, if you give it, as it happens: a restore (`EventRestored`), a full copy and why (`EventFullCopy`), a failed upload (`EventUploadFailed`, the first and then at most one a minute) and the uploads that go through again (`EventUploadsResumed`), staging stopped (`EventStagingFull`), another replicator (`EventConflict`), a takeover from another process (`EventTookOver`), a takeover that failed (`EventTakeoverFailed`, the first and then at most one a minute), and with `Lease`, the waits for the lease, its taking, its loss and its renewal after a loss ([one machine at a time](#one-machine-at-a-time)). `OnEvent` runs in a goroutine of its own, one event at a time, with no lock of the replication held, so it may call `Sync` or `Status`. While it has not returned, only the latest event of each kind waits for it, and `db.Close` returns once it got those that wait. An `Event` logs as a group with `log/slog`, so a program that wants a log line writes one line:
 
 ```go
 replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
@@ -186,7 +187,7 @@ p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 
 Stop the program on the old machine first: its `db.Close` uploads the last writes. Then start the program on the new machine with no database there: `Start` restores the replica into it, as on [a new machine](#a-new-machine).
 
-If the old program still runs when the new one starts, one of them is refused on its next upload and stops uploading with `replica.ErrConflict` ([limits](#one-replicator-per-replica)). Its writes stay in its local database.
+If the old program still runs when the new one starts, one of them is refused on its next upload and stops uploading with `replica.ErrConflict` ([limits](#one-replicator-per-replica)). Its writes stay in its local database. With `replica.Lease()`, the new program waits in `Start` until the old one stopped or has not renewed the lease for 30 seconds ([one machine at a time](#one-machine-at-a-time)).
 
 ## Checking that the backup restores
 
@@ -224,6 +225,45 @@ Call `Start` in every process that opens the database, right after opening it: t
 
 The sqlite3 shell and other programs are not covered: their frames are uploaded with the others, and a checkpoint of theirs costs a full copy.
 
+## One machine at a time
+
+Without an option, a replica must have one machine writing to it, and your deploys see to it: stop the old machine before the new one starts ([moving](#moving-to-another-machine)). With `replica.Lease()`, the replicator sees to it, for a database whose second writer must never happen, not even for seconds:
+
+```go
+if err := replica.Start(ctx, db, store, replica.Lease()); err != nil {
+	return err
+}
+```
+
+**What it guarantees.**
+
+- **One machine writes.** The process that uploads holds a lease in the store, `<path>/lock.json`, and renews it every 10 seconds. While another machine holds the lease, `Start` waits, and the program serves nothing: `Start` has not returned. It takes the lease once the holder released it, which `db.Close` does once it uploaded the last writes, or once it saw the lease unchanged for 30 seconds.
+- **A machine that cannot renew stops writing first.** 25 seconds after it sent the last renewal that went through, every write to the database fails with `replica.ErrLeaseLost` (a `*replica.LeaseLostError`, with how long ago the last renewal went), until a renewal goes through again. Reads go on. The write is refused before it commits: as it starts, or at the `COMMIT` of a transaction that began before, which SQLite then rolls back, so the program gets an error, never a success for a write that is lost. A batch of [group commit](group-commit.md) is refused whole. Both machines measure time on their own clock only, never by comparing the two, so the holder stops before the other machine takes over as long as their clocks run at about the same rate (within 5 seconds in 30). The clock keeps counting while the machine sleeps.
+- **An old holder never writes into the replica after the takeover.** Before `Start` returns, the new holder uploads a file as the next TXID of the replica (page 1 alone when it has nothing else to upload, which changes nothing). An old holder that comes back from a freeze meets that TXID taken at its next upload: it stops uploading, merging and deleting, refuses every write for good, and `Status.Err` matches `replica.ErrConflict`. Start the program again to wait for the lease. A machine past its deadline never starts a merge, a snapshot or a delete.
+- **Every process of the machine follows it.** Processes that follow the one that uploads ([several processes](#several-processes-on-one-machine)), and processes of the driver that write while another replicates the file, refuse writes the same way: they read the deadline in `app.db-replica/lease`. So between the stop of the old server and the start of the new one, a cron job's write fails with `ErrLeaseLost`: no process of the machine holds the lease then. Try it again later. For the same reason, a write after `db.Close`, by a connection still in use, fails: the lease is released.
+
+**What it cannot cover.** A virtual machine that its host pauses, with a clock that does not run during the pause, may take a few writes when it resumes, before it reads its clock past its deadline, though another machine took over meanwhile. Those writes never reach the replica: the old machine's next upload meets the TXID the new holder took, and it refuses writes from then on. They stay in the old machine's local database only. Lease does not split the requests your program serves between machines either: a machine that is not ready (its `Start` has not returned) must not serve.
+
+**Deploys: stop, then start.** A deploy that stops the old version before it starts the new one works as is: systemd restarting a service, `docker compose up`, Kubernetes with `strategy: Recreate` or a StatefulSet. The old process's `db.Close` uploads the last writes and releases the lease, and the new `Start` takes it at once. A deploy that starts the new version first and stops the old one once the new one is ready (Kubernetes `RollingUpdate` with `maxUnavailable: 0`, Docker Swarm with `order: start-first`, Kamal) waits for ever: the new `Start` waits for the lease the old process holds, and the old one is never stopped. Kubernetes marks such a rollout failed after `progressDeadlineSeconds` (600 by default), and the old version goes on serving. Choose stop then start with Lease.
+
+**What it costs.**
+
+- **Requests.** One PUT every 10 seconds for each database, about 260,000 a month. On R2 that is a quarter of the free million Class A requests, and about $1.20 a month past them. A machine that waits sends a HEAD every 2 seconds, during deploys only.
+- **Waiting after a crash.** A machine that died without releasing the lease is taken over after about 32 seconds. After `db.Close`, at once.
+- **Writes stop while the store is down.** 25 seconds after the last renewal, writes fail until the store answers again. Without Lease, writes go on while the store is down.
+- **A store with If-Match.** `Start` checks that the store writes over `lock.json` only with its ETag (`If-Match`), and fails with `replica.ErrNoConditionalWrites` if not. AWS S3, R2 and MinIO support it. `Lease` with `SingleWriter` fails.
+
+`Status` tells where the lease is, also while `Start` waits: `Phase` is `replica.PhaseWaitingLease`, and `Lease` has the holder (`host:pid`, as `lock.json` says), its generation, how long ago this machine saw it renewed, and whether writes are refused. A health page can say so:
+
+```go
+s, _ := replica.Status(db)
+if s.Phase == replica.PhaseWaitingLease {
+	fmt.Fprintf(w, "waiting for the lease of %s, renewed %s ago", s.Lease.Holder, s.Lease.Renewed)
+}
+```
+
+When its context ends first, `Start` fails with a `*replica.LeaseHeldError` (the holder, the generation and how long ago it was renewed), which matches `replica.ErrConflict`. `OnEvent` gets `EventLeaseWait` as `Start` starts to wait and every 30 seconds after, `EventLeaseTaken`, `EventLeaseLost` when writes stop, and `EventLeaseRenewed` when they go on again. `lock.json` has the format of Litestream's lease, so a Litestream that takes a lease of the same path waits for this one, and the other way round.
+
 ## Several databases
 
 One `Start` for each file, each with a path of its own: here `urlOf` gives one, such as `s3://my-bucket/events.db` for `events.db`.
@@ -250,7 +290,7 @@ Each replicator has its own goroutines, staging folder and connection to the sto
 A replica must have one process writing to it.
 
 - **On one machine, this is enforced per database file.** The process that holds the lock of the staging folder uploads, and the others follow it ([several processes](#several-processes-on-one-machine)). It does not stop two different files, such as a copy of the database, from replicating to the same URL.
-- **Across machines, your program must see to it.** S3 has no way to let only the holder of a lease write, so no replicator can enforce this on S3, Litestream included.
+- **Across machines, `replica.Lease()` sees to it** ([one machine at a time](#one-machine-at-a-time)). Without it, your program must, and what follows is what the replicator catches.
 - **What the replicator catches.** Every file uploads only if its key does not exist yet, so a second replicator from the same history is refused on its first upload and stops with `replica.ErrConflict`. Before uploading, if it has not checked for 5 minutes, the replicator also checks that the replica still ends where it left it. Together, these catch a second replicator during normal running and after one of them lost access to the store.
 - **What it can miss.** Some races can slip past these checks, such as an old machine that still runs while a new one takes over, and whose files the new one merged and deleted at the wrong moment. Two histories can then end up in the replica. Because a restore checks every checksum, it never builds a mix of the two, but it may fail or bring back the old machine's history.
 - **When moving a database to another machine:** stop the old program before the new one starts ([above](#moving-to-another-machine)).
@@ -281,4 +321,4 @@ An idle database makes no requests once this work finishes. An active database u
 
 ## Stores
 
-The replicator is tested against MinIO. AWS S3 and Cloudflare R2 support the conditional writes it needs. Any store that speaks the S3 API, uses SigV4 signing and supports `If-None-Match: *` on PUT and multipart upload completion works the same way. For a store without conditional writes, pass `replica.SingleWriter()` and make sure on your own that only one process replicates.
+The replicator is tested against MinIO. AWS S3 and Cloudflare R2 support the conditional writes it needs. Any store that speaks the S3 API, uses SigV4 signing and supports `If-None-Match: *` on PUT and multipart upload completion works the same way. `replica.Lease()` also needs `If-Match` on PUT, which AWS S3, R2 and MinIO support. For a store without conditional writes, pass `replica.SingleWriter()` and make sure on your own that only one process replicates.

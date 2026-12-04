@@ -427,3 +427,63 @@ func TestDocOnEvent(t *testing.T) {
 		t.Fatalf("Status: %+v %v", s, err)
 	}
 }
+
+// startLeased is the Start of the docs with a lease.
+func startLeased(ctx context.Context, db *sql.DB, store replica.Store) error {
+	if err := replica.Start(ctx, db, store, replica.Lease()); err != nil {
+		return err
+	}
+	return nil
+}
+
+// waitingPage is the health page of the docs that says Start waits for the
+// lease.
+func waitingPage(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s, _ := replica.Status(db)
+		if s.Phase == replica.PhaseWaitingLease {
+			fmt.Fprintf(w, "waiting for the lease of %s, renewed %s ago", s.Lease.Holder, s.Lease.Renewed)
+		}
+	}
+}
+
+// A second machine waits for the lease, its page says for whom, and it
+// takes over once the first closes.
+func TestDocLease(t *testing.T) {
+	ctx := t.Context()
+	_, store := docStore(t)
+	a, err := sqlite.Open("a.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := startLeased(ctx, a, store); err != nil {
+		t.Fatal(err)
+	}
+	b, err := sqlite.Open("b.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	started := make(chan error, 1)
+	go func() { started <- startLeased(ctx, b, store) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		rec := httptest.NewRecorder()
+		waitingPage(b)(rec, httptest.NewRequest("GET", "/health", nil))
+		if strings.HasPrefix(rec.Body.String(), "waiting for the lease of ") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the page does not say Start waits for the lease")
+		}
+	}
+	a.Close()
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not take over once the other machine closed")
+	}
+}
