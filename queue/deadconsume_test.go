@@ -239,76 +239,80 @@ func TestConsumeDeadStopGivesBack(t *testing.T) {
 
 // RetryIn gives a dead message back until then, and the take does not
 // count. At shutdown, a handler cancelled gives its message back at once.
+// A time past its bound is explained by the disk or a stall (trials).
 func TestConsumeDeadRetryIn(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	id := insertDead(t, db, "jobs", "", time.Now().Add(-time.Hour), "x", "")
-	type call struct {
-		attempt int
-		at      time.Time
-	}
-	calls := make(chan call, 3)
-	var n atomic.Int32
-	r := consume(t, q, func(ctx context.Context, m *Message) error {
-		calls <- call{m.Attempt, time.Now()}
-		if n.Add(1) == 1 {
-			return RetryIn(300 * time.Millisecond)
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		id := insertDead(t, db, "jobs", "", time.Now().Add(-time.Hour), "x", "")
+		type call struct {
+			attempt int
+			at      time.Time
 		}
-		<-ctx.Done()
-		return ctx.Err()
-	}, Dead(), timed(func(t *timing) { t.shutdown = 0 }))
-	first := recv(t, calls, "the first call")
-	second := recv(t, calls, "the second call")
-	if first.attempt != 1 || second.attempt != 1 {
-		t.Fatalf("attempts %d and %d, want 1 and 1", first.attempt, second.attempt)
-	}
-	if d := second.at.Sub(first.at); d < 300*time.Millisecond || d > 800*time.Millisecond {
-		t.Fatalf("the second call came %v after the first, want 300ms", d)
-	}
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if r := deadRowOf(t, db, id); r.state != stateDead || r.deadAttempt != 0 || r.runAt > ms(time.Now()) {
-		t.Fatalf("given back at shutdown: %+v, want it dead and due, with no take", r)
-	}
+		calls := make(chan call, 3)
+		var n atomic.Int32
+		r := consume(t, q, func(ctx context.Context, m *Message) error {
+			calls <- call{m.Attempt, time.Now()}
+			if n.Add(1) == 1 {
+				return RetryIn(300 * time.Millisecond)
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}, Dead(), timed(func(t *timing) { t.shutdown = 0 }))
+		first := recv(t, calls, "the first call")
+		second := recv(t, calls, "the second call")
+		if first.attempt != 1 || second.attempt != 1 {
+			t.Fatalf("attempts %d and %d, want 1 and 1", first.attempt, second.attempt)
+		}
+		tr.late("the second call came", first.at, second.at, 300*time.Millisecond, 800*time.Millisecond)
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if r := deadRowOf(t, db, id); r.state != stateDead || r.deadAttempt != 0 || r.runAt > ms(time.Now()) {
+			t.Fatalf("given back at shutdown: %+v, want it dead and due, with no take", r)
+		}
+	})
 }
 
 // A Consume of the dead messages that waits is woken when a message dies:
 // when its handler fails for the last time, and when it is taken for the
 // last time.
+// A time past its bound is explained by the disk or a stall (trials).
 func TestConsumeDeadWakes(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	hour := timed(func(t *timing) { t.poll = time.Hour })
-	handled := make(chan string, 2)
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		handled <- string(m.Body)
-		return nil
-	}, Dead(), hour)
-	took := func(what, body string, start time.Time) {
-		t.Helper()
-		if b := recv(t, handled, what); b != body {
-			t.Fatalf("%s: handled %q, want %q", what, b, body)
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		hour := timed(func(t *timing) { t.poll = time.Hour })
+		handled := make(chan string, 2)
+		consume(t, q, func(ctx context.Context, m *Message) error {
+			handled <- string(m.Body)
+			return nil
+		}, Dead(), hour)
+		took := func(what, body string, start time.Time) {
+			t.Helper()
+			if b := recv(t, handled, what); b != body {
+				t.Fatalf("%s: handled %q, want %q", what, b, body)
+			}
+			tr.late(what+": handled", start, time.Now(), 0, time.Second)
 		}
-		if d := time.Since(start); d > time.Second {
-			t.Fatalf("%s: handled %v after, want at once", what, d)
+
+		time.Sleep(50 * time.Millisecond) // the Consume of the dead messages waits
+		start := time.Now()
+		publish(t, q, "failed")
+		live := consume(t, q, func(context.Context, *Message) error { return errors.New("failed") }, MaxAttempts(1), hour)
+		took("a message whose handler failed for the last time", "failed", start)
+		if err := live.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
 		}
-	}
 
-	time.Sleep(50 * time.Millisecond) // the Consume of the dead messages waits
-	start := time.Now()
-	publish(t, q, "failed")
-	live := consume(t, q, func(context.Context, *Message) error { return errors.New("failed") }, MaxAttempts(1), hour)
-	took("a message whose handler failed for the last time", "failed", start)
-	if err := live.stop(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-
-	time.Sleep(50 * time.Millisecond)
-	start = time.Now()
-	insert(t, db, "jobs", stateTaken, 1, start.Add(-time.Millisecond), "taken") // with no signal
-	consume(t, q, func(context.Context, *Message) error { return nil }, MaxAttempts(1), hour)
-	took("a message taken for the last time", "taken", start)
+		time.Sleep(50 * time.Millisecond)
+		start = time.Now()
+		insert(t, db, "jobs", stateTaken, 1, start.Add(-time.Millisecond), "taken") // with no signal
+		consume(t, q, func(context.Context, *Message) error { return nil }, MaxAttempts(1), hour)
+		took("a message taken for the last time", "taken", start)
+	})
 }
 
 // Consume with Dead and Sub handles the dead messages of a named
