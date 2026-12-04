@@ -1491,9 +1491,9 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time, rows s
 }
 
 // When the disk is full, Consume tries again, from 10ms apart to 50ms here,
-// and does not return however long it lasts. sqlite.Stats shows the failure
-// meanwhile, and once there is room again the same Consume handles the
-// message, and OnError hears that the database works again.
+// and does not return however long it lasts. sqlite.Stats shows the errors
+// of the full disk meanwhile, OnError gets only those, and once there is
+// room again the same Consume handles the message.
 func TestConsumeDiskFull(t *testing.T) {
 	// The VFS knows a file by the name it was opened with, links followed.
 	dir, err := filepath.EvalSymlinks(t.TempDir())

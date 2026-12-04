@@ -2257,8 +2257,8 @@ func TestConsumeClosedBusy(t *testing.T) {
 
 // A result that cannot be written is tried again until it is, while the
 // holds are renewed: the message is not taken again, and is handled once.
-// OnError hears once that the database fails, and once that it works
-// again, although the renewals work in between.
+// OnError gets the first failure of the result and none of the others,
+// which come within errorEvery, and sqlite.Stats counts each.
 func TestResultNotWritten(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")

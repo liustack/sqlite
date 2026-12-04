@@ -356,12 +356,12 @@ func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 	}
 }
 
-// A give-back that works is not a sign that the database works again: while
-// the renewals fail, the failure goes on. Here the first renewal fails at
-// 100ms, and b and c go back at 900ms. Then no renewal runs, a's context
-// ended and b and c gone: were the give-back counted, the failure would
-// end.
-func TestPrefetchGiveBackNotWorked(t *testing.T) {
+// While the renewals fail, the messages taken ahead go back, the take not
+// counted, and Consume goes on. Here the first renewal fails at 100ms, and
+// b and c go back at 900ms. OnError gets the first renewal that failed,
+// once, and no error of the give-back that worked, and sqlite.Stats shows
+// the error of the renewal.
+func TestPrefetchBackWhileRenewalsFail(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	for _, b := range []string{"a", "b", "c"} {
