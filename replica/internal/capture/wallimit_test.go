@@ -394,3 +394,44 @@ func TestWALLimitStagingStoppedTempWriter(t *testing.T) {
 		t.Fatalf("%d tries in 2 writes after the first, beside a connection that writes its temporary table, want 1", tries)
 	}
 }
+
+// A commit of another process between the pinned checkpoint and the
+// RESTART past the WAL limit, which the RESTART copies, is staged before it
+// does: a writer that then starts the WAL over leaves no commit the
+// capturer missed, and no full copy follows.
+func TestWALLimitRestartStagesCommit(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.CheckpointFrames = 1 << 20 // the limit alone
+	c := open(t, name, opt)
+	db, err := sql.Open("sqlite", "file:"+name+"?_wal_limit=262144")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	run(t, db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB)")
+	step(t, c)
+	restarts := c.walRestarts.Load()
+	other := 0
+	beforeRestart = func() {
+		if other == 0 {
+			runOutside(t, name, "INSERT INTO t VALUES (1000, 'other')")
+			other++
+		}
+	}
+	defer func() { beforeRestart = nil }()
+	for k := 0; other == 0 && k < 100; k++ {
+		run(t, db, fmt.Sprintf("INSERT OR REPLACE INTO t VALUES (%d, randomblob(50000))", k%8))
+	}
+	beforeRestart = nil
+	if other == 0 || c.walRestarts.Load() == restarts {
+		t.Fatalf("no RESTART past the limit (%d of the other commits, %d restarts)", other, c.walRestarts.Load()-restarts)
+	}
+	// Another process starts the WAL over before the next step.
+	runOutside(t, name, "INSERT INTO t VALUES (1001, 'other')")
+	step(t, c)
+	if n := c.FullCopies(); n != 0 {
+		t.Fatalf("%d full copies: the RESTART copied a commit not staged", n)
+	}
+	sameAs(t, c, name)
+}

@@ -265,3 +265,35 @@ func (c *Conn) NoCheckpointOnClose() error {
 
 // dbconfigNoCkptOnClose is SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE.
 const dbconfigNoCkptOnClose = 1006
+
+// OnWALWriteLock makes f run each time c takes the write lock of the WAL of
+// its main database, once it holds it, until OnWALWriteLock(nil): while f
+// runs, no connection of any process commits to that WAL. It runs on the
+// goroutine that runs the C of c, inside the call of c that takes the
+// lock, and may use other connections, not c. The main database of c is a
+// file, opened with no VFS named: it fails for one in memory.
+func (c *Conn) OnWALWriteLock(f func()) error {
+	if err := c.brokenErr(); err != nil {
+		return err
+	}
+	if c.Filename("main") == "" {
+		return &Error{code: 1, msg: "the main database is not a file"}
+	}
+	a := c.args()
+	p := a.word()
+	z := a.str("main")
+	if r := int32(sqlite3_file_control(a.top, c.db, z, fcntlFilePointer, p)); r != OK {
+		return c.errOf(int(r))
+	}
+	file := *(*uintptr)(at(p))
+	if file == 0 {
+		return &Error{code: 1, msg: "the main database is not open"}
+	}
+	// struct GoFile of engine/os.c: the sqlite3_file, one pointer, then
+	// the handle of the Go file.
+	files.get(uintptr(*(*int64)(at(file + 8)))).SetOnWriteLock(f)
+	return nil
+}
+
+// fcntlFilePointer is SQLITE_FCNTL_FILE_POINTER.
+const fcntlFilePointer = 7

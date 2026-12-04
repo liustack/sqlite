@@ -1125,8 +1125,15 @@ func (c *Capturer) checkpointHeld(limit int64) error {
 	if err != nil || c.lost != nil || !c.past(frames, limit) {
 		return err
 	}
+	if beforeRestart != nil {
+		beforeRestart()
+	}
 	return c.restartWAL(frames, limit)
 }
+
+// beforeRestart, when set by a test, runs between the pinned checkpoint
+// of checkpointHeld and the RESTART that follows it.
+var beforeRestart func()
 
 // readPinned runs f in a read transaction of c.conn, which the capture in f
 // reads the WAL in: while it is open, no checkpoint of any connection, of any
@@ -1192,16 +1199,33 @@ func (c *Capturer) checkpointAt(frames uint32, limit int64) error {
 }
 
 // restartWAL is the RESTART of checkpointAt, for a WAL of frames frames
-// past limit. It waits for the readers, so it cannot run pinned: a commit
-// of another process between the pinned checkpoint before it and this one
-// is copied unstaged, which the next step finds (a full copy follows). That
-// takes a WAL past the limit of a writer and a commit in that instant.
+// past limit. It waits for the readers, so it cannot run pinned, and copies
+// every frame of the WAL: a commit of another process after the pinned
+// checkpoint before it would be copied unstaged, and lost to the capturer
+// once the next writer starts the WAL over (a full copy follows then).
+// SQLite's RESTART takes the write lock of the WAL first, before it reads
+// how long the WAL is, and holds it to its end: once it holds it, the
+// capturer stages the WAL to its end (stageLocked), so that the frames it
+// copies are all staged. While staging stopped at the limit, nothing is
+// staged, and a full copy follows all the same.
 func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 	c.walTries.Add(1)
 	if err := c.ckpt.BusyTimeout(int(replhook.WALWait / time.Millisecond)); err != nil {
 		return err
 	}
+	staging := !c.full && c.lost == nil
+	if staging {
+		if err := c.ckpt.OnWALWriteLock(c.stageLocked); err != nil {
+			c.ckpt.BusyTimeout(0)
+			return err
+		}
+	}
 	_, _, err := c.checkpointMode(csqlite.CheckpointRestart)
+	if staging {
+		if e := c.ckpt.OnWALWriteLock(nil); e != nil && err == nil {
+			err = e
+		}
+	}
 	// The capturer never waits for a lock otherwise.
 	if e := c.ckpt.BusyTimeout(0); e != nil && err == nil {
 		err = e
@@ -1215,6 +1239,24 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 		c.walRestarts.Add(1)
 	}
 	return err
+}
+
+// stageLocked stages the WAL to its end, as c.ckpt takes the write lock
+// of the WAL for a checkpoint of restartWAL: no commit comes until that
+// checkpoint ends, so it copies only frames staged. A failure is noted: the
+// checkpoint goes on, and the next step finds the commits it missed (a
+// full copy follows, as before). It runs inside the checkpoint, on the
+// goroutine that holds mu.
+func (c *Capturer) stageLocked() {
+	err := c.readPinned(func() error {
+		if _, err := c.capture(); err != nil || c.lost != nil {
+			return err
+		}
+		return c.syncNames()
+	})
+	if err != nil {
+		c.note(err)
+	}
 }
 
 // syncNames makes the names of the staged files durable, which comes before

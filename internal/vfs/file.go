@@ -73,6 +73,8 @@ type File struct {
 	// exclDone lets go of what ExclusiveGuard took for the EXCLUSIVE lock
 	// this File holds, nil for none.
 	exclDone func()
+	// onWriteLock runs once the File took WAL_WRITE_LOCK (SetOnWriteLock).
+	onWriteLock func()
 
 	// Space for the argument of fstat, so that the calls made for every
 	// page do not allocate.
