@@ -787,3 +787,43 @@ func startAfterSilence(t *testing.T, db *sql.DB, cfg config, opts ...Option) *re
 	}
 	return replicatorOf(t, db)
 }
+
+// A renewal whose answers are all lost went through: the next renewal, sent
+// with the ETag before it, gets 412 and finds the record of this process
+// there. The lease is not lost.
+func TestLeaseRenewLostAnswer(t *testing.T) {
+	cfg, cnt := countingStore(t, leaseConfig(t))
+	var got events
+	db := openApp(t, onMachine(t))
+	r := startOn(t, db, cfg, OnEvent(got.add))
+	_, before := lockRecord(t, cfg)
+	// The PUTs of one renewal, its tries too, reach the store and lose
+	// their answer.
+	cnt.lose.Store(3)
+	for deadline := time.Now().Add(10 * time.Second); cnt.lose.Load() > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the renewals sent no PUT")
+		}
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		r.lease.mu.Lock()
+		etag := r.lease.etag
+		r.lease.mu.Unlock()
+		if _, now := lockRecord(t, cfg); etag == now && now != before {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the renewals did not go on")
+		}
+	}
+	time.Sleep(5 * testLeaseTiming.renew)
+	for _, k := range got.kinds() {
+		if k == EventLeaseLost {
+			t.Fatal("the lease was taken for lost")
+		}
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	if s := r.Status(); s.Err != nil || s.Lease.Refusing {
+		t.Fatalf("Status: %v, %+v", s.Err, s.Lease)
+	}
+}

@@ -125,7 +125,10 @@ type lease struct {
 	body []byte // that record
 	gen  int64
 	sent int64 // Clock as the last renewal that went through was sent
-	held bool
+	// tried is the Clock of the first try of a renewal since the last one
+	// that went through, 0 for none.
+	tried int64
+	held  bool
 	// fenced says Start took the next TXID of the replica (the token): from
 	// then on the lease file lets writes go until the deadline.
 	fenced bool
@@ -164,18 +167,23 @@ func (l *lease) record(gen int64) []byte {
 	return b
 }
 
-// put writes body as the record of the lease, over the record of etag (a
-// new one for ""), and gives the new ETag. A 412 whose record is body was
-// this process's own write, whose answer was lost: it went through.
-func (l *lease) put(ctx context.Context, body []byte, etag string) (string, error) {
+// put writes body, the record of generation gen, over the record of etag
+// (a new one for ""), and gives the new ETag. A 412 that finds the record
+// of this process at gen there is a write of this process whose answer was
+// lost, at this try or an earlier one: it went through, and earlier says
+// so. Another machine that takes the lease writes a later generation.
+func (l *lease) put(ctx context.Context, body []byte, etag string, gen int64) (got string, earlier bool, err error) {
 	opt := s3.PutOptions{IfMatch: etag, IfNoneMatch: etag == ""}
-	got, err := l.client.PutETag(ctx, l.key, bytes.NewReader(body), int64(len(body)), opt)
+	got, err = l.client.PutETag(ctx, l.key, bytes.NewReader(body), int64(len(body)), opt)
 	if errors.Is(err, s3.ErrPreconditionFailed) {
-		if now, info, rerr := l.client.ReadSmall(ctx, l.key, 1<<16); rerr == nil && bytes.Equal(now, body) {
-			return info.ETag, nil
+		if now, info, rerr := l.client.ReadSmall(ctx, l.key, 1<<16); rerr == nil {
+			var rec leaseRecord
+			if json.Unmarshal(now, &rec) == nil && rec.Owner == l.owner && rec.Generation == gen {
+				return info.ETag, true, nil
+			}
 		}
 	}
-	return got, err
+	return got, false, err
 }
 
 // take writes the record of generation gen over etag ("" for none): ok
@@ -183,7 +191,7 @@ func (l *lease) put(ctx context.Context, body []byte, etag string) (string, erro
 func (l *lease) take(ctx context.Context, etag string, gen int64) (ok bool, err error) {
 	body := l.record(gen)
 	sent := replhook.Clock()
-	got, err := l.put(ctx, body, etag)
+	got, _, err := l.put(ctx, body, etag, gen)
 	if errors.Is(err, s3.ErrPreconditionFailed) || errors.Is(err, s3.ErrNotFound) {
 		return false, nil
 	} else if err != nil {
@@ -389,7 +397,19 @@ func (l *lease) renew(stop <-chan struct{}) error {
 	}()
 	body := l.record(gen)
 	sent := replhook.Clock()
-	got, err := l.put(ctx, body, etag)
+	l.mu.Lock()
+	if l.tried == 0 {
+		l.tried = sent
+	}
+	first := l.tried
+	l.mu.Unlock()
+	got, earlier, err := l.put(ctx, body, etag, gen)
+	if earlier {
+		// The write that went through may be one of an earlier try: its
+		// time is the first since the last renewal, which ends writes
+		// sooner.
+		sent = first
+	}
 	if errors.Is(err, s3.ErrPreconditionFailed) || errors.Is(err, s3.ErrNotFound) {
 		l.lose(fmt.Errorf("%w: another machine took the lease of %s", ErrConflict, l.url), false)
 		return errLeaseGone
@@ -410,7 +430,7 @@ func (l *lease) renew(stop <-chan struct{}) error {
 		}
 		return err
 	}
-	l.etag, l.body, l.sent = got, body, sent
+	l.etag, l.body, l.sent, l.tried = got, body, sent, 0
 	if l.fenced {
 		l.file.Set(l.deadline(sent), gen, sent, false)
 	}
