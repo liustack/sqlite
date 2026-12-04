@@ -734,10 +734,15 @@ func (c *consumer) failed(err error, k stmtKind) {
 		// nothing that matters (drop).
 		return
 	}
-	now := time.Now()
-	c.lastErr, c.lastErrAt = err, now
-	c.errs++
+	c.count(err)
 	c.notes.database(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Op: k.String(), Err: err, kind: k})
+}
+
+// count counts err, of a statement of the database that failed, for
+// sqlite.Stats. c.mu is held.
+func (c *consumer) count(err error) {
+	c.lastErr, c.lastErrAt = err, time.Now()
+	c.errs++
 }
 
 // findStuck marks the handlers that became stuck since it last looked, and
@@ -902,10 +907,6 @@ func (c *consumer) run(ctx context.Context) error {
 			// cancels the contexts of the handlers that run, and what they
 			// write finds no row.
 			return c.shutdown(err)
-		case notGiven(err) && ctx.Err() != nil:
-			// More than the end of ctx: what the take took stays held, and
-			// OnError heard of each.
-			return c.shutdown(ctx.Err())
 		case err != nil && ctx.Err() != nil:
 			continue // the end of ctx, not a failure of the database
 		case err != nil:
@@ -1202,11 +1203,12 @@ func (c *consumer) afterTake(ctx, bg context.Context, conn *sql.Conn, token int6
 	// Not handled when ctx ended, the read failed, or the hold would end
 	// before a renewal could extend it, as when the take ran for most of
 	// it: watchHold would cancel the handlers at once. They go back at once,
-	// the take not counted. Those the take made dead stay dead.
+	// the take not counted. Those the take made dead stay dead. A release
+	// that fails is told as a *MessageError of each message, not as a take
+	// that failed: the take worked.
 	if ctx.Err() != nil || t.err != nil || time.Until(holdEnds) <= c.cfg.t.renew {
 		t.jobs = nil
 		t.back, t.backErr = c.release(conn, token)
-		t.err = errors.Join(t.err, t.backErr)
 	}
 	return t
 }
@@ -1244,7 +1246,7 @@ func (c *consumer) fetch(ctx context.Context, conn *sql.Conn, token int64) ([]*j
 // release gives back on conn the messages still held for token, as if they
 // were not taken. If it fails, they come again once the hold ends, with the
 // take counted: it gives them, read on conn, to tell OnError of each, and
-// its error, a *notGivenBack.
+// its error, a *notGivenBack, which sqlite.Stats counts.
 func (c *consumer) release(conn *sql.Conn, token int64) ([]goneRow, error) {
 	sctx, cancel := c.q.stmtCtx(c.bg)
 	defer cancel()
@@ -1253,6 +1255,9 @@ func (c *consumer) release(conn *sql.Conn, token int64) ([]goneRow, error) {
 		return nil, nil
 	}
 	err = &notGivenBack{err}
+	c.mu.Lock()
+	c.count(err)
+	c.mu.Unlock()
 	if c.cfg.onError == nil {
 		return nil, err
 	}
@@ -1292,7 +1297,7 @@ func (c *consumer) reportNotGivenBack(back []goneRow, err error) {
 }
 
 // notGivenBack is the error of messages taken that could not be given
-// back. Consume returns it when they were taken as its context ended.
+// back.
 type notGivenBack struct{ err error }
 
 func (e *notGivenBack) Error() string {
@@ -1300,12 +1305,6 @@ func (e *notGivenBack) Error() string {
 }
 
 func (e *notGivenBack) Unwrap() error { return e.err }
-
-// notGiven says whether err has a *notGivenBack.
-func notGiven(err error) bool {
-	var e *notGivenBack
-	return errors.As(err, &e)
-}
 
 // reportGone gives OnError the messages that a take made dead, or gave up.
 func (c *consumer) reportGone(died []goneRow) {
@@ -1430,7 +1429,7 @@ func (c *consumer) watchHold(j *job) {
 // take counted, and OnError hears of each: no handler ran them. The write
 // is tried once: the renewals failed, or Consume stops. A failure is told
 // as a *MessageError of each message, not as a *DatabaseError: renewals
-// that fail still are.
+// that fail still are. sqlite.Stats counts it.
 func (c *consumer) giveBack(js []*job) {
 	pairs := make([][2]int64, len(js))
 	for i, j := range js {
@@ -1444,9 +1443,15 @@ func (c *consumer) giveBack(js []*job) {
 			c.cfg.trace("give back", start, time.Since(start))
 		}
 	}
+	if err != nil {
+		err = &notGivenBack{err}
+	}
 	c.mu.Lock()
 	for _, j := range js {
 		c.drop(j)
+	}
+	if err != nil {
+		c.count(err)
 	}
 	c.mu.Unlock()
 	c.wake()
@@ -1455,7 +1460,7 @@ func (c *consumer) giveBack(js []*job) {
 		for i, j := range js {
 			back[i] = goneRow{id: j.m.ID, attempt: j.m.Attempt}
 		}
-		c.reportNotGivenBack(back, &notGivenBack{err})
+		c.reportNotGivenBack(back, err)
 	}
 }
 

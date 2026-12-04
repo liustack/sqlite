@@ -7,7 +7,7 @@ read_when:
   - 想看 queue 包的 Consume 能不能连上数据库，有没有卡住的名额
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 0d153acab6a4
+translatedFrom: 3cf706199baa
 ---
 
 # 驱动的运行数据
@@ -65,7 +65,7 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 | `Path`、`Table`、`Queue` | 队列所在的文件、存消息的表、队列的名字。 |
 | `Sub`、`Dead` | 这个 `Consume` 处理的订阅，默认订阅是 `""`，以及它是不是在处理死信。 |
 | `Workers`、`StuckWorkers` | 它有几个名额，其中几个被超过 `MaxRun`、context 被取消 30 秒后还没返回的处理函数占着。当前值。 |
-| `LastError`、`LastErrorAt`、`Errors` | 它遇到的最近一次数据库错误、这个错误出现的时间，以及它启动以来有多少条数据库语句失败了。第一次出错之前 `LastError` 是 `null`，在 JSON 里是错误的文字，数据库恢复正常后也还留着。每次出错 `Consume` 都会自己重试（见 [queue.zh-CN.md](queue.zh-CN.md#错误)）。 |
+| `LastError`、`LastErrorAt`、`Errors` | 它遇到的最近一次数据库错误、这个错误出现的时间，以及它启动以来有多少条数据库语句失败了，把取走了还没跑的消息还回去失败也算。第一次出错之前 `LastError` 是 `null`，在 JSON 里是错误的文字，数据库恢复正常后也还留着。每次出错 `Consume` 都会自己重试（见 [queue.zh-CN.md](queue.zh-CN.md#错误)）。 |
 
 
 ## 怎么读

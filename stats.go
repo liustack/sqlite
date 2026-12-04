@@ -209,8 +209,10 @@ type ConsumeStats struct {
 	// nil before the first, and kept once the database works again: in
 	// JSON, its text, or null. LastErrorAt is when it came, and Errors
 	// counts the statements of the database that failed for it, also those
-	// whose error OnError did not get. A Consume whose Errors grows between
-	// two reports cannot reach its database, and tries again by itself.
+	// whose error OnError did not get, and the give-backs of messages taken
+	// and not run that failed (queue.MessageError.NotGivenBack). A Consume
+	// whose Errors grows between two reports cannot reach its database, and
+	// tries again by itself.
 	LastError   error
 	LastErrorAt time.Time
 	Errors      int64

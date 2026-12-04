@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 759f612636b9
+translatedFrom: 659d8f8583f3
 ---
 
 # 放在数据库里的队列
@@ -392,7 +392,7 @@ func check(ctx context.Context, q *queue.Queue) error {
 | --- | --- |
 | `Path`、`Table`、`Queue`、`Sub`、`Dead` | 这个 `Consume` 的文件、表和队列，它的订阅，以及它是不是在处理死信。 |
 | `Workers`、`StuckWorkers` | 它有几个名额，其中几个被超过 `MaxRun`、context 被取消 30 秒后还没返回的处理函数占着。两个数相等时，它不取任何消息。 |
-| `LastError`、`LastErrorAt`、`Errors` | 它遇到的最近一次数据库错误（第一次出错之前是 `nil`）、出现的时间，以及它启动以来有多少条数据库语句失败了。数据库恢复正常后它们也还留着：两次查看之间 `Errors` 涨了，说明数据库现在正在出错（见[错误](#错误)）。 |
+| `LastError`、`LastErrorAt`、`Errors` | 它遇到的最近一次数据库错误（第一次出错之前是 `nil`）、出现的时间，以及它启动以来有多少条数据库语句失败了，把取走了还没跑的消息还回去失败也算在内，这种失败 `OnError` 收到的是 `*queue.MessageError`。数据库恢复正常后它们也还留着：两次查看之间 `Errors` 涨了，说明数据库现在正在出错（见[错误](#错误)）。 |
 
 
 ## 队列留什么，留多久

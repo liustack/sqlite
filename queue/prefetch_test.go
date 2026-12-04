@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/internal/queuehook"
 )
 
 // heldBodies gives the bodies of the messages held, by id.
@@ -1183,4 +1185,107 @@ func TestNotGivenBackTold(t *testing.T) {
 	if !slices.Equal(told, []int64{2}) {
 		t.Fatalf("OnError told of messages %v not given back, want b (2): %v", told, rs.errors())
 	}
+}
+
+// A give-back that fails counts as a failure of the database in
+// sqlite.Stats: Errors, LastError and LastErrorAt. OnError hears of it as
+// a *MessageError of each message, and gets no *DatabaseError of it.
+// Here the message taken ahead goes back as Consume stops.
+func TestNotGivenBackCounted(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for _, b := range []string{"a", "b"} {
+		publish(t, q, b)
+	}
+	started := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var seen []queuehook.ConsumeState
+	rs := &reports{}
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil
+	}, Workers(1), Prefetch(1), OnError(func(err error) {
+		rs.add(err)
+		var m *MessageError
+		if errors.As(err, &m) && m.NotGivenBack {
+			mu.Lock()
+			seen = append(seen, consumesOf(q)...)
+			mu.Unlock()
+		}
+	}), timed(func(t *timing) {
+		t.shutdown, t.cancelled = 100*time.Millisecond, 100*time.Millisecond
+		shortRetry(t)
+	}))
+	recv(t, started, "a runs")
+	eventually(t, 5*time.Second, "a and b held", func() bool { return len(heldBodies(t, q)) == 2 })
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER no_give_back BEFORE UPDATE OF state ON %s
+		WHEN OLD.state = %d AND NEW.state = %d AND NEW.attempt = OLD.attempt - 1
+		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, defaultTable, stateTaken, stateWaiting)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 1 || seen[0].Errors != 1 || seen[0].LastError == nil || !strings.Contains(seen[0].LastError.Error(), "no give-back") ||
+		time.Since(seen[0].LastErrorAt) > 5*time.Second {
+		t.Fatalf("the Consume as OnError heard of b: %+v, want the give-back counted", seen)
+	}
+	for _, err := range rs.errors() {
+		if errors.As(err, new(*DatabaseError)) {
+			t.Fatalf("OnError got %v, want only the message not given back", err)
+		}
+	}
+}
+
+// When the hold of what a take took would end before a renewal could
+// extend it, the take gives it back at once. When that give-back fails,
+// OnError hears of the message as a *MessageError, not of a take that
+// failed, and sqlite.Stats counts the give-back.
+func TestReleaseFailsCounted(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "a")
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER no_give_back BEFORE UPDATE OF state ON %s
+		WHEN OLD.state = %d AND NEW.state = %d AND NEW.attempt = OLD.attempt - 1
+		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, defaultTable, stateTaken, stateWaiting)); err != nil {
+		t.Fatal(err)
+	}
+	ran := make(chan struct{}, 1)
+	rs := &reports{}
+	// A hold shorter than a renewal: each take gives back what it took.
+	r := consume(t, q, func(context.Context, *Message) error {
+		ran <- struct{}{}
+		return nil
+	}, Workers(1), MaxAttempts(1000), rs.option(), timed(func(t *timing) {
+		t.lease, t.renew = 100*time.Millisecond, 200*time.Millisecond
+		shortRetry(t)
+	}))
+	eventually(t, 5*time.Second, "OnError hears a give-back failed", func() bool {
+		for _, err := range rs.errors() {
+			var m *MessageError
+			if errors.As(err, &m) && m.NotGivenBack {
+				return true
+			}
+		}
+		return false
+	})
+	r.alive(t)
+	select {
+	case <-ran:
+		t.Fatal("the handler ran")
+	default:
+	}
+	if c := consumesOf(q); len(c) != 1 || c[0].Errors == 0 || c[0].LastError == nil || !strings.Contains(c[0].LastError.Error(), "no give-back") {
+		t.Fatalf("the Consume: %+v, want the give-back counted", c)
+	}
+	for _, err := range rs.errors() {
+		var m *MessageError
+		if !errors.As(err, &m) || !m.NotGivenBack {
+			t.Fatalf("OnError got %v, want only messages not given back", err)
+		}
+	}
+	r.stop(t, 5*time.Second)
 }

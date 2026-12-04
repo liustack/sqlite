@@ -64,7 +64,7 @@ A queue's numbers come from its last cleanup round, which runs at most once a mi
 | `Path`, `Table`, `Queue` | The file of the queue, the table of its messages, and its name. |
 | `Sub`, `Dead` | The subscription the `Consume` handles, `""` for the default one, and whether it hands out dead messages. |
 | `Workers`, `StuckWorkers` | How many workers it has, and how many are held by a handler that ran past `MaxRun` and has not returned 30 seconds after its context was cancelled. A gauge. |
-| `LastError`, `LastErrorAt`, `Errors` | The last error of the database it met, when it came, and how many statements of the database failed for it since it started. `LastError` is `null` before the first error, its text in JSON, and stays once the database works again. `Consume` tries again by itself after each ([queue.md](queue.md#errors)). |
+| `LastError`, `LastErrorAt`, `Errors` | The last error of the database it met, when it came, and how many statements of the database failed for it since it started, a give-back of messages taken and not run included. `LastError` is `null` before the first error, its text in JSON, and stays once the database works again. `Consume` tries again by itself after each ([queue.md](queue.md#errors)). |
 
 ## Reading it
 
