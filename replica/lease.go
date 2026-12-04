@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"sync"
 	"time"
@@ -108,7 +107,7 @@ type lease struct {
 	db     string
 	owner  string
 	t      leaseTiming
-	file   *replhook.LeaseFile
+	gate   *replhook.Gate
 	events *notifier
 	// lost runs once when the lease is lost for good, with no lock held.
 	lost func(error)
@@ -130,7 +129,7 @@ type lease struct {
 	tried int64
 	held  bool
 	// fenced says Start took the next TXID of the replica (the token): from
-	// then on the lease file lets writes go until the deadline.
+	// then on the gate lets writes go until the deadline.
 	fenced bool
 	// gone is why the lease is lost for good, nil while it is not.
 	gone     error
@@ -149,8 +148,8 @@ type lease struct {
 }
 
 // newLease is the lease of the replica at path in the bucket for the
-// database db, whose lease file is file.
-func newLease(client *s3.Client, path, url, db string, file *replhook.LeaseFile, t leaseTiming, events *notifier) *lease {
+// database db, whose gate in the driver is gate.
+func newLease(client *s3.Client, path, url, db string, gate *replhook.Gate, t leaseTiming, events *notifier) *lease {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
 		host = "unknown"
@@ -161,7 +160,7 @@ func newLease(client *s3.Client, path, url, db string, file *replhook.LeaseFile,
 	var nonce [4]byte
 	rand.Read(nonce[:])
 	return &lease{client: client, key: path + "/" + leaseName, url: url, db: db, owner: fmt.Sprintf("%s:%d:%s", host, os.Getpid(), hex.EncodeToString(nonce[:])),
-		t: t, file: file, events: events}
+		t: t, gate: gate, events: events}
 }
 
 // errNotLeased is the error of work on the replica that waits for the lease
@@ -216,7 +215,7 @@ func (l *lease) take(ctx context.Context, etag string, gen int64) (ok bool, err 
 	l.etag, l.body, l.gen, l.sent, l.held, l.waiting = got, body, gen, sent, true, false
 	l.mu.Unlock()
 	// No writes yet: Start has not taken the next TXID (fence).
-	l.file.Set(0, gen, sent, false)
+	l.gate.Set(0, sent, false)
 	return true, nil
 }
 
@@ -346,7 +345,7 @@ func (l *lease) fence() error {
 		return l.gone
 	}
 	l.fenced = true
-	l.file.Set(l.deadline(l.sent), l.gen, l.sent, false)
+	l.gate.Set(l.deadline(l.sent), l.sent, false)
 	return nil
 }
 
@@ -450,7 +449,7 @@ func (l *lease) renew(parent context.Context, stop <-chan struct{}) error {
 	}
 	l.etag, l.body, l.sent, l.tried = got, body, sent, 0
 	if l.fenced {
-		l.file.Set(l.deadline(sent), gen, sent, false)
+		l.gate.Set(l.deadline(sent), sent, false)
 	}
 	was := l.refusing
 	l.refusing = false
@@ -471,7 +470,7 @@ func (l *lease) lose(err error, release bool) {
 		return
 	}
 	l.gone = err
-	l.file.Set(0, l.gen, l.sent, true)
+	l.gate.Set(0, l.sent, true)
 	etag, gen, held := l.etag, l.gen, l.held
 	l.held = false
 	l.mu.Unlock()
@@ -510,15 +509,10 @@ func (l *lease) end(ctx context.Context, release bool) error {
 	l.held, l.fenced = false, false
 	etag, gen, sent := l.etag, l.gen, l.sent
 	if l.gone == nil {
-		l.file.Set(0, gen, sent, false)
+		l.gate.Set(0, sent, false)
 	}
 	release = release && !l.ended
-	if !l.ended {
-		l.ended = true
-		// The reference of OpenLease. The driver keeps its own while the
-		// database is open, so that its writes stay refused.
-		defer l.file.Release()
-	}
+	l.ended = true
 	l.mu.Unlock()
 	if !release || !held || etag == "" {
 		return nil
@@ -537,7 +531,7 @@ func (l *lease) refuse() {
 	// A renewal from now on writes no deadline.
 	l.fenced = false
 	if l.gone == nil {
-		l.file.Set(0, l.gen, l.sent, false)
+		l.gate.Set(0, l.sent, false)
 	}
 }
 
@@ -546,7 +540,7 @@ func (l *lease) status() *LeaseStatus {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := replhook.Clock()
-	s := &LeaseStatus{Refusing: l.file.Refused() != nil}
+	s := &LeaseStatus{Refusing: l.gate.Refused() != nil}
 	switch {
 	case l.waiting:
 		s.Holder, s.Generation, s.Renewed = l.holder, l.holderGen, time.Duration(now-l.seen)
@@ -619,30 +613,6 @@ func (l *lease) isWaiting() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.waiting
-}
-
-// followedLease is how the lease of the database db stands, read in its
-// lease file, for a process that follows the holder of the lock of its
-// staging, whose state file is st: nil when the holder takes no lease.
-func followedLease(db string, st stateFile, ready bool) *LeaseStatus {
-	f, ok, err := replhook.OpenLease(db, false)
-	if err != nil || !ok {
-		return nil
-	}
-	defer f.Release()
-	deadline, gen, renewed, _ := f.Read()
-	if deadline == math.MaxInt64 {
-		return nil
-	}
-	s := &LeaseStatus{Generation: gen, Refusing: f.Refused() != nil}
-	if renewed > 0 {
-		s.Renewed = time.Duration(replhook.Clock() - renewed)
-	}
-	if ready {
-		host, _ := os.Hostname()
-		s.Holder = fmt.Sprintf("%s:%d", host, st.PID)
-	}
-	return s
 }
 
 // release writes the released record of generation gen over the record of

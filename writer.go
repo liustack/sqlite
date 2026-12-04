@@ -106,11 +106,11 @@ type writeLock struct {
 	wrote    bool
 	wroteSet atomic.Bool
 	walKnown bool
-	// lease is the lease file of the file while a replicator of the machine
-	// takes a lease of its replica (replhook.SetLease), nil else: a write is
-	// refused at the lock and at its commit once it says so. Set with
-	// writeLocks and l.mu held, and read with either.
-	lease *replhook.LeaseFile
+	// lease is the gate of the lease of the replica of the file while the
+	// replicator of this process holds one (replhook.SetLease), nil else: a
+	// write is refused at the lock and at its commit once it says so. Set
+	// with writeLocks and l.mu held, and read with either.
+	lease *replhook.Gate
 	// committed is the replicator's, called as a writer gives the lock
 	// back (replhook.AttachOpen).
 	committed atomic.Pointer[func(frames, salt uint32, limit int64)]
@@ -337,20 +337,10 @@ func closeWriteLock(l *writeLock, c *conn) {
 		l.n.hits.Add(c.hits.Load())
 		l.n.misses.Add(c.misses.Load())
 		l.conns = slices.DeleteFunc(l.conns, func(x *conn) bool { return x == c })
-		if c.leased != nil {
-			c.leased.Release()
-			c.leased = nil
-		}
 	}
 	l.refs--
 	if l.refs == 0 {
 		writeLocks.all = slices.DeleteFunc(writeLocks.all, func(x *writeLock) bool { return x == l })
-		l.mu.Lock()
-		if l.lease != nil {
-			l.lease.Release()
-			l.lease = nil
-		}
-		l.mu.Unlock()
 	}
 }
 
@@ -378,7 +368,7 @@ func (l *writeLock) acquireOwn(ctx context.Context, timeout time.Duration) error
 func (l *writeLock) takeLock(ctx context.Context, timeout time.Duration, gated bool) error {
 	l.mu.Lock()
 	if gated && l.lease != nil {
-		if err := l.refused(); err != nil {
+		if err := l.lease.Refused(); err != nil {
 			l.mu.Unlock()
 			return err
 		}
@@ -626,7 +616,7 @@ func (l *writeLock) lead(c *conn, req *request) bool {
 func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.NamedValue) (*result, error) {
 	l.mu.Lock()
 	if l.lease != nil {
-		if err := l.refused(); err != nil {
+		if err := l.lease.Refused(); err != nil {
 			l.mu.Unlock()
 			return nil, err
 		}

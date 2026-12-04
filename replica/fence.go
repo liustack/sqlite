@@ -31,18 +31,12 @@ import (
 // another machine holds it (Start, or a takeover, waits). Status shows the
 // wait on n.
 func (r *replicator) takeLease(ctx context.Context, n *node, client *s3.Client, path string) error {
-	f, ok, err := replhook.OpenLease(r.name, true)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("replica: %s could not be made", replhook.LeaseFileName(r.name))
-	}
+	gate := replhook.NewGate(r.name)
 	t := defaultLeaseTiming
 	if r.opt.leaseTiming != nil {
 		t = *r.opt.leaseTiming
 	}
-	l := newLease(client, path, r.store.URL, r.name, f, t, r.events)
+	l := newLease(client, path, r.store.URL, r.name, gate, t, r.events)
 	l.lost, l.freeze = r.leaseLost, r.opt.leaseFreeze
 	n.mu.Lock()
 	n.leasing = l
@@ -53,7 +47,6 @@ func (r *replicator) takeLease(ctx context.Context, n *node, client *s3.Client, 
 		n.mu.Unlock()
 	}()
 	if err := l.acquire(ctx, func() {}); err != nil {
-		f.Release()
 		return err
 	}
 	r.lease = l

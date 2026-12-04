@@ -10,13 +10,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 )
 
@@ -26,14 +26,7 @@ func leaseOf(t *testing.T, cfg config) *lease {
 	t.Helper()
 	c, path := client(t, cfg)
 	db := filepath.Join(t.TempDir(), "app.db")
-	if err := os.Mkdir(db+"-replica", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	f, _, err := replhook.OpenLease(db, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return newLease(c, path, cfg.URL, db, f, testLeaseTiming, nil)
+	return newLease(c, path, cfg.URL, db, replhook.NewGate(db), testLeaseTiming, nil)
 }
 
 // Two takings of the lease by one process, or by two machines of the same
@@ -151,35 +144,34 @@ func (w *noETag) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-// Writes stop for good as db.Close starts its last staging: a renewal that
-// goes through meanwhile does not let another process write again.
+// Writes of the process stop for good as db.Close starts its last
+// staging: a renewal that goes through meanwhile does not let a write of
+// another sql.DB of the file go again.
 func TestLeaseCloseStopsRenewals(t *testing.T) {
 	cfg := leaseConfig(t)
 	name := onMachine(t)
 	a := openApp(t, name)
-	p := startProc(t, cfg)
+	other := openApp(t, name)
 	var inserted error
 	startOn(t, a, cfg, func(o *options) {
 		o.closeHook = func() {
 			time.Sleep(4 * testLeaseTiming.renew)
-			_, inserted = p.do("exec INSERT INTO t VALUES (72)")
+			_, inserted = other.Exec("INSERT INTO t VALUES (72)")
 		}
 	})
-	p.must("open " + name)
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if inserted == nil || !strings.Contains(inserted.Error(), ErrLeaseLost.Error()) {
-		t.Fatalf("a write as db.Close uploads the last: %v, want ErrLeaseLost", inserted)
-	}
-	if got := p.must("query SELECT count(*) FROM t"); got != "0" {
-		t.Fatalf("%s rows, want 0", got)
+	wantRefused(t, "a write as db.Close uploads the last", inserted)
+	if n := rows(t, other); n != 0 {
+		t.Fatalf("%d rows, want 0", n)
 	}
 }
 
-// Once the holder closed, no process of the machine holds the lease: a new
-// process that never calls Start refuses writes too.
-func TestLeaseFreshProcessRefuses(t *testing.T) {
+// The lease holds the process that holds it, and no other: a process of
+// the machine that never calls Start writes once the lease ended too. Its
+// writes stay in the local database (docs/replication.md).
+func TestLeaseOtherProcessNotHeld(t *testing.T) {
 	cfg := leaseConfig(t)
 	name := onMachine(t)
 	a := openApp(t, name)
@@ -189,30 +181,27 @@ func TestLeaseFreshProcessRefuses(t *testing.T) {
 	}
 	p := startProc(t, cfg)
 	p.must("open " + name)
-	if _, err := p.do("exec INSERT INTO t VALUES (71)"); err == nil || !strings.Contains(err.Error(), ErrLeaseLost.Error()) {
-		t.Fatalf("a write of a new process with no holder: %v, want ErrLeaseLost", err)
-	}
+	p.must("exec INSERT INTO t VALUES (71)")
 }
 
-// A lease file that a process cannot read refuses its writes: it cannot
-// tell whether the lease holds.
-func TestLeaseUnreadableFileRefuses(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root reads any file")
-	}
+// A database whose replicator held a lease opens again with a DSN that
+// writes, as the docs show: nothing of the lease is left beside it.
+func TestLeaseReopenDSNPragma(t *testing.T) {
 	cfg := leaseConfig(t)
 	name := onMachine(t)
 	a := openApp(t, name)
 	startOn(t, a, cfg)
-	if err := os.Chmod(replhook.LeaseFileName(name), 0); err != nil {
+	run(t, a, "INSERT INTO t VALUES (1)")
+	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(replhook.LeaseFileName(name), 0o644)
-	p := startProc(t, cfg)
-	p.must("open " + name)
-	if _, err := p.do("exec INSERT INTO t VALUES (73)"); err == nil || !strings.Contains(err.Error(), ErrLeaseLost.Error()) {
-		t.Fatalf("a write with the lease file unreadable: %v, want ErrLeaseLost", err)
+	db, err := sqlite.Open("file:" + name + "?_pragma=user_version(3)")
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer db.Close()
+	startOn(t, db, cfg)
+	run(t, db, "INSERT INTO t VALUES (2)")
 }
 
 // A follower whose Lease differs from the holder's fails Start: with one
@@ -243,21 +232,6 @@ func TestLeaseFollowerOptionsMatch(t *testing.T) {
 			}
 		})
 	}
-}
-
-// A lease file shorter than its size is made whole: Start goes on.
-func TestLeaseShortFile(t *testing.T) {
-	cfg := leaseConfig(t)
-	name := onMachine(t)
-	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(replhook.LeaseFileName(name), make([]byte, 32), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	db := openApp(t, name)
-	startOn(t, db, cfg)
-	run(t, db, "INSERT INTO t VALUES (1)")
 }
 
 // The cleanups of Start end with its context: a probe object whose delete

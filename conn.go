@@ -46,23 +46,23 @@ type conn struct {
 	// write ends (writeLock.release).
 	wake        bool
 	busyTimeout time.Duration
-	walLimit    int64               // the WAL is started over once it is longer, in bytes: 0 for never (wallimit.go)
-	replicated  bool                // the connection is set up for replication of its file: its replicator checkpoints (replhook.go)
-	leased      *replhook.LeaseFile // the lease file whose commit hook the connection has, nil for none (lease.go)
-	replGen     uint32              // the writeLock.replGen it was set up for
-	walWas      int64               // the wal_autocheckpoint it had before it was set up for replication
-	attached    []attachment        // the files attached to the connection (replhook.go)
-	walEvery    int64               // an automatic checkpoint each so many frames of WAL: 0 for none (checkpoint.go)
-	walSQLite   bool                // SQLite runs the automatic checkpoints of the connection, not the driver
-	cache       map[string]*stmt    // statements of the queue (writer.go)
-	control     map[string]*stmt    // BEGIN, SAVEPOINT, COMMIT and the like of a batch (writer.go)
-	live        *stmt               // the first of its statements that are not finalized (stmt.next)
-	queries     map[string]*stmt    // statements of QueryContext (cache.go)
-	queryTick   uint64              // counts the calls of queryStmt
-	queryBytes  int                 // what the kept queries hold (stmt.size)
-	writes      map[string]*stmt    // writes of ExecContext, while the connection never changed itself (cache.go)
-	writeTick   uint64              // counts the runs of kept writes
-	writeBytes  int                 // what the kept writes hold (stmt.size)
+	walLimit    int64            // the WAL is started over once it is longer, in bytes: 0 for never (wallimit.go)
+	replicated  bool             // the connection is set up for replication of its file: its replicator checkpoints (replhook.go)
+	leased      *replhook.Gate   // the gate of the lease whose commit hook the connection has, nil for none (lease.go)
+	replGen     uint32           // the writeLock.replGen it was set up for
+	walWas      int64            // the wal_autocheckpoint it had before it was set up for replication
+	attached    []attachment     // the files attached to the connection (replhook.go)
+	walEvery    int64            // an automatic checkpoint each so many frames of WAL: 0 for none (checkpoint.go)
+	walSQLite   bool             // SQLite runs the automatic checkpoints of the connection, not the driver
+	cache       map[string]*stmt // statements of the queue (writer.go)
+	control     map[string]*stmt // BEGIN, SAVEPOINT, COMMIT and the like of a batch (writer.go)
+	live        *stmt            // the first of its statements that are not finalized (stmt.next)
+	queries     map[string]*stmt // statements of QueryContext (cache.go)
+	queryTick   uint64           // counts the calls of queryStmt
+	queryBytes  int              // what the kept queries hold (stmt.size)
+	writes      map[string]*stmt // writes of ExecContext, while the connection never changed itself (cache.go)
+	writeTick   uint64           // counts the runs of kept writes
+	writeBytes  int              // what the kept writes hold (stmt.size)
 
 	// key is the connector's key: group commit merges only between
 	// connections of one key (writer.go).

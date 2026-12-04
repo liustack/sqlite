@@ -592,11 +592,13 @@ func TestLeaseTwoDeploys(t *testing.T) {
 	}
 }
 
-// Another process of the machine, which follows the holder, refuses writes
-// as the holder does: once the holder could not renew for 25 seconds, and
-// again after it renewed. Once the holder is killed, it refuses writes
-// past the deadline the holder left, until it took the lease itself.
-func TestLeaseFollowerRefuses(t *testing.T) {
+// The lease refuses the writes of the process that holds it alone: once
+// it could not renew for 25 seconds, the holder's own writes fail, and
+// those of a process that follows it go on, into the WAL the holder
+// uploads. Once the holder is killed, the follower takes the lock of the
+// staging and waits for the lease the holder left, and once it holds it,
+// it uploads every write of both.
+func TestLeaseFollowerTakesOver(t *testing.T) {
 	cfg, cnt := countingStore(t, leaseConfig(t))
 	name := onMachine(t)
 	a := startProc(t, cfg)
@@ -610,16 +612,14 @@ func TestLeaseFollowerRefuses(t *testing.T) {
 	time.Sleep(3 * testLeaseTiming.renew)
 	a.must("skew 26s")
 	c.must("skew 26s")
-	if _, err := c.do("exec INSERT INTO t VALUES (2)"); err == nil || !strings.Contains(err.Error(), ErrLeaseLost.Error()) {
-		t.Fatalf("a write of the follower past the deadline: %v, want ErrLeaseLost", err)
+	if _, err := a.do("exec INSERT INTO t VALUES (2)"); err == nil || !strings.Contains(err.Error(), ErrLeaseLost.Error()) {
+		t.Fatalf("a write of the holder past the deadline: %v, want ErrLeaseLost", err)
 	}
+	c.must("exec INSERT INTO t VALUES (3)")
 	cnt.down.Store(0)
-	waitOK(t, c, "exec INSERT INTO t VALUES (3)")
+	waitOK(t, a, "exec INSERT INTO t VALUES (4)")
 	a.kill()
 	c.must("skew 60s")
-	if _, err := c.do("exec INSERT INTO t VALUES (4)"); err == nil || !strings.Contains(err.Error(), ErrLeaseLost.Error()) {
-		t.Fatalf("a write of the follower past the deadline the killed holder left: %v, want ErrLeaseLost", err)
-	}
 	// It takes the lock of the staging, and waits for the lease the killed
 	// holder left, until 30s after it first saw it.
 	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(c.must("status"), `"Phase":"waiting-lease"`); time.Sleep(10 * time.Millisecond) {
@@ -628,12 +628,17 @@ func TestLeaseFollowerRefuses(t *testing.T) {
 		}
 	}
 	c.must("skew 91s")
-	waitOK(t, c, "exec INSERT INTO t VALUES (5)")
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(c.must("status"), `"Phase":"replicating"`); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the follower did not take over")
+		}
+	}
+	c.must("exec INSERT INTO t VALUES (5)")
 	if out := c.must("sync 10000"); out == "0" {
 		t.Fatal("no upload after the takeover")
 	}
-	if n := count(t, cfg, "t"); n != 3 {
-		t.Fatalf("%d rows in the replica, want 3", n)
+	if n := count(t, cfg, "t"); n != 4 {
+		t.Fatalf("%d rows in the replica, want 4", n)
 	}
 }
 
@@ -754,8 +759,8 @@ func TestLeaseOffNoCost(t *testing.T) {
 	if _, err := c.Head(context.Background(), path+"/"+leaseName); !errors.Is(err, s3.ErrNotFound) {
 		t.Errorf("lock.json: %v, want none", err)
 	}
-	if _, err := os.Stat(replhook.LeaseFileName(name)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("lease file: %v, want none", err)
+	if _, err := os.Stat(filepath.Join(name+"-replica", "lease")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a lease file: %v, want none", err)
 	}
 	if s := r.Status(); s.Lease != nil {
 		t.Errorf("Status.Lease: %+v, want nil", s.Lease)

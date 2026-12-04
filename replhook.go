@@ -205,8 +205,6 @@ func (l *writeLock) probe(path string) (held bool) {
 		return false
 	}
 	held = replhook.Held(path)
-	// Under a lease, also while no process holds it.
-	l.probeLease(path)
 	writeLocks.Lock()
 	l.mu.Lock()
 	if !l.attached && !l.follow && l.probed != held {

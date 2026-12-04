@@ -11,36 +11,29 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/liustack/sqlite/internal/replhook"
 )
 
-// leased gives the database name a lease file whose deadline is an hour
-// ahead, as a replicator that holds the lease of its replica does, and
-// returns it.
-func leased(t *testing.T, name string) *replhook.LeaseFile {
+// leased gives the database name a gate whose deadline is an hour ahead, as
+// a replicator that holds the lease of its replica does, and returns it.
+func leased(t *testing.T, name string) *replhook.Gate {
 	t.Helper()
-	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+	g := replhook.NewGate(name)
+	g.Set(replhook.Clock()+int64(time.Hour), replhook.Clock(), false)
+	if err := replhook.SetLease(name, g); err != nil {
 		t.Fatal(err)
 	}
-	f, ok, err := replhook.OpenLease(name, true)
-	if err != nil || !ok {
-		t.Fatalf("OpenLease: %v, %v", ok, err)
-	}
-	f.Set(replhook.Clock()+int64(time.Hour), 1, replhook.Clock(), false)
-	if err := replhook.SetLease(name, f); err != nil {
-		t.Fatal(err)
-	}
-	f.Release() // the driver keeps its own
-	return f
+	return g
 }
 
 // expire ends the lease of f, as when it was last renewed 26 seconds ago.
-func expire(f *replhook.LeaseFile) {
+func expire(g *replhook.Gate) {
 	now := replhook.Clock()
-	f.Set(now-int64(time.Second), 1, now-int64(26*time.Second), false)
+	g.Set(now-int64(time.Second), now-int64(26*time.Second), false)
 }
 
 func wantLeaseLost(t *testing.T, what string, err error) {
@@ -100,13 +93,13 @@ func TestLeaseRefusesWrites(t *testing.T) {
 		t.Fatalf("%d rows, want 1", n)
 	}
 
-	f.Set(replhook.Clock()+int64(time.Hour), 1, replhook.Clock(), false)
+	f.Set(replhook.Clock()+int64(time.Hour), replhook.Clock(), false)
 	mExec(t, db, `INSERT INTO t VALUES (4)`)
 	if n := countRows(t, db); n != 2 {
 		t.Fatalf("%d rows once renewed, want 2", n)
 	}
 
-	f.Set(0, 2, replhook.Clock(), true)
+	f.Set(0, replhook.Clock(), true)
 	_, err = db.Exec(`INSERT INTO t VALUES (5)`)
 	wantLeaseLost(t, "a write after the lease was taken", err)
 	if !errors.As(err, &e) || !e.Taken {
@@ -176,15 +169,14 @@ func lockOf(t *testing.T, name string) *writeLock {
 	return l
 }
 
-// Without a lease, a file has no lease file, its write lock no lease, and
-// its connections no commit hook.
+// Without a lease, a file has no gate, and its connections no commit hook.
 func TestNoLeaseNoGate(t *testing.T) {
 	name := mPath(t)
 	db := mOpen(t, name)
 	mExec(t, db, `CREATE TABLE t (x)`)
 	mExec(t, db, `INSERT INTO t VALUES (1)`)
-	if _, err := os.Stat(replhook.LeaseFileName(name)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("lease file: %v", err)
+	if _, err := os.Stat(name + "-replica"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s-replica: %v, want none", name, err)
 	}
 	l := lockOf(t, name)
 	l.mu.Lock()
@@ -202,32 +194,33 @@ func TestNoLeaseNoGate(t *testing.T) {
 	}
 }
 
-// A connection follows the lease file of its file as it is now: once the
-// lease file was ended and made again, a transaction of a connection that
-// was open all along is refused by the new one, and a connection of a file
-// whose lease ended has no commit hook from its next statement on.
-func TestLeaseGateFollowsFile(t *testing.T) {
+// A connection follows the gate of its file as it is now: once the gate
+// was taken away, a connection has no commit hook from its next statement
+// on, and once another was given, a transaction of a connection open all
+// along is refused by the new one.
+func TestLeaseGateFollowsSetLease(t *testing.T) {
 	ctx := context.Background()
 	name := mPath(t)
 	db := mOpen(t, name)
 	db.SetMaxOpenConns(1)
 	mExec(t, db, `CREATE TABLE t (x)`)
-	leased(t, name)
-	mExec(t, db, `INSERT INTO t VALUES (1)`)
-	if err := replhook.RemoveLease(name); err != nil {
+	expire(leased(t, name))
+	if _, err := db.Exec(`INSERT INTO t VALUES (1)`); err == nil {
+		t.Fatal("a write under an ended lease went through")
+	}
+	if err := replhook.SetLease(name, nil); err != nil {
 		t.Fatal(err)
 	}
 	mExec(t, db, `INSERT INTO t VALUES (2)`)
-	countRows(t, db) // the next statement drops the hook
 	l := lockOf(t, name)
 	writeLocks.Lock()
 	for _, c := range l.conns {
 		if c.leased != nil {
-			t.Error("a connection keeps the commit hook of a lease that ended")
+			t.Error("a connection keeps the commit hook of a gate taken away")
 		}
 	}
 	writeLocks.Unlock()
-	f := leased(t, name)
+	g := leased(t, name)
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -235,69 +228,57 @@ func TestLeaseGateFollowsFile(t *testing.T) {
 	if _, err := tx.Exec(`INSERT INTO t VALUES (3)`); err != nil {
 		t.Fatal(err)
 	}
-	expire(f)
-	wantLeaseLost(t, "the commit under the new lease file", tx.Commit())
-	if n := countRows(t, db); n != 2 {
-		t.Fatalf("%d rows, want 2", n)
+	expire(g)
+	wantLeaseLost(t, "the commit under the new gate", tx.Commit())
+	if n := countRows(t, db); n != 1 {
+		t.Fatalf("%d rows, want 1", n)
 	}
 }
 
-// A deadline written on another boot of the machine, or in another time
-// namespace, says nothing of this clock: writes are refused.
-func TestLeaseOtherBoot(t *testing.T) {
+// A renewal that writes a deadline ahead, as writes run beside it, never
+// makes one of them fail: the deadline goes from one value to the next
+// with nothing in between.
+func TestLeaseRenewalKeepsWrites(t *testing.T) {
 	name := mPath(t)
 	db := mOpen(t, name)
 	mExec(t, db, `CREATE TABLE t (x)`)
-	f := leased(t, name)
-	mExec(t, db, `INSERT INTO t VALUES (1)`)
-	f.SetBoot(f.Boot() + 1)
-	_, err := db.Exec(`INSERT INTO t VALUES (2)`)
-	wantLeaseLost(t, "a write under a deadline of another boot", err)
+	g := leased(t, name)
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for !stop.Load() {
+			now := replhook.Clock()
+			g.Set(now+int64(time.Minute), now, false)
+		}
+	})
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			for end := time.Now().Add(time.Second); time.Now().Before(end); {
+				if _, err := db.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+					errs <- err
+					return
+				}
+			}
+		})
+	}
+	time.Sleep(1100 * time.Millisecond)
+	stop.Store(true)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("a write as the lease renews: %v", err)
+	}
 }
 
-// RemoveLease ends a lease file without mapping it: on windows a mapped
-// file cannot be deleted.
-func TestRemoveLeaseNoMap(t *testing.T) {
+// A regular file where the staging folder of a replicated database would
+// be is nothing to a database that is not replicated: its writes go.
+func TestPlainBesideReplicaFile(t *testing.T) {
 	name := mPath(t)
-	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+	if err := os.WriteFile(name+"-replica", []byte("not a folder"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(replhook.LeaseFileName(name), make([]byte, 64), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := replhook.RemoveLease(name); err != nil {
-		t.Fatal(err)
-	}
-	if replhook.Mapped(name) {
-		t.Fatal("RemoveLease mapped the lease file")
-	}
-	if _, err := os.Stat(replhook.LeaseFileName(name)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the lease file: %v", err)
-	}
-}
-
-// A lease file is mapped while something of the process uses it: once the
-// last connection of its database closed, it is not, and windows lets it
-// be deleted.
-func TestLeaseUnmappedOnClose(t *testing.T) {
-	name := mPath(t)
-	db, err := sql.Open("sqlite", name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := mOpen(t, name)
 	mExec(t, db, `CREATE TABLE t (x)`)
-	leased(t, name)
-	mExec(t, db, `SELECT 1`)
-	if !replhook.Mapped(name) {
-		t.Fatal("not mapped while the database is open")
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if replhook.Mapped(name) {
-		t.Fatal("still mapped once the database closed")
-	}
-	if err := os.Remove(replhook.LeaseFileName(name)); err != nil {
-		t.Fatal(err)
-	}
+	mExec(t, db, `INSERT INTO t VALUES (1)`)
 }

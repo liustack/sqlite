@@ -282,14 +282,14 @@ func (c *Connector) setUp(conn *conn) error {
 	// after it not applied yet. alone, until the end of setUp sets it.
 	conn.alone = true
 	var attached bool
-	var lease *replhook.LeaseFile
+	var lease *replhook.Gate
 	if path := cc.Filename("main"); path != "" {
 		var err error
 		if conn.wl, err = openWriteLock(path, conn); err != nil {
 			return err
 		}
-		// Another process may replicate the file, or a lease may hold for
-		// it: the connection then writes as its replicator needs.
+		// Another process may replicate the file: the connection then
+		// writes as its replicator needs.
 		conn.wl.probe(path)
 		conn.wl.mu.Lock()
 		attached, conn.replGen, lease = conn.wl.replOn, conn.wl.replGen.Load(), conn.wl.lease

@@ -575,9 +575,9 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (_ *replicator
 	if err == nil && n.opt.lease {
 		err = r.takeLease(ctx, n, client, path)
 	} else if err == nil {
-		// A lease file of an earlier replicator that took a lease: the
-		// processes that read it refuse no write for it from now on.
-		err = replhook.RemoveLease(n.name)
+		// A gate of an earlier replicator of this process that took a
+		// lease goes.
+		err = replhook.SetLease(n.name, nil)
 	}
 	if err != nil {
 		lk.Unlock()
@@ -624,7 +624,7 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (_ *replicator
 	}
 	if r.lease != nil {
 		// Writes wait for the token, here too.
-		if err := replhook.SetLease(n.name, r.lease.file); err != nil {
+		if err := replhook.SetLease(n.name, r.lease.gate); err != nil {
 			return fail(err)
 		}
 		if err := r.fenceOrCatchUp(ctx, lk); err != nil {
@@ -730,18 +730,6 @@ func (n *node) follow(ctx context.Context) error {
 			if st.Lease != n.opt.lease {
 				unfollow()
 				return leaseMismatch(n.name, st.PID, st.Lease)
-			}
-			// The holder takes a lease: this process writes under it too.
-			if f, ok, err := replhook.OpenLease(n.name, false); err != nil {
-				unfollow()
-				return err
-			} else if ok {
-				err := replhook.SetLease(n.name, f)
-				f.Release() // the driver keeps its own
-				if err != nil {
-					unfollow()
-					return err
-				}
 			}
 			n.unfollow = unfollow
 			return nil
@@ -871,7 +859,7 @@ func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLoc
 			err = r.takeLease(ctx, n, client, path)
 		}
 	} else if err == nil {
-		err = replhook.RemoveLease(r.name)
+		err = replhook.SetLease(r.name, nil)
 	}
 	if err != nil {
 		lk.Unlock()
@@ -930,7 +918,7 @@ func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLoc
 		return fail(err)
 	}
 	if r.lease != nil {
-		if err := replhook.SetLease(r.name, r.lease.file); err != nil {
+		if err := replhook.SetLease(r.name, r.lease.gate); err != nil {
 			return fail(err)
 		}
 		// The check of verify, now, and the next TXID taken.
@@ -1161,7 +1149,6 @@ func (n *node) status() State {
 	st, ready, err := readyState(n.name)
 	var s State
 	s.Phase = PhaseFollowing
-	s.Lease = followedLease(n.name, st, ready)
 	switch {
 	case err != nil:
 		s.Err = err
