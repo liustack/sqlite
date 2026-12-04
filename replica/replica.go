@@ -21,8 +21,7 @@
 // replica into it first. Each commit reaches the store about a second later,
 // writes never wait for it, and db.Close uploads what is left.
 //
-// The replica is laid out as Litestream lays it out, so `litestream
-// restore` reads it too.
+// The replica is laid out as <path>/<level>/<min>-<max>.ltx, in LTX files.
 //
 // # One replicator per replica
 //
@@ -33,8 +32,7 @@
 // when it stops. A process of the driver that never calls Start does the
 // same while another replicates the database, but takes no lock to take
 // over. Across machines it is the program's job. S3 has no way to let
-// only the owner of a lease write, so no replicator can enforce it there,
-// Litestream included. What Start and the uploads do find is a second
+// only the owner of a lease write, so no replicator can enforce it there. What Start and the uploads do find is a second
 // replicator in normal running and after an outage: they stop it with
 // ErrConflict. In some races they do not, such as when the old machine
 // still runs while a new one takes over. Two histories may then end up in the replica: a
@@ -47,8 +45,7 @@
 //
 // At picks files by the time in their headers, which comes from the clock
 // of the machine that staged them. Restore checks the first file it leaves
-// out of each level and trusts the times of the rest, as litestream restore
-// does. If that clock went back, a restore to a time may give a state a
+// out of each level and trusts the times of the rest. If that clock went back, a restore to a time may give a state a
 // little before or after it. A restore to a TXID or to the latest state
 // does not use the times.
 package replica

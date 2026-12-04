@@ -16,7 +16,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -592,87 +591,10 @@ func TestBackground(t *testing.T) {
 	}
 }
 
-// `litestream restore` reads the replica: the latest state, and an earlier
-// TXID. LITESTREAM names the binary (v0.5.18), else the test is skipped.
-// litestreamBin is the litestream binary of LITESTREAM, "" when it is not
-// set. With S3_TEST_REQUIRED it must be.
-func litestreamBin(t *testing.T) string {
-	t.Helper()
-	bin := os.Getenv("LITESTREAM")
-	if bin == "" && os.Getenv("S3_TEST_REQUIRED") != "" {
-		t.Fatal("LITESTREAM is not set, and S3_TEST_REQUIRED is")
-	}
-	return bin
-}
-
-// litestreamRestore has litestream restore the replica of cfg with args,
-// and returns the file it wrote, "" without LITESTREAM.
-func litestreamRestore(t *testing.T, cfg config, args ...string) string {
-	t.Helper()
-	out, err := litestreamTry(t, cfg, args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
-
-// litestreamTry is litestreamRestore, with the error of litestream.
-func litestreamTry(t *testing.T, cfg config, args ...string) (string, error) {
-	t.Helper()
-	bin := litestreamBin(t)
-	if bin == "" {
-		return "", nil
-	}
-	cr, err := cfg.Credentials.Credentials(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(t.TempDir(), "restored.db")
-	cmd := exec.Command(bin, append(append([]string{"restore", "-o", out}, args...), cfg.URL)...)
-	cmd.Env = append(os.Environ(), "AWS_ACCESS_KEY_ID="+cr.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+cr.SecretAccessKey)
-	if b, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("litestream restore %v: %v\n%s", args, err, b)
-	}
-	return out, nil
-}
-
-func TestLitestreamRestore(t *testing.T) {
-	if litestreamBin(t) == "" {
-		t.Skip("LITESTREAM is not set")
-	}
-	cfg := testConfig(t)
-	name, points := history(t, cfg)
-	restore := func(args ...string) string { t.Helper(); return litestreamRestore(t, cfg, args...) }
-	theirs := restore()
-	if got, want := dump(t, theirs), dump(t, name); got != want {
-		t.Fatalf("litestream restored\n%s\nthe database\n%s", got, want)
-	}
-	ours, _ := restoreTo(t, cfg, restoreAt{})
-	sameFile(t, ours, theirs)
-	// The same bytes at every TXID, and at the time after each.
-	for _, p := range points {
-		ours, _ := restoreTo(t, cfg, restoreAt{TXID: p.txid})
-		theirs := restore("-txid", fmt.Sprintf("%016x", p.txid))
-		sameFile(t, ours, theirs)
-		if got := dump(t, theirs); got != p.dump {
-			t.Fatalf("litestream restored at TXID %d\n%s\nthen\n%s", p.txid, got, p.dump)
-		}
-		// litestream restore refuses a time after the last file.
-		if p.txid != points[len(points)-1].txid {
-			ours, _ = restoreTo(t, cfg, restoreAt{At: p.at})
-			sameFile(t, ours, restore("-timestamp", p.at.UTC().Format(time.RFC3339Nano)))
-		}
-	}
-}
-
-// sameFile checks that the files a and b hold the same bytes, nothing when
-// b is "" (litestream restore did not run). It is called before either is
-// opened.
+// sameFile checks that the files a and b hold the same bytes. It is called
+// before either is opened.
 func sameFile(t *testing.T, a, b string) {
 	t.Helper()
-	if b == "" {
-		return
-	}
 	ab, err := os.ReadFile(a)
 	if err != nil {
 		t.Fatal(err)

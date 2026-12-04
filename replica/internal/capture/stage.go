@@ -28,9 +28,8 @@ import (
 	"github.com/liustack/sqlite/internal/replhook"
 )
 
-// The staging folder holds the LTX files captured and not yet uploaded, as
-// Litestream lays a replica out: <db>-replica/ltx/0/<min>-<max>.ltx, so that
-// `litestream restore file://<db>-replica` also reads it.
+// The staging folder holds the LTX files captured and not yet uploaded:
+// <db>-replica/ltx/0/<min>-<max>.ltx.
 
 // StageDir is the folder of the level 0 files of the database path.
 func StageDir(path string) string { return filepath.Join(path+"-replica", "ltx", "0") }
@@ -99,8 +98,8 @@ func setWALPos(h *ltx.Header, salt [8]byte, from, to uint32) {
 
 // stageFile writes the LTX file of header h into dir: pages calls put for
 // each page in order and returns the post-apply checksum. The file is
-// written to a temporary name, synced, given the time of h (which Litestream
-// reads as the time of the file), renamed and its folder synced. placed is
+// written to a temporary name, synced, given the time of h (the time of the file), renamed and its
+// folder synced. placed is
 // true once it has its name, even when the folder then fails to sync: the
 // TXID is taken, and another file must not get it. size is the size of the
 // file.
