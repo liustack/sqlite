@@ -131,15 +131,18 @@ func TestNoOutput(t *testing.T) {
 	if full.Err == nil || full.Path != rep.name || full.Point.TXID == 0 {
 		t.Fatalf("the event of the full copy: %+v", full)
 	}
-	// Another program writes and checkpoints: a full copy.
+	// Another program writes and checkpoints: a full copy. A step that
+	// staged its write before the checkpoint makes none: it writes again.
 	before := len(got.kinds())
-	checkpointOutside(t, rep.name, "INSERT INTO t VALUES (99)")
-	run(t, db, "INSERT INTO t VALUES (4)")
-	if _, err := Sync(context.Background(), db); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Contains(got.kinds()[before:], EventFullCopy) {
-		t.Fatalf("no full copy after another program checkpointed: %v", got.kinds())
+	for i := 0; !slices.Contains(got.kinds()[before:], EventFullCopy); i++ {
+		if i == 20 {
+			t.Fatalf("no full copy after another program checkpointed: %v", got.kinds())
+		}
+		checkpointOutside(t, rep.name, "INSERT INTO t VALUES (99)")
+		run(t, db, "INSERT INTO t VALUES (4)")
+		if _, err := Sync(context.Background(), db); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s, err := Status(db)
 	if err != nil || s.FullCopies < 2 || s.LastFullCopy.IsZero() || s.Phase != PhaseReplicating {
