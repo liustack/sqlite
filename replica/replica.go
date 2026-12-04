@@ -213,14 +213,16 @@ type replicator struct {
 	path   string // of the replica in the bucket
 	name   string // the database, as SQLite names it
 	file   os.FileInfo
-	c      *capture.Capturer
+	// c is set under mu: sqlite.Stats and the capturer's reports (Status,
+	// saveState) may read it as start opens one again (catchUp).
+	c *capture.Capturer
 
 	// What start found and did.
 	end remoteEnd // where the replica ended, or ends once the staged files it uploads are in
 	// at is the state of the replica the database was at with no file
 	// staged, when start went on from there (capture.Plan.At), for the
 	// state file: a process that takes over with nothing staged goes on
-	// from it.
+	// from it. Set under stateMu, as the state file reads it.
 	at        *capture.Restart
 	restored  *restored
 	resized   error // why the restored database is staged whole: its page size changed
@@ -706,7 +708,7 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 			return err
 		}
 	}
-	r.c = c
+	r.setCapturer(c)
 	return nil
 }
 
@@ -881,7 +883,7 @@ func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLoc
 		uploaded = ltx.TXID(old.Latest)
 		r.status.Latest = Point{TXID: old.Latest, Time: old.LatestTime}
 		if old.AtTXID > 0 {
-			r.at = &capture.Restart{TXID: ltx.TXID(old.AtTXID), Post: ltx.Checksum(old.AtPost)}
+			r.setAt(&capture.Restart{TXID: ltx.TXID(old.AtTXID), Post: ltx.Checksum(old.AtPost)})
 		}
 	}
 	r.status.Phase = PhaseReplicating
@@ -889,7 +891,7 @@ func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLoc
 		lk.Unlock()
 		return err
 	}
-	r.c, err = capture.Open(ctx, r.name, capture.Options{
+	c, err := capture.Open(ctx, r.name, capture.Options{
 		Interval:         r.opt.syncInterval,
 		CheckpointFrames: r.opt.checkpointFrames,
 		Limit:            r.opt.stagingLimit,
@@ -910,6 +912,7 @@ func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLoc
 	if err != nil {
 		return err
 	}
+	r.setCapturer(c)
 	fail := func(err error) error {
 		r.c.Close()
 		r.c.Unlock()
@@ -1214,7 +1217,7 @@ func (r *replicator) writeStateHeld() error {
 		s.AtTXID, s.AtPost = uint64(r.at.TXID), uint64(r.at.Post)
 	}
 	var st State
-	if r.c != nil {
+	if r.capturer() != nil {
 		st = r.Status()
 	} else {
 		r.mu.Lock()
@@ -1339,19 +1342,20 @@ func (r *replicator) setStatus(f func(*State)) {
 func (r *replicator) Status() State {
 	r.mu.Lock()
 	s := r.status
+	c := r.c
 	r.mu.Unlock()
-	s.Pending = r.c.Pending()
-	s.Lag = r.c.Lag(time.Now())
+	s.Pending = c.Pending()
+	s.Lag = c.Lag(time.Now())
 	s.Replicator = os.Getpid()
 	if errors.Is(s.Err, ErrConflict) && s.Phase == PhaseReplicating {
 		s.Phase = PhaseStopped
 	}
-	if stopped := r.c.Stopped(); stopped != nil && !errors.Is(s.Err, ErrConflict) {
+	if stopped := c.Stopped(); stopped != nil && !errors.Is(s.Err, ErrConflict) {
 		s.Err = fromCapture(stopped)
 	}
 	if s.Err == nil {
 		// Nothing new to upload while staging fails.
-		s.Err = r.c.Failing()
+		s.Err = c.Failing()
 	}
 	if r.lease != nil {
 		s.Lease = r.lease.status()
@@ -1532,13 +1536,13 @@ func (r *replicator) plan(ctx context.Context, st capture.State) (capture.Plan, 
 	case first:
 		return capture.Plan{Restart: &capture.Restart{}}, nil
 	case at:
-		r.at = &end
+		r.setAt(&end)
 		return capture.Plan{At: &end}, nil
 	case filledAt:
 		// A copy into this database did not get to its end: the database
 		// is the state copied, but for page 1. Anything else was written by
 		// another writer, and is never taken for the next state.
-		r.at = &end
+		r.setAt(&end)
 		return capture.Plan{At: &end, Page1: f.Page1}, nil
 	case fill:
 		return r.fill(ctx, st)
@@ -1710,4 +1714,25 @@ func dropLeftovers(name string) error {
 		}
 	}
 	return nil
+}
+
+// setCapturer makes c the capturer of r.
+func (r *replicator) setCapturer(c *capture.Capturer) {
+	r.mu.Lock()
+	r.c = c
+	r.mu.Unlock()
+}
+
+// capturer is the capturer of r, for what may run as start opens one.
+func (r *replicator) capturer() *capture.Capturer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.c
+}
+
+// setAt sets r.at, which the state file reads.
+func (r *replicator) setAt(at *capture.Restart) {
+	r.stateMu.Lock()
+	r.at = at
+	r.stateMu.Unlock()
 }

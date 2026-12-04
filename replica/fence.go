@@ -199,9 +199,14 @@ func (r *replicator) catchUp(ctx context.Context, lk *capture.StagingLock) error
 		lk.Unlock()
 		return err
 	}
-	r.over, r.restored, r.resized, r.dropFill, r.at, r.fenceTXID = post, nil, nil, false, nil, 0
+	r.over, r.restored, r.resized, r.dropFill, r.fenceTXID = post, nil, nil, false, 0
+	r.setAt(nil)
 	defer func() { r.over = 0 }()
-	return r.open(ctx, lk)
+	if err := r.open(ctx, lk); err != nil {
+		return err
+	}
+	// The capturer closed took the file out of sqlite.Stats.
+	return replhook.SetStats(r.name, r.stats)
 }
 
 // leaseMismatch is the error of a process that follows, or takes over,

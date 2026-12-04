@@ -27,6 +27,7 @@ import (
 
 	"github.com/superfly/ltx"
 
+	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
@@ -353,6 +354,56 @@ func TestLeaseTokenRace(t *testing.T) {
 	syncNow(t, &testReplica{rb, b})
 	if n := count(t, cfg, "t"); n != 3 {
 		t.Fatalf("%d rows in the replica, want 3", n)
+	}
+}
+
+// A Start that brings the database to the replica's new end (a catch up)
+// still reports to sqlite.Stats once ready, and what sqlite.Stats reads
+// meanwhile is never torn (go test -race).
+func TestLeaseCatchUpStats(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.lease, cfg.manual = true, true
+	a := openApp(t, onMachine(t))
+	freeze, _ := frozen()
+	ra := startOn(t, a, cfg, freeze)
+	run(t, a, "INSERT INTO t VALUES (1)")
+	syncNow(t, &testReplica{ra, a})
+	run(t, a, "INSERT INTO t VALUES (2)")
+	if err := ra.c.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	skew(t, 31*time.Second)
+	name := filepath.Join(t.TempDir(), "app.db")
+	b := openApp(t, name)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				sqlite.Stats()
+			}
+		}
+	})
+	var once sync.Once
+	startAfterSilence(t, b, cfg, func(o *options) {
+		o.fenceHook = func() {
+			once.Do(func() {
+				if err := ra.Sync(context.Background()); err != nil {
+					t.Errorf("the old holder's upload: %v", err)
+				}
+			})
+		}
+	})
+	close(stop)
+	wg.Wait()
+	if n := rows(t, b); n != 2 {
+		t.Fatalf("%d rows, want 2: no catch up", n)
+	}
+	if f := reported(t, name); f == nil || f.Replica == nil {
+		t.Fatalf("sqlite.Stats after a catch up: %+v, want the replica", f)
 	}
 }
 
