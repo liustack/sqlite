@@ -5,7 +5,7 @@ read_when:
   - 想决定要不要改事务开始的方式（_txlock）
   - 要写一个先读后写的事务
   - 被问到 SQLite 能不能承受很多写者同时写
-translatedFrom: b1b5c334f45e
+translatedFrom: eef7f3aadfee
 ---
 
 # database is locked
@@ -79,7 +79,7 @@ tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 
 照上面做了以后，`database is locked`（`sqlite.BUSY`）只会是下面几种情况之一：
 
-- **写入快过磁盘能提交的速度**，而且持续得比 `busy_timeout` 还久。这是真的过载了：给请求回一个「稍后再试」的错误，或者少放一些写进来。把 `busy_timeout` 调长（`_pragma=busy_timeout(10000)`），也只是对着同一块磁盘等得更久。但它仍要远大于几次检查点加起来的时间，因为磁盘慢也会拉长等锁的时间：一个写要等正在跑的检查点、排在它前面的写，以及这些写带来的检查点，而检查点会给库文件刷盘。用 `sqlite.Stats()` 里的 `WAL.CheckpointTime` 除以 `WAL.Checkpoints`，就知道一次检查点要多久（见 [wal-growth.zh-CN.md](wal-growth.zh-CN.md)）。
+- **写入快过磁盘能提交的速度**，而且持续得比 `busy_timeout` 还久。这是真的过载了：给请求回一个「稍后再试」的错误，或者少放一些写进来。把 `busy_timeout` 调长（`_pragma=busy_timeout(10000)`），也只是对着同一块磁盘等得更久。但它仍要远大于几次检查点加起来的时间，因为磁盘慢也会拉长等锁的时间：一个写要等正在跑的检查点、排在它前面的写，以及这些写带来的检查点，而检查点会给库文件刷盘。一次慢的提交就够了：负载高的共享磁盘上，一次刷盘可能要好几秒，排在这次提交后面的写，如果这次刷盘用了和 `busy_timeout` 一样久，就会失败，哪怕只有另外一个写者。用 `sqlite.Stats()` 里的 `WAL.CheckpointTime` 除以 `WAL.Checkpoints`，就知道一次检查点要多久（见 [wal-growth.zh-CN.md](wal-growth.zh-CN.md)）。
 - **别的进程也在写同一个文件**，比如定时任务、迁移或 `sqlite3` 命令行。驱动是按一个数据库文件只由一个进程使用来设计的，写者的队伍只排在这个进程里面。两个进程都用这个驱动、数据库是 WAL 模式时，一边全速写，另一边的短事务也不到一秒就能拿到锁，以前可能要等几秒，甚至等满整个 `busy_timeout`：两边被挡住时都每毫秒试一次。磁盘刷盘慢的话，两边的写仍可能要等上一两次检查点，因为检查点要给库文件刷盘：在有些 Windows 机器上，一次就接近一秒。用 `sqlite.Stats()` 里的 `WAL.CheckpointTime` 除以 `WAL.Checkpoints`，就知道一次检查点要多久。两个进程都长时间不停地写，不是这个驱动适合的用法：这时 WAL 可能一直回不到开头，越来越长（[wal-growth.zh-CN.md](wal-growth.zh-CN.md#什么情况下还是会涨)），等待也跟着变长。长事务是另一回事。迁移拿着写锁的时候，比如在一个事务里建索引、改一张大表，你服务里的每个写都要等它，等满自己的 `busy_timeout` 就报 `database is locked`。把迁移拆成短事务，每个几千行，或者挑服务不写的时候跑。用别的驱动的进程、`sqlite3` 命令行或其他工具，每次试之间照 SQLite 的方式睡：这个进程全速写的时候，它可能要等满自己的 `busy_timeout`，也不保证不报 `database is locked`。SQLite 的锁仍然保证数据安全。给这样的进程也设上 `busy_timeout`，命令行里是 `.timeout 5000`：不设的话，只要服务正拿着锁，命令行马上就报 `database is locked`。在一台机器上，服务每秒写 1 万行时，命令行的写不加 `.timeout` 大约三次失败一次。加了 `.timeout 5000`，从低负载到服务全速写一共试了 700 次，一次没失败，最长等了 2.4 秒。事务也要写短。
 - **数据库是用 `_txlock=deferred` 打开的，又有事务先读后写。** 要从 `BEGIN` 起把整个事务重跑，不能只重跑失败的那一句。更好的办法是去掉 `_txlock=deferred`。
 - **没标只读的事务跑得比 `busy_timeout` 还久**，比如用普通的 `db.Begin()` 开始的报表或导出。它从头到尾拿着写锁。用 `sql.TxOptions{ReadOnly: true}` 开始它。
