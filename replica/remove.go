@@ -21,6 +21,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
+	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -112,21 +113,16 @@ func RemoveLocal(ctx context.Context, name string, store Store) (movedTo string,
 	return dir, moveAside(name, dir, db, lk)
 }
 
-// resolvedName is name with its symbolic links followed, as SQLite names the
-// file it opens: the files RemoveLocal removes are those SQLite uses. A
-// name that links to no file is refused.
+// resolvedName is the name SQLite gives the file it opens at name (its
+// xFullPathname): the files RemoveLocal removes are those SQLite uses, and
+// the name it lets itself open with (replhook.AllowOpen) is the one the
+// open of the database is checked with (replhook.OpenGuard). On unix that
+// follows each symbolic link as it comes, so that ".." after a link is
+// taken from the folder the link points to. Windows follows none.
 func resolvedName(name string) (string, error) {
-	abs, err := filepath.Abs(name)
-	if err != nil {
-		return "", err
-	}
-	dir, base := filepath.Split(abs)
-	if dir, err = filepath.EvalSymlinks(dir); err != nil {
-		return "", err
-	}
-	p := filepath.Join(dir, base)
-	if fi, err := os.Lstat(p); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
-		return filepath.EvalSymlinks(p)
+	p, rc := vfs.FullPathname(name)
+	if rc != vfs.OK && rc != vfs.OKSymlink {
+		return "", fmt.Errorf("replica: %s: SQLite cannot name the file (result code %d)", name, rc)
 	}
 	return p, nil
 }

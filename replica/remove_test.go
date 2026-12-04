@@ -18,6 +18,7 @@ import (
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/vfs"
 )
 
 // replicated makes the database name with queries, replicates it and
@@ -78,6 +79,18 @@ func movedAside(t *testing.T, name, movedTo string, err error, want string) {
 	if left := localFiles(name); len(left) != 0 {
 		t.Fatalf("left: %v", left)
 	}
+}
+
+// sqliteName is the name SQLite gives the file it opens at name, which
+// RemoveLocal works with and names its folder after: on macOS t.TempDir()
+// is under /var, a link to /private/var.
+func sqliteName(t *testing.T, name string) string {
+	t.Helper()
+	p, rc := vfs.FullPathname(name)
+	if rc != vfs.OK && rc != vfs.OKSymlink {
+		t.Fatalf("FullPathname %s: %d", name, rc)
+	}
+	return p
 }
 
 // Two databases whose pages are the same but for two of them swapped have
@@ -194,8 +207,9 @@ func TestRemoveLocalMoveGoesOn(t *testing.T) {
 	}
 	want := dump(t, name)
 	stop := errors.New("stopped")
+	opened := sqliteName(t, name)
 	movingHook = func(f string) error {
-		if f == name+"-replica" {
+		if f == opened+"-replica" {
 			return stop
 		}
 		return nil
@@ -300,7 +314,7 @@ func TestRemoveLocalFolderNotMade(t *testing.T) {
 		t.Fatal(err)
 	}
 	movedTo, err := RemoveLocal(context.Background(), name, cfg.store())
-	if movedTo != dir {
+	if dir = filepath.Join(filepath.Dir(sqliteName(t, name)), filepath.Base(dir)); movedTo != dir {
 		t.Fatalf("RemoveLocal moved into %q, the note says %q (%v)", movedTo, dir, err)
 	}
 	movedAside(t, name, movedTo, err, want)
@@ -353,5 +367,54 @@ func TestRemoveLocalKilledThenOpened(t *testing.T) {
 	var n int
 	if err := moved.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
 		t.Fatalf("the database moved aside holds %d rows (%v), want 2", n, err)
+	}
+}
+
+// RemoveLocal of a database in a linked folder acts on the files SQLite
+// opens at that name, named as SQLite names them: also with ".." after the
+// link, which SQLite takes from the folder the link points to, and on
+// windows, where SQLite follows no link. A move aside that stopped at its
+// first file goes on the next time, which opens the database while the
+// note of the move keeps every other open out.
+func TestRemoveLocalLinkedFolder(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "real", "sub")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("no symbolic link here: %v", err)
+	}
+	// Not reached: the files are moved aside.
+	down := Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"}
+	sep := string(filepath.Separator)
+	for _, name := range []string{link + sep + "app.db", link + sep + ".." + sep + "up.db"} {
+		setUp(t, name, "INSERT INTO t VALUES (1)")
+		want := dump(t, name)
+		opened := sqliteName(t, name)
+		stop := errors.New("stopped")
+		movingHook = func(f string) error {
+			if f == opened {
+				return stop
+			}
+			return nil
+		}
+		ctx := context.Background()
+		movedTo, err := RemoveLocal(ctx, name, down)
+		movingHook = nil
+		if !errors.Is(err, stop) || filepath.Dir(movedTo) != filepath.Dir(opened) {
+			t.Fatalf("RemoveLocal of %s: %q %v, want it stopped as it moved %s", name, movedTo, err, opened)
+		}
+		again, err := RemoveLocal(ctx, name, down)
+		if err != nil || again != movedTo {
+			t.Fatalf("RemoveLocal of %s again: %q %v, the first moved into %q", name, again, err, movedTo)
+		}
+		if got := dump(t, filepath.Join(movedTo, filepath.Base(opened))); got != want {
+			t.Fatalf("moved aside\n%s\nwant\n%s", got, want)
+		}
+		if left := localFiles(opened); len(left) != 0 {
+			t.Fatalf("left: %v", left)
+		}
 	}
 }
