@@ -1079,25 +1079,44 @@ func prefetchRenewRetryTrial(takeSync, trySync time.Duration) func(t *testing.T,
 		// or after a try that found nothing held as the take had not ended.
 		// That the take had not ended needs the disk to explain it too. A
 		// try counts when it ended wait before at or earlier: one that
-		// ended as the cancel came is the late one.
+		// ended as the cancel came is the late one. The driver paces each
+		// try from when the one before started: a try that came late, as
+		// the process could not run, puts those after it later too, by as
+		// much of its delay as the disk or a stall explains, and no more.
 		take := at.Add(-(lease - renew))
-		due := take.Add(renew + 3*wait)
+		due := take.Add(renew)
 		fails := 0
+		var seen []string
 		for _, try := range rw.all() {
 			if !try.end.Before(at.Add(-wait)) {
 				break
 			}
+			if late := try.start.Sub(due); late > 0 {
+				lost, _ := tr.held(due, try.start)
+				due = due.Add(min(late, lost))
+			}
 			switch {
 			case try.failed:
 				fails++
+				due = due.Add(wait << (fails - 1))
+				seen = append(seen, fmt.Sprintf("%v failed", try.start.Sub(take).Round(time.Millisecond)))
 			case fails == 0:
 				tr.late("a renewal found the take not ended", take, try.start, 0, wait)
-				due = try.start.Add(renew + 3*wait)
+				due = try.start.Add(renew)
+				seen = append(seen, fmt.Sprintf("%v found nothing", try.start.Sub(take).Round(time.Millisecond)))
 			default:
 				due = try.start.Add(renew)
+				seen = append(seen, fmt.Sprintf("%v worked", try.start.Sub(take).Round(time.Millisecond)))
 			}
 		}
-		tr.heldSince(what+": a was cancelled or b and c went back", due, at, wait)
+		// The tries that fail and are still to come: wait, then twice wait.
+		switch fails {
+		case 0:
+			due = due.Add(3 * wait)
+		case 1:
+			due = due.Add(2 * wait)
+		}
+		tr.heldSince(fmt.Sprintf("%s: a was cancelled or b and c went back (tries from the take: %s)", what, strings.Join(seen, ", ")), due, at, wait)
 	}
 }
 
