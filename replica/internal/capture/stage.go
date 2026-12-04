@@ -478,6 +478,19 @@ func takeLock(name, path string) (*os.File, error) {
 	return f, nil
 }
 
+// lockFile takes the lock of the open lock file f, without waiting, as
+// every process takes the locks of the staging (replhook.LockExclusive).
+func lockFile(f *os.File) error {
+	ok, err := replhook.LockExclusive(f)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errStagedElsewhere
+	}
+	return nil
+}
+
 // CompactDir is the folder the replicator compacts in. Open removes it.
 func CompactDir(path string) string { return filepath.Join(path+"-replica", "ltx", "compact") }
 

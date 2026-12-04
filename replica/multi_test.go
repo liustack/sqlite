@@ -217,8 +217,11 @@ func procHelper() int {
 			// process that starts holds it once the lock of the start went.
 			var f *os.File
 			if f, err = os.OpenFile(filepath.Join(arg+"-replica", "lock"), os.O_RDWR|os.O_CREATE, 0o600); err == nil {
-				if err = lockForTest(f); err == nil {
+				var ok bool
+				if ok, err = replhook.LockExclusive(f); ok {
 					out = "held"
+				} else if err == nil {
+					err = errors.New("the lock of the staging is held")
 				}
 			}
 		case "probe":
