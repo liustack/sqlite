@@ -1,4 +1,4 @@
-<!-- translatedFrom: b383f8745b65 -->
+<!-- translatedFrom: 94c740202b90 -->
 # 上游
 
 [English](upstream.md) · 简体中文
@@ -32,6 +32,32 @@
 
 升级后，SQLite 可能会调用新的 libc 函数。从同一个提交的 musl 里取它：加进 `engine/libc/vendor.sh` 的列表，对着那个提交的 musl 检出运行脚本，再在对应的标准 C 头文件里声明它（比如 `memchr` 放在 `string.h`）。
 
+## Go 版本
+
+驱动能用 Go 1.26.6 以及 Go 1.27 的所有补丁版本构建，不需要 cgo，也不用 C 编译器。CI 每天在每个平台上，用 Go 1.26.6 和每个小版本最新的补丁版各跑一遍测试，所以新补丁版出来当天就会测到。
+
+补丁版本从不挡。只有 Go 的新小版本（下一个是 Go 1.28，Go 每年 2 月和 8 月各发一个）在核对完之前会挡住构建。它的每个候选版 CI 都会跑测试，Go 正式发布后 1 到 2 天内，驱动会发补丁版放开。
+
+### 为什么挡新小版本
+
+SQLite 的 C 由 LLVM 编成 Go 汇编，提交在仓库里。这些汇编依赖 Go 1 兼容承诺管不到的细节：栈怎么排、运行时用哪些寄存器、链接器起什么名字。新小版本可能改掉它们而不报编译错误，那样程序可能在运行时出错。所以构建会带着明确的错误停下，等新 Go 核对过再放开。Go 自己的 crypto 和 math 包也带汇编，也是每个版本都要核对。
+
+### 等不及怎么办
+
+加 `-tags sqlite_anygo` 跳过检查，风险自担：
+
+```sh
+go build -tags sqlite_anygo ./...
+```
+
+### 怎么知道新 Go 已经支持
+
+[CHANGELOG.md](../CHANGELOG.md) 会写哪个版本放开了它。然后：
+
+```sh
+go get github.com/liustack/sqlite@latest
+```
+
 ## 升级 Go
 
 `internal/csqlite` 的 Go 汇编是用 Go 1.27.2 生成的，在 Go 1.26 和 1.27 上测试过。`go.mod` 要求 1.26.6 或更新。更新的 Go 会被 `internal/goversion` 拦下构建（`newer.go` 的构建行是 `go1.28 && !sqlite_anygo`），因为汇编还没在那个版本上验证过。加 `-tags sqlite_anygo` 可以绕过这个检查。汇编依赖 Go 里不在 Go 1 兼容承诺之内的细节：
@@ -57,4 +83,4 @@
 
 最低支持 Go 1.26.6，对应 `go.mod` 的 `go` 行。1.26.6 之前，复制 goroutine 的栈时，被 Go 注入调用的栈帧（比如出错的生成函数被注入 `sigpanic`）会留着指向旧栈的帧指针，执行跟踪器和 block、mutex 两种 profile 可能顺着它读（`runtime/stack.go` 的 `adjustframe`）。Go 1.26 的 `database/sql` 没有 `RowsColumnScanner`，所以 `Scan` 通过 `Next` 读行，分配的内存更多（`scan_go127.go` 只在 Go 1.27 上编译）。结果是一样的。
 
-`scripts/go-versions.sh` 会用最低 Go 版本，以及到 `internal/goversion` 拦下的版本为止每个小版本的最新补丁版，各跑一遍测试。每周的 `go-latest` 工作流会在每个平台上跑这个脚本，还会用最新稳定版 Go 加 `sqlite_anygo` 跑测试，尽早发现会弄坏汇编、且测试能看出来的 Go 版本。
+`scripts/go-versions.sh` 会用最低 Go 版本，以及到 `internal/goversion` 拦下的版本为止每个小版本的最新补丁版，各跑一遍测试。每天的 `go-latest` 工作流会在每个平台上跑这个脚本，也会拿 `internal/goversion` 拦下的那个 Go 的最新候选版（加 `sqlite_anygo`，`GO_VERSIONS_NEXT=1` 会给出它的名字）跑一遍，还会用最新稳定版 Go 加 `sqlite_anygo` 跑测试，尽早发现会弄坏汇编、且测试能看出来的 Go 版本。

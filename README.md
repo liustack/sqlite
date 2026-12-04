@@ -226,7 +226,12 @@ Subscriptions, dead messages, what the queue keeps and its limits: [A queue in t
 go get github.com/liustack/sqlite
 ```
 
-Go 1.26.6 to 1.27 (see [Moving to a new Go](docs/upstream.md#moving-to-a-new-go)). linux, darwin and windows, on amd64 and arm64.
+Works with Go 1.26.6 and every Go 1.27 patch release. No cgo and no C compiler: it builds with `CGO_ENABLED=0` and cross-compiles like ordinary Go code.
+
+A patch release of Go works the day it comes out, and it is tested that day. Only a new minor release (Go 1.28 next, Go ships one in February and one in August) stops the build until it is checked. Checking starts at its first release candidate, and a patch release of the driver lets it build within 1 to 2 days of Go's release. To build before then, `-tags sqlite_anygo` builds anyway, at your own risk. See [Go versions](docs/upstream.md#go-versions) for why.
+
+linux, darwin and windows, on amd64 and arm64. A build for any other target stops at compile time with an error that names them.
+
 
 ## Use
 

@@ -1,4 +1,4 @@
-<!-- translatedFrom: 4fce7a7f7a41 -->
+<!-- translatedFrom: 1e9dde1e23ac -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -227,7 +227,11 @@ err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
 go get github.com/liustack/sqlite
 ```
 
-需要 Go 1.26.6 到 1.27（见[升级 Go](docs/upstream.zh-CN.md#升级-go)）。支持 linux、darwin、windows 的 amd64 和 arm64。
+支持 Go 1.26.6 以及 Go 1.27 的所有补丁版本。不需要 cgo，也不用 C 编译器，`CGO_ENABLED=0` 就能构建，和普通 Go 代码一样交叉编译。
+
+Go 的补丁版本出来当天就能用，也是当天就测。只有 Go 的新小版本（下一个是 Go 1.28，Go 每年 2 月和 8 月各发一个）在核对完之前会挡住构建。核对从它的第一个候选版开始，Go 正式发布后 1 到 2 天内，驱动会发补丁版放开。等不及的话，加 `-tags sqlite_anygo` 照样能构建，风险自担。原因见 [Go 版本](docs/upstream.zh-CN.md#go-版本)。
+
+支持 linux、darwin、windows 的 amd64 和 arm64。在其他平台上构建会在编译时停下，错误里写明支持的平台。
 
 ## 使用
 

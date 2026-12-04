@@ -3,20 +3,26 @@
 # Use of this source code is governed by the MIT license in LICENSE at the
 # root of this repository.
 
-# Once a week, the tests on the newest stable Go (job engine), and on each Go
-# release the module lets build (job releases, scripts/go-versions.sh). The
-# generated assembly depends on details inside Go (stack layout, the
-# runtime's use of registers, linker names), and a new Go release can change
-# them. A failure of the job engine is a warning for us to read, not a check
-# for merging, and it only sees the breaks the tests see. A Go newer than
-# the one the engine was checked with stops the build (internal/goversion),
-# so that job builds with sqlite_anygo.
+# Each day, the tests on the newest stable Go (job engine), on each Go
+# release the module lets build (job releases, scripts/go-versions.sh), and
+# on the newest release candidate or beta of the next Go (job next), so that
+# the next Go is checked before it is released. The generated assembly
+# depends on details inside Go (stack layout, the runtime's use of
+# registers, linker names), and a new Go release can change them. A
+# failure of the job engine is a warning for us to read, not a check for
+# merging, and it only sees the breaks the tests see. A Go newer than the
+# one the engine was checked with stops the build (internal/goversion), so
+# that job builds with sqlite_anygo.
 name: go-latest
 
 on:
   schedule:
-    - cron: "23 3 * * 1"
+    - cron: "23 3 * * *"
   workflow_dispatch:
+    inputs:
+      next:
+        description: "A Go for the job next instead of the newest candidate, such as go1.28rc1"
+        required: false
 
 permissions:
   contents: read
@@ -117,4 +123,57 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: go-versions-${{ strategy.job-index }}
+          path: .build/go-versions
+
+  # The newest release candidate (or beta) of the Go that internal/goversion
+  # stops, built with sqlite_anygo, while that Go is not released. Nothing to
+  # do between a release and the next candidate. A failure here is what must
+  # be fixed before the next Go is let build.
+  next:
+    name: next Go (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux/amd64
+            os: ubuntu-24.04
+          - name: linux/arm64
+            os: ubuntu-24.04-arm
+          - name: darwin/arm64
+            os: macos-15
+          - name: darwin/amd64
+            os: macos-15-intel
+          - name: windows/amd64
+            os: windows-2025
+          - name: windows/arm64
+            os: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      # Temporary files and Go caches off C: (see the action).
+      - uses: ./.github/actions/windows-disk
+        if: runner.os == 'Windows'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Find the next Go
+        id: next
+        env:
+          NEXT: ${{ inputs.next }}
+        run: echo "version=${NEXT:-$(GO_VERSIONS_NEXT=1 scripts/go-versions.sh)}" >> "$GITHUB_OUTPUT"
+      - name: one package at a time on Windows
+        if: runner.os == 'Windows'
+        run: echo "GO_VERSIONS_TESTFLAGS=-p 1" >> "$GITHUB_ENV"
+      - name: Tests with the next Go
+        if: steps.next.outputs.version != ''
+        run: scripts/go-versions.sh ${{ steps.next.outputs.version }}
+      - name: Keep the logs
+        if: always() && steps.next.outputs.version != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-next-${{ strategy.job-index }}
           path: .build/go-versions
