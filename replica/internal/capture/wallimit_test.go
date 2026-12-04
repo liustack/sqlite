@@ -495,3 +495,44 @@ func TestWALLimitRestartFallsBack(t *testing.T) {
 	}
 	sameAs(t, c, name)
 }
+
+// A panic as the capturer stages under the write lock the RESTART took
+// fails that checkpoint, and the write lock goes: other connections write,
+// and a full copy follows, as the capturer can no longer tell what it
+// staged.
+func TestWALLimitRestartPanics(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.CheckpointFrames = 1 << 20 // the limit alone
+	c := open(t, name, opt)
+	db, err := sql.Open("sqlite", "file:"+name+"?_wal_limit=262144")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	run(t, db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB)")
+	step(t, c)
+	panicked := false
+	stageLockedHook = func() {
+		if !panicked {
+			panicked = true
+			panic("a bug of the capturer")
+		}
+	}
+	defer func() { stageLockedHook = nil }()
+	for k := 0; !panicked && k < 100; k++ {
+		run(t, db, fmt.Sprintf("INSERT OR REPLACE INTO t VALUES (%d, randomblob(50000))", k%8))
+	}
+	stageLockedHook = nil
+	if !panicked {
+		t.Fatal("no RESTART past the limit")
+	}
+	// Another process, which waits for no lock, writes.
+	runOutside(t, name, "INSERT INTO t VALUES (1000, 'other')")
+	run(t, db, "INSERT INTO t VALUES (1001, 'this')")
+	step(t, c)
+	if n := c.FullCopies(); n != 1 {
+		t.Fatalf("%d full copies after the panic, want 1", n)
+	}
+	sameAs(t, c, name)
+}

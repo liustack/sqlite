@@ -46,7 +46,7 @@ type File struct {
 	// this File holds, nil for none.
 	exclDone func()
 	// onWriteLock runs once the File took WAL_WRITE_LOCK (SetOnWriteLock).
-	onWriteLock func()
+	onWriteLock func() error
 
 	// Space for the arguments of the calls made for every page and every
 	// lock, so that they do not allocate.

@@ -7,6 +7,8 @@
 
 package vfs
 
+import "fmt"
+
 // walCkptLock is WAL_CKPT_LOCK, the slot of the wal-index every checkpoint
 // takes exclusive first, alone. The recovery of the wal-index takes it with
 // the slot after it. walWriteLock is WAL_WRITE_LOCK, which a writer holds
@@ -16,11 +18,24 @@ const (
 	walCkptLock  = 1
 )
 
-// SetOnWriteLock makes f run each time this File takes WAL_WRITE_LOCK of the
-// wal-index, once it holds it, until SetOnWriteLock(nil): no connection of
-// any process commits to the WAL until it lets the lock go. Only the
-// goroutine that runs the C of the File's connection may call it.
-func (f *File) SetOnWriteLock(fn func()) { f.onWriteLock = fn }
+// SetOnWriteLock makes fn run each time this File takes WAL_WRITE_LOCK of
+// the wal-index, once it holds it, until SetOnWriteLock(nil): no connection
+// of any process commits to the WAL until it lets the lock go. When fn
+// returns an error or panics, the lock goes at once and the call that took
+// it fails with SQLITE_IOERR_SHMLOCK, so that SQLite never holds a lock it
+// was told it did not get. Only the goroutine that runs the C of the File's
+// connection may call it.
+func (f *File) SetOnWriteLock(fn func() error) { f.onWriteLock = fn }
+
+// writeLocked runs onWriteLock, with a panic as its error.
+func (f *File) writeLocked() (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("vfs: the function run as the write lock of the WAL was taken panicked: %v", p)
+		}
+	}()
+	return f.onWriteLock()
+}
 
 // CheckpointGuard, when set, is asked before a connection takes the
 // checkpoint lock of the WAL of the database name alone, as every
@@ -42,7 +57,10 @@ func (f *File) ShmLock(offset, n, flags int) int {
 	if offset == walWriteLock {
 		rc := f.shmLock(offset, n, flags)
 		if rc == OK && flags == ShmLock|ShmExclusive && f.onWriteLock != nil {
-			f.onWriteLock()
+			if err := f.writeLocked(); err != nil {
+				f.shmLock(offset, n, ShmUnlock|ShmExclusive)
+				return IOErrShmLock
+			}
 		}
 		return rc
 	}

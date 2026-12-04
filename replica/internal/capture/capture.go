@@ -1146,6 +1146,9 @@ func (c *Capturer) unpinRestart() {
 	}
 }
 
+// stageLockedHook, when set by a test, runs as stageLocked starts.
+var stageLockedHook func()
+
 // beforeRestart, when set by a test, runs between the pinned checkpoint
 // of checkpointHeld and the RESTART that follows it.
 var beforeRestart func()
@@ -1232,13 +1235,31 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 		return err
 	}
 	staging := !c.full && c.lost == nil
+	// A panic as it stages fails the RESTART, which the VFS then lets have
+	// no write lock: the capturer no longer knows what it staged, and stages
+	// a full copy next.
+	var panicked error
+	locked := func() (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				panicked = fmt.Errorf("capture: staging the WAL for a RESTART panicked: %v", p)
+				c.lose(panicked)
+				err = panicked
+			}
+		}()
+		c.stageLocked()
+		return nil
+	}
 	if staging {
-		if err := c.ckpt.OnWALWriteLock(c.stageLocked); err != nil {
+		if err := c.ckpt.OnWALWriteLock(locked); err != nil {
 			c.ckpt.BusyTimeout(0)
 			return err
 		}
 	}
 	_, _, err := c.checkpointMode(csqlite.CheckpointRestart)
+	if panicked != nil {
+		err = panicked
+	}
 	if staging {
 		if e := c.ckpt.OnWALWriteLock(nil); e != nil && err == nil {
 			err = e
@@ -1273,6 +1294,9 @@ func (c *Capturer) stageLocked() {
 	// RESTART does not wait for it, and the WAL is staged to its end on a
 	// read of its own.
 	c.unpinRestart()
+	if stageLockedHook != nil {
+		stageLockedHook()
+	}
 	err := c.readPinned(func() error {
 		if _, err := c.capture(); err != nil || c.lost != nil {
 			return err

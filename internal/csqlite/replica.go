@@ -270,9 +270,11 @@ const dbconfigNoCkptOnClose = 1006
 // its main database, once it holds it, until OnWALWriteLock(nil): while f
 // runs, no connection of any process commits to that WAL. It runs on the
 // goroutine that runs the C of c, inside the call of c that takes the
-// lock, and may use other connections, not c. The main database of c is a
-// file, opened with no VFS named: it fails for one in memory.
-func (c *Conn) OnWALWriteLock(f func()) error {
+// lock, and may use other connections, not c. When f returns an error or
+// panics, the lock goes and the call of c fails with SQLITE_IOERR_SHMLOCK
+// (vfs.File.SetOnWriteLock). The main database of c is a file, opened with
+// no VFS named: it fails for one in memory.
+func (c *Conn) OnWALWriteLock(f func() error) error {
 	if err := c.brokenErr(); err != nil {
 		return err
 	}
