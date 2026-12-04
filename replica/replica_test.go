@@ -377,10 +377,17 @@ func TestReplicate(t *testing.T) {
 	if len(entries) != 1 || entries[0].Name() != ltx.FormatFilename(txid, txid) {
 		t.Fatalf("staged: %v", entries)
 	}
-	// The probe left nothing.
+	// The probe left its two objects, which maintenance deletes.
 	c, path := client(t, cfg)
+	var left []string
 	for o, err := range c.List(context.Background(), path+"/probe/", "") {
-		t.Fatalf("left by the probe: %s %v", o.Key, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		left = append(left, o.Key)
+	}
+	if len(left) != 2 {
+		t.Fatalf("left by the probe: %q", left)
 	}
 	// A file uploaded again, as after a PUT that got no answer, is ours.
 	r.busy <- struct{}{}

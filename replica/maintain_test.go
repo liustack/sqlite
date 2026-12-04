@@ -300,7 +300,7 @@ func TestIdle(t *testing.T) {
 		s.keepProbe = time.Millisecond
 	}
 	name := filepath.Join(t.TempDir(), "x.db")
-	// What a probe that did not finish left goes after a snapshot.
+	// The objects of probes go after a snapshot, but the newest.
 	c, path, err := cfg.store().client()
 	if err != nil {
 		t.Fatal(err)
@@ -348,11 +348,15 @@ func TestIdle(t *testing.T) {
 	if n := bgErrs.Load(); n > 0 {
 		t.Fatalf("%d errors in the background", n)
 	}
+	var probes []string
 	for o, err := range c.List(context.Background(), path+"/probe/", "") {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Fatalf("%s is left", o.Key)
+		probes = append(probes, o.Key)
+	}
+	if len(probes) != 1 || probes[0] == left {
+		t.Fatalf("objects of probes left: %q, want the newest of Start's", probes)
 	}
 	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != r.Status().Uploaded || dump(t, out) != dump(t, name) {

@@ -453,3 +453,41 @@ func TestProbeLostAnswer(t *testing.T) {
 		t.Fatalf("%d answers left to lose", n)
 	}
 }
+
+// Several processes start at once on one replica, as two deploys do, and
+// each probe passes. On a store that keeps objects as files, as MinIO
+// does, deleting the last object under a prefix removes its folder, and a
+// write under that prefix at the same moment fails with 400 IncompleteBody,
+// 403 or 404. A probe deletes none of its objects, so that the folder of
+// the probes is never empty once one ran.
+func TestProbeConcurrent(t *testing.T) {
+	cfg := testConfig(t)
+	const rounds, each = 100, 4
+	ctx := context.Background()
+	for range rounds {
+		var wg sync.WaitGroup
+		errs := make([]error, each)
+		for i := range errs {
+			c, path, err := cfg.store().client()
+			if err != nil {
+				t.Fatal(err)
+			}
+			wg.Go(func() { errs[i] = probe(ctx, c, path) })
+		}
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, path := client(t, cfg)
+	n := 0
+	for _, err := range c.List(ctx, path+"/probe/", "") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	if want := rounds * each * 2; n != want {
+		t.Fatalf("%d objects of the probes, want %d: a probe deleted some", n, want)
+	}
+}
