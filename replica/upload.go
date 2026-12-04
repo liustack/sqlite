@@ -49,7 +49,10 @@ func (r *replicator) run(ctx context.Context) {
 		<-ctx.Done()
 		return
 	}
-	var retry, due <-chan time.Time
+	var retry <-chan time.Time
+	// The work due at the start, such as dropping the objects of the
+	// probe Start made, runs at once, not with the first staged change.
+	due := time.After(0)
 	staged := r.c.Staged()
 	wait := time.Second
 	reported := false // the conflict

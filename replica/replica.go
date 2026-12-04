@@ -249,6 +249,9 @@ type replicator struct {
 	// on from, under busy: Start checks it before it returns, a process
 	// that takes over before its first upload (verify).
 	verified bool
+	// probesDue is when dropProbes runs next, under busy: zero for not
+	// until the next probe.
+	probesDue time.Time
 
 	mu     sync.Mutex
 	status State
@@ -528,6 +531,8 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 	r.status.Latest = Point{TXID: uint64(end.txid), Time: end.time}
 	r.status.Phase = PhaseReplicating
 	r.top, r.checked, r.verified = end.txid, r.sched.now(), true
+	// Its probe, and those of the processes before it, go (dropProbes).
+	r.probesDue = r.checked
 	r.c, err = capture.Open(ctx, n.name, capture.Options{
 		Interval:         n.opt.syncInterval,
 		CheckpointFrames: n.opt.checkpointFrames,
@@ -819,6 +824,7 @@ func (r *replicator) verify(ctx context.Context) error {
 		return errors.Join(err, r.c.Done(r.c.Durable()))
 	}
 	r.files, r.end, r.top, r.checked = files, end, end.txid, r.sched.now()
+	r.probesDue = r.checked
 	r.setStatus(func(s *State) { s.Latest = Point{TXID: uint64(end.txid), Time: end.time} })
 	r.verified = true
 	return r.c.Done(end.txid)

@@ -34,8 +34,8 @@ type schedule struct {
 	// Snapshots older than retention go, but the newest, and with them
 	// the files only they need.
 	retention time.Duration
-	// keepProbe is how long the objects of a probe that did not finish
-	// stay.
+	// keepProbe is how long the objects of a probe stay, but the newest
+	// (dropProbes).
 	keepProbe time.Duration
 	// recheck is how old the last check that the replica ends where this
 	// replicator uploaded last may be before an upload. keepL0 is longer
@@ -103,6 +103,11 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 		soon(t)
 	}
 	if t, err := r.retain(ctx, now); err != nil {
+		return time.Time{}, err
+	} else if !t.IsZero() {
+		soon(t)
+	}
+	if t, err := r.dropProbes(ctx, now); err != nil {
 		return time.Time{}, err
 	} else if !t.IsZero() {
 		soon(t)
@@ -230,8 +235,7 @@ func (r *replicator) snapshot(ctx context.Context, now time.Time) (time.Time, er
 		return time.Time{}, err
 	}
 	r.snap, r.snapTXID = "", 0
-	// Daily or so: the objects of probes that did not finish go.
-	return time.Time{}, r.dropProbes(ctx, now)
+	return time.Time{}, nil
 }
 
 // retain keeps what restores every point of the last retention: the
@@ -330,24 +334,47 @@ func chainEnd(files []remoteFile, from ltx.TXID) (ltx.TXID, bool) {
 
 // dropProbes deletes the objects of probes older than keepProbe, but the
 // newest, so that a probe of another process that starts never writes as
-// the folder of the probes goes (see probe).
-func (r *replicator) dropProbes(ctx context.Context, now time.Time) error {
+// the folder of the probes goes (see probe). It runs when r.probesDue
+// comes: at once after this replicator probed, and then when the oldest
+// object it kept is old enough to go, until only the newest is left.
+// After a failure it tries again keepProbe later, so that a store that is
+// down gets one try an hour. It returns when it is due next, zero when
+// nothing is until the next probe.
+func (r *replicator) dropProbes(ctx context.Context, now time.Time) (time.Time, error) {
+	if r.probesDue.IsZero() {
+		return time.Time{}, nil
+	}
+	if now.Before(r.probesDue) {
+		return r.probesDue, nil
+	}
+	r.probesDue = now.Add(r.sched.keepProbe)
 	var objs []s3.Object
 	for o, err := range r.client.List(ctx, r.path+"/probe/", "") {
 		if err != nil {
-			return err
+			return time.Time{}, err
 		}
 		objs = append(objs, o)
 	}
-	if len(objs) == 0 {
-		return nil
-	}
-	newest := slices.MaxFunc(objs, func(a, b s3.Object) int { return a.LastModified.Compare(b.LastModified) })
-	var errs []error
-	for _, o := range objs {
-		if o.Key != newest.Key && now.Sub(o.LastModified) > r.sched.keepProbe {
+	var next time.Time
+	if len(objs) > 0 {
+		newest := slices.MaxFunc(objs, func(a, b s3.Object) int { return a.LastModified.Compare(b.LastModified) })
+		var errs []error
+		for _, o := range objs {
+			if o.Key == newest.Key {
+				continue
+			}
+			if goes := o.LastModified.Add(r.sched.keepProbe); now.Before(goes) {
+				if next.IsZero() || goes.Before(next) {
+					next = goes
+				}
+				continue
+			}
 			errs = append(errs, r.client.Delete(ctx, o.Key))
 		}
+		if err := errors.Join(errs...); err != nil {
+			return time.Time{}, err
+		}
 	}
-	return errors.Join(errs...)
+	r.probesDue = next
+	return next, nil
 }

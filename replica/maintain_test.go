@@ -940,3 +940,89 @@ func TestUploadDuringCompactionFails(t *testing.T) {
 	}
 	cnt.down.Store(0)
 }
+
+// probeObjects counts the objects of probes in the replica of cfg.
+func probeObjects(t *testing.T, cfg config) int {
+	t.Helper()
+	c, path := client(t, cfg)
+	n := 0
+	for _, err := range c.List(context.Background(), path+"/probe/", "") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	return n
+}
+
+// A replica started and closed again and again, with no snapshot due, does
+// not keep the objects of each probe: those older than keepProbe go, but
+// the newest, once it started.
+func TestProbesDropped(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.schedule = func(s *schedule) {
+		s.levels = nil
+		s.keepProbe = 50 * time.Millisecond
+	}
+	name := filepath.Join(t.TempDir(), "x.db")
+	replicated(t, name, cfg, "INSERT INTO t VALUES (1)")
+	for range 4 {
+		time.Sleep(100 * time.Millisecond)
+		r := newReplica(t, name, cfg)
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := newReplica(t, name, cfg)
+	defer r.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	n := probeObjects(t, cfg)
+	for n != 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		n = probeObjects(t, cfg)
+	}
+	if n != 1 {
+		t.Fatalf("%d objects of probes after 6 starts, want the newest only", n)
+	}
+}
+
+// While the store is down, the objects of probes are looked for once each
+// keepProbe, not on each try of the work around them.
+func TestProbesDroppedStoreDown(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := config{
+		URL:         "s3://bucket/p?endpoint=" + url.QueryEscape(srv.URL),
+		Credentials: StaticCredentials(Credentials{AccessKeyID: "key", SecretAccessKey: "secret"}),
+		AllowHTTP:   true,
+	}
+	c, path, err := cfg.store().client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &replicator{client: c, path: path, sched: defaultSchedule(24 * time.Hour)}
+	now := time.Now()
+	r.probesDue = now
+	if _, err := r.dropProbes(context.Background(), now); err == nil {
+		t.Fatal("dropProbes with the store down: no error")
+	}
+	first := requests.Load()
+	if first == 0 {
+		t.Fatal("no request")
+	}
+	for _, later := range []time.Duration{time.Second, time.Minute, r.sched.keepProbe - time.Second} {
+		if next, err := r.dropProbes(context.Background(), now.Add(later)); err != nil || next.IsZero() {
+			t.Fatalf("dropProbes %v later: %v %v, want it waiting", later, next, err)
+		}
+	}
+	if n := requests.Load(); n != first {
+		t.Fatalf("%d requests within keepProbe of a failure, want %d", n, first)
+	}
+	if _, err := r.dropProbes(context.Background(), now.Add(r.sched.keepProbe)); err == nil || requests.Load() == first {
+		t.Fatalf("dropProbes keepProbe after a failure: %v, %d requests", err, requests.Load()-first)
+	}
+}
