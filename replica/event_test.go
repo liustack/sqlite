@@ -287,3 +287,44 @@ func TestEventCallbackSyncs(t *testing.T) {
 		t.Fatal("db.Close hangs")
 	}
 }
+
+// OnEvent runs with no lock of the replica held, also for an event of the
+// state file, which an upload writes as it ends: a handler that calls Sync
+// gets in once the upload that met the event is done, and does not wait
+// for it until its context ends.
+func TestEventWithNoLockHeld(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	db := openApp(t, name)
+	inner := make(chan error, 1)
+	handler := func(e Event) {
+		if e.Kind != EventUploadFailed {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := Sync(ctx, db)
+		select {
+		case inner <- err:
+		default:
+		}
+	}
+	r := startOn(t, db, cfg, OnEvent(handler))
+	// The state file cannot be written.
+	if err := os.Mkdir(statePath(r.name)+".tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	if _, err := Sync(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-inner:
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Sync in OnEvent waited for the upload that sent the event: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no EventUploadFailed for the state file")
+	}
+}

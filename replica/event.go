@@ -7,15 +7,19 @@ package replica
 
 import (
 	"log/slog"
+	"slices"
+	"sync"
 	"time"
 )
 
 // OnEvent gets what replication does on its own and the errors of its work
-// in the background, as they happen. It is called with no lock of the
-// replica held, from Start, db.Close or a goroutine of the replica, and
-// should return soon: it must not call db.Close, nor wait for a write to
-// the database. Without it, nothing is reported: Status says the same at
-// any time. Nothing is ever printed.
+// in the background, as they happen. f is called in a goroutine of its own
+// for each database, one event at a time and in the order they came, with
+// no lock of the replica held: it may call Sync and Status. While f does
+// not return, at most one event of each kind waits for it, the latest: f
+// should return soon. db.Close gives f the events that wait, and returns
+// once f did: f must not call db.Close. Without OnEvent, nothing is
+// reported: Status says the same at any time. Nothing is ever printed.
 //
 //	replica.OnEvent(func(e replica.Event) { slog.Info("replica", "event", e) })
 func OnEvent(f func(Event)) Option { return func(o *options) { o.onEvent = f } }
@@ -94,4 +98,92 @@ type LeaseStatus struct {
 	Generation int64
 	Renewed    time.Duration // since the last renewal this machine saw
 	Refusing   bool          // writes are refused (ErrLeaseLost)
+}
+
+// notifier gives the events of a database to OnEvent: in a goroutine of its
+// own, so that OnEvent never runs with a lock of the replica held and the
+// work that met an event never waits for it, one at a time and in the
+// order they came. While f does not return, at most one event of each kind
+// waits: a newer one of the kind takes the place of the one that waits, at
+// the end of the list.
+type notifier struct {
+	f     func(Event)
+	path  string
+	mu    sync.Mutex
+	list  []Event
+	ended bool
+	wake  chan struct{}
+	done  chan struct{}
+}
+
+// newNotifier is the notifier of f for the database path, which runs its
+// goroutine unless f is nil.
+func newNotifier(f func(Event), path string) *notifier {
+	n := &notifier{f: f, path: path, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	if f != nil {
+		go n.run()
+	} else {
+		close(n.done)
+	}
+	return n
+}
+
+// add has f get e, with its path, and the time now if it has none. A nil
+// notifier, of a replicator that tells no one, drops e.
+func (n *notifier) add(e Event) {
+	if n == nil || n.f == nil {
+		return
+	}
+	e.Path = n.path
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
+	n.mu.Lock()
+	if n.ended {
+		n.mu.Unlock()
+		return
+	}
+	n.list = slices.DeleteFunc(n.list, func(w Event) bool { return w.Kind == e.Kind })
+	n.list = append(n.list, e)
+	n.mu.Unlock()
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run gives the events to f until end, and those that wait then.
+func (n *notifier) run() {
+	defer close(n.done)
+	for {
+		<-n.wake
+		for {
+			n.mu.Lock()
+			if len(n.list) == 0 {
+				ended := n.ended
+				n.mu.Unlock()
+				if ended {
+					return
+				}
+				break
+			}
+			e := n.list[0]
+			n.list = slices.Delete(n.list, 0, 1)
+			n.mu.Unlock()
+			n.f(e)
+		}
+	}
+}
+
+// end has f get the events that wait, and no more, and returns once it
+// got them.
+func (n *notifier) end() {
+	n.mu.Lock()
+	n.ended = true
+	n.mu.Unlock()
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+	<-n.done
 }

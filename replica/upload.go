@@ -121,19 +121,13 @@ func (r *replicator) upload(ctx context.Context) error {
 		<-r.busy
 		return errClosed
 	}
-	err, resumed := r.uploadHeld(ctx)
+	err := r.uploadHeld(ctx)
 	<-r.busy
-	// With busy let go: OnEvent may call Sync.
-	if resumed {
-		r.emit(Event{Kind: EventUploadsResumed})
-	}
 	return err
 }
 
-// uploadHeld is upload, holding busy. resumed says the uploads went
-// through after failures, for EventUploadsResumed, which the caller sends
-// once it let go of busy.
-func (r *replicator) uploadHeld(ctx context.Context) (err error, resumed bool) {
+// uploadHeld is upload, holding busy.
+func (r *replicator) uploadHeld(ctx context.Context) (err error) {
 	err = r.verify(ctx)
 	if err == nil {
 		err = r.uploadFiles(ctx)
@@ -144,10 +138,10 @@ func (r *replicator) uploadHeld(ctx context.Context) (err error, resumed bool) {
 			s.Err = err
 		}
 	})
-	if err == nil {
-		resumed = r.succeeded()
+	if err == nil && r.succeeded() {
+		r.emit(Event{Kind: EventUploadsResumed})
 	}
-	return err, resumed
+	return err
 }
 
 func (r *replicator) uploadFiles(ctx context.Context) error {

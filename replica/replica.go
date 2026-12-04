@@ -221,6 +221,9 @@ type replicator struct {
 	db        *sql.DB
 	closeOnce sync.Once
 	closeErr  error
+	// events gives OnEvent its events, nil for a replicator that tells no
+	// one (RemoveLocal).
+	events *notifier
 
 	// stop is done once Close starts. It ends run and the Syncs.
 	stop   context.Context
@@ -284,6 +287,8 @@ type node struct {
 	store  Store
 	opt    options
 	unbind func()
+	// events gives OnEvent the events of the database, until close.
+	events *notifier
 
 	stop   context.Context // done once db.Close starts
 	cancel context.CancelFunc
@@ -396,7 +401,8 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if twice {
 		return nil, fmt.Errorf("replica: %s is replicated already, through another sql.DB: call replica.Start once for each database file", name)
 	}
-	n := &node{db: db, name: name, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{})}
+	n := &node{db: db, name: name, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{}),
+		events: newNotifier(o.onEvent, name)}
 	n.stop, n.cancel = context.WithCancel(context.Background())
 	// From here on db.Close ends Start, and what Start began: n.close waits
 	// for the setup to end, and undoes it.
@@ -411,6 +417,7 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 		unbind()
 		close(n.waited)
 		close(n.setup)
+		n.events.end()
 		if n.stop.Err() != nil {
 			return nil, fmt.Errorf("replica: %s: %w (%w)", name, errDBClosed, err)
 		}
@@ -481,7 +488,7 @@ func errWrittenBefore(name string) error {
 
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
-	r := &replicator{opt: n.opt, store: n.store, name: n.name, file: n.file, db: n.db, id: newID(),
+	r := &replicator{opt: n.opt, store: n.store, name: n.name, file: n.file, db: n.db, id: newID(), events: n.events,
 		sched: defaultSchedule(n.opt.retention), done: make(chan struct{}), busy: make(chan struct{}, 1)}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
@@ -687,8 +694,8 @@ func (n *node) tookOver(err error) {
 		n.failedAt = time.Now()
 	}
 	n.mu.Unlock()
-	if send && n.opt.onEvent != nil {
-		n.opt.onEvent(Event{Kind: EventTakeoverFailed, Path: n.name, Time: time.Now(), Err: err})
+	if send {
+		n.events.add(Event{Kind: EventTakeoverFailed, Err: err})
 	}
 }
 
@@ -829,6 +836,7 @@ func (n *node) close() error {
 		if unfollow != nil {
 			unfollow()
 		}
+		n.events.end()
 	})
 	return n.closeErr
 }
@@ -1052,7 +1060,7 @@ func (r *replicator) report(err error) {
 }
 
 // succeeded notes that an upload went through, and says whether it came
-// after failures: then EventUploadsResumed goes, with busy let go.
+// after failures: then EventUploadsResumed goes.
 func (r *replicator) succeeded() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1070,17 +1078,9 @@ func (r *replicator) fullCopy(p Point, why error) {
 	r.emit(Event{Kind: EventFullCopy, Point: p, Err: why})
 }
 
-// emit gives e to OnEvent, if set.
-func (r *replicator) emit(e Event) {
-	if r.opt.onEvent == nil {
-		return
-	}
-	e.Path = r.name
-	if e.Time.IsZero() {
-		e.Time = time.Now()
-	}
-	r.opt.onEvent(e)
-}
+// emit gives e to OnEvent, if set, which gets it in a goroutine of its own
+// (notifier): it may be called with any lock held.
+func (r *replicator) emit(e Event) { r.events.add(e) }
 
 // fromCapture is err with ErrStagingFull under it when the capturer
 // stopped staging at the limit.
@@ -1183,14 +1183,6 @@ func (r *replicator) closeNow() error {
 	err := fromCapture(r.c.CloseBy(ctx))
 	// The Syncs let go of busy soon, their requests ended. Another process
 	// may stage the database once this one uploads no more.
-	// Once busy is let go, as the deferred calls run backwards: OnEvent
-	// may call Sync, which fails at once now.
-	var resumed bool
-	defer func() {
-		if resumed {
-			r.emit(Event{Kind: EventUploadsResumed})
-		}
-	}()
 	r.busy <- struct{}{}
 	defer func() { <-r.busy }()
 	if r.closed {
@@ -1200,7 +1192,7 @@ func (r *replicator) closeNow() error {
 	// A process that starts now waits for the lock (readyState), not for
 	// this one.
 	r.writeState(phaseClosed)
-	uerr, resumed := r.uploadHeld(ctx)
+	uerr := r.uploadHeld(ctx)
 	if uerr != nil {
 		err = errors.Join(err, &CloseError{Path: r.name, Pending: r.c.Pending(), Dir: r.c.Dir(), Err: uerr})
 	}

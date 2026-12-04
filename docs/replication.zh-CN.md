@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 4e56cd32adc1
+translatedFrom: 233134f451aa
 ---
 
 # 复制
@@ -118,7 +118,7 @@ if err != nil || s.Err != nil || s.Lag > time.Minute {
 
 没有东西拖住副本时 `s.Err` 是 nil。否则它是最近一次上传的错误，暂存停下时是匹配 `replica.ErrStagingFull` 的错误，上传彻底停下时是匹配 `replica.ErrConflict` 的错误（这时 `Phase` 是 `replica.PhaseStopped`），或者最近一次往暂存目录复制失败的错误（比如目录写不进去），直到有一次成功。`sqlite.Stats()` 在 `Replica` 里给出同样的数字，适合整页的状态页（[stats.zh-CN.md](stats.zh-CN.md)）。
 
-这个包什么都不打印，也不写日志。复制自己做的事，在你给了 `replica.OnEvent` 时，发生的当下交给它：一次恢复（`EventRestored`），一份整库和原因（`EventFullCopy`），上传失败（`EventUploadFailed`，第一次失败一条，之后每分钟最多一条）和上传恢复（`EventUploadsResumed`），暂存停下（`EventStagingFull`），别的复制器写了副本（`EventConflict`），从本机另一个进程接手（`EventTookOver`），接手失败（`EventTakeoverFailed`，第一次失败一条，之后每分钟最多一条）。`Event` 能作为一组属性交给 `log/slog`，想要日志的程序写一行就够：
+这个包什么都不打印，也不写日志。复制自己做的事，在你给了 `replica.OnEvent` 时，发生的当下交给它：一次恢复（`EventRestored`），一份整库和原因（`EventFullCopy`），上传失败（`EventUploadFailed`，第一次失败一条，之后每分钟最多一条）和上传恢复（`EventUploadsResumed`），暂存停下（`EventStagingFull`），别的复制器写了副本（`EventConflict`），从本机另一个进程接手（`EventTookOver`），接手失败（`EventTakeoverFailed`，第一次失败一条，之后每分钟最多一条）。`OnEvent` 在它自己的 goroutine 里运行，一次一个事件，调用时不持有复制的任何锁，所以它可以调 `Sync` 或 `Status`。它没返回时，每种事件只留最新的一条等它，`db.Close` 等它收完这些才返回。`Event` 能作为一组属性交给 `log/slog`，想要日志的程序写一行就够：
 
 ```go
 replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
