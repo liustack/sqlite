@@ -29,9 +29,12 @@ import (
 // another machine holds it (Start, or a takeover, waits). Status shows the
 // wait on n.
 func (r *replicator) takeLease(ctx context.Context, n *node, client *s3.Client, path string) error {
-	f, _, err := replhook.OpenLease(r.name, true)
+	f, ok, err := replhook.OpenLease(r.name, true)
 	if err != nil {
 		return err
+	}
+	if !ok {
+		return fmt.Errorf("replica: %s could not be made", replhook.LeaseFileName(r.name))
 	}
 	t := defaultLeaseTiming
 	if r.opt.leaseTiming != nil {
@@ -62,7 +65,11 @@ func (r *replicator) leaseLost(err error) {
 			s.Err = err
 		}
 	})
-	r.saveState()
+	// Before it is ready, the start writes the state file itself, and its
+	// fields are its own.
+	if r.running.Load() {
+		r.saveState()
+	}
 }
 
 // conflicted ends the uploads for good with err, under ErrConflict: another
@@ -105,7 +112,7 @@ func (r *replicator) fenceOrCatchUp(ctx context.Context, lk *capture.StagingLock
 			return &DivergedError{Path: r.name, URL: r.store.URL, TXID: uint64(taken.txid)}
 		}
 		// Still the holder, before the copy.
-		if err := r.lease.renew(nil); err != nil {
+		if err := r.lease.renew(ctx, nil); err != nil {
 			return err
 		}
 		if err := r.catchUp(ctx, lk); err != nil {
@@ -155,7 +162,6 @@ func (r *replicator) fence(ctx context.Context) error {
 			return err
 		}
 	}
-	r.setStatus(func(s *State) { s.Err = nil })
 	return r.c.Done(r.uploaded())
 }
 
@@ -166,13 +172,12 @@ func (r *replicator) fence(ctx context.Context) error {
 // opens the capturer again. lk is held, and goes with a failure.
 func (r *replicator) catchUp(ctx context.Context, lk *capture.StagingLock) error {
 	_, post := r.c.Base()
-	// Held (Options.Hold): the staging stays locked, by lk.
+	// Held (Options.Hold): the staging stays locked, by lk. r.c stays the
+	// closed capturer until the next one opened.
 	if err := r.c.Close(); err != nil {
 		lk.Unlock()
-		r.c = nil
 		return err
 	}
-	r.c = nil
 	if err := r.readReplica(ctx); err != nil {
 		lk.Unlock()
 		return err
@@ -180,4 +185,16 @@ func (r *replicator) catchUp(ctx context.Context, lk *capture.StagingLock) error
 	r.over, r.restored, r.resized, r.dropFill, r.at, r.fenceTXID = post, nil, nil, false, nil, 0
 	defer func() { r.over = 0 }()
 	return r.open(ctx, lk)
+}
+
+// leaseMismatch is the error of a process that follows, or takes over,
+// whose Lease is not the one of the process pid that replicates the
+// database name, which takes a lease when holderLeases: with one taking a
+// lease and the other not, the lease would hold while one of them uploads
+// and not while the other does.
+func leaseMismatch(name string, pid int, holderLeases bool) error {
+	if holderLeases {
+		return fmt.Errorf("replica: %s is replicated by pid %d with Lease: call replica.Start with replica.Lease() in every process of the database", name, pid)
+	}
+	return fmt.Errorf("replica: %s is replicated by pid %d without Lease: call replica.Start with the same options in every process of the database", name, pid)
 }

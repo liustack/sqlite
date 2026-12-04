@@ -279,6 +279,9 @@ type replicator struct {
 	stateMu sync.Mutex
 	id      string
 	phase   string
+	// running says start is done and run runs: the fields start sets are
+	// set.
+	running atomic.Bool
 	// stale says the last write of the state file failed: the run loop
 	// writes it again. Read without stateMu (staleState).
 	stale atomic.Bool
@@ -575,7 +578,8 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (_ *replicator
 		// The lease goes with a failure, so that another machine takes over.
 		defer func() {
 			if err != nil {
-				r.lease.end(context.WithoutCancel(ctx), true)
+				// Within ctx: once it ended, the lease ends by itself.
+				r.lease.end(ctx, ctx.Err() == nil)
 			}
 		}()
 	}
@@ -615,12 +619,13 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (_ *replicator
 			return fail(err)
 		}
 		if err := r.fenceOrCatchUp(ctx, lk); err != nil {
-			if r.c == nil {
-				return nil, err // the capturer that caught up did not open
-			}
+			// After a catch up that did not open, r.c is the capturer
+			// before, closed: fail closes it again, and lk is let go.
 			return fail(err)
 		}
-		r.lease.fence()
+		if err := r.lease.fence(); err != nil {
+			return fail(err)
+		}
 	}
 	if err := r.writeState(phaseReady); err != nil {
 		return fail(err)
@@ -630,6 +635,7 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (_ *replicator
 		return fail(err)
 	}
 	r.stop, r.cancel = context.WithCancel(context.Background())
+	r.running.Store(true)
 	go r.run(r.stop)
 	return r, nil
 }
@@ -654,10 +660,11 @@ func (r *replicator) readReplica(ctx context.Context) error {
 }
 
 // open opens the capturer of a start, which plans from what it finds, and
-// holds the lock lk of the staging, which goes with a failure.
+// holds the lock lk of the staging, which goes with a failure. r.c changes
+// only once it opened: until then it is the capturer before, if any, which
+// the status of the replicator reads.
 func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
-	var err error
-	r.c, err = capture.Open(ctx, r.name, capture.Options{
+	c, err := capture.Open(ctx, r.name, capture.Options{
 		Interval:         r.opt.syncInterval,
 		CheckpointFrames: r.opt.checkpointFrames,
 		Limit:            r.opt.stagingLimit,
@@ -674,25 +681,22 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 	}
 	switch {
 	case errors.Is(err, replhook.ErrWritten):
-		r.c = nil
 		return errWrittenBefore(r.name)
 	case errors.Is(err, capture.ErrNotAt), errors.Is(err, capture.ErrNotEmpty):
 		// The database is not where the replica ends, or was written to
 		// while the replica was restored for it.
-		r.c = nil
 		return r.diverged(err, capture.State{})
 	case err != nil:
-		r.c = nil
 		return err
 	}
 	if r.dropFill {
 		if err := capture.DropFill(r.name); err != nil {
-			r.c.Close()
-			r.c.Unlock()
-			r.c = nil
+			c.Close()
+			c.Unlock()
 			return err
 		}
 	}
+	r.c = c
 	return nil
 }
 
@@ -713,6 +717,10 @@ func (n *node) follow(ctx context.Context) error {
 			if !sameReplica(st.URL, n.store.URL) {
 				unfollow()
 				return &OtherReplicaError{Path: n.name, PID: st.PID, HolderURL: st.URL, URL: n.store.URL}
+			}
+			if st.Lease != n.opt.lease {
+				unfollow()
+				return leaseMismatch(n.name, st.PID, st.Lease)
 			}
 			// The holder takes a lease: this process writes under it too.
 			if f, ok, err := replhook.OpenLease(n.name, false); err != nil {
@@ -771,6 +779,14 @@ func (n *node) wait() {
 		}
 		lk, err := capture.TryLockStaging(n.name)
 		if err != nil {
+			continue
+		}
+		// Without Lease, this process would let go of the lease of the
+		// holder before it, which another machine may hold now.
+		if old, ok, err := readStateFile(n.name); err == nil && ok && old.Lease && !n.opt.lease {
+			lk.Unlock()
+			n.tookOver(leaseMismatch(n.name, old.PID, true))
+			every = min(2*every, time.Minute)
 			continue
 		}
 		if n.opt.takeoverHook != nil {
@@ -853,7 +869,8 @@ func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLoc
 	if r.lease != nil {
 		defer func() {
 			if err != nil {
-				r.lease.end(context.WithoutCancel(ctx), true)
+				// Within ctx: once it ended, the lease ends by itself.
+				r.lease.end(ctx, ctx.Err() == nil)
 			}
 		}()
 	}
@@ -915,7 +932,9 @@ func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLoc
 		var taken *fenceTakenError
 		switch {
 		case err == nil:
-			r.lease.fence()
+			// A lease lost meanwhile stopped the uploads already, and
+			// writes stay refused.
+			_ = r.lease.fence()
 		case errors.As(err, &taken):
 			// The writes of this machine since the replica's end cannot
 			// go after another machine's: as a conflict verify finds,
@@ -932,6 +951,7 @@ func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLoc
 		return fail(err)
 	}
 	r.stop, r.cancel = context.WithCancel(context.Background())
+	r.running.Store(true)
 	go r.run(r.stop)
 	return nil
 }
@@ -1189,7 +1209,7 @@ func (r *replicator) stateWritten(err error) {
 }
 
 func (r *replicator) writeStateHeld() error {
-	s := stateFile{PID: os.Getpid(), ID: r.id, Phase: r.phase, URL: r.store.URL}
+	s := stateFile{PID: os.Getpid(), ID: r.id, Phase: r.phase, URL: r.store.URL, Lease: r.opt.lease}
 	if r.at != nil {
 		s.AtTXID, s.AtPost = uint64(r.at.TXID), uint64(r.at.Post)
 	}

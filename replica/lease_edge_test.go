@@ -1,0 +1,283 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package replica
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/liustack/sqlite/internal/replhook"
+)
+
+// leaseOf is a lease of the replica of cfg for a database of its own, as
+// another machine would take it.
+func leaseOf(t *testing.T, cfg config) *lease {
+	t.Helper()
+	c, path := client(t, cfg)
+	db := filepath.Join(t.TempDir(), "app.db")
+	if err := os.Mkdir(db+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := replhook.OpenLease(db, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newLease(c, path, cfg.URL, db, f, testLeaseTiming, nil)
+}
+
+// Two takings of the lease by one process, or by two machines of the same
+// host name and pid, are two owners: only one of them takes the lease.
+func TestLeaseOwnerPerTaking(t *testing.T) {
+	cfg := leaseConfig(t)
+	a, b := leaseOf(t, cfg), leaseOf(t, cfg)
+	if a.owner == b.owner {
+		t.Fatalf("one owner for two takings: %s", a.owner)
+	}
+	took := 0
+	for _, l := range []*lease{a, b} {
+		ok, err := l.take(context.Background(), "", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			took++
+		}
+	}
+	if took != 1 {
+		t.Fatalf("%d takings of generation 1, want 1", took)
+	}
+}
+
+// A lease lost while Start takes the next TXID fails Start: it never says
+// ready with writes refused for good.
+func TestLeaseLostDuringFence(t *testing.T) {
+	cfg := leaseConfig(t)
+	db := openApp(t, onMachine(t))
+	other := leaseOf(t, cfg)
+	lost := make(chan struct{})
+	_, err := start(context.Background(), db, cfg.store(), append(cfg.options(), OnEvent(func(e Event) {
+		if e.Kind == EventLeaseLost {
+			close(lost)
+		}
+	}), func(o *options) {
+		o.fenceHook = func() {
+			_, tag := lockRecord(t, cfg)
+			if ok, err := other.take(context.Background(), tag, 2); !ok || err != nil {
+				t.Errorf("the other machine's taking: %v, %v", ok, err)
+			}
+			select {
+			case <-lost:
+			case <-time.After(5 * time.Second):
+				t.Error("the renewal did not find the lease lost")
+			}
+		}
+	}))
+	if !errors.Is(err, ErrLeaseLost) && !errors.Is(err, ErrConflict) {
+		t.Fatalf("Start: %v, want the lease lost", err)
+	}
+}
+
+// A renewal whose answers were lost and whose check of lock.json fails is
+// not a loss: the next renewal goes on.
+func TestLeaseRenewCheckFails(t *testing.T) {
+	cfg, cnt := countingStore(t, leaseConfig(t))
+	var got events
+	db := openApp(t, onMachine(t))
+	r := startOn(t, db, cfg, OnEvent(got.add))
+	serve := func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/"+leaseName) {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	}
+	cnt.serve.Store(&serve)
+	cnt.lose.Store(3)
+	for deadline := time.Now().Add(10 * time.Second); cnt.lose.Load() > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the renewals sent no PUT")
+		}
+	}
+	// Longer than the tries of a GET.
+	time.Sleep(5 * time.Second)
+	cnt.serve.Store(nil)
+	time.Sleep(5 * testLeaseTiming.renew)
+	for _, k := range got.kinds() {
+		if k == EventLeaseLost {
+			t.Fatal("the lease was taken for lost")
+		}
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	if s := r.Status(); s.Err != nil || s.Lease.Refusing {
+		t.Fatalf("Status: %v, %+v", s.Err, s.Lease)
+	}
+}
+
+// A store that answers a PUT with no ETag cannot hold a lease: a release
+// with no ETag would write over anyone's lease.
+func TestLeaseNoETag(t *testing.T) {
+	cfg, cnt := countingStore(t, leaseConfig(t))
+	strip := func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != http.MethodPut || req.URL.RawQuery != "" {
+			return false
+		}
+		cnt.proxy.ServeHTTP(&noETag{ResponseWriter: w}, req)
+		return true
+	}
+	cnt.serve.Store(&strip)
+	db := openApp(t, onMachine(t))
+	_, err := start(context.Background(), db, cfg.store(), cfg.options())
+	if !errors.Is(err, ErrNoConditionalWrites) || !strings.Contains(err.Error(), "ETag") {
+		t.Fatalf("Start: %v, want ErrNoConditionalWrites naming the ETag", err)
+	}
+}
+
+// noETag drops the ETag of the answer it writes.
+type noETag struct{ http.ResponseWriter }
+
+func (w *noETag) WriteHeader(code int) {
+	w.Header().Del("ETag")
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// Writes stop for good as db.Close starts its last staging: a renewal that
+// goes through meanwhile does not let another process write again.
+func TestLeaseCloseStopsRenewals(t *testing.T) {
+	cfg := leaseConfig(t)
+	name := onMachine(t)
+	a := openApp(t, name)
+	p := startProc(t, cfg)
+	var inserted error
+	startOn(t, a, cfg, func(o *options) {
+		o.closeHook = func() {
+			time.Sleep(4 * testLeaseTiming.renew)
+			_, inserted = p.do("exec INSERT INTO t VALUES (72)")
+		}
+	})
+	p.must("open " + name)
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if inserted == nil || !strings.Contains(inserted.Error(), ErrLeaseLost.Error()) {
+		t.Fatalf("a write as db.Close uploads the last: %v, want ErrLeaseLost", inserted)
+	}
+	if got := p.must("query SELECT count(*) FROM t"); got != "0" {
+		t.Fatalf("%s rows, want 0", got)
+	}
+}
+
+// Once the holder closed, no process of the machine holds the lease: a new
+// process that never calls Start refuses writes too.
+func TestLeaseFreshProcessRefuses(t *testing.T) {
+	cfg := leaseConfig(t)
+	name := onMachine(t)
+	a := openApp(t, name)
+	startOn(t, a, cfg)
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p := startProc(t, cfg)
+	p.must("open " + name)
+	if _, err := p.do("exec INSERT INTO t VALUES (71)"); err == nil || !strings.Contains(err.Error(), ErrLeaseLost.Error()) {
+		t.Fatalf("a write of a new process with no holder: %v, want ErrLeaseLost", err)
+	}
+}
+
+// A lease file that a process cannot read refuses its writes: it cannot
+// tell whether the lease holds.
+func TestLeaseUnreadableFileRefuses(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	cfg := leaseConfig(t)
+	name := onMachine(t)
+	a := openApp(t, name)
+	startOn(t, a, cfg)
+	if err := os.Chmod(replhook.LeaseFileName(name), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(replhook.LeaseFileName(name), 0o644)
+	p := startProc(t, cfg)
+	p.must("open " + name)
+	if _, err := p.do("exec INSERT INTO t VALUES (73)"); err == nil || !strings.Contains(err.Error(), ErrLeaseLost.Error()) {
+		t.Fatalf("a write with the lease file unreadable: %v, want ErrLeaseLost", err)
+	}
+}
+
+// A follower whose Lease differs from the holder's fails Start: with one
+// holder leasing and the other not, the lease would hold for one and not
+// for the other.
+func TestLeaseFollowerOptionsMatch(t *testing.T) {
+	cfg := leaseConfig(t)
+	plain := cfg
+	plain.lease = false
+	for _, c := range []struct {
+		name         string
+		holder       string
+		follower     config
+		holderLeases bool
+	}{
+		{"holder plain", "start", cfg, false},
+		{"holder leased", "start-lease", plain, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			name := onMachine(t)
+			p := startProc(t, cfg)
+			p.must("open " + name)
+			p.must(c.holder + " " + cfg.URL)
+			db := openApp(t, name)
+			_, err := start(context.Background(), db, c.follower.store(), c.follower.options())
+			if err == nil || !strings.Contains(err.Error(), "Lease") {
+				t.Fatalf("Start of a follower with other options: %v", err)
+			}
+		})
+	}
+}
+
+// A lease file shorter than its size is made whole: Start goes on.
+func TestLeaseShortFile(t *testing.T) {
+	cfg := leaseConfig(t)
+	name := onMachine(t)
+	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replhook.LeaseFileName(name), make([]byte, 32), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db := openApp(t, name)
+	startOn(t, db, cfg)
+	run(t, db, "INSERT INTO t VALUES (1)")
+}
+
+// The cleanups of Start end with its context: a probe object whose delete
+// the store holds is left to the next sweep.
+func TestLeaseStartCleanupBounded(t *testing.T) {
+	cfg, cnt := countingStore(t, leaseConfig(t))
+	release := make(chan struct{})
+	defer close(release)
+	hold := func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "-ifmatch") {
+			<-release
+			return true
+		}
+		return false
+	}
+	cnt.serve.Store(&hold)
+	db := openApp(t, onMachine(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	began := time.Now()
+	start(ctx, db, cfg.store(), cfg.options())
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("Start took %v, its context 2s", took)
+	}
+}

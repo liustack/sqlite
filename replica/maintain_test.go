@@ -186,6 +186,11 @@ type counter struct {
 	get atomic.Pointer[func(path string)]
 	// put, if set, runs before each PUT, given its path.
 	put atomic.Pointer[func(path string)]
+	// serve, if set, runs first for each request, and answers it itself
+	// when it returns true.
+	serve atomic.Pointer[func(w http.ResponseWriter, req *http.Request) bool]
+	// proxy sends a request to the store.
+	proxy *httputil.ReverseProxy
 }
 
 // takeLose says whether the answer of this PUT is lost, and counts it.
@@ -221,8 +226,12 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 		director(req)
 		req.Host = host
 	}
+	cnt.proxy = proxy
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		cnt.n.Add(1)
+		if f := cnt.serve.Load(); f != nil && (*f)(w, req) {
+			return
+		}
 		switch cnt.down.Load() {
 		case 1:
 			http.Error(w, "down", http.StatusServiceUnavailable)

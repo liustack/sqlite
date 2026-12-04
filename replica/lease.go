@@ -153,7 +153,12 @@ func newLease(client *s3.Client, path, url, db string, file *replhook.LeaseFile,
 	if err != nil || host == "" {
 		host = "unknown"
 	}
-	return &lease{client: client, key: path + "/" + leaseName, url: url, db: db, owner: fmt.Sprintf("%s:%d", host, os.Getpid()),
+	// A nonce of its own for each taking: two processes of one host name
+	// and pid, as containers have, or two takings in one process, are
+	// never taken for one owner, which put would take for its own write.
+	var nonce [4]byte
+	rand.Read(nonce[:])
+	return &lease{client: client, key: path + "/" + leaseName, url: url, db: db, owner: fmt.Sprintf("%s:%d:%s", host, os.Getpid(), hex.EncodeToString(nonce[:])),
 		t: t, file: file, events: events}
 }
 
@@ -175,12 +180,20 @@ func (l *lease) record(gen int64) []byte {
 func (l *lease) put(ctx context.Context, body []byte, etag string, gen int64) (got string, earlier bool, err error) {
 	opt := s3.PutOptions{IfMatch: etag, IfNoneMatch: etag == ""}
 	got, err = l.client.PutETag(ctx, l.key, bytes.NewReader(body), int64(len(body)), opt)
+	if err == nil && got == "" {
+		// No ETag, no condition on the next write.
+		return "", false, errors.New("replica: the store answered the write of the lease with no ETag")
+	}
 	if errors.Is(err, s3.ErrPreconditionFailed) {
-		if now, info, rerr := l.client.ReadSmall(ctx, l.key, 1<<16); rerr == nil {
-			var rec leaseRecord
-			if json.Unmarshal(now, &rec) == nil && rec.Owner == l.owner && rec.Generation == gen {
-				return info.ETag, true, nil
-			}
+		now, info, rerr := l.client.ReadSmall(ctx, l.key, 1<<16)
+		if rerr != nil {
+			// The 412 may be of this process's own write: not known to be
+			// lost.
+			return "", false, fmt.Errorf("replica: the write of the lease of %s was refused, and reading it to see whose it is failed: %w", l.url, rerr)
+		}
+		var rec leaseRecord
+		if json.Unmarshal(now, &rec) == nil && rec.Owner == l.owner && rec.Generation == gen && info.ETag != "" {
+			return info.ETag, true, nil
 		}
 	}
 	return got, false, err
@@ -322,14 +335,17 @@ func (l *lease) taken(why string) {
 }
 
 // fence lets writes go under the lease: Start took the next TXID of the
-// replica.
-func (l *lease) fence() {
+// replica. It fails when the lease was lost meanwhile: writes stay
+// refused, and Start must not say ready.
+func (l *lease) fence() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.fenced = true
-	if l.gone == nil {
-		l.file.Set(l.deadline(l.sent), l.gen, l.sent, false)
+	if l.gone != nil {
+		return l.gone
 	}
+	l.fenced = true
+	l.file.Set(l.deadline(l.sent), l.gen, l.sent, false)
+	return nil
 }
 
 // deadline is when writes stop after a renewal sent at sent.
@@ -364,7 +380,7 @@ func (l *lease) renewals(stop <-chan struct{}, done chan<- struct{}) {
 				return
 			}
 		}
-		switch err := l.renew(stop); {
+		switch err := l.renew(context.Background(), stop); {
 		case err == nil:
 			wait = l.t.renew
 		case errors.Is(err, errLeaseGone):
@@ -378,15 +394,15 @@ func (l *lease) renewals(stop <-chan struct{}, done chan<- struct{}) {
 // errLeaseGone is the error of renew once the lease is lost for good.
 var errLeaseGone = errors.New("replica: the lease is lost")
 
-// renew renews the lease once, until stop. It tells OnEvent when writes
+// renew renews the lease once, until stop or parent ends. It tells OnEvent when writes
 // stop for want of a renewal, and when they go on again.
-func (l *lease) renew(stop <-chan struct{}) error {
+func (l *lease) renew(parent context.Context, stop <-chan struct{}) error {
 	l.renewing.Lock()
 	defer l.renewing.Unlock()
 	l.mu.Lock()
 	etag, gen := l.etag, l.gen
 	l.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), l.t.ttl)
+	ctx, cancel := context.WithTimeout(parent, l.t.ttl)
 	defer cancel()
 	go func() {
 		select {
@@ -457,7 +473,7 @@ func (l *lease) lose(err error, release bool) {
 	etag, gen, held := l.etag, l.gen, l.held
 	l.held = false
 	l.mu.Unlock()
-	if release && held {
+	if release && held && etag != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), l.t.ttl)
 		l.client.Put(ctx, l.key, bytes.NewReader(releasedRecord(gen)), int64(len(releasedRecord(gen))), s3.PutOptions{IfMatch: etag})
 		cancel()
@@ -477,21 +493,25 @@ func releasedRecord(gen int64) []byte {
 // end stops the renewals and refuses writes, and lets the lease go when
 // release: what was written is uploaded. It runs as replication ends.
 func (l *lease) end(ctx context.Context, release bool) error {
+	// The renewals stop first: one under way would write a deadline
+	// again, and move the ETag the release writes over.
 	l.mu.Lock()
 	stop, done := l.stop, l.done
 	l.stop = nil
-	held := l.held && l.gone == nil
-	l.held = false
-	etag, gen, sent := l.etag, l.gen, l.sent
-	if l.gone == nil {
-		l.file.Set(0, gen, sent, false)
-	}
 	l.mu.Unlock()
 	if stop != nil {
 		close(stop)
 		<-done
 	}
-	if !release || !held {
+	l.mu.Lock()
+	held := l.held && l.gone == nil
+	l.held, l.fenced = false, false
+	etag, gen, sent := l.etag, l.gen, l.sent
+	if l.gone == nil {
+		l.file.Set(0, gen, sent, false)
+	}
+	l.mu.Unlock()
+	if !release || !held || etag == "" {
 		return nil
 	}
 	body := releasedRecord(gen)
@@ -506,6 +526,8 @@ func (l *lease) end(ctx context.Context, release bool) error {
 func (l *lease) refuse() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// A renewal from now on writes no deadline.
+	l.fenced = false
 	if l.gone == nil {
 		l.file.Set(0, l.gen, l.sent, false)
 	}
@@ -532,6 +554,10 @@ func probeIfMatch(ctx context.Context, c *s3.Client, path string) error {
 	var id [8]byte
 	rand.Read(id[:])
 	key := fmt.Sprintf("%s/probe/%s-ifmatch", path, hex.EncodeToString(id[:]))
+	unsupported := func(what string) error {
+		return fmt.Errorf("%w: the store %s (If-Match). Lease needs it: leave out Lease, or use a store that supports it (AWS S3, R2, MinIO)",
+			ErrNoConditionalWrites, what)
+	}
 	first := []byte("probe")
 	etag, err := c.PutETag(ctx, key, bytes.NewReader(first), int64(len(first)), s3.PutOptions{IfNoneMatch: true})
 	if errors.Is(err, s3.ErrPreconditionFailed) {
@@ -543,10 +569,12 @@ func probeIfMatch(ctx context.Context, c *s3.Client, path string) error {
 	if err != nil {
 		return err
 	}
-	defer c.Delete(context.WithoutCancel(ctx), key)
-	unsupported := func(what string) error {
-		return fmt.Errorf("%w: the store %s (If-Match). Lease needs it: leave out Lease, or use a store that supports it (AWS S3, R2, MinIO)",
-			ErrNoConditionalWrites, what)
+	// Within ctx: a probe object left behind is removed with the others
+	// after a while (dropProbes).
+	defer c.Delete(ctx, key)
+	if etag == "" {
+		// A write with no ETag to give If-Match would have no condition.
+		return unsupported("answers a PUT with no ETag, which a write over an object with its ETag needs")
 	}
 	other := `"0123456789abcdef0123456789abcdef"`
 	if etag == other {
@@ -561,13 +589,19 @@ func probeIfMatch(ctx context.Context, c *s3.Client, path string) error {
 		return err
 	}
 	third := []byte("probe-ours")
-	_, err = c.PutETag(ctx, key, bytes.NewReader(third), int64(len(third)), s3.PutOptions{IfMatch: etag})
+	got, err := c.PutETag(ctx, key, bytes.NewReader(third), int64(len(third)), s3.PutOptions{IfMatch: etag})
 	if errors.Is(err, s3.ErrPreconditionFailed) {
-		if now, _, rerr := c.ReadSmall(ctx, key, 1<<10); rerr == nil && bytes.Equal(now, third) {
-			err = nil // the answer to the first try was lost
-		} else {
+		now, info, rerr := c.ReadSmall(ctx, key, 1<<10)
+		if rerr != nil {
+			return rerr
+		}
+		if !bytes.Equal(now, third) {
 			return unsupported("refused to write over an object with its own ETag")
 		}
+		got, err = info.ETag, nil // the answer to the first try was lost
+	}
+	if err == nil && got == "" {
+		return unsupported("answers a PUT with no ETag, which a write over an object with its ETag needs")
 	}
 	return err
 }

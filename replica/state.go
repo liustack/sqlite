@@ -32,6 +32,9 @@ type stateFile struct {
 	ID    string `json:"id"`    // new each time a process takes the lock
 	Phase string `json:"phase"` // phaseStarting, phaseReady or phaseClosed
 	URL   string `json:"url"`   // of the replica, which holds no secret
+	// Lease says the holder takes a lease of the replica (Lease): every
+	// process of the machine must, or none.
+	Lease bool `json:"lease,omitempty"`
 
 	// AtTXID and AtPost are the state of the replica the database was at,
 	// with nothing staged, as the holder started (replicator.at), 0 for
