@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -299,6 +300,12 @@ func TestCleanupKeepsUp(t *testing.T) {
 	// lock for, so the WAL is not checkpointed while it runs.
 	db := openDB(t, "_pragma=wal_autocheckpoint(0)", "_wal_limit=0")
 	q := newQueue(t, db, "jobs")
+	// The round the test times is the only one: no Publish starts one. On a
+	// slow disk the test takes more than a minute (every) to get to the
+	// round, and a Publish would start a round of its own, which would
+	// delete the rows meant for the timed one while the Publishes before it
+	// are timed.
+	q.cl.next.Store(math.MaxInt64)
 	now := ms(time.Now())
 	for left := n; left > 0; left -= 10_000 {
 		_, err := db.Exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?3)
@@ -328,7 +335,6 @@ func TestCleanupKeepsUp(t *testing.T) {
 		before = append(before, s.to.Sub(s.from))
 	}
 
-	q.cl.wait()
 	var mu sync.Mutex
 	var runs []span
 	q.hook = &cleanHook{run: func(_ string, start time.Time, d time.Duration, rows int64) {
@@ -363,6 +369,15 @@ func TestCleanupKeepsUp(t *testing.T) {
 	}
 	if got, want := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0`), len(before)+len(during); got != want {
 		t.Fatalf("%d messages waiting, want the %d published", got, want)
+	}
+	mu.Lock()
+	var deleted int64
+	for _, r := range runs {
+		deleted += r.rows
+	}
+	mu.Unlock()
+	if deleted != int64(n) {
+		t.Fatalf("the round deleted %d rows, want the %d kept for keys: another round deleted the others", deleted, n)
 	}
 	rate := float64(n) / took.Seconds()
 	mu.Lock()
