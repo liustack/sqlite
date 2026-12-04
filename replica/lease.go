@@ -477,7 +477,7 @@ func (l *lease) lose(err error, release bool) {
 	l.mu.Unlock()
 	if release && held && etag != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), l.t.ttl)
-		l.client.Put(ctx, l.key, bytes.NewReader(releasedRecord(gen)), int64(len(releasedRecord(gen))), s3.PutOptions{IfMatch: etag})
+		l.release(ctx, etag, gen)
 		cancel()
 	}
 	l.events.add(Event{Kind: EventLeaseLost, Lease: l.status(), Err: err})
@@ -523,8 +523,7 @@ func (l *lease) end(ctx context.Context, release bool) error {
 	if !release || !held || etag == "" {
 		return nil
 	}
-	body := releasedRecord(gen)
-	if err := l.client.Put(ctx, l.key, bytes.NewReader(body), int64(len(body)), s3.PutOptions{IfMatch: etag}); err != nil && !errors.Is(err, s3.ErrPreconditionFailed) {
+	if err := l.release(ctx, etag, gen); err != nil {
 		return fmt.Errorf("replica: releasing the lease of %s (it ends by itself %s after its last renewal): %w", l.url, l.t.ttl, err)
 	}
 	return nil
@@ -644,4 +643,29 @@ func followedLease(db string, st stateFile, ready bool) *LeaseStatus {
 		s.Holder = fmt.Sprintf("%s:%d", host, st.PID)
 	}
 	return s
+}
+
+// release writes the released record of generation gen over the record of
+// etag. A renewal stopped as it waited for its answer may have gone
+// through and moved the ETag: a record of this process at gen is still its
+// own, and is released at its ETag. Another's is left as it is.
+func (l *lease) release(ctx context.Context, etag string, gen int64) error {
+	body := releasedRecord(gen)
+	err := l.client.Put(ctx, l.key, bytes.NewReader(body), int64(len(body)), s3.PutOptions{IfMatch: etag})
+	if !errors.Is(err, s3.ErrPreconditionFailed) {
+		return err
+	}
+	now, info, err := l.client.ReadSmall(ctx, l.key, 1<<16)
+	if err != nil {
+		return err
+	}
+	var rec leaseRecord
+	if json.Unmarshal(now, &rec) != nil || rec.Owner != l.owner || rec.Generation != gen || info.ETag == "" {
+		return nil
+	}
+	err = l.client.Put(ctx, l.key, bytes.NewReader(body), int64(len(body)), s3.PutOptions{IfMatch: info.ETag})
+	if errors.Is(err, s3.ErrPreconditionFailed) {
+		err = nil // taken meanwhile
+	}
+	return err
 }

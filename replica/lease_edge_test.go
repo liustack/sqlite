@@ -9,9 +9,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -337,5 +339,38 @@ func TestLeaseWaitInStats(t *testing.T) {
 	<-errc
 	if f := reported(t, name); f != nil && f.Replica != nil {
 		t.Fatalf("sqlite.Stats after Start failed: %+v", f.Replica)
+	}
+}
+
+// A renewal that db.Close stops while it waits for its answer may have gone
+// through, moving the ETag: the release still lets the lease go.
+func TestLeaseReleaseAfterStoppedRenewal(t *testing.T) {
+	cfg, cnt := countingStore(t, leaseConfig(t))
+	db := openApp(t, onMachine(t))
+	startOn(t, db, cfg)
+	held := make(chan struct{})
+	var once sync.Once
+	hold := func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != http.MethodPut || !strings.HasSuffix(req.URL.Path, "/"+leaseName) {
+			return false
+		}
+		done := false
+		once.Do(func() {
+			// The renewal reaches the store, and its answer waits until
+			// the client gave up on it.
+			cnt.proxy.ServeHTTP(httptest.NewRecorder(), req)
+			close(held)
+			<-req.Context().Done()
+			done = true
+		})
+		return done
+	}
+	cnt.serve.Store(&hold)
+	<-held
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := lockRecord(t, cfg); !rec.released() {
+		t.Fatalf("lock.json after db.Close: %+v, want released", rec)
 	}
 }
