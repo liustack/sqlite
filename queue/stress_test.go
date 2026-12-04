@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -287,117 +288,188 @@ func TestConsumerMemory(t *testing.T) {
 // own and writes a row. The bound on a Publish follows the longest
 // statement of cleanup, so that a slow disk does not fail the test, and a
 // round that keeps the write lock over many statements does.
+//
+// A Publish waits for the write lock up to the busy timeout. When one
+// commit of a writer ahead of it takes that long, as one sync can on a
+// shared disk under load, it fails with "database is locked": the disk
+// held the database. So the test runs as a trial: a Publish that failed
+// so, or took longer than its bound, and a round slower than its rate, are
+// explained when the disk held the database or the process could not run
+// for the time they were over. With no such cause they fail the test at
+// once, as does any other error of a Publish.
 func TestCleanupKeepsUp(t *testing.T) {
-	n := sized(300_000, 1_000_000)
-	// The driver checkpoints while it holds the write lock, each time the
-	// WAL grew by 1000 pages, and a Publish that comes then waits for it.
-	// Cleanup changes pages all over the table, so a checkpoint while it
-	// runs copies up to a thousand pages to the database file: tens of
-	// milliseconds on a fast disk, seconds on one that writes a few hundred
-	// pages a second. That wait is the driver's, the same for any write of
-	// as many pages. The times the test logs are those the queue holds the
-	// lock for, so the WAL is not checkpointed while it runs.
-	db := openDB(t, "_pragma=wal_autocheckpoint(0)", "_wal_limit=0")
-	q := newQueue(t, db, "jobs")
-	now := ms(time.Now())
-	for left := n; left > 0; left -= 10_000 {
-		_, err := db.Exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?3)
+	trials(t, func(t *testing.T, tr *trial) {
+		n := sized(300_000, 1_000_000)
+		// The driver checkpoints while it holds the write lock, each time
+		// the WAL grew by 1000 pages, and a Publish that comes then waits
+		// for it. Cleanup changes pages all over the table, so a
+		// checkpoint while it runs copies up to a thousand pages to the
+		// database file: tens of milliseconds on a fast disk, seconds on
+		// one that writes a few hundred pages a second. That wait is the
+		// driver's, the same for any write of as many pages. The times the
+		// test logs are those the queue holds the lock for, so the WAL is
+		// not checkpointed while it runs.
+		db := openDB(t, "_pragma=wal_autocheckpoint(0)", "_wal_limit=0")
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		// The round the test times is the only one: no Publish starts one.
+		// On a slow disk the test takes more than a minute (every) to get
+		// to the round, and a Publish would start a round of its own,
+		// which would delete the rows meant for the timed one while the
+		// Publishes before it are timed.
+		q.cl.next.Store(math.MaxInt64)
+		now := ms(time.Now())
+		for left := n; left > 0; left -= 10_000 {
+			_, err := db.Exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?3)
 			INSERT INTO `+defaultTable+` (queue, sub, state, run_at, body, published_at, dedup_key)
 			SELECT 'jobs', '', 2, ?1, x'', ?1, 'k' || (?2 + i) FROM c`, now-1, n-left, min(left, 10_000))
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	checkpoint(t, db)
-	body := make([]byte, 100)
-	// span is when a Publish or a statement of cleanup ran.
-	type span struct {
-		from, to time.Time
-		rows     int64
-	}
-	timeKeyed := func(key string) span {
-		start := time.Now()
-		if err := q.Publish(t.Context(), body, Dedup(key)); err != nil {
-			t.Fatal(err)
-		}
-		return span{from: start, to: time.Now()}
-	}
-	var before timings
-	for i := range 300 {
-		s := timeKeyed(fmt.Sprint("before", i))
-		before = append(before, s.to.Sub(s.from))
-	}
-
-	q.cl.wait()
-	var mu sync.Mutex
-	var runs []span
-	q.hook = &cleanHook{run: func(_ string, start time.Time, d time.Duration, rows int64) {
-		mu.Lock()
-		runs = append(runs, span{start, start.Add(d), rows})
-		mu.Unlock()
-	}}
-	cleaned := make(chan error, 1)
-	start := time.Now()
-	go func() { cleaned <- q.clean(context.Background()) }()
-	var during timings
-	var took time.Duration
-	t.Cleanup(func() {
-		if took == 0 {
-			<-cleaned // before the database closes
-		}
-	})
-	for took == 0 {
-		s := timeKeyed(fmt.Sprint("during", len(during)))
-		during = append(during, s.to.Sub(s.from))
-		select {
-		case err := <-cleaned:
-			took = time.Since(start)
 			if err != nil {
 				t.Fatal(err)
 			}
-		default:
 		}
-	}
-	if left := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`); left != 0 {
-		t.Fatalf("%d rows kept for keys left after a round", left)
-	}
-	if got, want := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0`), len(before)+len(during); got != want {
-		t.Fatalf("%d messages waiting, want the %d published", got, want)
-	}
-	rate := float64(n) / took.Seconds()
-	mu.Lock()
-	defer mu.Unlock()
-	var stmts timings
-	for _, r := range runs {
-		stmts = append(stmts, r.to.Sub(r.from))
-	}
-	step := clockStep()
-	t.Logf("%d rows deleted in %v, %.0f a second, in %d statements: %v median, %v at 99%%, %v at most. Publish before: %v median, %v at 99%%, %v at most. During: %d, %v, %v, %v. A step of the clock: %v",
-		n, took, rate, len(runs), stmts.at(0.5), stmts.at(0.99), stmts.at(1),
-		before.at(0.5), before.at(0.99), before.at(1), len(during), during.at(0.5), during.at(0.99), during.at(1), step)
-	// A queue that handles messages as fast as Consume can makes a few
-	// tens of thousands of rows a second at most: cleanup goes faster.
-	if rate < 10_000 {
-		t.Errorf("cleanup deleted %.0f rows a second, want more than 10,000", rate)
-	}
-	for _, r := range runs {
-		if r.rows > int64(q.lim.batch) {
-			t.Fatalf("a statement of cleanup changed %d rows, want at most a batch (%d)", r.rows, q.lim.batch)
+		checkpoint(t, db)
+		body := make([]byte, 100)
+		// span is when a Publish or a statement of cleanup ran.
+		type span struct {
+			from, to time.Time
+			rows     int64
 		}
-	}
-	// A Publish waits for the statement of cleanup that holds the write lock
-	// as it comes, at most one more that may run in one batch with it, and
-	// its own commit, which takes about as long as one of them: 3 of the
-	// longest statement, and the longest Publish before the round. The
-	// times are read on the clock of Go, which moves a tick of the system's
-	// timer at a time on windows: the Publish may read a step long, and the
-	// longest Publish before a step short. A round that kept the write lock
-	// over several statements makes a Publish wait for all of them, however
-	// fast each one is.
-	if limit := 3*stmts.at(1) + before.at(1) + 2*step; during.at(1) > limit {
-		t.Errorf("a Publish took %v while cleanup ran, want at most %v: 3 of the longest statement of cleanup (%v), the longest Publish before (%v) and 2 steps of the clock (%v)",
-			during.at(1), limit, stmts.at(1), before.at(1), step)
-	}
+		// The Publishes that waited the busy timeout for the write lock and
+		// failed. They wrote nothing.
+		var waitedOut []span
+		var errs []error
+		// timeKeyed publishes a message with key, and says whether it was
+		// published.
+		timeKeyed := func(key string) (span, bool) {
+			start := time.Now()
+			err := q.Publish(t.Context(), body, Dedup(key))
+			s := span{from: start, to: time.Now()}
+			if err != nil {
+				if s.to.Sub(s.from) < q.wait {
+					t.Fatal(err)
+				}
+				waitedOut = append(waitedOut, s)
+				errs = append(errs, err)
+				return s, false
+			}
+			return s, true
+		}
+		var before timings
+		for i := range 300 {
+			if s, ok := timeKeyed(fmt.Sprint("before", i)); ok {
+				before = append(before, s.to.Sub(s.from))
+			}
+		}
+
+		var mu sync.Mutex
+		var runs []span
+		q.hook = &cleanHook{run: func(_ string, start time.Time, d time.Duration, rows int64) {
+			mu.Lock()
+			runs = append(runs, span{start, start.Add(d), rows})
+			mu.Unlock()
+		}}
+		cleaned := make(chan error, 1)
+		start := time.Now()
+		go func() { cleaned <- q.clean(context.Background()) }()
+		var during []span
+		var took time.Duration
+		t.Cleanup(func() {
+			if took == 0 {
+				<-cleaned // before the database closes
+			}
+		})
+		var roundErr error
+		for i := 0; took == 0; i++ {
+			if s, ok := timeKeyed(fmt.Sprint("during", i)); ok {
+				during = append(during, s)
+			}
+			select {
+			case roundErr = <-cleaned:
+				took = time.Since(start)
+			default:
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		// The statement that failed, when the round failed, is the last it ran.
+		done := runs
+		if roundErr != nil && len(runs) > 0 {
+			done = runs[:len(runs)-1]
+		}
+		var deleted int64
+		var stmts timings
+		for _, r := range done {
+			deleted += r.rows
+			stmts = append(stmts, r.to.Sub(r.from))
+		}
+		var longest time.Duration
+		if len(stmts) > 0 {
+			longest = stmts.at(1)
+		}
+		// A Publish waits for the statement of cleanup that holds the write
+		// lock as it comes, at most one more that may run in one batch with
+		// it, and its own commit, which takes about as long as one of them:
+		// 3 of the longest statement, and the longest Publish before the
+		// round. The times are read on the clock of Go, which moves a tick
+		// of the system's timer at a time on windows: the Publish may read a
+		// step long, and the longest Publish before a step short. A round
+		// that kept the write lock over several statements makes a Publish
+		// wait for all of them, however fast each one is. A statement of
+		// cleanup waits for a Publish as a Publish waits for it.
+		step := clockStep()
+		limit := 3*longest + before.at(1) + 2*step
+		why := fmt.Sprintf("3 of the longest statement of cleanup (%v), the longest Publish before (%v) and 2 steps of the clock (%v)", longest, before.at(1), step)
+		over := func(what string, s span) {
+			d := s.to.Sub(s.from)
+			lost, seen := tr.held(s.from, s.to)
+			tr.add(trialFail{fmt.Sprintf("%s after %v, want at most %v: %s. The disk held the database or the process could not run for %v of it: %s",
+				what, d, limit, why, lost.Round(time.Millisecond), seen), lost >= d-limit})
+		}
+		for _, s := range during {
+			if s.to.Sub(s.from) > limit {
+				over("a Publish returned while cleanup ran", s)
+			}
+		}
+		for i, s := range waitedOut {
+			over(fmt.Sprintf("a Publish failed (%v)", errs[i]), s)
+		}
+		if roundErr != nil {
+			if s := runs[len(runs)-1]; s.to.Sub(s.from) >= q.wait {
+				over(fmt.Sprintf("a statement of cleanup failed (%v)", roundErr), s)
+				return
+			}
+			t.Fatal(roundErr)
+		}
+		if left := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`); left != 0 {
+			t.Fatalf("%d rows kept for keys left after a round", left)
+		}
+		if got, want := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0`), len(before)+len(during); got != want {
+			t.Fatalf("%d messages waiting, want the %d published", got, want)
+		}
+		if deleted != int64(n) {
+			t.Fatalf("the round deleted %d rows, want the %d kept for keys: another round deleted the others", deleted, n)
+		}
+		for _, r := range runs {
+			if r.rows > int64(q.lim.batch) {
+				t.Fatalf("a statement of cleanup changed %d rows, want at most a batch (%d)", r.rows, q.lim.batch)
+			}
+		}
+		var durings timings
+		for _, s := range during {
+			durings = append(durings, s.to.Sub(s.from))
+		}
+		rate := float64(n) / took.Seconds()
+		t.Logf("%d rows deleted in %v, %.0f a second, in %d statements: %v median, %v at 99%%, %v at most. Publish before: %v median, %v at 99%%, %v at most. During: %d, %v, %v, %v. A step of the clock: %v",
+			n, took, rate, len(runs), stmts.at(0.5), stmts.at(0.99), stmts.at(1),
+			before.at(0.5), before.at(0.99), before.at(1), len(during), durings.at(0.5), durings.at(0.99), durings.at(1), step)
+		// A queue that handles messages as fast as Consume can makes a few
+		// tens of thousands of rows a second at most: cleanup goes faster.
+		if rate < 10_000 {
+			lost, seen := tr.held(start, start.Add(took))
+			tr.add(trialFail{fmt.Sprintf("cleanup deleted %.0f rows a second, want more than 10,000: of the %v of the round, the disk held the database or the process could not run for %v: %s",
+				rate, took, lost.Round(time.Millisecond), seen), float64(n)/(took-lost).Seconds() >= 10_000})
+		}
+	})
 }
 
 // clockStep is how far apart readings of the clock of Go are at least: a
