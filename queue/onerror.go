@@ -88,7 +88,9 @@ type MessageError struct {
 	// taken ahead with Prefetch, or taken as Consume stopped. The write that
 	// gives it back, the take not counted, failed with Err, and it comes
 	// again once its hold ends, the take counted. ID is 0 for the messages
-	// of a take that Consume could not read.
+	// of a take that Consume could not read: all of them, or, after those it
+	// read, the rest, so that a last one with ID 0 says the list is not
+	// complete.
 	NotGivenBack bool
 	// RetryAt is when the message comes again after a handler that
 	// failed, the zero time when it does not.

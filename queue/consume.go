@@ -1351,14 +1351,17 @@ func (c *consumer) release(conn *sql.Conn, token int64) ([]goneRow, error) {
 	}
 	defer rows.Close()
 	var back []goneRow
+	cut := false
 	for rows.Next() {
 		var g goneRow
-		if rows.Scan(&g.id, &g.attempt) == nil {
-			back = append(back, g)
+		if cut = rows.Scan(&g.id, &g.attempt) != nil; cut {
+			break
 		}
+		back = append(back, g)
 	}
-	if rows.Err() != nil && len(back) == 0 {
-		back = []goneRow{{}}
+	if cut || rows.Err() != nil {
+		// Cut short: a last message of ID 0 says the list is not complete.
+		back = append(back, goneRow{})
 	}
 	return back, err
 }
@@ -1366,7 +1369,7 @@ func (c *consumer) release(conn *sql.Conn, token int64) ([]goneRow, error) {
 // reportNotGivenBack tells OnError of each message of back, taken and not
 // run, that a give-back failed to give back with err: it comes again once
 // its hold ends, the take counted. A message of ID 0 stands for those of a
-// take that could not be read.
+// take that could not be read: all, or the rest after those before it.
 func (c *consumer) reportNotGivenBack(back []goneRow, err error) {
 	if c.cfg.onError == nil {
 		return

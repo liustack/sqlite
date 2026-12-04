@@ -2601,6 +2601,48 @@ func TestCleanFailureOverByAnyRound(t *testing.T) {
 	}
 }
 
+// When the read of the messages a give-back left held fails partway,
+// OnError hears of those it read, and then of one with ID 0, which says
+// that the list is not complete.
+func TestNotGivenBackReadCut(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "a")
+	publish(t, q, "b")
+	if _, err := db.Exec(`UPDATE ` + defaultTable + ` SET state = 1, attempt = 1, token = 123`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER no_give_back BEFORE UPDATE OF attempt ON ` + defaultTable + `
+		BEGIN SELECT RAISE(ABORT, 'no give back'); END`); err != nil {
+		t.Fatal(err)
+	}
+	rs := &reports{}
+	c := &consumer{q: q, bg: t.Context(), cfg: consumeConfig{onError: rs.add}, sql: q.consumeSQL(false)}
+	// The read fails on its second row.
+	c.sql.taken = `SELECT id, CASE WHEN id = 2 THEN json_extract('broken', '$') ELSE attempt END FROM (` + c.sql.taken + `)`
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	back, err := c.release(conn, 123)
+	if err == nil {
+		t.Fatal("the give-back worked")
+	}
+	c.reportNotGivenBack(back, err)
+	var ids []int64
+	for _, err := range rs.errors() {
+		var m *MessageError
+		if !errors.As(err, &m) || !m.NotGivenBack {
+			t.Fatalf("OnError got %v", err)
+		}
+		ids = append(ids, m.ID)
+	}
+	if want := []int64{1, 0}; !slices.Equal(ids, want) {
+		t.Fatalf("OnError heard of IDs %v, want %v", ids, want)
+	}
+}
+
 // notGivenBackOf gives the IDs of the messages OnError heard were not given
 // back with an error that has want, and fails the test on any error of
 // another type.
