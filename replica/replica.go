@@ -583,7 +583,9 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 		return fail(err)
 	}
 	// The processes that follow may go on.
-	lk.Ready()
+	if err := lk.Ready(); err != nil {
+		return fail(err)
+	}
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	go r.run(r.stop)
 	return r, nil
@@ -754,7 +756,11 @@ func (r *replicator) resume(ctx context.Context, lk *capture.StagingLock) error 
 		return err
 	}
 	r.writeState(phaseReady)
-	lk.Ready()
+	if err := lk.Ready(); err != nil {
+		r.c.Close()
+		r.c.Unlock()
+		return err
+	}
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	go r.run(r.stop)
 	return nil

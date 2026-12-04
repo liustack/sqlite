@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/replhook"
+	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
 // Start of a process that follows returns while its waiter may take over
@@ -38,6 +39,15 @@ func TestStartReturnsBesideTakeover(t *testing.T) {
 	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
+	// Ready, as a holder is once its state file says so.
+	ready, err := os.OpenFile(capture.ReadyFile(real), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ready.Close()
+	if ok, err := replhook.LockExclusive(ready); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
 	const url = "s3://bucket/app.db?endpoint=http://127.0.0.1:1"
 	if err := writeStateFile(real, stateFile{PID: os.Getppid(), ID: "x", Phase: phaseReady, URL: url}); err != nil {
 		t.Fatal(err)
@@ -47,6 +57,7 @@ func TestStartReturnsBesideTakeover(t *testing.T) {
 	if _, err := start(ctx, db, Store{URL: url}, []Option{func(o *options) { o.manual = true }}); err != nil {
 		t.Fatal(err)
 	}
+	ready.Close()
 	f.Close() // the waiter takes the lock at its next look
 	running.Lock()
 	n := running.dbs[db]
@@ -83,6 +94,15 @@ func TestFollowerStatusOtherReplica(t *testing.T) {
 	}
 	defer f.Close()
 	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	// Ready, as a holder is once its state file says so.
+	ready, err := os.OpenFile(capture.ReadyFile(real), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ready.Close()
+	if ok, err := replhook.LockExclusive(ready); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
 	const url = "s3://bucket/app.db?endpoint=http://127.0.0.1:1"

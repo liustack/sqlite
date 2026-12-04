@@ -122,8 +122,12 @@ func LockFile(db string) string {
 // fails, and tries again. It creates nothing. A lock file that is not
 // there is held by no one, and one this process cannot open, such as one
 // of another user, is held: the process that holds it may be uploading.
-func Held(db string) bool {
-	f, err := os.Open(LockFile(db))
+func Held(db string) bool { return HeldFile(LockFile(db)) }
+
+// HeldFile says another process holds the lock of the lock file name, as
+// Held does for the lock of the staging.
+func HeldFile(name string) bool {
+	f, err := os.Open(name)
 	if err != nil {
 		return !NoLock(err)
 	}

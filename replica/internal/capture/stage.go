@@ -335,27 +335,72 @@ func Replicated(path string) bool {
 }
 
 // A StagingLock is the lock of the staging of a database, which one
-// process holds while it stages (replhook.LockFile), and the lock of its
-// start (StartFile), which it holds from before it takes the first until
-// Ready.
+// process holds while it stages (replhook.LockFile), the lock of its start
+// (StartFile), which it holds from before it takes the first until Ready,
+// and the lock that says it is ready (ReadyFile), from Ready to Unlock.
+//
+// A process that waits for the holder to be ready takes the lock of the
+// start shared, and then finds the lock of the staging and the ready lock
+// held: no process was starting, and the holder got ready. The ready lock
+// is the holder's own, so that a state file left by a holder before, which
+// says ready, is never taken for the one of a process that holds the lock
+// of the staging and is not ready: one that failed to start and lets its
+// locks go, or one killed as it started, whose locks the system lets go in
+// any order.
 type StagingLock struct {
-	unlock func()
-	ready  func() // nil once Ready ran
+	path      string
+	unlock    func()   // lets the lock of the staging go, nil once it went
+	ready     func()   // lets the lock of the start go, nil once it went
+	readyLock *os.File // the ready lock, from Ready on
 }
 
-// Ready lets go of the lock of the start: the process that holds the lock
-// of the staging is ready, and its state file says so.
-func (l *StagingLock) Ready() {
+// Ready takes the ready lock, then lets go of the lock of the start: the
+// process that holds the lock of the staging is ready, and its state file
+// says so.
+func (l *StagingLock) Ready() error {
+	if l.ready == nil {
+		return nil
+	}
+	f, err := takeReady(l.path)
+	if err != nil {
+		return err
+	}
+	l.readyLock = f
+	l.ready()
+	l.ready = nil
+	return nil
+}
+
+// Unlock lets every lock go: the ready lock first, the lock of the staging,
+// and the lock of the start last, so that the lock of the staging is never
+// held alone by a process that never was ready. It does nothing more when
+// called again.
+func (l *StagingLock) Unlock() {
+	if l.readyLock != nil {
+		l.readyLock.Close()
+		l.readyLock = nil
+	}
+	if l.unlock != nil {
+		l.unlock()
+		l.unlock = nil
+	}
 	if l.ready != nil {
 		l.ready()
 		l.ready = nil
 	}
 }
 
-// Unlock lets both locks go.
-func (l *StagingLock) Unlock() {
-	l.Ready()
-	l.unlock()
+// takeReady takes the ready lock of the database path. A process killed
+// as it held the lock of the staging may still hold it for a moment, as the
+// system lets the locks of a process go one at a time: it tries for a
+// second.
+func takeReady(path string) (*os.File, error) {
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		f, err := takeLock(ReadyFile(path), path)
+		if err == nil || !errors.Is(err, errStagedElsewhere) || time.Now().After(deadline) {
+			return f, err
+		}
+	}
 }
 
 // StartFile is the lock of the start of the replication of the database
@@ -366,6 +411,11 @@ func (l *StagingLock) Unlock() {
 // knows the holder is ready, or closing, and its state file says which.
 func StartFile(path string) string { return filepath.Join(path+"-replica", "start") }
 
+// ReadyFile is the lock the process that holds the lock of the staging of
+// the database path takes once it is ready, <path>-replica/ready, and
+// holds until it lets the lock of the staging go.
+func ReadyFile(path string) string { return filepath.Join(path+"-replica", "ready") }
+
 // TryLockStaging takes the lock of the start and the lock of the staging
 // of the database path, without waiting: the error is under
 // ErrStagedElsewhere when another process holds either. Options.Locked
@@ -375,13 +425,13 @@ func TryLockStaging(path string) (*StagingLock, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &StagingLock{unlock: unlock, ready: ready}, nil
+	return &StagingLock{path: path, unlock: unlock, ready: ready}, nil
 }
 
 // lockStaging takes the lock of the start, then the lock of the staging of
 // the database path, which one process holds while it stages:
-// <path>-replica/lock. ready lets go of the first, unlock of the second.
-// The locks go with the process.
+// <path>-replica/lock. ready lets go of the first, unlock of the second and
+// then of the first, if ready did not. The locks go with the process.
 func lockStaging(path string) (unlock, ready func(), err error) {
 	if err := os.MkdirAll(path+"-replica", 0o755); err != nil {
 		return nil, nil, err
@@ -405,9 +455,9 @@ func lockStaging(path string) (unlock, ready func(), err error) {
 	var once sync.Once
 	ready = func() { once.Do(func() { s.Close() }) }
 	return func() {
-		ready()
 		letGo()
 		f.Close()
+		ready()
 	}, ready, nil
 }
 

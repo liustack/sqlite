@@ -202,6 +202,15 @@ func procHelper() int {
 				return nil
 			}
 			_, err = RemoveLocal(ctx, arg, Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"})
+		case "hold-staging":
+			// The lock of the staging of the database arg alone, as a
+			// process that starts holds it once the lock of the start went.
+			var f *os.File
+			if f, err = os.OpenFile(filepath.Join(arg+"-replica", "lock"), os.O_RDWR|os.O_CREATE, 0o600); err == nil {
+				if err = lockForTest(f); err == nil {
+					out = "held"
+				}
+			}
 		case "probe":
 			ms, _ := strconv.Atoi(arg)
 			db.SetMaxIdleConns(0)
@@ -1067,5 +1076,39 @@ func TestTakeoverStagesAsItChecks(t *testing.T) {
 	}
 	if n := count(t, cfg, "t"); n != 2 {
 		t.Fatalf("%d rows in the replica", n)
+	}
+}
+
+// The lock of the staging held by a process that has not got ready, with
+// the lock of the start let go, as when a Start that failed let the locks go
+// or a process that starts was killed and the system let its locks go one
+// after the other: a state file that says ready, of the holder before, is
+// not taken for the one of this process.
+func TestReadyNotOfTheHolder(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	real, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(real+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The files of the holder before.
+	for _, f := range []string{capture.StartFile(real), capture.ReadyFile(real)} {
+		if err := os.WriteFile(f, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeStateFile(real, stateFile{PID: os.Getpid(), ID: "dead", Phase: phaseReady, URL: cfg.URL}); err != nil {
+		t.Fatal(err)
+	}
+	a := startProc(t, cfg)
+	if out := a.must("hold-staging " + real); out != "held" {
+		t.Fatalf("hold-staging: %q", out)
+	}
+	if _, ready, err := readyState(real); err != nil || ready {
+		t.Fatalf("a process that holds the lock of the staging and never got ready is taken for ready (%v)", err)
 	}
 }

@@ -140,10 +140,11 @@ func readStateFile(name string) (s stateFile, ok bool, err error) {
 // readyState is the state file of the process that holds the lock of the
 // staging of the database name, when that process is ready. It holds the
 // lock of the start (capture.StartFile) shared as it looks: no process
-// starts meanwhile, so when the lock of the staging is held, the process
-// that holds it got ready (or is closing) and wrote its state file before
-// it let the lock of the start go. A state file alone may be one of a
-// process that no longer holds the lock, whose pid may still run.
+// starts meanwhile. When the lock of the staging is held and so is the
+// ready lock (capture.ReadyFile), which a holder takes once its state file
+// says ready and lets go first, the process that holds them got ready, and
+// the state file is its own. A state file alone may be one of a process
+// that no longer holds the lock, whose pid may still run.
 func readyState(name string) (s stateFile, ready bool, err error) {
 	f, err := os.Open(capture.StartFile(name))
 	if err != nil {
@@ -158,7 +159,7 @@ func readyState(name string) (s stateFile, ready bool, err error) {
 		return stateFile{}, false, nil // a process starts
 	}
 	defer unlock()
-	if !replhook.Held(name) {
+	if !replhook.Held(name) || !replhook.HeldFile(capture.ReadyFile(name)) {
 		return stateFile{}, false, nil
 	}
 	s, ok, err = readStateFile(name)
