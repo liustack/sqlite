@@ -178,10 +178,16 @@ type StuckError struct {
 	// ID is the ID of the message, and Attempt the number of its take.
 	ID      int64
 	Attempt int
-	// Started is when the handler started.
+	// Started is when the handler started, the same in both errors of a
+	// run: it tells apart two runs of a message with the same Attempt, as
+	// after Requeue.
 	Started time.Time
 	// Returned says the handler returned: its worker is free again.
 	Returned bool
+	// run is the take of the run of the handler, by message and token: two
+	// runs of a message with the same Attempt, as after Requeue, have
+	// takes of their own.
+	run holdKey
 }
 
 func (e *StuckError) Error() string {
@@ -286,7 +292,7 @@ func (n *notifier) fold(err error) {
 		if e.Returned {
 			k := slices.IndexFunc(n.list, func(w error) bool {
 				s, ok := w.(*StuckError)
-				return ok && !s.Returned && s.ID == e.ID && s.Attempt == e.Attempt
+				return ok && !s.Returned && s.run == e.run
 			})
 			if k >= 0 {
 				// f did not hear it was stuck: it hears of neither.

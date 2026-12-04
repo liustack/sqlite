@@ -850,7 +850,7 @@ func (c *consumer) findStuck(now bool) {
 		if j.worker && !j.returned && !j.stuck && !t.Before(j.start.Add(c.cfg.maxRun).Add(c.cfg.t.stuck)) {
 			j.stuck = true
 			c.stuck++
-			c.notes.add(&StuckError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Started: j.start})
+			c.notes.add(&StuckError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Started: j.start, run: j.key()})
 		}
 	}
 }
@@ -1675,7 +1675,7 @@ func (c *consumer) finish(j *job, r result) {
 	if j.stuck {
 		j.stuck = false
 		c.stuck--
-		c.notes.add(&StuckError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Started: j.start, Returned: true})
+		c.notes.add(&StuckError{Queue: c.q.name, Sub: c.cfg.sub, ID: j.m.ID, Attempt: j.m.Attempt, Started: j.start, Returned: true, run: j.key()})
 	}
 	var run []*job
 	released := false

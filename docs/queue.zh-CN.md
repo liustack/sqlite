@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 3e7f0d4b6039
+translatedFrom: 1c67c05bac49
 ---
 
 # 放在数据库里的队列
@@ -251,7 +251,7 @@ err = q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err
 | --- | --- | --- |
 | `*queue.MessageError` | 处理函数返回了错误或者 panic 了，一条消息成了死信，取走了还没跑的消息还不回去，或者结果没写进去：消息不再为处理函数占着，或者数据库还没收下结果，`Consume` 就停了。 | 消息的 `ID` 和 `Attempt`。`Err`，也就是处理函数返回的错误，panic 时是一个带着 panic 的值和调用栈的 `*queue.PanicError`，没有处理函数跑过就成了死信时是它的死因。消息现在是死信时 `Dead` 为真，结果没写进去时 `NotWritten` 为真，取走了还没跑的消息还不回去时 `NotGivenBack` 为真（这次取走算数），`RetryAt` 是失败后消息再来的时间。 |
 | `*queue.DatabaseError` | 数据库对这个 `Consume` 出错了：开始出错时来一次，好了再来一次。 | `Since`，开始出错的时间。`Tries`，从那以后失败了几条语句。`Err`，最近一次的错误。第二次来时 `Recovered` 为真。 |
-| `*queue.StuckError` | 一个处理函数超过了 `MaxRun`，context 被取消 30 秒后还没返回：这时来一次，它返回了再来一次。 | 消息的 `ID` 和 `Attempt`，`Started`，处理函数开始的时间，第二次来时 `Returned` 为真。 |
+| `*queue.StuckError` | 一个处理函数超过了 `MaxRun`，context 被取消 30 秒后还没返回：这时来一次，它返回了再来一次。 | 消息的 `ID` 和 `Attempt`，`Started`，处理函数开始的时间，两次来时一样，同一条消息 `Attempt` 相同的两次运行（比如 `Requeue` 以后）靠它分开，第二次来时 `Returned` 为真。 |
 
 - **不给 `OnError`，就什么都不报，也不打日志。** 表里照样留着每条消息最近一次的错误，`sqlite.Stats` 照样能看到数据库出错的 `Consume` 和卡住的名额（见 [Stats](#stats)）。
 - **数据库出错只报一次，不是每条语句失败都报。** 出错的每类语句都又能用了，才算好了：读出了错，要等读成功，取消息出了错，要等取消息成功，续占用出了错，要等续占用成功，处理函数的结果写不进去，要等这个结果写进去。一类语句能用，说明不了另一类的事：磁盘满了照样能读，续占用是原地改行，也可能在取消息失败时照样成功。取消息失败了以后，要是已经没有消息可取，也算好了，因为别的 `Consume` 把它们取走了，而这只有取消息能用时才做得到。续占用失败了以后，要是已经没有消息要占着，也算好了，因为每条消息都是结果写进去以后才放下的。这几种都要有写成功过，这个 `Consume` 的或者别的，所以磁盘满时不会在写成功之前就报好了。清理失败了也算出错，要等这个队列的下一轮清理成功才算好，不管这一轮是同一个 `*sql.DB` 上哪个 `Consume` 或 `Publish` 跑的：它们轮着跑，一分钟一轮。这样，数据库对一部分语句能用、对另一部分不能用时，只报一次出错，不会一次又一次地报。

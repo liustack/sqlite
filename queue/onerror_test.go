@@ -8,6 +8,7 @@ package queue
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -50,10 +51,10 @@ func TestOnErrorWaitingBounded(t *testing.T) {
 		// Up to workers handlers stuck at once, each returning later.
 		id := int64(i)
 		c.mu.Lock()
-		c.notes.add(&StuckError{Queue: "jobs", ID: id, Attempt: 1})
+		c.notes.add(&StuckError{Queue: "jobs", ID: id, Attempt: 1, run: holdKey{id, 1}})
 		stuck[id] = true
 		if old := id - workers + 1; old > 0 {
-			c.notes.add(&StuckError{Queue: "jobs", ID: old, Attempt: 1, Returned: true})
+			c.notes.add(&StuckError{Queue: "jobs", ID: old, Attempt: 1, Returned: true, run: holdKey{old, 1}})
 			delete(stuck, old)
 		}
 		c.mu.Unlock()
@@ -108,5 +109,41 @@ func TestOnErrorWaitingBounded(t *testing.T) {
 		if len(stuckSeen[id]) != 1 {
 			t.Fatalf("handler %d is stuck now, OnError got %v", id, stuckSeen[id])
 		}
+	}
+}
+
+// The end of a handler stuck pairs with the start of its own run, not with
+// that of another run of the same message and attempt, as after Requeue:
+// while f does not return, a run that returns drops only its own start.
+func TestStuckPairsByRun(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	out := make(chan error, 8)
+	first := true
+	n := newNotifier(func(err error) {
+		out <- err
+		if first {
+			first = false
+			close(started)
+			<-release
+		}
+	})
+	defer n.end()
+	t0 := time.Now()
+	a := &StuckError{Queue: "jobs", ID: 1, Attempt: 1, Started: t0, run: holdKey{1, 10}}
+	b := &StuckError{Queue: "jobs", ID: 1, Attempt: 1, Started: t0.Add(time.Second), run: holdKey{1, 20}}
+	n.add(a)
+	recv(t, started, "f gets the first run stuck")
+	n.add(b)
+	ended := *a
+	ended.Returned = true
+	n.add(&ended)
+	close(release)
+	var got []string
+	for range 3 {
+		s := recv(t, out, "f gets the next").(*StuckError)
+		got = append(got, fmt.Sprintf("token %d returned %v", s.run.token, s.Returned))
+	}
+	if want := []string{"token 10 returned false", "token 20 returned false", "token 10 returned true"}; !slices.Equal(got, want) {
+		t.Fatalf("f got %q, want %q", got, want)
 	}
 }
