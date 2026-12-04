@@ -917,3 +917,37 @@ func TestTakeoverEmptyStaging(t *testing.T) {
 		t.Fatalf("Status: %+v", s)
 	}
 }
+
+// A state file that could not be written after an upload is written again
+// later, though the database is idle: the processes that follow see the
+// upload. The failure goes to OnEvent.
+func TestStateWrittenAgain(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	db := openApp(t, name)
+	var got events
+	r := startOn(t, db, cfg, OnEvent(got.add))
+	tmp := statePath(r.name) + ".tmp"
+	if err := os.Mkdir(tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	p, err := Sync(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.wait(t, EventUploadFailed)
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		st, ok, err := readStateFile(r.name)
+		if err == nil && ok && st.Latest >= p.TXID {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the state file says TXID %d, the replica is at %d", st.Latest, p.TXID)
+		}
+	}
+}

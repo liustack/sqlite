@@ -69,6 +69,10 @@ func (r *replicator) run(ctx context.Context) {
 			if !next.IsZero() {
 				due = time.After(time.Until(next))
 			}
+			if r.stale.Load() {
+				// The state file is written with the next try.
+				retry = time.After(wait)
+			}
 		case ctx.Err() != nil:
 			return
 		case errors.Is(err, ErrConflict):

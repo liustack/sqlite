@@ -125,7 +125,7 @@ func writeStateFile(name string, s stateFile) error {
 // readStateFile reads the state file of the database name. ok is false when
 // there is none.
 func readStateFile(name string) (s stateFile, ok bool, err error) {
-	b, err := os.ReadFile(statePath(name))
+	b, err := readShared(statePath(name))
 	if errors.Is(err, os.ErrNotExist) {
 		return stateFile{}, false, nil
 	} else if err != nil {

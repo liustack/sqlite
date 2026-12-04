@@ -64,6 +64,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/superfly/ltx"
@@ -256,6 +257,9 @@ type replicator struct {
 	stateMu sync.Mutex
 	id      string
 	phase   string
+	// stale says the last write of the state file failed: the run loop
+	// writes it again. Read without stateMu (staleState).
+	stale atomic.Bool
 }
 
 // closeTime is how long db.Close takes at most to end replication: to
@@ -905,19 +909,34 @@ func (n *node) status() State {
 	return s
 }
 
-// writeState writes the state file of r, in phase phase.
+// writeState writes the state file of r, in phase phase. A failure is
+// reported, and the run loop writes the file again until it goes through.
 func (r *replicator) writeState(phase string) error {
 	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
 	r.phase = phase
-	return r.writeStateHeld()
+	err := r.writeStateHeld()
+	r.stateMu.Unlock()
+	r.stateWritten(err)
+	return err
 }
 
-// saveState writes the state file of r as it is now, in its phase.
+// saveState writes the state file of r as it is now, in its phase, as
+// writeState does.
 func (r *replicator) saveState() {
 	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
-	r.writeStateHeld()
+	err := r.writeStateHeld()
+	r.stateMu.Unlock()
+	r.stateWritten(err)
+}
+
+// stateWritten notes how the last write of the state file went: the
+// processes that follow read nothing else, so a failure is reported and
+// the file written again (run).
+func (r *replicator) stateWritten(err error) {
+	was := r.stale.Swap(err != nil)
+	if err != nil && !was {
+		r.report(fmt.Errorf("replica: writing %s, which the processes that follow read: %w", statePath(r.name), err))
+	}
 }
 
 func (r *replicator) writeStateHeld() error {
