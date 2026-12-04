@@ -346,6 +346,10 @@ var errBusy = csqlite.NewError(5, "database is locked", nil)
 // key unresolved gets: the error its own COMMIT would have given.
 var errForeignKey = csqlite.NewError(787, "FOREIGN KEY constraint failed", nil)
 
+// errCorrupt is what SQLite gives the COMMIT of a transaction in which a
+// statement found the database corrupt.
+var errCorrupt = csqlite.NewError(CORRUPT, "database disk image is malformed", nil)
+
 // acquire takes the lock, waiting up to timeout.
 func (l *writeLock) acquire(ctx context.Context, timeout time.Duration) error {
 	l.mu.Lock()
@@ -1020,40 +1024,50 @@ func (c *conn) runOne(r *request) (outcome, error) {
 		r.err = ctxErr(r.ctx, err)
 		return ended, err
 	}
-	// Alone, a statement that fails goes with its autocommit transaction,
-	// unless a constraint of ON CONFLICT FAIL failed: then SQLite commits
-	// the rows written before it (sqlite3VdbeHalt). Only a constraint gives
-	// FAIL. In a transaction SQLite undoes a statement that failed only with
-	// a statement journal, which it keeps only for a statement that can fail
-	// after it wrote (many rows, triggers). A write of one row has none, as
-	// SQLite takes it to fail before it writes. An FTS5 insert does write
-	// first: its tokenizer runs after the row reached the content table. So
-	// a failure other than a constraint is undone here.
-	var se *Error
-	undo := err != nil && (!errors.As(err, &se) || se.Code() != CONSTRAINT)
-	// A statement that failed of a constraint may have kept rows (OR
-	// FAIL). SQLite rolls a statement it undoes back to its count of
-	// deferred foreign keys, so a count left here is this statement's.
+	// Alone, a statement that failed goes with its autocommit transaction,
+	// unless SQLite keeps what it wrote (ON CONFLICT FAIL, Kept): then it
+	// commits it. In a transaction SQLite undoes a failed statement only
+	// with a statement journal, which it does not open for every write
+	// that can fail after it wrote: a type error in a STRICT table comes
+	// after the rows before it, and a virtual table fails after it wrote
+	// its shadow tables (FTS5, as its tokenizer fails, or a trigger stops
+	// it). So here the statement goes back to its SAVEPOINT unless SQLite
+	// keeps it.
+	undo := err != nil && !s.s.Kept()
+	// SQLite rolls a statement it undoes back to its count of deferred
+	// foreign keys, so a count left here is this statement's: alone, its
+	// COMMIT would fail.
 	if !undo && c.c.DeferredFKs() {
 		err, undo = errForeignKey, true
+	}
+	if err != nil && c.c.CorruptTx() {
+		// It found the database corrupt: SQLite refuses the other writes of
+		// this transaction, and its COMMIT. Alone, its transaction rolls
+		// back, and one it kept gets SQLITE_CORRUPT from its COMMIT.
+		if !undo {
+			err = errCorrupt
+		}
+		r.err = c.abandon(err)
+		return ended, r.err
 	}
 	if !undo && c.c.VirtualTablesInTx() {
 		// FTS5 writes the terms of an INSERT to its index only at the next
 		// SAVEPOINT or at COMMIT, so a failure to write them (a broken
 		// index, a full disk) would fall on the next statement of the batch
 		// or on all of them. A SAVEPOINT of its own writes them now, inside
-		// the statement's SAVEPOINT, also the terms of rows a statement that
-		// failed of a constraint kept (OR FAIL). When it fails, the statement
-		// is undone: alone, its COMMIT would have failed.
+		// the statement's SAVEPOINT, also the terms of the rows SQLite kept
+		// of a statement that failed. When it fails, the statement is undone
+		// with the error: alone, its COMMIT would have failed with it.
 		if ferr := c.flushVirtualTables(); ferr != nil {
 			if c.c.AutoCommit() {
 				r.err = ferr // the failure ended the transaction
 				return ended, ferr
 			}
-			if err == nil {
-				err = ferr
+			if c.c.CorruptTx() {
+				r.err = c.abandon(ferr)
+				return ended, r.err
 			}
-			undo = true
+			err, undo = ferr, true
 		}
 	}
 	if undo {

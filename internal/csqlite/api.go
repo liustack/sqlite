@@ -545,6 +545,11 @@ func (c *Conn) SetLastInsertRowID(id int64) { sqlite3_set_last_insert_rowid(c.sp
 // one was written since it began.
 func (c *Conn) VirtualTablesInTx() bool { return int32(go_vtabs_in_tx(c.sp, c.db)) != 0 }
 
+// CorruptTx says a statement found the database corrupt in the open
+// transaction (exactly SQLITE_CORRUPT): SQLite refuses the other writes of
+// the transaction and its COMMIT, until it rolls back.
+func (c *Conn) CorruptTx() bool { return int32(go_corrupt_tx(c.sp, c.db)) != 0 }
+
 // DeferredFKs says foreign key constraints of the transaction are not
 // resolved yet (SQLITE_DBSTATUS_DEFERRED_FKS).
 func (c *Conn) DeferredFKs() bool {
@@ -696,6 +701,9 @@ type Stmt struct {
 	rollbacks uint32
 	// again says Reprepares was seen above zero (PreparedAgain).
 	again bool
+	// kept: what the statement wrote before its last step failed stays
+	// (Kept).
+	kept bool
 }
 
 // lost says whether a statement that writes lost its transaction while it
@@ -846,6 +854,7 @@ func (s *Stmt) ClearBindings() error {
 
 // Step runs the statement to its next row: true when there is one.
 func (s *Stmt) Step() (bool, error) {
+	s.kept = false
 	if err := s.c.brokenErr(); err != nil {
 		return false, err
 	}
@@ -882,9 +891,18 @@ func (s *Stmt) Step() (bool, error) {
 		}
 		fallthrough
 	default:
+		// Read before the reset, which sets it back.
+		s.kept = int32(go_stmt_kept(s.c.sp, s.p)) != 0
 		return false, s.c.err(int(r))
 	}
 }
+
+// Kept says SQLite keeps what the statement wrote before its last step
+// failed, as it commits it run alone in autocommit: the statement failed of
+// ON CONFLICT FAIL. Otherwise its autocommit transaction rolls back, while
+// in a transaction SQLite undoes the statement only when it opened a
+// statement journal for it (sqlite3VdbeHalt).
+func (s *Stmt) Kept() bool { return s.kept }
 
 // ReadOnly says whether the statement writes nothing: SQLite counts it as
 // read-only, or it is an EXPLAIN.
