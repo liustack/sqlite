@@ -1,10 +1,11 @@
 ---
-summary: 'How to run a Laravel for Go app on this driver: the db.Driver that replaces go.laravel.com/db/sqlite, what changes for the app, the database queue of Laravel on it, the queue package inside the web process, tests, and the limits'
+summary: 'How to run a Laravel for Go app on this driver: the db.Driver that replaces go.laravel.com/db/sqlite, what changes for the app, the database queue of Laravel on it, the queue package inside the web process, tests, how fast it is against the SQLite driver of Laravel, and the limits'
 read_when:
   - Building a Laravel for Go (go.laravel.com) app on SQLite
   - Moving a Laravel for Go app from go.laravel.com/db/sqlite (modernc) to this driver
   - Choosing between Laravel's database queue and the queue package in a Laravel for Go app
   - A Laravel for Go app panics with "sql: Register called twice for driver sqlite"
+  - Asked how fast a Laravel for Go app is on this driver, or how much of that is the pool
 audience: users
 ---
 
@@ -377,7 +378,37 @@ Laravel runs `queue:work`, the scheduler and `migrate` as processes beside the s
 
 ## Speed
 
-How this driver compares with modernc.org/sqlite, the driver Laravel for Go ships, is in the [README](../README.md#benchmarks) and [benchmarks.md](benchmarks.md). Those are numbers of the drivers alone, not of a Laravel app.
+Measured in an app like the one above, built twice with only the driver changed: Laravel's driver (modernc.org/sqlite v1.62.0, with Laravel's pool of 10 connections) and the `Open` above (this driver at commit `068fecc`, 128 connections). Both open the file in WAL mode with `synchronous=FULL`. The machine was a GCP AMD EPYC 7B13 with 4 vCPU, Go 1.27.4 and Laravel for Go v0.2.0, the server pinned to 2 cores and the load generator to the other 2, with keep-alive connections, 2 s of warm-up and 10 s measured. Each cell is the median of 5 rounds that took the drivers in turn, and no request failed.
+
+Requests a second, and in brackets the 99th percentile of the time to answer, in ms:
+
+| Request | Connections | This driver | Laravel's driver |
+| :-- | --: | --: | --: |
+| `GET`, one row by key (`Find`) | 1 | 5,166 (0.35) | 4,333 (0.41) |
+| | 64 | 17,407 (30) | 13,001 (35) |
+| | 256 | 17,408 (192) | 13,428 (259) |
+| `POST`, insert one row (`InsertGetID`) | 1 | 1,356 (1.1) | 671 (2.0) |
+| | 64 | 13,830 (9.9) | 750 (429) |
+| | 256 | 12,430 (48) | 760 (1,490) |
+| Mixed, 9 `GET` to 1 `POST` | 1 | 4,067 (0.85) | 2,787 (1.7) |
+| | 64 | 13,775 (37) | 6,371 (48) |
+| | 256 | 14,540 (158) | 6,449 (177) |
+
+From 16 connections on, reads kept the 2 cores of the server 97 to 99% busy with either driver, so they go no faster with more connections. With the mixed requests at 64 connections, the server used 85% of its cores with this driver and 52% with Laravel's: there its inserts wait for each other.
+
+**The pool and group commit.** Another 5 rounds gave each driver 10 and 128 connections. Inserts at 64 connections: this driver 7,146 a second with 10 and 13,538 with 128, Laravel's driver 768 with 10 and 731 with 128. So with the same pool of 10, this driver inserts 9 times as many rows a second. A factor of 2 of that shows with one connection too (1,356 against 671 above), and the rest, about 4.6, is group commit, which commits the inserts that wait at the same time as one. The pool of 128 then doubles it again (1.9 times), as a batch holds only writes that have a connection. Laravel's driver gains nothing from more connections: with 128, 5 of its inserts at 64 connections, 142 at 256 and 8 of the mixed requests at 256 failed with `database is locked` over the 5 rounds. For the mixed requests, the pool makes no difference to this driver (13,560 a second with 10, 13,806 with 128).
+
+**Jobs.** 5,000 jobs that do nothing, published from 16 goroutines, then handled by 10 workers. Jobs a second from the first publish to the last job handled, with the start of `queue:work` included for Laravel's queue:
+
+| Queue | `synchronous=FULL` | `synchronous=NORMAL` |
+| :-- | --: | --: |
+| Laravel's `database` queue on Laravel's driver | 176 | 1,902 |
+| Laravel's `database` queue on this driver | 735 | 4,035 |
+| The queue package | 2,341 | 13,252 |
+
+With `synchronous=NORMAL` in the URL, inserts at 256 connections are 12,495 a second on this driver and 6,954 on Laravel's. At 64 connections and more, this driver inserts no faster than with `FULL` on 2 cores: a commit no longer waits for the disk, so fewer inserts wait to be merged (at 64 connections about 1.4 to a commit, against 18 with `FULL`), each costs more CPU, and the CPU is the limit.
+
+How the drivers compare outside Laravel is in the [README](../README.md#benchmarks) and [benchmarks.md](benchmarks.md).
 
 ## Limits
 

@@ -1,12 +1,13 @@
 ---
-summary: '怎么让 Laravel for Go 应用跑在这个驱动上：替换 go.laravel.com/db/sqlite 的 db.Driver、应用会有什么变化、Laravel 的 database 队列跑在它上面、在 Web 进程里跑 queue 包、测试，以及限制'
+summary: '怎么让 Laravel for Go 应用跑在这个驱动上：替换 go.laravel.com/db/sqlite 的 db.Driver、应用会有什么变化、Laravel 的 database 队列跑在它上面、在 Web 进程里跑 queue 包、测试、和 Laravel 自带的 SQLite 驱动比有多快，以及限制'
 read_when:
   - 用 SQLite 做 Laravel for Go（go.laravel.com）应用
   - 想把 Laravel for Go 应用从 go.laravel.com/db/sqlite（modernc）换到这个驱动
   - 在 Laravel for Go 应用里，要在 Laravel 的 database 队列和 queue 包之间选一个
   - Laravel for Go 应用启动时 panic，报 "sql: Register called twice for driver sqlite"
+  - 被问到 Laravel for Go 应用用这个驱动有多快，或者其中多少是连接池的功劳
 audience: users
-translatedFrom: 236fa2f9d6be
+translatedFrom: 739dc4499a3e
 ---
 
 # 让 Laravel for Go 跑在这个驱动上
@@ -376,7 +377,37 @@ Laravel 把 `queue:work`、调度器和 `migrate` 作为服务旁边的进程来
 
 ## 速度
 
-这个驱动和 Laravel for Go 自带的 modernc.org/sqlite 比起来怎么样，见 [README](../README.zh-CN.md#基准测试) 和 [benchmarks.zh-CN.md](benchmarks.zh-CN.md)。那些是驱动本身的数据，不是 Laravel 应用的数据。
+在一个和上面一样的应用里测，编两次，只换驱动：一次用 Laravel 自带的驱动（modernc.org/sqlite v1.62.0，连接池用 Laravel 的 10 个），一次用上面的 `Open`（这个驱动的提交 `068fecc`，128 个连接）。两个驱动打开文件时都是 WAL 模式、`synchronous=FULL`。机器是 GCP 的 AMD EPYC 7B13，4 个 vCPU，Go 1.27.4，Laravel for Go v0.2.0。服务绑在 2 个核上，压测程序绑在另外 2 个核上，用长连接，先热身 2 秒，再测 10 秒。每格是 5 轮的中位数，每轮两个驱动轮流先测，没有一个请求失败。
+
+每秒请求数，括号里是响应时间的 99 分位，单位 ms：
+
+| 请求 | 连接数 | 这个驱动 | Laravel 自带的驱动 |
+| :-- | --: | --: | --: |
+| `GET`，按主键读一行（`Find`） | 1 | 5,166 (0.35) | 4,333 (0.41) |
+| | 64 | 17,407 (30) | 13,001 (35) |
+| | 256 | 17,408 (192) | 13,428 (259) |
+| `POST`，插入一行（`InsertGetID`） | 1 | 1,356 (1.1) | 671 (2.0) |
+| | 64 | 13,830 (9.9) | 750 (429) |
+| | 256 | 12,430 (48) | 760 (1,490) |
+| 混合，9 个 `GET` 配 1 个 `POST` | 1 | 4,067 (0.85) | 2,787 (1.7) |
+| | 64 | 13,775 (37) | 6,371 (48) |
+| | 256 | 14,540 (158) | 6,449 (177) |
+
+从 16 个连接起，不管用哪个驱动，读都让服务的 2 个核忙到 97% 到 99%，所以连接再多也不会更快。混合请求在 64 个连接时，用这个驱动服务用掉 85% 的核，用 Laravel 自带的驱动只用掉 52%：那边是插入在互相等。
+
+**连接池和合并提交。** 另外测了 5 轮，每个驱动各用 10 个和 128 个连接。64 个连接插入时，这个驱动 10 个连接每秒 7,146，128 个连接 13,538，Laravel 自带的驱动 10 个连接 768，128 个连接 731。所以连接池一样都是 10 个时，这个驱动每秒插入的行数是对方的 9 倍。其中 2 倍在只有一个连接时就有（上面的 1,356 对 671），剩下的大约 4.6 倍是合并提交：同时在等的插入一起提交。128 个连接再让它翻一倍（1.9 倍），因为一批里只能装拿到了连接的写。Laravel 自带的驱动连接多了也不会更快：用 128 个连接时，5 轮里 64 个连接的插入有 5 个、256 个连接的插入有 142 个、256 个连接的混合请求有 8 个报了 `database is locked`。混合请求用这个驱动时，连接池大小没有影响（10 个连接每秒 13,560，128 个连接 13,806）。
+
+**任务。** 5,000 个什么都不做的任务，先用 16 个 goroutine 发布，再用 10 个 worker 处理。下表是从第一个发布到最后一个任务处理完，每秒处理的任务数，Laravel 的队列算上了启动 `queue:work` 的时间：
+
+| 队列 | `synchronous=FULL` | `synchronous=NORMAL` |
+| :-- | --: | --: |
+| Laravel 的 `database` 队列，用 Laravel 自带的驱动 | 176 | 1,902 |
+| Laravel 的 `database` 队列，用这个驱动 | 735 | 4,035 |
+| queue 包 | 2,341 | 13,252 |
+
+在 URL 里设 `synchronous=NORMAL` 时，256 个连接插入，这个驱动每秒 12,495，Laravel 自带的驱动 6,954。在 2 个核上，连接数到 64 及以上时，这个驱动用 `NORMAL` 插入并不比用 `FULL` 快：提交不再等磁盘，等着合并的插入就少了（64 个连接时一次提交大约 1.4 个插入，`FULL` 时是 18 个），每个插入花的 CPU 更多，而 CPU 正是瓶颈。
+
+两个驱动在 Laravel 之外比起来怎么样，见 [README](../README.zh-CN.md#基准测试) 和 [benchmarks.zh-CN.md](benchmarks.zh-CN.md)。
 
 ## 限制
 
