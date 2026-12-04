@@ -26,7 +26,9 @@ import (
 // ErrConflict is under the error of the uploads, and of Start, when another
 // process replicates to the same replica: the store refused an upload
 // because the replica has another file of that TXID. Uploads stop. Staging
-// and checkpoints go on, and the program's writes are not touched.
+// and checkpoints go on, and the program's writes are not touched, but
+// under Lease: there another machine took the lease, and writes are
+// refused for good (ErrLeaseLost).
 //
 // The replicator finds another one when the store refuses one of its
 // uploads, and, before an upload, when it has not checked for 5 minutes
@@ -35,7 +37,7 @@ import (
 // it is not a fence: in some races both still get files into the replica,
 // such as when the level 0 files one would find were deleted in between
 // its check and its upload. When a database moves to another machine, stop
-// the old program first.
+// the old program first, or replicate with Lease, which is a fence.
 var ErrConflict = errors.New("replica: another process replicates to the replica")
 
 // run uploads the staged files as the capturer stages them, and then does
@@ -75,6 +77,9 @@ func (r *replicator) run(ctx context.Context) {
 			}
 		case ctx.Err() != nil:
 			return
+		case errors.Is(err, errNotLeased):
+			// Not an error of the store: Status tells of the lease.
+			retry = time.After(wait)
 		case errors.Is(err, ErrConflict):
 			if !reported {
 				r.report(err)
@@ -221,7 +226,7 @@ func (r *replicator) recheck(ctx context.Context) error {
 	}
 	if !ok {
 		err := fmt.Errorf("%w: the replica ends at TXID %s, not at %s where this replicator left it", ErrConflict, end, r.top)
-		r.setStatus(func(s *State) { s.Err = err })
+		r.conflicted(err)
 		return err
 	}
 	r.checked = r.sched.now()
@@ -259,30 +264,50 @@ func (r *replicator) put(ctx context.Context, txid ltx.TXID) error {
 
 // putFile uploads the LTX file name to level, once: a 412 means the key
 // has a file, which is the same one when an earlier try got no answer. It
-// adds the file to r.files.
+// adds the file to r.files. Another file at the key stops the replicator
+// for good (conflicted).
 func (r *replicator) putFile(ctx context.Context, level int, name string) error {
+	key, err := r.putLTX(ctx, level, name)
+	if errors.Is(err, errTaken) {
+		err = fmt.Errorf("%w: %s has another file", ErrConflict, key)
+		r.conflicted(err)
+	}
+	return err
+}
+
+// errTaken is the error of putLTX when the key has another file.
+var errTaken = errors.New("replica: the key has another file")
+
+// putLTX is putFile, which leaves the conflict to the caller: errTaken,
+// at key. Under a lease that is not renewed, levels past 0 wait
+// (errNotLeased): a compaction or a snapshot of a machine that may have
+// lost the lease does not go to the replica.
+func (r *replicator) putLTX(ctx context.Context, level int, name string) (key string, err error) {
+	if level > 0 && r.lease != nil && !r.lease.live() {
+		return "", errNotLeased
+	}
 	f, err := os.Open(name)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return "", err
 	}
 	var hb [ltx.HeaderSize]byte
 	if _, err := f.ReadAt(hb[:], 0); err != nil {
-		return err
+		return "", err
 	}
 	var h ltx.Header
 	if err := h.UnmarshalBinary(hb[:]); err != nil {
-		return fmt.Errorf("replica: %s: %w", name, err)
+		return "", fmt.Errorf("replica: %s: %w", name, err)
 	}
 	digest, err := sha256File(f)
 	if err != nil {
-		return err
+		return "", err
 	}
-	key := levelKey(r.path, level, h.MinTXID, h.MaxTXID)
+	key = levelKey(r.path, level, h.MinTXID, h.MaxTXID)
 	err = r.client.Put(ctx, key, f, st.Size(), s3.PutOptions{
 		IfNoneMatch: true,
 		Metadata: map[string]string{
@@ -293,16 +318,13 @@ func (r *replicator) putFile(ctx context.Context, level int, name string) error 
 	if errors.Is(err, s3.ErrPreconditionFailed) {
 		info, herr := r.client.Head(ctx, key)
 		if herr != nil {
-			return herr
+			return "", herr
 		}
 		if info.Metadata[metaSHA256] != digest {
-			// At any level: the replicator stops for good.
-			err := fmt.Errorf("%w: %s has another file", ErrConflict, key)
-			r.setStatus(func(s *State) { s.Err = err })
-			return err
+			return key, errTaken
 		}
 	} else if err != nil {
-		return err
+		return "", err
 	}
 	r.addFile(remoteFile{level: level, min: h.MinTXID, max: h.MaxTXID, key: key, size: st.Size(), modified: r.sched.now()})
 	r.top = max(r.top, h.MaxTXID)
@@ -311,7 +333,7 @@ func (r *replicator) putFile(ctx context.Context, level int, name string) error 
 			s.Latest = Point{TXID: uint64(h.MaxTXID), Time: time.UnixMilli(h.Timestamp)}
 		}
 	})
-	return nil
+	return key, nil
 }
 
 // addFile adds f to r.files, in key order.

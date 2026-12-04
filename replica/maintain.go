@@ -140,6 +140,11 @@ func (r *replicator) remove(ctx context.Context, drop func(remoteFile) bool) err
 	// r.files is in key order: by level, then by TXID.
 	for i := len(r.files) - 1; i >= 0 && err == nil; i-- {
 		if f := r.files[i]; drop(f) {
+			if r.lease != nil && !r.lease.live() {
+				// A machine that may have lost the lease deletes nothing.
+				err = errNotLeased
+				break
+			}
 			err = r.client.Delete(ctx, f.key)
 			gone[i] = err == nil
 		}

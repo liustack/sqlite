@@ -180,6 +180,10 @@ type Plan struct {
 	// Uploaded, when above 0, is the last TXID uploaded now, past
 	// Options.Uploaded.
 	Uploaded ltx.TXID
+	// Over, when not 0, lets Fill copy into a database that is not empty:
+	// one whose checksum is Over, which it must still be when the copy
+	// starts (else ErrNotEmpty).
+	Over ltx.Checksum
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
@@ -489,17 +493,6 @@ func (c *Capturer) unpin() {
 	}
 }
 
-// emptyAt says the database path holds nothing (State.Empty), read on a
-// connection of its own.
-func emptyAt(path string) (bool, error) {
-	conn, err := openConn(path, csqlite.OpenReadOnly|csqlite.OpenNoMutex)
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-	return emptyOn(conn)
-}
-
 // empty says the database holds nothing (State.Empty).
 func (c *Capturer) empty() (bool, error) {
 	if c.pinned {
@@ -566,9 +559,20 @@ func (c *Capturer) tables() (bool, error) {
 // fill copies the database p.Fill into the database, which must be empty
 // (Plan.Fill). Call it holding the driver's write lock.
 func (c *Capturer) fill(p Plan) error {
-	if empty, err := c.empty(); err != nil {
+	// The database holds nothing, or is at Over.
+	isBase := func(conn *csqlite.Conn, pinned bool) (bool, error) {
+		if p.Over == 0 {
+			if pinned {
+				return emptyIn(conn)
+			}
+			return emptyOn(conn)
+		}
+		sum, err := sumOf(conn, c.pageSize, pinned)
+		return sum == p.Over, err
+	}
+	if ok, err := isBase(c.conn, c.pinned); err != nil {
 		return err
-	} else if !empty {
+	} else if !ok {
 		return ErrNotEmpty
 	}
 	state := p.At
@@ -592,11 +596,12 @@ func (c *Capturer) fill(p Plan) error {
 	// The write lock of the driver keeps this process out, not another
 	// program: the backup takes SQLite's write lock of the database first,
 	// copying nothing, and another connection makes sure the database is
-	// still empty before it copies. A write that came in between stays.
+	// still empty (or at Over) before it copies. A write that came in
+	// between stays.
 	err = c.conn.Backup(src, func() error {
-		if empty, err := emptyAt(c.path); err != nil {
+		if ok, err := baseAt(c.path, isBase); err != nil {
 			return err
-		} else if !empty {
+		} else if !ok {
 			return ErrNotEmpty
 		}
 		return nil
@@ -2134,4 +2139,108 @@ func (c *Capturer) checkpointMode(mode int) (log, ckpt int, err error) {
 	}
 	c.ckpt.Exec("ROLLBACK")
 	return c.ckpt.Checkpoint(mode)
+}
+
+// baseAt is isBase of fill, read on a connection of its own to the
+// database path.
+func baseAt(path string, isBase func(*csqlite.Conn, bool) (bool, error)) (bool, error) {
+	conn, err := openConn(path, csqlite.OpenReadOnly|csqlite.OpenNoMutex)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	return isBase(conn, false)
+}
+
+// sumOf is the checksum of the database of conn, of pages of pageSize
+// bytes, read in a read transaction: the one open when pinned.
+func sumOf(conn *csqlite.Conn, pageSize int, pinned bool) (ltx.Checksum, error) {
+	if !pinned {
+		if err := beginRead(conn); err != nil {
+			return 0, err
+		}
+		defer conn.Exec("ROLLBACK")
+	}
+	size, err := conn.PageCount()
+	if err != nil {
+		return 0, err
+	}
+	summer := newPageSummer()
+	lock := ltx.LockPgno(uint32(pageSize))
+	page := make([]byte, pageSize)
+	var sum ltx.Checksum
+	for p := uint32(1); p <= size; p++ {
+		if p == lock {
+			continue
+		}
+		if err := conn.ReadPage(p, page); err != nil {
+			return 0, err
+		}
+		sum ^= summer.sum(p, page)
+	}
+	return sum | ltx.ChecksumFlag, nil
+}
+
+// Fence stages a file as the next TXID, for its upload to take that TXID
+// of the replica before anything else does: what was committed since the
+// last step, or else page 1 of the database alone, as it is, which changes
+// nothing (its checksums before and after are the same). It gives the
+// TXID staged, and page1 true when it is page 1 alone.
+func (c *Capturer) Fence(ctx context.Context) (txid ltx.TXID, page1 bool, err error) {
+	ctx, cancel := c.bind(ctx)
+	defer cancel()
+	if err := c.mu.LockCtx(ctx); err != nil {
+		return 0, false, err
+	}
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, false, errors.New("capture: closed")
+	}
+	before := c.txid
+	for range 3 {
+		if err := c.step(); err != nil {
+			return 0, false, err
+		}
+		if c.full {
+			return 0, false, c.lost
+		}
+		if c.txid > before {
+			return c.txid, false, nil
+		}
+		staged, err := c.fencePage1()
+		if err != nil || staged {
+			return c.txid, staged, err
+		}
+		// A commit came after the step: the next step stages it.
+	}
+	return 0, false, errors.New("capture: the database kept changing as the next TXID was taken")
+}
+
+// fencePage1 stages page 1 as the next TXID, when the database is where
+// the last staged file left it: staged false when it is not.
+func (c *Capturer) fencePage1() (staged bool, err error) {
+	defer c.goLong()()
+	if err := c.beginRead(); err != nil {
+		return false, err
+	}
+	defer c.endRead()
+	h, err := c.conn.WALHeader()
+	if err != nil {
+		return false, err
+	}
+	if c.lost != nil || h.Salt != c.gen || h.MaxFrame != c.pos || h.Change != c.change {
+		return false, nil
+	}
+	size, err := c.conn.PageCount()
+	if err != nil {
+		return false, err
+	}
+	if size == 0 || len(c.sums) == 0 {
+		return false, errors.New("capture: the database has no page 1")
+	}
+	page := make([]byte, c.pageSize)
+	if err := c.conn.ReadPage(1, page); err != nil {
+		return false, err
+	}
+	return true, c.stagePage1(page, size, h)
 }

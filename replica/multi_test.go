@@ -27,6 +27,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -132,7 +133,9 @@ type procStatus struct {
 //	start URL           Start, SyncInterval 20ms, credentials from the environment
 //	start-trap URL      Start, with credentials that fail the proc when read
 //	start-hang URL      Start that answers "ok restoring" once it restored the replica, and hangs
+//	start-lease URL     Start with Lease, with the timing of testLeaseTiming
 //	exec SQL            Exec
+//	skew D              moves the clock of the lease on by D (replhook.SetClockSkew)
 //	query SQL           the one value a query gives
 //	sync MS             Sync, with a timeout: "ok TXID"
 //	status              Status, as JSON of procStatus
@@ -150,10 +153,12 @@ func procHelper() int {
 		switch command {
 		case "open":
 			db, err = sqlite.Open(arg)
-		case "start", "start-trap", "start-hang":
+		case "start", "start-trap", "start-hang", "start-lease":
 			store := Store{URL: arg, AllowHTTP: true}
 			opts := []Option{SyncInterval(20 * time.Millisecond)}
 			switch command {
+			case "start-lease":
+				opts = append(opts, Lease(), func(o *options) { o.leaseTiming = &testLeaseTiming })
 			case "start-trap":
 				store.Credentials = trapCredentials{}
 			case "start-hang":
@@ -168,6 +173,11 @@ func procHelper() int {
 			err = Start(ctx, db, store, opts...)
 		case "exec":
 			_, err = db.Exec(arg)
+		case "skew":
+			var d time.Duration
+			if d, err = time.ParseDuration(arg); err == nil {
+				replhook.SetClockSkew(d)
+			}
 		case "query":
 			var v any
 			if err = db.QueryRow(arg).Scan(&v); err == nil {

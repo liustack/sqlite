@@ -29,8 +29,9 @@ type Event struct {
 	Kind  EventKind
 	Path  string // the database
 	Time  time.Time
-	Err   error // for the kinds that fail, and why a full copy was staged
-	Point Point // for EventRestored and EventFullCopy
+	Err   error        // for the kinds that fail, and why a full copy was staged
+	Point Point        // for EventRestored and EventFullCopy
+	Lease *LeaseStatus // for the kinds of the lease
 }
 
 // LogValue gives the event to log/slog as a group: kind and path, and
@@ -39,6 +40,9 @@ func (e Event) LogValue() slog.Value {
 	attrs := []slog.Attr{slog.String("kind", e.Kind.String()), slog.String("path", e.Path)}
 	if e.Point.TXID > 0 {
 		attrs = append(attrs, slog.Uint64("txid", e.Point.TXID))
+	}
+	if e.Lease != nil {
+		attrs = append(attrs, slog.String("lease_holder", e.Lease.Holder), slog.Int64("lease_generation", e.Lease.Generation))
 	}
 	if e.Err != nil {
 		attrs = append(attrs, slog.String("err", e.Err.Error()))
@@ -58,10 +62,14 @@ const (
 	EventConflict                        // another replicator wrote to the replica: uploads stopped
 	EventTookOver                        // this process took over from another of this machine
 	EventTakeoverFailed                  // this process could not take over from another of this machine, and tries again: the first failure, then once a minute at most
+	EventLeaseWait                       // Start waits for the lease another machine holds (Lease): as it starts to wait, then every 30s
+	EventLeaseTaken                      // this process took the lease: Err says from whom
+	EventLeaseLost                       // writes are refused: the lease was not renewed in time, or another machine took it (Err says which)
+	EventLeaseRenewed                    // the lease was renewed after writes were refused for want of it: writes go on
 )
 
 var eventNames = [...]string{"restored", "full-copy", "upload-failed", "uploads-resumed", "staging-full", "conflict",
-	"took-over", "takeover-failed"}
+	"took-over", "takeover-failed", "lease-wait", "lease-taken", "lease-lost", "lease-renewed"}
 
 func (k EventKind) String() string {
 	if k >= 0 && int(k) < len(eventNames) {

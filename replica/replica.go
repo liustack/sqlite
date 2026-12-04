@@ -32,16 +32,17 @@
 // checkpoint of their own, make no request to the store, and take over
 // when it stops. A process of the driver that never calls Start does the
 // same while another replicates the database, but takes no lock to take
-// over. Across machines it is the program's job. S3 has no way to let
-// only the owner of a lease write, so no replicator can enforce it there,
-// Litestream included. What Start and the uploads do find is a second
-// replicator in normal running and after an outage: they stop it with
-// ErrConflict. In some races they do not, such as when the old machine
-// still runs while a new one takes over. Two histories may then end up in the replica: a
-// restore checks every checksum, so it never builds a mix of the two, but
-// it may fail or bring back the old machine's history. When a database
-// moves to another machine, stop the old program before the new one
-// starts.
+// over. Across machines, Lease enforces it: one machine at a time holds a
+// lease in the store, a machine that cannot renew it refuses writes, and
+// a new holder takes the next TXID of the replica before Start returns.
+// Without Lease it is the program's job. What Start and the uploads do
+// find is a second replicator in normal running and after an outage: they
+// stop it with ErrConflict. In some races they do not, such as when the
+// old machine still runs while a new one takes over. Two histories may
+// then end up in the replica: a restore checks every checksum, so it never
+// builds a mix of the two, but it may fail or bring back the old machine's
+// history. When a database moves to another machine, stop the old program
+// before the new one starts.
 //
 // # Restoring to a time
 //
@@ -109,6 +110,7 @@ type options struct {
 	retention    time.Duration
 	stagingLimit int64
 	singleWriter bool
+	lease        bool
 	onEvent      func(Event)
 
 	schedule         func(*schedule) // set by tests: changes the schedule
@@ -119,6 +121,9 @@ type options struct {
 	takeoverHook     func() error    // set by tests: runs once a process that waited took the lock, before it opens the staging, and its error fails the takeover
 	verifyHook       func()          // set by tests: runs as a process that took over checks the replica, once it read where the replica ends
 	closeHook        func()          // set by tests: runs as db.Close ends replication, once the capturer closed and before the last upload
+	leaseTiming      *leaseTiming    // set by tests: the timing of the lease
+	leaseFreeze      chan struct{}   // set by tests: the renewals of the lease wait while it holds a value
+	fenceHook        func()          // set by tests: runs before the upload that takes the next TXID under a lease
 }
 
 // SyncInterval is the most time between a commit and its copy into the
@@ -226,6 +231,18 @@ type replicator struct {
 	// events gives OnEvent its events, nil for a replicator that tells no
 	// one (RemoveLocal).
 	events *notifier
+	// lease is the lease of the replica this replicator holds (Lease), nil
+	// without one.
+	lease *lease
+	// fenceTXID is a staged file that holds no write of the program, which
+	// the start of a lease uploads to take the next TXID: page 1 alone
+	// (capture.Fence), or the page 1 or the full copy a restore staged. 0
+	// for none.
+	fenceTXID ltx.TXID
+	// over is the checksum of the database a start that found the next
+	// TXID of the replica taken copies the replica's end over (Plan.Over),
+	// 0 else.
+	over ltx.Checksum
 
 	// stop is done once Close starts. It ends run and the Syncs.
 	stop   context.Context
@@ -304,6 +321,11 @@ type node struct {
 	// and failedAt when the last EventTakeoverFailed went.
 	failed   error
 	failedAt time.Time
+	// begun says Start returned. leasing is the lease a start or a takeover
+	// of this process waits for or fences with, until it replicates (r) or
+	// gives up: Status shows it.
+	begun   bool
+	leasing *lease
 
 	closeOnce sync.Once
 	closeErr  error
@@ -346,6 +368,10 @@ func (n *node) holder() *replicator {
 // the replica does not lead to fails with ErrDiverged: RemoveLocal, then
 // Start again, takes the replica's.
 //
+// With Lease, the process that holds the lock takes the lease of the
+// replica first, waiting while another machine holds it: until ctx ends,
+// when Start fails with a *LeaseHeldError.
+//
 // Start fails when the store cannot be reached by the process that holds
 // the lock, and for a database in memory or read only. ctx bounds the
 // requests, the restore, and the waits for the write lock and for the
@@ -364,6 +390,9 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	}
 	if o.syncInterval <= 0 || o.retention <= 0 || o.stagingLimit <= 0 {
 		return nil, errors.New("replica: SyncInterval, Retention and StagingLimit take a value above 0")
+	}
+	if o.lease && o.singleWriter {
+		return nil, errors.New("replica: Lease needs a store that supports conditional writes: leave out SingleWriter")
 	}
 	// Only the process that holds the lock makes a client of the store.
 	if err := store.check(); err != nil {
@@ -394,29 +423,39 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	} else if n > 1 {
 		return nil, fmt.Errorf("replica: %s has %d names (hard links): a replicated database has one, remove the others", name, n)
 	}
+	n := &node{db: db, name: name, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{})}
+	// Registered from now on, so that Status tells how Start goes.
 	running.Lock()
-	for _, n := range running.dbs {
-		if os.SameFile(file, n.file) {
+	_, twice = running.dbs[db]
+	for _, m := range running.dbs {
+		if os.SameFile(file, m.file) {
 			twice = true
 		}
+	}
+	if !twice {
+		if running.dbs == nil {
+			running.dbs = map[*sql.DB]*node{}
+		}
+		running.dbs[db] = n
 	}
 	running.Unlock()
 	if twice {
 		return nil, fmt.Errorf("replica: %s is replicated already, through another sql.DB: call replica.Start once for each database file", name)
 	}
-	n := &node{db: db, name: name, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{}),
-		events: newNotifier(o.onEvent, name)}
+	n.events = newNotifier(o.onEvent, name)
 	n.stop, n.cancel = context.WithCancel(context.Background())
 	// From here on db.Close ends Start, and what Start began: n.close waits
 	// for the setup to end, and undoes it.
 	unbind, ok := onClose(n.close)
 	if !ok {
+		n.forget()
 		return nil, fmt.Errorf("replica: %s: %w", name, errDBClosed)
 	}
 	n.mu.Lock()
 	n.unbind = unbind
 	n.mu.Unlock()
 	if err := n.begin(ctx); err != nil {
+		n.forget()
 		unbind()
 		close(n.waited)
 		close(n.setup)
@@ -426,13 +465,10 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 		}
 		return nil, err
 	}
+	n.mu.Lock()
 	r := n.r
-	running.Lock()
-	if running.dbs == nil {
-		running.dbs = map[*sql.DB]*node{}
-	}
-	running.dbs[db] = n
-	running.Unlock()
+	n.begun = true
+	n.mu.Unlock()
 	if r == nil {
 		go n.wait()
 	} else {
@@ -444,6 +480,15 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 		return nil, fmt.Errorf("replica: %s: %w", name, errDBClosed)
 	}
 	return r, nil
+}
+
+// forget takes n off the databases Start was called for, as Start fails.
+func (n *node) forget() {
+	running.Lock()
+	defer running.Unlock()
+	if running.dbs[n.db] == n {
+		delete(running.dbs, n.db)
+	}
 }
 
 // errDBClosed is the error of Start when db.Close came before it ended.
@@ -502,7 +547,7 @@ func (n *node) newReplicator() *replicator {
 // lead replicates the database of n from this process, which holds the
 // lock lk: it checks the replica, restores it into a database that holds
 // nothing, and starts the replicator. lk goes with a failure.
-func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, error) {
+func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (_ *replicator, err error) {
 	r := n.newReplicator()
 	if err := r.writeState(phaseStarting); err != nil {
 		lk.Unlock()
@@ -512,45 +557,34 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 	if err == nil && !n.opt.singleWriter {
 		err = probe(ctx, client, path)
 	}
-	var files []remoteFile
-	if err == nil {
-		files, err = listRemote(ctx, client, path)
+	if err == nil && n.opt.lease {
+		err = probeIfMatch(ctx, client, path)
 	}
-	var end remoteEnd
-	if err == nil {
-		end, err = readEnd(ctx, client, files)
+	if err == nil && n.opt.lease {
+		err = r.takeLease(ctx, n, client, path)
+	} else if err == nil {
+		// A lease file of an earlier replicator that took a lease: the
+		// processes that read it refuse no write for it from now on.
+		err = replhook.RemoveLease(n.name)
 	}
 	if err != nil {
 		lk.Unlock()
 		return nil, err
 	}
-	r.client, r.path, r.files, r.end = client, path, files, end
-	r.status.Latest = Point{TXID: uint64(end.txid), Time: end.time}
-	r.status.Phase = PhaseReplicating
-	r.top, r.checked, r.verified = end.txid, r.sched.now(), true
-	r.c, err = capture.Open(ctx, n.name, capture.Options{
-		Interval:         n.opt.syncInterval,
-		CheckpointFrames: n.opt.checkpointFrames,
-		Limit:            n.opt.stagingLimit,
-		Uploaded:         end.txid,
-		OnError:          r.report,
-		Hold:             true,
-		Locked:           lk,
-		Start: func(st capture.State) (capture.Plan, error) {
-			return r.plan(ctx, st)
-		},
-	})
-	if r.restored != nil {
-		os.Remove(r.restored.tmp)
+	if r.lease != nil {
+		// The lease goes with a failure, so that another machine takes over.
+		defer func() {
+			if err != nil {
+				r.lease.end(context.WithoutCancel(ctx), true)
+			}
+		}()
 	}
-	switch {
-	case errors.Is(err, replhook.ErrWritten):
-		return nil, errWrittenBefore(n.name)
-	case errors.Is(err, capture.ErrNotAt), errors.Is(err, capture.ErrNotEmpty):
-		// The database is not where the replica ends, or was written to
-		// while the replica was restored for it.
-		return nil, r.diverged(err, capture.State{})
-	case err != nil:
+	r.client, r.path = client, path
+	if err := r.readReplica(ctx); err != nil {
+		lk.Unlock()
+		return nil, err
+	}
+	if err := r.open(ctx, lk); err != nil {
 		return nil, err
 	}
 	fail := func(err error) (*replicator, error) {
@@ -559,11 +593,6 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 		r.c.Close()
 		r.c.Unlock()
 		return nil, err
-	}
-	if r.dropFill {
-		if err := capture.DropFill(n.name); err != nil {
-			return fail(err)
-		}
 	}
 	// sqlite.Stats reports Status while the file is attached.
 	if err := replhook.SetStats(n.name, r.stats); err != nil {
@@ -580,6 +609,19 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 			r.fullCopy(Point{TXID: uint64(r.restored.txid) + 1, Time: p.Time}, r.resized)
 		}
 	}
+	if r.lease != nil {
+		// Writes wait for the token, here too.
+		if err := replhook.SetLease(n.name, r.lease.file); err != nil {
+			return fail(err)
+		}
+		if err := r.fenceOrCatchUp(ctx, lk); err != nil {
+			if r.c == nil {
+				return nil, err // the capturer that caught up did not open
+			}
+			return fail(err)
+		}
+		r.lease.fence()
+	}
 	if err := r.writeState(phaseReady); err != nil {
 		return fail(err)
 	}
@@ -590,6 +632,68 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	go r.run(r.stop)
 	return r, nil
+}
+
+// readReplica reads the files of the replica and where it ends.
+func (r *replicator) readReplica(ctx context.Context) error {
+	files, err := listRemote(ctx, r.client, r.path)
+	if err != nil {
+		return err
+	}
+	end, err := readEnd(ctx, r.client, files)
+	if err != nil {
+		return err
+	}
+	r.files, r.end = files, end
+	r.setStatus(func(s *State) {
+		s.Latest = Point{TXID: uint64(end.txid), Time: end.time}
+		s.Phase = PhaseReplicating
+	})
+	r.top, r.checked, r.verified = end.txid, r.sched.now(), true
+	return nil
+}
+
+// open opens the capturer of a start, which plans from what it finds, and
+// holds the lock lk of the staging, which goes with a failure.
+func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
+	var err error
+	r.c, err = capture.Open(ctx, r.name, capture.Options{
+		Interval:         r.opt.syncInterval,
+		CheckpointFrames: r.opt.checkpointFrames,
+		Limit:            r.opt.stagingLimit,
+		Uploaded:         r.end.txid,
+		OnError:          r.report,
+		Hold:             true,
+		Locked:           lk,
+		Start: func(st capture.State) (capture.Plan, error) {
+			return r.plan(ctx, st)
+		},
+	})
+	if r.restored != nil {
+		os.Remove(r.restored.tmp)
+	}
+	switch {
+	case errors.Is(err, replhook.ErrWritten):
+		r.c = nil
+		return errWrittenBefore(r.name)
+	case errors.Is(err, capture.ErrNotAt), errors.Is(err, capture.ErrNotEmpty):
+		// The database is not where the replica ends, or was written to
+		// while the replica was restored for it.
+		r.c = nil
+		return r.diverged(err, capture.State{})
+	case err != nil:
+		r.c = nil
+		return err
+	}
+	if r.dropFill {
+		if err := capture.DropFill(r.name); err != nil {
+			r.c.Close()
+			r.c.Unlock()
+			r.c = nil
+			return err
+		}
+	}
+	return nil
 }
 
 // follow makes this process write as a follower of the process that holds
@@ -609,6 +713,16 @@ func (n *node) follow(ctx context.Context) error {
 			if !sameReplica(st.URL, n.store.URL) {
 				unfollow()
 				return &OtherReplicaError{Path: n.name, PID: st.PID, HolderURL: st.URL, URL: n.store.URL}
+			}
+			// The holder takes a lease: this process writes under it too.
+			if f, ok, err := replhook.OpenLease(n.name, false); err != nil {
+				unfollow()
+				return err
+			} else if ok {
+				if err := replhook.SetLease(n.name, f); err != nil {
+					unfollow()
+					return err
+				}
 			}
 			n.unfollow = unfollow
 			return nil
@@ -668,7 +782,10 @@ func (n *node) wait() {
 			}
 		}
 		r := n.newReplicator()
-		if err := r.resume(n.stop, lk); err != nil {
+		if err := r.resume(n.stop, n, lk); err != nil {
+			if n.stop.Err() != nil {
+				return // db.Close ended it, as it waited for the lease
+			}
 			n.tookOver(err)
 			every = min(2*every, time.Minute)
 			continue
@@ -706,14 +823,39 @@ func (n *node) tookOver(err error) {
 
 // resume takes over replication from another process of the machine that
 // let the lock go, lk now this one's: it goes on from the staging folder
-// and the WAL that process left. It makes no request: before its first
-// upload, the replicator checks that the replica ends where the staged
-// files go on from (verify). lk goes with a failure.
-func (r *replicator) resume(ctx context.Context, lk *capture.StagingLock) error {
+// and the WAL that process left. Without Lease it makes no request: before
+// its first upload, the replicator checks that the replica ends where the
+// staged files go on from (verify). With Lease, it takes the lease first,
+// waiting for it until db.Close (Status says so on n), then checks the
+// replica and takes its next TXID before it is ready. lk goes with a
+// failure.
+func (r *replicator) resume(ctx context.Context, n *node, lk *capture.StagingLock) (err error) {
 	client, path, err := r.store.client()
+	if err == nil && r.opt.lease {
+		// Under a lease, the takeover takes the lease too, waiting for it:
+		// writes are refused until it took the next TXID of the replica.
+		if !r.opt.singleWriter {
+			err = probe(ctx, client, path)
+		}
+		if err == nil {
+			err = probeIfMatch(ctx, client, path)
+		}
+		if err == nil {
+			err = r.takeLease(ctx, n, client, path)
+		}
+	} else if err == nil {
+		err = replhook.RemoveLease(r.name)
+	}
 	if err != nil {
 		lk.Unlock()
 		return err
+	}
+	if r.lease != nil {
+		defer func() {
+			if err != nil {
+				r.lease.end(context.WithoutCancel(ctx), true)
+			}
+		}()
 	}
 	r.client, r.path = client, path
 	var uploaded ltx.TXID
@@ -751,16 +893,43 @@ func (r *replicator) resume(ctx context.Context, lk *capture.StagingLock) error 
 	if err != nil {
 		return err
 	}
-	if err := replhook.SetStats(r.name, r.stats); err != nil {
+	fail := func(err error) error {
 		r.c.Close()
 		r.c.Unlock()
 		return err
 	}
+	if err := replhook.SetStats(r.name, r.stats); err != nil {
+		return fail(err)
+	}
+	if r.lease != nil {
+		if err := replhook.SetLease(r.name, r.lease.file); err != nil {
+			return fail(err)
+		}
+		// The check of verify, now, and the next TXID taken.
+		r.busy <- struct{}{}
+		err := r.verify(ctx)
+		<-r.busy
+		if err == nil {
+			err = r.fence(ctx)
+		}
+		var taken *fenceTakenError
+		switch {
+		case err == nil:
+			r.lease.fence()
+		case errors.As(err, &taken):
+			// The writes of this machine since the replica's end cannot
+			// go after another machine's: as a conflict verify finds,
+			// uploads stop, the lease goes, and writes stay refused.
+			r.conflicted(fmt.Errorf("%w: %v", ErrConflict, err))
+		case errors.Is(err, ErrConflict):
+			// verify stopped the uploads, and the lease went.
+		default:
+			return fail(err)
+		}
+	}
 	r.writeState(phaseReady)
 	if err := lk.Ready(); err != nil {
-		r.c.Close()
-		r.c.Unlock()
-		return err
+		return fail(err)
 	}
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	go r.run(r.stop)
@@ -814,7 +983,7 @@ func (r *replicator) verify(ctx context.Context) error {
 	}
 	if !on {
 		err := fmt.Errorf("%w: %s ends at TXID %s, which the staging of %s does not go on from: another process wrote to the replica before this one took over", ErrConflict, r.store.URL, end.txid, r.name)
-		r.setStatus(func(s *State) { s.Err = err })
+		r.conflicted(err)
 		// What is staged can no longer go to the replica.
 		return errors.Join(err, r.c.Done(r.c.Durable()))
 	}
@@ -909,7 +1078,12 @@ func Sync(ctx context.Context, db *sql.DB) (p Point, err error) {
 }
 
 func (n *node) sync(ctx context.Context) (Point, error) {
-	r := n.holder()
+	n.mu.Lock()
+	r, begun := n.r, n.begun
+	n.mu.Unlock()
+	if r == nil && !begun {
+		return Point{}, fmt.Errorf("replica: %s: replica.Start has not returned", n.name)
+	}
 	if r == nil {
 		return Point{}, fmt.Errorf("%w: %s", ErrNotReplicator, n.name)
 	}
@@ -939,9 +1113,24 @@ func (n *node) status() State {
 	if r := n.holder(); r != nil {
 		return r.Status()
 	}
+	n.mu.Lock()
+	begun, l := n.begun, n.leasing
+	n.mu.Unlock()
+	if !begun || l != nil {
+		// Start runs, or a takeover waits for the lease.
+		s := State{Phase: PhaseStarting}
+		if l != nil {
+			s.Lease = l.status()
+			if l.isWaiting() {
+				s.Phase = PhaseWaitingLease
+			}
+		}
+		return s
+	}
 	st, ready, err := readyState(n.name)
 	var s State
 	s.Phase = PhaseFollowing
+	s.Lease = followedLease(n.name, st, ready)
 	switch {
 	case err != nil:
 		s.Err = err
@@ -1144,6 +1333,9 @@ func (r *replicator) Status() State {
 		// Nothing new to upload while staging fails.
 		s.Err = r.c.Failing()
 	}
+	if r.lease != nil {
+		s.Lease = r.lease.status()
+	}
 	return s
 }
 
@@ -1189,6 +1381,11 @@ func (r *replicator) closeNow() error {
 	<-r.done
 	ctx, cancel := context.WithTimeout(context.Background(), closeTime)
 	defer cancel()
+	if r.lease != nil {
+		// Before the last staging: what the lease lets through is all
+		// staged, and uploaded before it goes.
+		r.lease.refuse()
+	}
 	// As a Sync: staging stopped at StagingLimit goes on only once what is
 	// staged is uploaded, and the capturer stages nothing as it closes
 	// then. The errors that matter come again below: the one of the
@@ -1212,6 +1409,14 @@ func (r *replicator) closeNow() error {
 	uerr := r.uploadHeld(ctx)
 	if uerr != nil {
 		err = errors.Join(err, &CloseError{Path: r.name, Pending: r.c.Pending(), Dir: r.c.Dir(), Err: uerr})
+	}
+	if r.lease != nil {
+		// Released once every write is in the replica: another machine
+		// then takes over at once. Else it ends ttl after the last
+		// renewal.
+		if lerr := r.lease.end(ctx, err == nil); lerr != nil {
+			err = errors.Join(err, lerr)
+		}
 	}
 	r.setStatus(func(s *State) { s.Phase = PhaseClosed })
 	// The processes that follow take over.
@@ -1278,6 +1483,14 @@ type restored struct {
 func (r *replicator) plan(ctx context.Context, st capture.State) (capture.Plan, error) {
 	if err := dropLeftovers(r.name); err != nil {
 		return capture.Plan{}, err
+	}
+	if r.over != 0 {
+		// The database is where the staged files end, and the replica
+		// moved on (catchUp): its end is copied over it.
+		r.dropFill = true
+		plan, err := r.fill(ctx, st)
+		plan.Over = r.over
+		return plan, err
 	}
 	filled, isFilled, err := capture.ReadFill(r.name)
 	if err != nil {

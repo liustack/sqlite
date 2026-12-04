@@ -64,6 +64,8 @@ type config struct {
 	schedule         func(*schedule)
 	checkpointFrames uint32
 	manual           bool
+	// lease takes a lease (Lease) with the timing of testLeaseTiming.
+	lease bool
 }
 
 func (c config) store() Store {
@@ -85,6 +87,9 @@ func (c config) options() []Option {
 	}
 	if c.SingleWriter {
 		opts = append(opts, SingleWriter())
+	}
+	if c.lease {
+		opts = append(opts, Lease(), func(o *options) { o.leaseTiming = &testLeaseTiming })
 	}
 	return opts
 }
