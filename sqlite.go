@@ -114,6 +114,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 func init() {
@@ -281,6 +282,7 @@ func (c *Connector) setUp(conn *conn) error {
 	// after it not applied yet. alone, until the end of setUp sets it.
 	conn.alone = true
 	var attached bool
+	var lease *replhook.LeaseFile
 	if path := cc.Filename("main"); path != "" {
 		var err error
 		if conn.wl, err = openWriteLock(path, conn); err != nil {
@@ -290,7 +292,7 @@ func (c *Connector) setUp(conn *conn) error {
 		// writes as its replicator needs.
 		conn.wl.probe(path)
 		conn.wl.mu.Lock()
-		attached, conn.replGen = conn.wl.replOn, conn.wl.replGen.Load()
+		attached, conn.replGen, lease = conn.wl.replOn, conn.wl.replGen.Load(), conn.wl.lease
 		conn.wl.mu.Unlock()
 		cc.SetBusy(conn.busyWait, conn.noteLock)
 	} else {
@@ -301,6 +303,11 @@ func (c *Connector) setUp(conn *conn) error {
 		// frames (replhook.AttachOpen), also against the PRAGMAs of the
 		// connector.
 		if err := conn.replicate(true); err != nil {
+			return err
+		}
+	}
+	if lease != nil {
+		if err := conn.gate(lease); err != nil {
 			return err
 		}
 	}

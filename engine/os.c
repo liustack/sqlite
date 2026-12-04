@@ -628,6 +628,20 @@ int go_count_rollbacks(sqlite3 *db, unsigned *n) {
   return SQLITE_OK;
 }
 
+/* goCommitHook asks the host whether a transaction of db may commit now
+   (host_commit): a database written under the lease of its replica is not,
+   once this machine no longer holds the lease. Non-zero makes SQLite roll
+   the transaction back, and the COMMIT fails with
+   SQLITE_CONSTRAINT_COMMITHOOK. */
+static int goCommitHook(void *h) { return host_commit((long)h); }
+
+/* go_commit_gate installs goCommitHook on db with the gate h of the host, or
+   takes it away for 0. */
+int go_commit_gate(sqlite3 *db, long h) {
+  sqlite3_commit_hook(db, h ? goCommitHook : 0, (void *)h);
+  return SQLITE_OK;
+}
+
 /* go_collate_failed records the panic of a Go collation on db the way SQLite
    records an allocation that failed: the comparisons after the panic gave 0,
    so the statement must not finish. SQLite stops it with SQLITE_NOMEM and

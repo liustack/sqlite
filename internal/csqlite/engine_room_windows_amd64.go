@@ -61,6 +61,13 @@ func host_collate_destroy_room(a0 uintptr, a1 uintptr) {
 }
 
 //go:norace
+func host_commit_room(a0 uintptr, a1 uintptr) uintptr {
+	r := host_commit(a0, a1)
+	goasm_room()
+	return r
+}
+
+//go:norace
 func host_delete_room(a0 uintptr, a1 uintptr, a2 uintptr) uintptr {
 	r := host_delete(a0, a1, a2)
 	goasm_room()

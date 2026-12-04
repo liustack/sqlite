@@ -58,7 +58,7 @@ func attachOpen(ctx context.Context, path string, committed func(frames, salt ui
 	if writtenLookedUp != nil {
 		writtenLookedUp()
 	}
-	if err := l.acquire(ctx, math.MaxInt64); err != nil {
+	if err := l.acquireOwn(ctx, math.MaxInt64); err != nil {
 		closeWriteLock(l, nil)
 		return nil, err
 	}
@@ -153,7 +153,7 @@ func follow(ctx context.Context, path string) (unfollow func(), err error) {
 	if writtenLookedUp != nil {
 		writtenLookedUp()
 	}
-	if err := l.acquire(ctx, math.MaxInt64); err != nil {
+	if err := l.acquireOwn(ctx, math.MaxInt64); err != nil {
 		closeWriteLock(l, nil)
 		return nil, err
 	}
@@ -205,6 +205,9 @@ func (l *writeLock) probe(path string) (held bool) {
 		return false
 	}
 	held = replhook.Held(path)
+	if held {
+		l.probeLease(path)
+	}
 	writeLocks.Lock()
 	l.mu.Lock()
 	if !l.attached && !l.follow && l.probed != held {
@@ -255,10 +258,15 @@ func (c *conn) checkReplication() error {
 	}
 	l := c.wl
 	l.mu.Lock()
-	on, gen := l.replOn, l.replGen.Load()
+	on, gen, lease := l.replOn, l.replGen.Load(), l.lease
 	l.mu.Unlock()
 	if on != c.replicated {
 		if err := c.replicate(on); err != nil {
+			return err
+		}
+	}
+	if (lease != nil) != c.gated {
+		if err := c.gate(lease); err != nil {
 			return err
 		}
 	}
@@ -444,7 +452,7 @@ func lockFile(ctx context.Context, path string) (unlock func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := l.acquire(ctx, math.MaxInt64); err != nil {
+	if err := l.acquireOwn(ctx, math.MaxInt64); err != nil {
 		return nil, err
 	}
 	return func() { l.release(nil) }, nil
@@ -457,7 +465,7 @@ func tryLockFile(path string) (unlock func(), ok bool, err error) {
 		return nil, false, err
 	}
 	// With no wait, acquire fails only when the lock is held.
-	if l.acquire(context.Background(), 0) != nil {
+	if l.acquireOwn(context.Background(), 0) != nil {
 		return nil, false, nil
 	}
 	return func() { l.release(nil) }, true, nil

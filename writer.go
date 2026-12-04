@@ -23,6 +23,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // One database file has one writer inside the driver. A connection takes the
@@ -105,6 +106,11 @@ type writeLock struct {
 	wrote    bool
 	wroteSet atomic.Bool
 	walKnown bool
+	// lease is the lease file of the file while a replicator of the machine
+	// takes a lease of its replica (replhook.SetLease), nil else: a write is
+	// refused at the lock and at its commit once it says so. Set with
+	// writeLocks and l.mu held, and read with either.
+	lease *replhook.LeaseFile
 	// committed is the replicator's, called as a writer gives the lock
 	// back (replhook.AttachOpen).
 	committed atomic.Pointer[func(frames, salt uint32, limit int64)]
@@ -346,9 +352,27 @@ var errBusy = csqlite.NewError(5, "database is locked", nil)
 // key unresolved gets: the error its own COMMIT would have given.
 var errForeignKey = csqlite.NewError(787, "FOREIGN KEY constraint failed", nil)
 
-// acquire takes the lock, waiting up to timeout.
+// acquire takes the lock for a write of the program, waiting up to timeout.
+// Under a lease that ended (lease), the write is refused at once.
 func (l *writeLock) acquire(ctx context.Context, timeout time.Duration) error {
+	return l.takeLock(ctx, timeout, true)
+}
+
+// acquireOwn takes the lock for the replicator, waiting up to timeout: a
+// lease never refuses it.
+func (l *writeLock) acquireOwn(ctx context.Context, timeout time.Duration) error {
+	return l.takeLock(ctx, timeout, false)
+}
+
+// takeLock is acquire, refused under a lease that ended when gated.
+func (l *writeLock) takeLock(ctx context.Context, timeout time.Duration, gated bool) error {
 	l.mu.Lock()
+	if gated && l.lease != nil {
+		if err := l.lease.Refused(); err != nil {
+			l.mu.Unlock()
+			return err
+		}
+	}
 	if !l.held {
 		l.held = true
 		l.mu.Unlock()
@@ -591,6 +615,12 @@ func (l *writeLock) lead(c *conn, req *request) bool {
 // queue when not.
 func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.NamedValue) (*result, error) {
 	l.mu.Lock()
+	if l.lease != nil {
+		if err := l.lease.Refused(); err != nil {
+			l.mu.Unlock()
+			return nil, err
+		}
+	}
 	if !l.held {
 		l.held = true
 		l.mu.Unlock()

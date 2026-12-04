@@ -512,6 +512,7 @@ func goClassify_block(a0 uintptr, a1 uintptr) uintptr
 func goClose(a0 uintptr, a1 uintptr) uintptr
 func goCollate(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
 func goCollateDestroy(a0 uintptr, a1 uintptr)
+func goCommitHook(a0 uintptr, a1 uintptr) uintptr
 func goCurrentTime(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func goCurrentTimeInt64(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func goDelete(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
@@ -576,6 +577,7 @@ func go_busy_install(a0 uintptr, a1 uintptr)
 func go_busy_timeout(a0 uintptr, a1 uintptr) uintptr
 func go_classify(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func go_collate_failed(a0 uintptr, a1 uintptr)
+func go_commit_gate(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func go_count_rollbacks(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func go_create_aggregate(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
 func go_create_collation(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
@@ -1991,6 +1993,7 @@ var missingNames = []string{}
 //   host_close ii>i
 //   host_collate iiiiii>i
 //   host_collate_destroy ii>v
+//   host_commit ii>i
 //   host_delete iii>i
 //   host_file_size iii>i
 //   host_final ii>v

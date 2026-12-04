@@ -47,6 +47,7 @@ type conn struct {
 	busyTimeout time.Duration
 	walLimit    int64            // the WAL is started over once it is longer, in bytes: 0 for never (wallimit.go)
 	replicated  bool             // the connection is set up for replication of its file: its replicator checkpoints (replhook.go)
+	gated       bool             // the commit hook of the lease of its file is on (lease.go)
 	replGen     uint32           // the writeLock.replGen it was set up for
 	walWas      int64            // the wal_autocheckpoint it had before it was set up for replication
 	attached    []attachment     // the files attached to the connection (replhook.go)

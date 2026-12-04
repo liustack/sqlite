@@ -64,6 +64,10 @@ void host_func_destroy(long h);
 int host_collate(long h, int n1, const void *p1, int n2, const void *p2);
 void host_collate_destroy(long h);
 
+/* host_commit says whether a transaction may commit now, by the gate h of
+   the host (go_commit_gate): 0 lets it, any other value rolls it back. */
+int host_commit(long h);
+
 /* Virtual tables written in Go. A module is a handle of the Go table, the
    user data of its sqlite3_create_module_v2. host_vtab_connect reads db,
    module, argv and argc, and writes the handle of the table, the
