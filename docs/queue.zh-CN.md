@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: f6f920e01d5d
+translatedFrom: 1ed4f1f8a788
 ---
 
 # 放在数据库里的队列
@@ -258,6 +258,7 @@ err = q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err
 - **`f` 不会拖住 `Consume` 自己的活儿。** 调 `f` 时不持有 `Consume` 的任何锁，`f` 可能同时在好几个 goroutine 里跑。`*MessageError` 在名额自己的 goroutine 里来，时间是这条消息的结果写进去以后、这个名额取下一条消息之前，取消息时发现成了死信的消息，则在 `Consume` 的 goroutine 里、这次取到的消息的处理函数都开始以后来。`f` 慢，处理消息就慢，但它不会让任何消息的占用到期。`*DatabaseError` 和 `*StuckError` 在一个单独的 goroutine 里来，一次一个，按发生的顺序，所以续占用从来不用等 `f`。
 - **`f` 不返回的时候，等着交给它的错误也很少：** 数据库的最多 2 个，每个名额最多 2 个，所以 `f` 拖多久内存都不涨。`f` 还没听说时就开始出错、恢复、又出错的，交给 `f` 时算一次出错。`f` 还没听说时就卡住又返回了的处理函数，干脆不告诉它。`f` 听到的「恢复」总在对应的「开始」之后，听到的最后一个就是现在的状态。
 - **`f` 里可以取消 `Consume` 的 ctx**，`Consume` 就像 ctx 结束时那样停下。但 `f` 不能等 `Consume` 返回。`Consume` 返回时，会等正在跑的那次 `f` 返回，不再从它自己的 goroutine 调新的：还在等着的 `*DatabaseError` 和 `*StuckError` 就丢掉了。`f` 永远不返回，`Consume` 就停不下来。
+- **取消息时发现成了死信的消息，可能不告诉 `f`。** `Consume` 是在取消息之后紧接着读这次取消息让哪些消息成了死信，这样取消息仍是一次能和别的写合并提交的写。要是正好在这中间，一个带 `queue.Dead()` 的 `Consume` 处理并删掉了这样的消息，`f` 就听不到它成了死信。消息不会丢：它照常成了死信，那个 `Consume` 也像处理别的死信一样处理了它。
 - **`f` 里的 panic 不会被接住。** 它会让程序退出，和任何 goroutine 里的 panic 一样。
 
 ## 死信
