@@ -13,7 +13,7 @@ audience: users
 
 English · [简体中文](replication.zh-CN.md)
 
-The `replica` package keeps a copy of a database in S3-compatible storage (AWS S3, Cloudflare R2, MinIO and the like), a second or so behind the live file, so that a lost machine costs seconds of writes, not the database. It runs inside your program: there is no other process to deploy. The copy is laid out as Litestream lays it out, so `litestream restore` can rebuild it too.
+The `replica` package keeps a copy of a database in S3-compatible storage (AWS S3, Cloudflare R2, MinIO and the like), a second or so behind the live file, so that a lost machine costs seconds of writes, not the database. It runs inside your program: there is no other process to deploy.
 
 ## Start
 
@@ -103,7 +103,7 @@ If a write must reach the store before you go on, call `replica.Sync`: once it r
 p, err := replica.Sync(ctx, db)
 ```
 
-A `Point` has a `TXID` and a `Time`. A TXID numbers replica files the same way Litestream does: each copy into staging gets one TXID and holds every commit since the previous copy. Restore points fall at file boundaries, not individual commits.
+A `Point` has a `TXID` and a `Time`. A TXID numbers replica files: each copy into staging gets one TXID and holds every commit since the previous copy. Restore points fall at file boundaries, not individual commits.
 
 ## Health
 
@@ -250,7 +250,7 @@ Each replicator has its own goroutines, staging folder and connection to the sto
 A replica must have one process writing to it.
 
 - **On one machine, this is enforced per database file.** The process that holds the lock of the staging folder uploads, and the others follow it ([several processes](#several-processes-on-one-machine)). It does not stop two different files, such as a copy of the database, from replicating to the same URL.
-- **Across machines, your program must see to it.** S3 has no way to let only the holder of a lease write, so no replicator can enforce this on S3, Litestream included.
+- **Across machines, your program must see to it.** S3 has no way to let only the holder of a lease write, so no replicator can enforce this on S3.
 - **What the replicator catches.** Every file uploads only if its key does not exist yet, so a second replicator from the same history is refused on its first upload and stops with `replica.ErrConflict`. Before uploading, if it has not checked for 5 minutes, the replicator also checks that the replica still ends where it left it. Together, these catch a second replicator during normal running and after one of them lost access to the store.
 - **What it can miss.** Some races can slip past these checks, such as an old machine that still runs while a new one takes over, and whose files the new one merged and deleted at the wrong moment. Two histories can then end up in the replica. Because a restore checks every checksum, it never builds a mix of the two, but it may fail or bring back the old machine's history.
 - **When moving a database to another machine:** stop the old program before the new one starts ([above](#moving-to-another-machine)).
@@ -259,15 +259,15 @@ A replica must have one process writing to it.
 
 ### Restoring to a time
 
-`At` picks files by the times in their headers, taken from the clock of the machine that staged them. A restore checks the first skipped file in each level and trusts the times of later files, as `litestream restore` does. If that clock moved backward, restoring to a time may give a state slightly before or after the time asked. Restoring by TXID or to the latest state ignores times.
+`At` picks files by the times in their headers, taken from the clock of the machine that staged them. A restore checks the first skipped file in each level and trusts the times of later files. If that clock moved backward, restoring to a time may give a state slightly before or after the time asked. Restoring by TXID or to the latest state ignores times.
 
 ### Telling two databases apart
 
-To tell whether the database is where the replica or the staged files end, `Start` compares one checksum of the whole database: the LTX checksum, which XORs a CRC-64 of each page with its number, as Litestream does. Two databases that differ only by two pages swapped have the same one, so a database copied in by hand that is exactly such a swap of the replica's state would be taken for it. `RemoveLocal`, which removes data, compares every page instead.
+To tell whether the database is where the replica or the staged files end, `Start` compares one checksum of the whole database: the LTX checksum, which XORs a CRC-64 of each page with its number. Two databases that differ only by two pages swapped have the same one, so a database copied in by hand that is exactly such a swap of the replica's state would be taken for it. `RemoveLocal`, which removes data, compares every page instead.
 
 ### What is left out
 
-- No client-side encryption: it would make the replica unreadable by `litestream restore`. Data goes over HTTPS, and the bucket's own encryption at rest applies.
+- No client-side encryption. Data goes over HTTPS, and the bucket's own encryption at rest applies.
 - No read replicas, no other kind of storage, no command line tool.
 - Replication is asynchronous: a commit returns before it reaches the store.
 
@@ -276,8 +276,6 @@ To tell whether the database is where the replica or the staged files end, `Star
 The replica at `s3://bucket/path` stores LTX files under `path/`: level 0 holds one file per copy into staging, level 1 merges new level 0 files every minute, level 2 merges level 1 files every hour, and level 9 holds snapshots. Level 0 files are deleted 30 minutes after a level 1 file takes them in. After that, single TXIDs inside that level 1 file can no longer be restored. Restoring to a time inside that range gives the state at the end of the last file made before that time: usually up to a minute earlier, or more after an outage when one merge takes in everything staged during the outage. The replica keeps the newest snapshot taken before the `Retention` cutoff, plus every snapshot after it, and deletes older snapshots and the files only they needed.
 
 An idle database makes no requests once this work finishes. An active database uploads one file every `SyncInterval`, one whenever the WAL grows by 4000 frames, and one for each `Sync` call, plus the merges.
-
-`litestream restore` v0.5.18 rebuilds the exact same database at every point the replica can still restore, both by TXID and by any time both tools accept. Tests check this ([testing.md](testing.md#the-s3-client-and-the-replica)).
 
 ## Stores
 

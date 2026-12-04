@@ -237,7 +237,7 @@ The `replica` package copies a database to S3-compatible storage as it changes. 
 | `replica/internal/s3` | The S3 client: SigV4, PUT, multipart upload, ranged GET, LIST, DELETE, conditional PUT. No dependencies |
 | `replica` | The API: uploads, compaction, snapshots, retention, restore |
 
-**Capture inside the driver.** Litestream watches a database from outside: it reads the WAL every second, holds a long read transaction to block checkpoints from passing it, and guesses what other connections did from salts and the last page. Its open bugs that lose or damage data come from that guessing (replicating an uncommitted transaction, missing a WAL rewound by a power loss, or dropping rows after a checkpoint it did not run). Here the driver owns every connection to the file, so the replicator does not guess:
+**Capture inside the driver.** The replicator runs inside the driver, which owns every connection to the file, so it does not have to guess what other connections did from the WAL's salts and last page:
 
 - An attached file runs no automatic checkpoints, and PRAGMAs that checkpoint or leave WAL mode return an error.
 - The capturer reads new WAL frames up to the last commit frame, verifies salts and frame checksums as SQLite's recovery does, writes them as one LTX file, and syncs it before counting it as staged. Frames after the last commit are never read.
@@ -247,9 +247,9 @@ The `replica` package copies a database to S3-compatible storage as it changes. 
 
 **Upload from the staging folder.** Writes never wait for the store. Each LTX file uploads once with `If-None-Match: *`, so a second replicator gets 412 and stops instead of overwriting the first. At start, the replicator checks where the replica ends and continues only if the staged files continue from there. Staging has a limit: past it, staging stops while checkpoints go on, and a full copy follows once the store is back, so a down store does not make the disk or the WAL grow without end.
 
-**Litestream's format.** The replica stores LTX files (github.com/superfly/ltx) in Litestream's layout, so `litestream restore` also works, and the tests verify it gives the same bytes. LTX files carry whole-database checksums before and after each file. Litestream leaves those off, while this replicator turns them on, so a restore checks the database after every applied file, not only after the last.
+**The replica format.** The replica stores LTX files (github.com/superfly/ltx). LTX files carry whole-database checksums before and after each file, and this replicator turns them on, so a restore checks the database after every applied file, not only after the last.
 
-**Left out on purpose.** Client-side encryption (`litestream restore` could not read the replica). Storage other than S3. Synchronous replication, where a commit returns once it is in the store: because the driver already calls the replicator whenever a writer releases the lock, this can come later, paid once per group commit batch. A fence that keeps a second machine out: S3 has none, see [replication.md](replication.md#one-replicator-per-replica).
+**Left out on purpose.** Client-side encryption. Storage other than S3. Synchronous replication, where a commit returns once it is in the store: because the driver already calls the replicator whenever a writer releases the lock, this can come later, paid once per group commit batch. A fence that keeps a second machine out: S3 has none, see [replication.md](replication.md#one-replicator-per-replica).
 
 ## Queues
 
