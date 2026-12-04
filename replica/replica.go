@@ -1155,8 +1155,10 @@ func (r *replicator) plan(ctx context.Context, st capture.State) (capture.Plan, 
 	case at:
 		return capture.Plan{At: &end}, nil
 	case filledAt:
-		// A copy into this database did not get to its end.
-		return capture.Plan{At: &end, AtCopy: true, Page1: f.Page1}, nil
+		// A copy into this database did not get to its end: the database
+		// is the state copied, but for page 1. Anything else was written by
+		// another writer, and is never taken for the next state.
+		return capture.Plan{At: &end, Page1: f.Page1}, nil
 	case fill:
 		return r.fill(ctx, st)
 	}

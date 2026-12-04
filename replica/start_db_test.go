@@ -1255,3 +1255,55 @@ func TestRemoveLocalRefusesOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A mark of a copy into the database that did not happen, with a database
+// that holds what another writer put there, fails Start with ErrDiverged:
+// the database is never taken as the next state of the replica.
+func TestStartStaleFillMark(t *testing.T) {
+	cfg := testConfig(t)
+	history0(t, cfg)
+	client, path, err := cfg.store().client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	files, err := listRemote(ctx, client, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end, err := readEnd(ctx, client, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (42)")
+	db := openApp(t, name)
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(real+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := capture.WriteFill(real, capture.FillMark{TXID: end.txid, Post: end.post}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = start(ctx, db, cfg.store(), cfg.options())
+	if !errors.Is(err, ErrDiverged) {
+		t.Fatalf("Start: %v, want ErrDiverged", err)
+	}
+	after, err := listRemote(ctx, client, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(files) {
+		t.Fatalf("%d files in the replica, %d before", len(after), len(files))
+	}
+	var x int
+	if err := db.QueryRow("SELECT x FROM t").Scan(&x); err != nil || x != 42 {
+		t.Fatalf("the database: %d %v", x, err)
+	}
+}

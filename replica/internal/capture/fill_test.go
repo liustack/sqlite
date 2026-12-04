@@ -113,7 +113,7 @@ func TestFillStopped(t *testing.T) {
 
 // A write of another program to the new database after it was found empty
 // and before the copy is never written over: the copy gives up with
-// ErrNotEmpty, and the write stays.
+// ErrNotEmpty, the write stays, and so does nothing of the copy.
 func TestRestoreWindowWrite(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.db")
@@ -141,6 +141,11 @@ func TestRestoreWindowWrite(t *testing.T) {
 	}
 	if _, err := Open(context.Background(), name, opt); !errors.Is(err, ErrNotEmpty) {
 		t.Fatalf("Open: %v, want ErrNotEmpty", err)
+	}
+	// The mark goes with the copy it was for: an Open after it does not go
+	// on from a state the database never had.
+	if _, ok, err := ReadFill(realPath(t, name)); ok || err != nil {
+		t.Fatalf("the mark of the copy given up is still there (%v)", err)
 	}
 	var tables string
 	if err := app.QueryRow("SELECT group_concat(name) FROM sqlite_schema").Scan(&tables); err != nil || tables != "theirs" {

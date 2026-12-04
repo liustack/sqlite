@@ -577,7 +577,10 @@ func (c *Capturer) fill(p Plan) error {
 		return nil
 	})
 	if errors.Is(err, ErrNotEmpty) {
-		return err
+		// Nothing was copied: the mark would make the next Open take the
+		// database, which holds what the other writer put there, for the
+		// state copied.
+		return errors.Join(err, DropFill(c.path))
 	} else if err != nil {
 		return fmt.Errorf("capture: copying the restored database in: %w", err)
 	}
