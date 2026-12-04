@@ -596,58 +596,62 @@ func TestPrefetchHoldLength(t *testing.T) {
 // Consume took them changes nothing (docs/queue.md). What Consume could
 // add to the write is a wait for the write lock behind a write of its own:
 // nothing else writes the database then, so the write must not wait for
-// the lock.
+// the lock. A write that starts late, or a wait for the lock that is long,
+// is explained by the disk or a stall (trials).
 func TestPrefetchBackBeforeHoldEnds(t *testing.T) {
-	const renew = 100 * time.Millisecond // of shortHold
-	path := filepath.Join(t.TempDir(), "q.db")
-	db := openPath(t, path)
-	q := newQueue(t, db, "jobs")
-	for range 101 {
-		publish(t, q, "x")
-	}
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	type write struct {
-		start time.Time
-		took  time.Duration
-	}
-	backs := make(chan write, 101)
-	refuseRenewals(t)
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		select {
-		case started <- struct{}{}:
-		default:
+	trials(t, func(t *testing.T, tr *trial) {
+		const renew = 100 * time.Millisecond // of shortHold
+		path := filepath.Join(t.TempDir(), "q.db")
+		db := openPath(t, path)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		for range 101 {
+			publish(t, q, "x")
 		}
-		<-release // keeps the worker
-		return nil
-	}, Workers(1), Prefetch(100), shortHold, consumeFunc(func(c *consumeConfig) {
-		c.trace = func(step string, start time.Time, took time.Duration) {
-			if step == "give back" {
-				backs <- write{start, took}
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		type write struct {
+			start time.Time
+			took  time.Duration
+		}
+		backs := make(chan write, 101)
+		refuseRenewals(t)
+		consume(t, q, func(ctx context.Context, m *Message) error {
+			select {
+			case started <- struct{}{}:
+			default:
 			}
+			<-release // keeps the worker
+			return nil
+		}, Workers(1), Prefetch(100), shortHold, consumeFunc(func(c *consumeConfig) {
+			c.trace = func(step string, start time.Time, took time.Duration) {
+				if step == "give back" {
+					backs <- write{start, took}
+				}
+			}
+		}))
+		defer close(release)
+		recv(t, started, "a handler runs")
+		eventually(t, 5*time.Second, "101 messages held", func() bool { return len(heldBodies(t, q)) == 101 })
+		// The earliest end of a hold taken ahead.
+		var first int64
+		if err := db.QueryRow(`SELECT min(run_at) FROM `+defaultTable+` WHERE state = ? AND id > 1`, stateTaken).Scan(&first); err != nil {
+			t.Fatal(err)
 		}
-	}))
-	defer close(release)
-	recv(t, started, "a handler runs")
-	eventually(t, 5*time.Second, "101 messages held", func() bool { return len(heldBodies(t, q)) == 101 })
-	// The earliest end of a hold taken ahead.
-	var first int64
-	if err := db.QueryRow(`SELECT min(run_at) FROM `+defaultTable+` WHERE state = ? AND id > 1`, stateTaken).Scan(&first); err != nil {
-		t.Fatal(err)
-	}
-	q.cl.wait() // a round of cleanup writes too
-	before := reported(t, path)
-	if before == nil {
-		t.Fatal("sqlite.Stats does not list the file")
-	}
-	gb := recv(t, backs, "the messages taken ahead go back")
-	after := reported(t, path)
-	if left := time.UnixMilli(first).Sub(gb.start); left < renew/2 {
-		t.Errorf("the write that gave back the messages taken ahead started %v before the first of their holds ended, want about a renewal, %v", left, renew)
-	}
-	if n, waited := after.Writes.LockWaits-before.Writes.LockWaits, after.Writes.LockWaitTime-before.Writes.LockWaitTime; waited > renew/4 {
-		t.Errorf("the write that gave back the messages taken ahead took %v, and %d waits for the write lock took %v: want under %v, as nothing else writes", gb.took, n, waited, renew/4)
-	}
+		q.cl.wait() // a round of cleanup writes too
+		before := reported(t, path)
+		if before == nil {
+			t.Fatal("sqlite.Stats does not list the file")
+		}
+		gb := recv(t, backs, "the messages taken ahead go back")
+		after := reported(t, path)
+		// Due a renewal before the first hold ends: half of it may pass.
+		tr.by(fmt.Sprintf("the write that gave back the messages taken ahead started %v before the first of their holds ended,", time.UnixMilli(first).Sub(gb.start)), time.UnixMilli(first).Add(-renew), gb.start, renew/2)
+		if n, waited := after.Writes.LockWaits-before.Writes.LockWaits, after.Writes.LockWaitTime-before.Writes.LockWaitTime; waited > renew/4 {
+			lost, seen := tr.held(gb.start, gb.start.Add(gb.took))
+			tr.add(trialFail{fmt.Sprintf("the write that gave back the messages taken ahead took %v, and %d waits for the write lock took %v: want under %v, as nothing else writes. In the write, the disk held the database or the process could not run for %v: %s", gb.took, n, waited, renew/4, lost.Round(time.Millisecond), seen), lost >= waited-renew/4})
+		}
+	})
 }
 
 // The messages of one take whose holds cannot be renewed go back with one

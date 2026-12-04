@@ -1057,36 +1057,39 @@ func refuseRenewals(t *testing.T) {
 // When its hold cannot be renewed, a handler has its context cancelled
 // once the hold would end before the next renewal, with a cause that says
 // so: before the hold ends, so that a handler that stops then is done
-// before another Consume may take the message.
+// before another Consume may take the message. A cancel that comes late
+// is explained by the disk or a stall (trials).
 func TestHoldNotRenewed(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "orders")
-	publish(t, q, "m")
-	type end struct {
-		cause error
-		at    time.Time
-	}
-	started, ended := make(chan struct{}, 1), make(chan end, 1)
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		started <- struct{}{}
-		select {
-		case <-ctx.Done():
-		case <-time.After(3 * time.Second):
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "orders")
+		publish(t, q, "m")
+		type end struct {
+			cause error
+			at    time.Time
 		}
-		ended <- end{context.Cause(ctx), time.Now()}
-		return ctx.Err()
-	}, Workers(1), shortHold)
-	recv(t, started, "the handler runs")
-	refuseRenewals(t)
-	time.Sleep(200 * time.Millisecond) // a renewal that ran as they began to fail is done
-	runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`)))
-	e := recv(t, ended, "the handler ends")
-	if !errors.Is(e.cause, errHoldNotRenewed) {
-		t.Fatalf("the context of the handler ended with %v, want %v", e.cause, errHoldNotRenewed)
-	}
-	if left := runAt.Sub(e.at); left < 50*time.Millisecond {
-		t.Fatalf("the context of the handler ended %v before the hold, want a renewal (100ms) before", left)
-	}
+		started, ended := make(chan struct{}, 1), make(chan end, 1)
+		consume(t, q, func(ctx context.Context, m *Message) error {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+			}
+			ended <- end{context.Cause(ctx), time.Now()}
+			return ctx.Err()
+		}, Workers(1), shortHold)
+		recv(t, started, "the handler runs")
+		refuseRenewals(t)
+		time.Sleep(200 * time.Millisecond) // a renewal that ran as they began to fail is done
+		runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`)))
+		e := recv(t, ended, "the handler ends")
+		if !errors.Is(e.cause, errHoldNotRenewed) {
+			t.Fatalf("the context of the handler ended with %v, want %v", e.cause, errHoldNotRenewed)
+		}
+		// Due a renewal (100ms) before the hold ends: half of it may pass.
+		tr.by(fmt.Sprintf("the context of the handler ended %v before the hold,", runAt.Sub(e.at)), runAt.Add(-100*time.Millisecond), e.at, 50*time.Millisecond)
+	})
 }
 
 // When the queue gets its first subscriptions while the hold of a message

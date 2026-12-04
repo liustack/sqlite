@@ -136,6 +136,17 @@ func (tr *trial) late(what string, from, to time.Time, lo, hi time.Duration) {
 	tr.add(trialFail{fmt.Sprintf("%s: the disk held the database or the process could not run for %v of it: %s", msg, lost.Round(time.Millisecond), seen), lost >= d-hi})
 }
 
+// by checks that what came at at came no later than slack after due, as
+// late does with no lower bound: due is when a timer of Consume fires.
+func (tr *trial) by(what string, due, at time.Time, slack time.Duration) {
+	d := at.Sub(due)
+	if d <= slack {
+		return
+	}
+	lost, seen := tr.held(due, at)
+	tr.add(trialFail{fmt.Sprintf("%s %v after it was due, want %v at most: the disk held the database or the process could not run for %v of it: %s", what, d, slack, lost.Round(time.Millisecond), seen), lost >= d-slack})
+}
+
 // holdEnded tells of what a hold that could not be renewed in time did at
 // at: a handler cancelled (errHoldNotRenewed), or a message taken ahead
 // given back. That is a renewal before the hold ends, with lease and renew
