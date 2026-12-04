@@ -736,7 +736,9 @@ func (n *node) follow(ctx context.Context) error {
 				unfollow()
 				return err
 			} else if ok {
-				if err := replhook.SetLease(n.name, f); err != nil {
+				err := replhook.SetLease(n.name, f)
+				f.Release() // the driver keeps its own
+				if err != nil {
 					unfollow()
 					return err
 				}

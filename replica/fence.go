@@ -53,6 +53,7 @@ func (r *replicator) takeLease(ctx context.Context, n *node, client *s3.Client, 
 		n.mu.Unlock()
 	}()
 	if err := l.acquire(ctx, func() {}); err != nil {
+		f.Release()
 		return err
 	}
 	r.lease = l

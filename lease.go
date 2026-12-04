@@ -47,19 +47,25 @@ func setLease(path string, f *replhook.LeaseFile) error {
 	return nil
 }
 
-// setLease gives l the lease file f. writeLocks is held.
+// setLease gives l the lease file f, with a reference of its own, which l
+// gives back as it lets f go or closes. writeLocks is held.
 func (l *writeLock) setLease(f *replhook.LeaseFile) {
 	if f.Gate == 0 {
 		f.Gate = csqlite.NewCommitGate(func() bool { return f.Refused() != nil })
 	}
 	l.mu.Lock()
-	if l.lease != f {
+	old := l.lease
+	if old != f {
+		f.Retain()
 		l.lease = f
 		// Each connection puts the commit hook on before its next
 		// statement (checkReplication).
 		l.replGen.Add(1)
 	}
 	l.mu.Unlock()
+	if old != nil && old != f {
+		old.Release()
+	}
 }
 
 // refused is the error of a write of the program to the file of l now, nil
@@ -68,6 +74,7 @@ func (l *writeLock) setLease(f *replhook.LeaseFile) {
 // commit hooks of the connections. l.mu is held.
 func (l *writeLock) refused() error {
 	if l.lease.Off() {
+		l.lease.Release()
 		l.lease = nil
 		l.replGen.Add(1)
 		return nil
@@ -98,6 +105,7 @@ func (l *writeLock) probeLease(path string) {
 	writeLocks.Lock()
 	l.setLease(f)
 	writeLocks.Unlock()
+	f.Release() // l has its own
 }
 
 // gate puts the commit hook of lease on c, or takes it away for nil.
@@ -108,6 +116,13 @@ func (c *conn) gate(lease *replhook.LeaseFile) error {
 	}
 	if err := c.c.SetCommitGate(h); err != nil {
 		return err
+	}
+	// c reads the file in its commit hook: it keeps it mapped.
+	if lease != nil {
+		lease.Retain()
+	}
+	if c.leased != nil {
+		c.leased.Release()
 	}
 	c.leased = lease
 	return nil

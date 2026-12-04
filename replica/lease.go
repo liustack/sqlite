@@ -142,6 +142,8 @@ type lease struct {
 	holderGen int64
 	seen      int64
 
+	ended bool // end ran
+
 	stop chan struct{} // closed to stop the renewals
 	done chan struct{} // closed once they stopped
 }
@@ -510,6 +512,13 @@ func (l *lease) end(ctx context.Context, release bool) error {
 	if l.gone == nil {
 		l.file.Set(0, gen, sent, false)
 	}
+	release = release && !l.ended
+	if !l.ended {
+		l.ended = true
+		// The reference of OpenLease. The driver keeps its own while the
+		// database is open, so that its writes stay refused.
+		defer l.file.Release()
+	}
 	l.mu.Unlock()
 	if !release || !held || etag == "" {
 		return nil
@@ -621,6 +630,7 @@ func followedLease(db string, st stateFile, ready bool) *LeaseStatus {
 	if err != nil || !ok {
 		return nil
 	}
+	defer f.Release()
 	deadline, gen, renewed, _ := f.Read()
 	if deadline == math.MaxInt64 {
 		return nil

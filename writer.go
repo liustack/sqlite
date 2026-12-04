@@ -337,10 +337,20 @@ func closeWriteLock(l *writeLock, c *conn) {
 		l.n.hits.Add(c.hits.Load())
 		l.n.misses.Add(c.misses.Load())
 		l.conns = slices.DeleteFunc(l.conns, func(x *conn) bool { return x == c })
+		if c.leased != nil {
+			c.leased.Release()
+			c.leased = nil
+		}
 	}
 	l.refs--
 	if l.refs == 0 {
 		writeLocks.all = slices.DeleteFunc(writeLocks.all, func(x *writeLock) bool { return x == l })
+		l.mu.Lock()
+		if l.lease != nil {
+			l.lease.Release()
+			l.lease = nil
+		}
+		l.mu.Unlock()
 	}
 }
 

@@ -33,6 +33,7 @@ func leased(t *testing.T, name string) *replhook.LeaseFile {
 	if err := replhook.SetLease(name, f); err != nil {
 		t.Fatal(err)
 	}
+	f.Release() // the driver keeps its own
 	return f
 }
 
@@ -272,5 +273,31 @@ func TestRemoveLeaseNoMap(t *testing.T) {
 	}
 	if _, err := os.Stat(replhook.LeaseFileName(name)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the lease file: %v", err)
+	}
+}
+
+// A lease file is mapped while something of the process uses it: once the
+// last connection of its database closed, it is not, and windows lets it
+// be deleted.
+func TestLeaseUnmappedOnClose(t *testing.T) {
+	name := mPath(t)
+	db, err := sql.Open("sqlite", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, db, `CREATE TABLE t (x)`)
+	leased(t, name)
+	mExec(t, db, `SELECT 1`)
+	if !replhook.Mapped(name) {
+		t.Fatal("not mapped while the database is open")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if replhook.Mapped(name) {
+		t.Fatal("still mapped once the database closed")
+	}
+	if err := os.Remove(replhook.LeaseFileName(name)); err != nil {
+		t.Fatal(err)
 	}
 }
