@@ -95,7 +95,7 @@ If the replica's pages are of another size than the new database's (8192 bytes a
 
 ## How far behind the copy is
 
-When the store is up and nothing is backlogged, the copy is usually `SyncInterval` plus one upload behind the last commit. Files upload one at a time and pause while a merge or snapshot runs, so the copy can fall further behind after an outage or against a distant store.
+When the store is up and nothing is backlogged, the copy is usually `SyncInterval` plus one upload behind the last commit. Files upload one at a time. A merge uploads the files staged between its downloads, but a snapshot holds them until it is uploaded, so the copy can fall further behind after an outage, against a distant store, or while the snapshot of a large database goes up.
 
 If a write must reach the store before you go on, call `replica.Sync`: once it returns without an error, everything committed before the call is in the store. The `Point` it returns names that state, and a restore can go back to it later:
 

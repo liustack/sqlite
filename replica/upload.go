@@ -174,6 +174,17 @@ func (r *replicator) uploadFiles(ctx context.Context) error {
 	return err
 }
 
+// uploadBetween uploads the files staged since the last upload, in the
+// middle of work on the replica that holds busy for as long as it makes
+// requests, such as a compaction: a commit then waits for one of its
+// requests, not for all of them. busy is held.
+func (r *replicator) uploadBetween(ctx context.Context) error {
+	if r.c.Durable() <= r.uploaded() {
+		return nil
+	}
+	return r.uploadFiles(ctx)
+}
+
 // recheck checks, when it last did longer than sched.recheck ago, that the
 // replica still ends where this replicator left it. It is a check made in
 // passing, not a fence: it finds another replicator that went on from the

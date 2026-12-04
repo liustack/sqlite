@@ -29,8 +29,9 @@ const maxCompactInputs = 256
 // restore does, each the one that goes on and reaches furthest, so that a
 // file another holds (after an upload whose answer was lost) is passed
 // over. Each file is downloaded whole and checked before it is merged, and
-// the merged file is checked against them before it is uploaded. Call it
-// holding busy.
+// the merged file is checked against them before it is uploaded. The files
+// staged meanwhile are uploaded between the downloads (uploadBetween). Call
+// it holding busy.
 func (r *replicator) compact(ctx context.Context, from, to int) (bool, error) {
 	done := r.last(to)
 	end := done
@@ -89,6 +90,9 @@ func (r *replicator) compact(ctx context.Context, from, to int) (bool, error) {
 			first = h
 		}
 		last, post = h, t.PostApplyChecksum
+		if err := r.uploadBetween(ctx); err != nil {
+			return false, err
+		}
 	}
 
 	name := filepath.Join(dir, ltx.FormatFilename(first.MinTXID, last.MaxTXID))

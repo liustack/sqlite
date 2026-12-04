@@ -77,6 +77,11 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 			continue
 		}
 		did, err := r.compact(ctx, from, to)
+		if err == nil {
+			// Also what was staged as the compaction merged, uploaded and
+			// removed its files.
+			err = r.uploadBetween(ctx)
+		}
 		if err != nil {
 			return time.Time{}, err
 		}

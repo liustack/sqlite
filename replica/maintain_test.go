@@ -813,3 +813,73 @@ func TestMergeCanceled(t *testing.T) {
 		t.Fatalf("a merge with its context ended: %v, want context.Canceled", err)
 	}
 }
+
+// A commit staged while a compaction runs is uploaded before the
+// compaction ends: the files staged go up between its downloads, so a
+// compaction against a slow store does not hold the replica behind for as
+// long as it runs.
+func TestUploadDuringCompaction(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg, cnt := countingStore(t, cfg)
+	cfg.SyncInterval = 20 * time.Millisecond
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	db := openDB(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	const files = 20
+	for range files {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		syncNow(t, r)
+	}
+	// Each download of the compaction takes 100 ms.
+	started := make(chan struct{})
+	var once sync.Once
+	get := func(path string) {
+		if strings.Contains(path, "/0000/") {
+			once.Do(func() { close(started) })
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	cnt.get.Store(&get)
+	var compacting atomic.Bool
+	compacting.Store(true)
+	errc := make(chan error, 1)
+	go func() {
+		r.busy <- struct{}{}
+		_, err := r.compact(ctx, 0, 1)
+		compacting.Store(false)
+		<-r.busy
+		errc <- err
+	}()
+	<-started
+	run(t, db, "INSERT INTO t VALUES (1)")
+	before := r.c.Durable()
+	for r.c.Durable() == before {
+		if !compacting.Load() {
+			t.Fatal("the compaction ended before the commit was staged")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	staged := r.c.Durable()
+	for r.uploaded() < staged && compacting.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	uploaded := r.uploaded() >= staged
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	if !uploaded {
+		t.Fatalf("TXID %s, staged as the compaction of %d files ran, was not uploaded until it ended", staged, files)
+	}
+	if r.last(1) < ltx.TXID(files) {
+		t.Fatalf("level 1 ends at TXID %s", r.last(1))
+	}
+	cfg.schedule = nil
+	syncNow(t, r)
+	out, _ := restoreTo(t, cfg, restoreAt{})
+	if dump(t, out) != dump(t, name) {
+		t.Fatal("the replica does not restore the database")
+	}
+}
