@@ -4,6 +4,7 @@ read_when:
   - Putting the numbers of the driver on a status page, or into metrics
   - Asked what a number of sqlite.Stats counts, or why it went back to zero
   - Asked whether sqlite.Stats costs anything, or can wait for a write
+  - Watching whether a Consume of package queue can reach its database, or has workers stuck
   - Changing what the driver counts (stats.go, and the counters in writer.go, conn.go and stmt.go)
 audience: users
 ---
@@ -12,7 +13,7 @@ audience: users
 
 English · [简体中文](stats.zh-CN.md)
 
-`sqlite.Stats()` shows how the databases in your process are doing: how often they commit, how long writes wait for each other, which errors came back, how big the WAL is, how much memory SQLite holds, how far behind each queue is, and how far replication got. It is made for a status page:
+`sqlite.Stats()` shows how the databases in your process are doing: how often they commit, how long writes wait for each other, which errors came back, how big the WAL is, how much memory SQLite holds, how far behind each queue is, whether a `Consume` can reach its database, and how far replication got. It is made for a status page:
 
 ```go
 http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +57,15 @@ The fields keep their Go names in JSON. A duration is a `time.Duration` (nanosec
 
 A queue's numbers come from its last cleanup round, which runs at most once a minute ([queue.md](queue.md#stats)). `AsOf` shows when those numbers were counted, and stays the zero time until a round has run. A process that only publishes counts for the first time when it publishes a minute or more after opening the queue, so not at all if it stops before then. `Subs` holds what `q.Stats` returns for each subscription. For current numbers, call `q.Stats(ctx)`.
 
+`Consumes` has one entry for each `Consume` of package `queue` running in this process, in the order they started. It does not depend on `Files`: a `Consume` is listed while it runs, also while its database fails and no connection to the file can open, as on a full disk. Each has:
+
+| Field | What it says |
+| --- | --- |
+| `Path`, `Table`, `Queue` | The file of the queue, the table of its messages, and its name. |
+| `Sub`, `Dead` | The subscription the `Consume` handles, `""` for the default one, and whether it hands out dead messages. |
+| `Workers`, `StuckWorkers` | How many workers it has, and how many are held by a handler that ran past `MaxRun` and has not returned 30 seconds after its context was cancelled. A gauge. |
+| `LastError`, `LastErrorAt`, `Errors` | The last error of the database it met, when it came, and how many statements of the database failed for it since it started, a give-back of messages taken and not run included. `LastError` is `null` before the first error, its text in JSON, and stays once the database works again. `Consume` tries again by itself after each ([queue.md](queue.md#errors)). |
+
 ## Reading it
 
 - A rate is the difference of a counter between two reports, divided by the time between them.
@@ -66,6 +76,7 @@ A queue's numbers come from its last cleanup round, which runs at most once a mi
 - `Misses` that grow as fast as `Hits` come from queries whose SQL differs each time, such as `IN` lists of different lengths.
 - A `WAL.SizeBytes` that keeps growing means reads hold the WAL: see [wal-growth.md](wal-growth.md).
 - A growing `OldestWaitTime` on a queue means no `Consume` is keeping up with the subscription.
+- A `Consume` whose `Errors` grows between two reports cannot reach its database, or cannot run some of its statements: it tries again by itself, and `LastError` says why. One whose `StuckWorkers` equals its `Workers` takes no message until a handler returns ([queue.md](queue.md#errors)).
 - A replica whose `LagTime` and `PendingBytes` keep growing cannot reach its store, or uploads slower than the database is written: `Error` says why when it is the store.
 
 ## What it leaves out

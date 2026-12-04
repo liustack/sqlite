@@ -1490,9 +1490,10 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time, rows s
 	t.Logf("what cleanup did:%s", b.String())
 }
 
-// When the disk is full, Consume tries again and returns the error once it
-// failed for giveUp: it tries several times, from 10ms apart to 50ms here.
-// A Consume started once there is room again handles the messages.
+// When the disk is full, Consume tries again, from 10ms apart to 50ms here,
+// and does not return however long it lasts. sqlite.Stats shows the errors
+// of the full disk meanwhile, OnError gets only those, and once there is
+// room again the same Consume handles the message.
 func TestConsumeDiskFull(t *testing.T) {
 	// The VFS knows a file by the name it was opened with, links followed.
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -1514,39 +1515,40 @@ func TestConsumeDiskFull(t *testing.T) {
 		return vfs.OK
 	})
 	t.Cleanup(func() { vfs.SetFault(nil) })
-	short := timed(func(t *timing) {
-		t.giveUp = 500 * time.Millisecond
-		t.retryWait = [2]time.Duration{10 * time.Millisecond, 50 * time.Millisecond}
-	})
 	handled := make(chan string, 1)
-	h := func(ctx context.Context, m *Message) error {
+	rs := &reports{}
+	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		handled <- string(m.Body)
 		return nil
-	}
-	start := time.Now()
-	err = consume(t, q, h, short).wait(t, 5*time.Second)
-	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "full") || took < 500*time.Millisecond || took > 2*time.Second {
-		t.Fatalf("Consume with the disk full: %v after %v, want the error after 500ms", err, took)
-	}
-	// About 12 tries in 500ms, which make about 20 writes that fail: 3 is
-	// far from what a slow machine makes.
+	}, rs.option(), timed(shortRetry))
+	time.Sleep(time.Second)
+	r.alive(t)
+	// About 25 tries in a second, which make about 40 writes that fail: 3
+	// is far from what a slow machine makes.
 	t.Logf("%d writes found the disk full", failed.Load())
 	if n := failed.Load(); n < 3 {
-		t.Fatalf("%d writes found the disk full before Consume gave up, want it to try again", n)
+		t.Fatalf("%d writes found the disk full, want Consume to try again", n)
 	}
 	select {
 	case b := <-handled:
 		t.Fatalf("%s handled with the disk full", b)
 	default:
 	}
+	if c := reportedConsume(t, path); c.Errors == 0 || c.LastError == nil || !strings.Contains(c.LastError.Error(), "full") {
+		t.Fatalf("sqlite.Stats of the Consume: %+v, want it failing on a full disk", c)
+	}
 	full.Store(false)
-	consume(t, q, h, short)
 	if b := recv(t, handled, "the message is handled once there is room"); b != "x" {
 		t.Fatalf("handled %q", b)
 	}
 	eventually(t, 5*time.Second, "the message is gone", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
 	})
+	for _, e := range databaseErrors(t, rs) {
+		if !strings.Contains(e.Err.Error(), "full") {
+			t.Fatalf("OnError got %v, want the errors of a full disk", rs.errors())
+		}
+	}
 	var ok string
 	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&ok); err != nil || ok != "ok" {
 		t.Fatalf("integrity_check: %q, %v", ok, err)

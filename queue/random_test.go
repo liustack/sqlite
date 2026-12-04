@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"log/slog"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -41,8 +40,7 @@ import (
 // only once Consume wrote its result, Delete only for the IDs it says it
 // deleted, Unsubscribe only for the messages the subscription had as it
 // ran. And a Consume may end only as the test made it: stopped, its
-// subscription removed, the database closed, or its workers held past
-// MaxRun.
+// subscription removed, or the database closed.
 //
 // The seed is in the log of a failure. QUEUE_SEED runs that seed again,
 // and QUEUE_STRESS runs 3,000 operations instead of 250. The order in
@@ -301,12 +299,11 @@ func (r *randomRun) publishTx() {
 }
 
 // timing is what the Consumes of the test wait: short, so that holds end,
-// failed messages come again and stuck workers give up within the test.
+// failed messages come again and workers count as stuck within the test.
 func (r *randomRun) timing() ConsumeOption {
 	return timed(func(t *timing) {
 		t.lease, t.renew, t.poll = 400*time.Millisecond, 100*time.Millisecond, 50*time.Millisecond
 		t.shutdown, t.cancelled, t.stuck = 100*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond
-		t.giveUp = 5 * time.Second
 		t.retryWait = [2]time.Duration{5 * time.Millisecond, 50 * time.Millisecond}
 		t.backoff = func(int) time.Duration { return 10 * time.Millisecond }
 	})
@@ -363,36 +360,19 @@ func (r *randomRun) handler(sub string, dead bool) func(context.Context, *Messag
 	}
 }
 
-// resultLog is the log of a Consume of the test. It keeps the takes whose
-// results Consume did not write, as the message was no longer held for the
-// handler.
-type resultLog struct {
-	r  *randomRun
-	rn *runner
-}
-
-func (l resultLog) Enabled(context.Context, slog.Level) bool { return true }
-func (l resultLog) WithAttrs([]slog.Attr) slog.Handler       { return l }
-func (l resultLog) WithGroup(string) slog.Handler            { return l }
-
-func (l resultLog) Handle(_ context.Context, rec slog.Record) error {
-	if !strings.HasPrefix(rec.Message, "queue: result not written") {
-		return nil
-	}
-	t := take{rn: l.rn}
-	rec.Attrs(func(a slog.Attr) bool {
-		switch a.Key {
-		case "id":
-			t.id = a.Value.Int64()
-		case "attempt":
-			t.attempt = int(a.Value.Int64())
+// notWrittenOf is the OnError of a Consume of the test. It keeps the takes
+// whose results Consume did not write, as the message was no longer held
+// for the handler.
+func (r *randomRun) notWrittenOf(rn *runner) func(error) {
+	return func(err error) {
+		var m *MessageError
+		if !errors.As(err, &m) || !m.NotWritten {
+			return
 		}
-		return true
-	})
-	l.r.mu.Lock()
-	l.r.notWritten[t] = true
-	l.r.mu.Unlock()
-	return nil
+		r.mu.Lock()
+		r.notWritten[take{rn: rn, id: m.ID, attempt: m.Attempt}] = true
+		r.mu.Unlock()
+	}
 }
 
 // start starts a Consume of sub with the handler h.
@@ -405,7 +385,7 @@ func (r *randomRun) start(sub string, dead bool, h func(context.Context, *Messag
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	rn := &runner{sub: sub, dead: dead, op: r.op, cancel: cancel, ended: make(chan struct{})}
-	opts = append(opts, Logger(slog.New(resultLog{r, rn})))
+	opts = append(opts, OnError(r.notWrittenOf(rn)))
 	q := r.q
 	go func() {
 		defer close(rn.ended)
@@ -475,8 +455,10 @@ func (r *randomRun) ended(rn *runner) {
 	removed := rn.sub != "" && changed(r.unsubs[rn.sub]) || rn.sub == "" && changed(firsts)
 	switch err := rn.err; {
 	case err == nil:
+		r.t.Errorf("op %d: a Consume of %q returned nil", r.op, rn.sub)
+	case err == context.Canceled:
 		if !rn.stopped {
-			r.t.Errorf("op %d: a Consume of %q returned nil, and its context did not end", r.op, rn.sub)
+			r.t.Errorf("op %d: a Consume of %q returned %v, and its context did not end", r.op, rn.sub, err)
 		}
 	case errors.Is(err, errRemoved):
 		if !removed {
@@ -486,8 +468,7 @@ func (r *randomRun) ended(rn *runner) {
 		if !rn.closed {
 			r.t.Errorf("op %d: a Consume of %q returned %v, and the database was not closed", r.op, rn.sub, err)
 		}
-	case strings.Contains(err.Error(), "ran past MaxRun (100ms) and does not return"),
-		rn.sub != "" && strings.Contains(err.Error(), "has no subscription") && removed,
+	case rn.sub != "" && strings.Contains(err.Error(), "has no subscription") && removed,
 		rn.sub == "" && strings.Contains(err.Error(), "has named subscriptions") && removed:
 	default:
 		r.t.Errorf("op %d: a Consume of %q returned %v", r.op, rn.sub, err)

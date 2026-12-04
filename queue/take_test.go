@@ -9,7 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,18 +17,10 @@ import (
 	"time"
 )
 
-// logFunc is a slog.Handler that calls itself with each record.
-type logFunc func(context.Context, slog.Record) error
-
-func (f logFunc) Enabled(context.Context, slog.Level) bool        { return true }
-func (f logFunc) Handle(ctx context.Context, r slog.Record) error { return f(ctx, r) }
-func (f logFunc) WithAttrs([]slog.Attr) slog.Handler              { return f }
-func (f logFunc) WithGroup(string) slog.Handler                   { return f }
-
-// The messages a take made dead are logged once the connection that read
-// them went back to the pool: a Logger may write to the database, also
-// with a pool of one connection.
-func TestLoggerWritesToDatabase(t *testing.T) {
+// The messages a take made dead go to OnError once the connection that read
+// them went back to the pool: OnError may write to the database, also with
+// a pool of one connection.
+func TestOnErrorWritesToDatabase(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	if _, err := db.Exec(`CREATE TABLE logged (msg TEXT NOT NULL)`); err != nil {
@@ -38,12 +30,11 @@ func TestLoggerWritesToDatabase(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	logged := make(chan error, 4)
 	r := consume(t, q, func(context.Context, *Message) error { return nil }, MaxAttempts(1),
-		Logger(slog.New(logFunc(func(ctx context.Context, r slog.Record) error {
-			_, err := db.ExecContext(ctx, `INSERT INTO logged VALUES (?)`, r.Message)
+		OnError(func(e error) {
+			_, err := db.ExecContext(context.Background(), `INSERT INTO logged VALUES (?)`, e.Error())
 			logged <- err
-			return err
-		}))))
-	if err := recv(t, logged, "the record is written to the database"); err != nil {
+		}))
+	if err := recv(t, logged, "the error is written to the database"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.stop(t, 5*time.Second); err != nil {
@@ -51,10 +42,10 @@ func TestLoggerWritesToDatabase(t *testing.T) {
 	}
 }
 
-// A Logger that panics leaves no connection of the pool taken. The panic
-// ends Consume, as it ends the program unless recovered, and Consume's
-// other goroutines stay.
-func TestLoggerPanics(t *testing.T) {
+// A panic in OnError is not recovered: it ends Consume, as it ends the
+// program unless recovered, and leaves no connection of the pool taken.
+// Consume's other goroutines stay.
+func TestOnErrorPanics(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	insert(t, db, "jobs", stateTaken, 1, time.Now().Add(-time.Millisecond), "last")
@@ -62,10 +53,10 @@ func TestLoggerPanics(t *testing.T) {
 	go func() {
 		defer func() { panicked <- recover() }()
 		q.Consume(context.Background(), func(context.Context, *Message) error { return nil }, MaxAttempts(1),
-			Logger(slog.New(logFunc(func(context.Context, slog.Record) error { panic("logger") }))))
+			OnError(func(error) { panic("on error") }))
 	}()
-	if v := recv(t, panicked, "the Logger panics"); v != "logger" {
-		t.Fatalf("recovered %v, want the panic of the Logger", v)
+	if v := recv(t, panicked, "OnError panics"); v != "on error" {
+		t.Fatalf("recovered %v, want the panic of OnError", v)
 	}
 	eventually(t, 2*time.Second, "no connection is taken", func() bool { return db.Stats().InUse == 0 })
 }
@@ -139,8 +130,9 @@ func TestStopGivesBackOnTakeConn(t *testing.T) {
 }
 
 // When the messages of a take that ran as ctx ended cannot be given back,
-// Consume returns the error: they come again once their hold ends, the
-// take counted.
+// Consume returns the error of ctx, and they come again once their hold
+// ends, the take counted. OnError hears of each, with the error, a
+// *notGivenBack.
 func TestStopGiveBackFails(t *testing.T) {
 	db, b := blockingDB(t)
 	q := newQueue(t, db, "jobs")
@@ -150,15 +142,19 @@ func TestStopGiveBackFails(t *testing.T) {
 		WHEN OLD.state = 1 AND NEW.state = 0 BEGIN SELECT RAISE(ABORT, 'cannot give back'); END`); err != nil {
 		t.Fatal(err)
 	}
+	rs := &reports{}
 	r := consume(t, q, func(context.Context, *Message) error {
 		t.Error("a message was handled after Consume stopped")
 		return nil
-	})
+	}, rs.option())
 	recv(t, b.in, "the take runs")
 	r.cancel()
 	close(b.release)
-	if err := r.wait(t, 5*time.Second); err == nil || !strings.Contains(err.Error(), "cannot give back") {
-		t.Fatalf("Consume returned %v, want the error of the give back", err)
+	if err := r.wait(t, 5*time.Second); err != nil {
+		t.Fatalf("Consume returned %v, want the error of its context", err)
+	}
+	if ids := notGivenBackOf(t, rs, "cannot give back"); !slices.Equal(ids, []int64{1}) {
+		t.Fatalf("OnError told of messages %v not given back, want 1", ids)
 	}
 	if state, attempt := stateOf(t, db, 1); state != stateTaken || attempt != 1 {
 		t.Fatalf("the message is in state %d, attempt %d, want taken (1) once", state, attempt)
@@ -192,10 +188,10 @@ func TestCloseAsTakeRuns(t *testing.T) {
 	}
 }
 
-// A take logs the messages it made dead once the handlers of those it holds
-// started: a Logger slower than the hold does not let the hold of the others
+// A take gives OnError the messages it made dead once the handlers of those
+// it holds started: an OnError slower than the hold does not let the hold of the others
 // end, and another Consume does not take them while they are handled.
-func TestSlowLoggerKeepsHold(t *testing.T) {
+func TestSlowOnErrorKeepsHold(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	short := timed(func(t *timing) {
@@ -216,17 +212,16 @@ func TestSlowLoggerKeepsHold(t *testing.T) {
 	}
 	logging, logged := make(chan struct{}), make(chan struct{})
 	var first sync.Once
-	consume(t, q, h, MaxAttempts(3), Workers(2), short, Logger(slog.New(logFunc(func(context.Context, slog.Record) error {
+	consume(t, q, h, MaxAttempts(3), Workers(2), short, OnError(func(error) {
 		first.Do(func() {
 			close(logging)
 			time.Sleep(600 * time.Millisecond) // twice the hold
 			close(logged)
 		})
-		return nil
-	}))))
-	recv(t, logging, "the message taken for the last time is logged")
+	}))
+	recv(t, logging, "OnError gets the message taken for the last time")
 	consume(t, q, h, short)
-	recv(t, logged, "the record is written")
+	recv(t, logged, "OnError returns")
 	time.Sleep(300 * time.Millisecond)
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("the message went to %d handlers, want 1", n)
@@ -265,4 +260,39 @@ func TestNoStartOnHoldEnding(t *testing.T) {
 	eventually(t, 5*time.Second, "the message is done", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
 	})
+}
+
+// OnError may cancel the context of Consume, which then stops as when its
+// context ends: on the failure of a handler, which OnError hears in the
+// goroutine of the worker, and on a failure of the database, which it hears
+// in a goroutine of its own.
+func TestOnErrorCancels(t *testing.T) {
+	for _, what := range []string{"handler", "database"} {
+		t.Run(what, func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "jobs")
+			publish(t, q, "x")
+			if what == "database" {
+				failWrites(t, db)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			heard := make(chan error, 8)
+			done := make(chan error, 1)
+			go func() {
+				done <- q.Consume(ctx, func(context.Context, *Message) error { return errors.New("fails") },
+					OnError(func(err error) {
+						heard <- err
+						cancel()
+					}))
+			}()
+			err := recv(t, heard, "OnError hears of the failure")
+			if what == "database" && !errors.As(err, new(*DatabaseError)) || what == "handler" && !errors.As(err, new(*MessageError)) {
+				t.Fatalf("OnError got %v", err)
+			}
+			if err := recv(t, done, "Consume returns"); err != context.Canceled {
+				t.Fatalf("Consume returned %v, want the error of its context", err)
+			}
+		})
+	}
 }
