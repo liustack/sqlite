@@ -11,6 +11,7 @@ package replhook
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -218,4 +219,57 @@ func LockShared(f *os.File) (unlock func(), ok bool) {
 		return nil, false
 	}
 	return func() { unlockShared(f) }, true
+}
+
+// RemovingFile is the note that a replica.RemoveLocal of the database file
+// db did not end: while it is there, no connection of the driver opens db
+// (OpenGuard).
+func RemovingFile(db string) string { return db + ".removing" }
+
+// The names of the databases this process opens while their RemovingFile
+// is there (AllowOpen), by name, with the number of opens under way.
+var allowed struct {
+	sync.Mutex
+	names map[string]int
+}
+
+// AllowOpen lets this process open the database file db while its
+// RemovingFile is there, until done: RemoveLocal opens it so.
+func AllowOpen(db string) (done func()) {
+	allowed.Lock()
+	if allowed.names == nil {
+		allowed.names = map[string]int{}
+	}
+	allowed.names[db]++
+	allowed.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			allowed.Lock()
+			defer allowed.Unlock()
+			if allowed.names[db]--; allowed.names[db] == 0 {
+				delete(allowed.names, db)
+			}
+		})
+	}
+}
+
+// OpenGuard is vfs.OpenGuard: a database whose RemovingFile is there does
+// not open, so that no program makes an empty database at its path, whose
+// first connection would delete the WAL a RemoveLocal stopped half way left
+// there, nor writes to it as RemoveLocal removes it. It costs a look at one
+// name each time a connection opens a database file.
+func OpenGuard(db string) error {
+	if _, err := os.Lstat(RemovingFile(db)); err != nil {
+		// Not there, or not to be seen: then the database cannot be opened
+		// either.
+		return nil
+	}
+	allowed.Lock()
+	n := allowed.names[db]
+	allowed.Unlock()
+	if n > 0 {
+		return nil
+	}
+	return fmt.Errorf("a replica.RemoveLocal of %s did not end (%s is there): run it again before opening the database", db, RemovingFile(db))
 }

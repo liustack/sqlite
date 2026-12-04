@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -402,4 +403,47 @@ func TestNoCheckpointWhileReplicatedElsewhere(t *testing.T) {
 	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() == 0 {
 		t.Fatalf("the WAL was checkpointed and cut: %v", err)
 	}
+}
+
+// While the note of a RemoveLocal that did not end is beside a database, no
+// connection opens it: not the pool, not an ATTACH, and no empty database
+// is made at its path. AllowOpen lets the process that removes it open it.
+func TestOpenWhileRemoving(t *testing.T) {
+	dir := t.TempDir()
+	name := realName(t, filepath.Join(dir, "app.db"))
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replhook.RemovingFile(name), []byte("app.db.removed-x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "RemoveLocal") {
+			t.Fatalf("opened a database whose RemoveLocal did not end: %v", err)
+		}
+	}
+	db, err := sql.Open("sqlite", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	refused(db.Ping())
+	other, err := sql.Open("sqlite", filepath.Join(dir, "other.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	_, err = other.Exec("ATTACH ? AS a", name)
+	refused(err)
+	if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a database was made at the path: %v", err)
+	}
+	allow := replhook.AllowOpen(name)
+	c, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+	allow()
+	if err != nil {
+		t.Fatalf("AllowOpen: %v", err)
+	}
+	c.Close()
 }

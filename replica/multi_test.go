@@ -137,6 +137,7 @@ type procStatus struct {
 //	sync MS             Sync, with a timeout: "ok TXID"
 //	status              Status, as JSON of procStatus
 //	probe MS            opens a connection again and again for MS milliseconds
+//	remove-hang NAME    RemoveLocal with the store down, hangs as it moves the WAL: "ok moving"
 //	close               db.Close
 func procHelper() int {
 	ctx := context.Background()
@@ -189,6 +190,18 @@ func procHelper() int {
 				b, _ := json.Marshal(ps)
 				out = string(b)
 			}
+		case "remove-hang":
+			// RemoveLocal of the database arg, with a store that cannot be
+			// reached, which answers once it is about to move the WAL aside,
+			// and hangs there until the test kills the proc.
+			movingHook = func(f string) error {
+				if strings.HasSuffix(f, "-wal") {
+					fmt.Println("ok moving")
+					select {}
+				}
+				return nil
+			}
+			_, err = RemoveLocal(ctx, arg, Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"})
 		case "probe":
 			ms, _ := strconv.Atoi(arg)
 			db.SetMaxIdleConns(0)

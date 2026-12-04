@@ -20,6 +20,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -36,9 +37,12 @@ import (
 // database as it is (it went apart, its last commits were never staged, the
 // replica cannot be restored, or the store cannot be reached), it moves the
 // files into a new folder beside the database instead, and returns its
-// path: nothing is ever lost. A move that stopped half way, such as when
-// the process was killed, goes on into the same folder the next time
-// RemoveLocal runs, and Start fails until it did.
+// path: nothing is ever lost. Before it removes or moves anything, it
+// writes the name of that folder in name.removing: from then on until it
+// ends, no connection of the driver opens the database, in any process
+// (sqlite.Open fails, naming RemoveLocal). A removal or a move that stopped
+// half way, such as when the process was killed, goes on into the same
+// folder the next time RemoveLocal runs.
 func RemoveLocal(ctx context.Context, name string, store Store) (movedTo string, err error) {
 	if err := store.check(); err != nil {
 		return "", err
@@ -61,8 +65,12 @@ func RemoveLocal(ctx context.Context, name string, store Store) (movedTo string,
 		return "", err
 	}
 	var db *csqlite.Conn
-	if _, err := os.Stat(name); err == nil {
-		if db, err = lockDB(name); err != nil {
+	if _, err := os.Lstat(name); err == nil {
+		// The note of a move that stopped keeps every other open out.
+		allow := replhook.AllowOpen(name)
+		db, err = lockDB(name)
+		allow()
+		if err != nil {
 			lk.Unlock()
 			return "", err
 		}
@@ -73,17 +81,16 @@ func RemoveLocal(ctx context.Context, name string, store Store) (movedTo string,
 	if moving {
 		return dir, moveAside(name, dir, db, lk)
 	}
+	same := false
 	if db != nil {
-		same, err := heldByReplica(ctx, name, store, db)
-		if err == nil && same {
-			if removeChecked != nil {
-				removeChecked()
-			}
-			return "", removeFiles(name, db, lk)
-		}
+		// When the replica cannot tell, the files are kept.
+		same, _ = heldByReplica(ctx, name, store, db)
 	}
-	// Staged files with no database, or a database the replica does not
-	// hold: kept.
+	// From the note on, no connection of the driver opens the database, in
+	// any process (replhook.OpenGuard): nothing writes to it between the
+	// check and the removal, also once db is closed where an open file
+	// cannot be removed, and files a removal or a move left half way are
+	// never opened as a database of their own.
 	dir = fmt.Sprintf("%s.removed-%s", name, time.Now().UTC().Format("20060102T150405.000000000Z"))
 	if err := writeIntent(name, dir); err != nil {
 		if db != nil {
@@ -92,6 +99,14 @@ func RemoveLocal(ctx context.Context, name string, store Store) (movedTo string,
 		lk.Unlock()
 		return "", err
 	}
+	if same {
+		if removeChecked != nil {
+			removeChecked()
+		}
+		return "", removeFiles(name, dir, db, lk)
+	}
+	// Staged files with no database, or a database the replica does not
+	// hold: kept.
 	return dir, moveAside(name, dir, db, lk)
 }
 
@@ -248,12 +263,18 @@ func beginRead(conn *csqlite.Conn) error {
 }
 
 // removeFiles removes the files of the database name, which db holds
-// locked, and lk, the lock of its staging, let go at the end. Its WAL goes
-// into the database first, so that the database file alone is the
-// database: a crash between two removals leaves no WAL that the next
-// database at the path would take for its own.
-func removeFiles(name string, db *csqlite.Conn, lk *capture.StagingLock) error {
-	defer lk.Unlock()
+// locked, and lk, the lock of its staging, let go at the end, then dir,
+// the empty folder writeIntent made, and the note. Its WAL goes into the
+// database first, so that the database file alone is the database: a
+// removal that stops half way leaves no commit in a WAL alone, and the
+// next RemoveLocal moves what is left into dir.
+func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) error {
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			lk.Unlock()
+		}
+	}()
 	if _, _, err := db.Checkpoint(csqlite.CheckpointTruncate); err != nil {
 		db.Close()
 		return err
@@ -273,8 +294,18 @@ func removeFiles(name string, db *csqlite.Conn, lk *capture.StagingLock) error {
 	// goes. Windows removes no folder with a file open in it.
 	if runtime.GOOS == "windows" {
 		lk.Unlock()
+		unlocked = true
 	}
-	return os.RemoveAll(name + "-replica")
+	if err := os.RemoveAll(name + "-replica"); err != nil {
+		return err
+	}
+	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := capture.SyncDir(filepath.Dir(name)); err != nil {
+		return err
+	}
+	return os.Remove(intentName(name))
 }
 
 // Set by tests: removeChecked runs once RemoveLocal found the replica
@@ -287,7 +318,7 @@ var (
 
 // intentName is the file that holds the folder a move aside of the
 // database name goes into, until the move ended.
-func intentName(name string) string { return name + ".removing" }
+func intentName(name string) string { return replhook.RemovingFile(name) }
 
 // readIntent reads the folder of a move aside of the database name that
 // did not end, if any.
@@ -350,6 +381,15 @@ func moveAside(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) erro
 			db.Close()
 		}
 		return err
+	}
+	if db != nil {
+		// Every commit goes into the database file before anything moves:
+		// a move that stops half way leaves no commit in a WAL alone, apart
+		// from its database.
+		if _, _, err := db.Checkpoint(csqlite.CheckpointTruncate); err != nil {
+			db.Close()
+			return err
+		}
 	}
 	if db != nil && runtime.GOOS == "windows" {
 		// An open file cannot be moved there.

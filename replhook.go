@@ -25,6 +25,7 @@ import (
 
 func init() {
 	vfs.CheckpointGuard = replhook.CheckpointGuard
+	vfs.OpenGuard = replhook.OpenGuard
 	replhook.AttachOpen = attachOpen
 	replhook.Bind = bind
 	replhook.Lock = lockFile

@@ -11,10 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/superfly/ltx"
 
+	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
 )
 
@@ -203,15 +205,13 @@ func TestRemoveLocalMoveGoesOn(t *testing.T) {
 	if !errors.Is(err, stop) || movedTo == "" {
 		t.Fatalf("RemoveLocal stopped: %q %v", movedTo, err)
 	}
-	db := openApp(t, name)
-	if err := Start(context.Background(), db, cfg.store(), cfg.options()...); err == nil {
-		t.Fatal("Start while a move aside did not end")
-	}
-	db.Close()
-	// The database sqlite.Open made at the path, which RemoveLocal would
+	// No database is made at the path meanwhile, which RemoveLocal would
 	// never move over the one it moved aside.
-	for _, s := range []string{"", "-wal", "-shm"} {
-		os.Remove(name + s)
+	if db, err := sqlite.Open(name); err == nil || !strings.Contains(err.Error(), "RemoveLocal") {
+		if err == nil {
+			db.Close()
+		}
+		t.Fatalf("sqlite.Open while a move aside did not end: %v", err)
 	}
 	again, err := RemoveLocal(context.Background(), name, cfg.store())
 	if again != movedTo {
@@ -273,6 +273,11 @@ func TestRemoveLocalHoldsTheDatabase(t *testing.T) {
 	if wrote == nil {
 		t.Fatal("a write between the check and the removal went through")
 	}
+	// The note keeps it out, not only the lock of the connection, which
+	// windows closes before it removes the files.
+	if !strings.Contains(wrote.Error(), "RemoveLocal") {
+		t.Fatalf("the write between the check and the removal failed for %v, not for the note of RemoveLocal", wrote)
+	}
 }
 
 // openOutside opens the database name from outside the driver, as another
@@ -299,4 +304,54 @@ func TestRemoveLocalFolderNotMade(t *testing.T) {
 		t.Fatalf("RemoveLocal moved into %q, the note says %q (%v)", movedTo, dir, err)
 	}
 	movedAside(t, name, movedTo, err, want)
+}
+
+// A RemoveLocal killed half way through its move leaves the database where
+// no program opens it: sqlite.Open fails, and makes no empty database whose
+// first connection would delete a WAL left at the path. The next RemoveLocal
+// moves the rest, and the database moved aside holds every commit, also
+// those that were only in the WAL.
+func TestRemoveLocalKilledThenOpened(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	// A writer killed once it committed: the row is in the WAL only.
+	raw, err := openOutside(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Exec("INSERT INTO t VALUES (2)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.NoCheckpointOnClose(); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	a := startProc(t, cfg)
+	if out := a.must("remove-hang " + name); out != "moving" {
+		t.Fatalf("remove-hang: %q", out)
+	}
+	a.kill()
+	// The program starts as the docs say.
+	down := Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"}
+	db, err := sqlite.Open(name)
+	if err == nil {
+		err = Start(context.Background(), db, down)
+		db.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "RemoveLocal") {
+		t.Fatalf("the program opened a database whose RemoveLocal did not end: %v", err)
+	}
+	movedTo, err := RemoveLocal(context.Background(), name, down)
+	if err != nil || movedTo == "" {
+		t.Fatalf("RemoveLocal again: %q %v", movedTo, err)
+	}
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left: %v", left)
+	}
+	moved := openDB(t, filepath.Join(movedTo, "app.db"))
+	var n int
+	if err := moved.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("the database moved aside holds %d rows (%v), want 2", n, err)
+	}
 }
