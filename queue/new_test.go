@@ -898,7 +898,7 @@ func TestDefaultTakesNothingWithSubscriptions(t *testing.T) {
 			} else {
 				publish(t, q, "x")
 			}
-			c := &consumer{q: q, cfg: consumeConfig{dead: dead, maxAttempts: defaultMaxAttempts, t: defaultTiming()}, sql: q.consumeSQL(dead)}
+			c := &consumer{q: q, cfg: consumeConfig{dead: dead, maxAttempts: defaultMaxAttempts, t: defaultTiming()}, sql: q.consumeSQL(dead), notes: newNotifier(nil, errorEvery)}
 			if until, err := c.next(t.Context()); err != nil || !until.IsZero() {
 				t.Fatalf("next: %v, %v, want a message due", until, err)
 			}
@@ -960,5 +960,36 @@ func TestDefaultConsumeEndsWithSubscriptions(t *testing.T) {
 				t.Fatalf("Consume returned %v, want what one started now returns: %v", err, fresh)
 			}
 		})
+	}
+}
+
+// A Consume whose every worker waits to write a result that keeps failing
+// still sees its subscription removed, and returns.
+func TestUnsubscribeEndsConsumeWritingResult(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders", Subscriptions("a"))
+	publish(t, q, "m")
+	started, release := make(chan struct{}), make(chan struct{})
+	r := consume(t, q, func(context.Context, *Message) error {
+		close(started)
+		<-release
+		return RetryIn(time.Hour)
+	}, Sub("a"), Workers(1), timed(func(t *timing) {
+		t.poll, t.shutdown, t.cancelled = 20*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond
+		shortRetry(t)
+	}))
+	recv(t, started, "the handler runs")
+	// The result of RetryIn gives the take back, and changes attempt: this
+	// makes that write fail as long as it is tried, and no other.
+	if _, err := db.Exec(`CREATE TRIGGER no_again BEFORE UPDATE OF attempt ON ` + defaultTable + ` BEGIN SELECT * FROM missing; END`); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	time.Sleep(100 * time.Millisecond) // the result fails
+	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.wait(t, 5*time.Second); !errors.Is(err, errRemoved) {
+		t.Fatalf("Consume returned %v, want the error of its subscription removed", err)
 	}
 }

@@ -4,16 +4,17 @@ read_when:
   - 想把驱动的数字放到状态页上，或者接进监控
   - 被问到 sqlite.Stats 的某个数字数的是什么，或者为什么归零了
   - 被问到 sqlite.Stats 有没有开销，会不会等写入
+  - 想看 queue 包的 Consume 能不能连上数据库，有没有卡住的名额
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 59b91d0265a9
+translatedFrom: 3cf706199baa
 ---
 
 # 驱动的运行数据
 
 [English](stats.md) · 简体中文
 
-`sqlite.Stats()` 告诉你进程里的数据库过得怎么样：多久提交一次，写入之间互相等了多久，返回了哪些错误，WAL 有多长，SQLite 占了多少内存，每个队列积压了多少，复制追到了哪里。它就是给状态页准备的：
+`sqlite.Stats()` 告诉你进程里的数据库过得怎么样：多久提交一次，写入之间互相等了多久，返回了哪些错误，WAL 有多长，SQLite 占了多少内存，每个队列积压了多少，`Consume` 连不连得上数据库，复制追到了哪里。它就是给状态页准备的：
 
 ```go
 http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +58,16 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 
 队列的数字来自它最近一轮清理，清理最多一分钟一次（[queue.zh-CN.md](queue.zh-CN.md#stats)）。`AsOf` 是这些数字是什么时候数的，还没跑过一轮时是零值时间：一个只发布的进程，要等它在打开队列一分钟以后又发布时才第一次数，所以如果它在那之前就不再发布，就一直不会数。`Subs` 里每个订阅有一项，内容和 `q.Stats` 给的一样。想要此刻的数字，调 `q.Stats(ctx)`。
 
+`Consumes` 里，这个进程里正在跑的每个 `queue` 包的 `Consume` 各有一项，按启动的先后排。它和 `Files` 无关：`Consume` 跑着就一直列着，数据库出错、文件一个连接都开不了的时候也一样，比如磁盘满了。每项有：
+
+| 字段 | 说的是什么 |
+| --- | --- |
+| `Path`、`Table`、`Queue` | 队列所在的文件、存消息的表、队列的名字。 |
+| `Sub`、`Dead` | 这个 `Consume` 处理的订阅，默认订阅是 `""`，以及它是不是在处理死信。 |
+| `Workers`、`StuckWorkers` | 它有几个名额，其中几个被超过 `MaxRun`、context 被取消 30 秒后还没返回的处理函数占着。当前值。 |
+| `LastError`、`LastErrorAt`、`Errors` | 它遇到的最近一次数据库错误、这个错误出现的时间，以及它启动以来有多少条数据库语句失败了，把取走了还没跑的消息还回去失败也算。第一次出错之前 `LastError` 是 `null`，在 JSON 里是错误的文字，数据库恢复正常后也还留着。每次出错 `Consume` 都会自己重试（见 [queue.zh-CN.md](queue.zh-CN.md#错误)）。 |
+
+
 ## 怎么读
 
 - 速率就是两次读到的计数器之差，除以两次之间隔了多久。
@@ -67,6 +78,7 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 - `Misses` 和 `Hits` 涨得一样快，说明查询的 SQL 每次都不一样，比如长度不同的 `IN` 列表。
 - `WAL.SizeBytes` 一直在涨，说明有读占着 WAL：见 [wal-growth.zh-CN.md](wal-growth.zh-CN.md)。
 - 队列的 `OldestWaitTime` 一直在涨，说明没有哪个 `Consume` 跟得上这个订阅。
+- 一个 `Consume` 的 `Errors` 在两次读数之间涨了，说明它连不上数据库，或者有些语句执行不了：它自己会一直重试，`LastError` 说了原因。`StuckWorkers` 等于 `Workers` 时，它要等到有处理函数返回才会再取消息（[queue.zh-CN.md](queue.zh-CN.md#错误)）。
 - 副本的 `UploadedTXID` 一直落后于 `StagedTXID`，`PendingBytes` 又一直在涨，说明连不上存储：`UploadError` 会说原因。
 
 ## 它不包括什么
