@@ -40,7 +40,9 @@ import (
 // path: nothing is ever lost. Before it removes or moves anything, it
 // writes the name of that folder in name.removing: from then on until it
 // ends, no connection of the driver opens the database, in any process
-// (sqlite.Open fails, naming RemoveLocal). A removal or a move that stopped
+// (sqlite.Open fails, naming RemoveLocal). A connection that opened it a
+// moment before waits for its lock, and once the files are gone, a write
+// it tries fails: nothing it writes commits. A removal or a move that stopped
 // half way, such as when the process was killed, goes on into the same
 // folder the next time RemoveLocal runs.
 func RemoveLocal(ctx context.Context, name string, store Store) (movedTo string, err error) {
