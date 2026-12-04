@@ -126,7 +126,9 @@ func (r *replicator) upload(ctx context.Context) error {
 	return err
 }
 
-// uploadHeld is upload, holding busy.
+// uploadHeld is upload, holding busy. Every upload of the staged files goes
+// through it, also those in the middle of other work on the replica, so
+// that Status.Err and the state file always tell how the last one went.
 func (r *replicator) uploadHeld(ctx context.Context) (err error) {
 	err = r.verify(ctx)
 	if err == nil {
@@ -144,6 +146,8 @@ func (r *replicator) uploadHeld(ctx context.Context) (err error) {
 	return err
 }
 
+// uploadFiles uploads the staged files not uploaded yet, for uploadHeld
+// alone.
 func (r *replicator) uploadFiles(ctx context.Context) error {
 	// Durable is 1 or more once capture.Open returns.
 	durable := r.c.Durable()
@@ -176,7 +180,7 @@ func (r *replicator) uploadBetween(ctx context.Context) error {
 	if r.c.Durable() <= r.uploaded() {
 		return nil
 	}
-	return r.uploadFiles(ctx)
+	return r.uploadHeld(ctx)
 }
 
 // recheck checks, when it last did longer than sched.recheck ago, that the

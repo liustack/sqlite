@@ -883,3 +883,56 @@ func TestUploadDuringCompaction(t *testing.T) {
 		t.Fatal("the replica does not restore the database")
 	}
 }
+
+// An upload between the downloads of a compaction that fails shows in
+// Status.Err, as any upload that fails does.
+func TestUploadDuringCompactionFails(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg, cnt := countingStore(t, cfg)
+	cfg.SyncInterval = 20 * time.Millisecond
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	db := openDB(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	for range 3 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		syncNow(t, r)
+	}
+	// The first download of the compaction waits until a commit is staged,
+	// then the store goes down.
+	started, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	get := func(path string) {
+		if strings.Contains(path, "/0000/") {
+			once.Do(func() {
+				close(started)
+				<-goOn
+			})
+		}
+	}
+	cnt.get.Store(&get)
+	errc := make(chan error, 1)
+	go func() {
+		r.busy <- struct{}{}
+		_, err := r.compact(ctx, 0, 1)
+		<-r.busy
+		errc <- err
+	}()
+	<-started
+	run(t, db, "INSERT INTO t VALUES (1)")
+	before := r.c.Durable()
+	for r.c.Durable() == before {
+		time.Sleep(time.Millisecond)
+	}
+	cnt.down.Store(1)
+	close(goOn)
+	if err := <-errc; err == nil {
+		t.Fatal("the compaction went through with the store down")
+	}
+	if s := r.Status(); s.Err == nil || s.Pending == 0 {
+		t.Fatalf("Status after an upload between the downloads failed: Err %v, %d bytes pending", s.Err, s.Pending)
+	}
+	cnt.down.Store(0)
+}

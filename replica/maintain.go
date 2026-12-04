@@ -215,7 +215,7 @@ func (r *replicator) snapshot(ctx context.Context, now time.Time) (time.Time, er
 	}
 	// The files up to the snapshot go first: the replica never ends at a
 	// snapshot whose level 0 files are not there.
-	if err := r.uploadFiles(ctx); err != nil {
+	if err := r.uploadHeld(ctx); err != nil {
 		return time.Time{}, err
 	}
 	if r.uploaded() < r.snapTXID {
