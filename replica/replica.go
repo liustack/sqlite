@@ -860,6 +860,11 @@ func (n *node) status() State {
 	switch {
 	case err != nil:
 		s.Err = err
+	case ready && !sameReplica(st.URL, n.store.URL):
+		// The holder changed since Start: its numbers are another
+		// replica's.
+		s.Replicator = st.PID
+		s.Err = &OtherReplicaError{Path: n.name, PID: st.PID, HolderURL: st.URL, URL: n.store.URL}
 	case ready:
 		s.Replicator = st.PID
 		s.Latest = Point{TXID: st.Latest, Time: st.LatestTime}

@@ -7,6 +7,7 @@ package replica
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -57,5 +58,51 @@ func TestStartReturnsBesideTakeover(t *testing.T) {
 	}
 	if n.holder() == nil {
 		t.Fatal("the waiter did not take over")
+	}
+}
+
+// Status in a process that follows says so when the process that holds
+// the lock now replicates to another replica than this one would: its
+// numbers are not this replica's.
+func TestFollowerStatusOtherReplica(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	db := openApp(t, name)
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(real+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(replhook.LockFile(real), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	const url = "s3://bucket/app.db?endpoint=http://127.0.0.1:1"
+	if err := writeStateFile(real, stateFile{PID: os.Getppid(), ID: "x", Phase: phaseReady, URL: url, Latest: 7}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := start(ctx, db, Store{URL: url}, []Option{func(o *options) { o.manual = true }}); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Status(db); err != nil || s.Err != nil || s.Latest.TXID != 7 {
+		t.Fatalf("Status: %+v %v", s, err)
+	}
+	if err := writeStateFile(real, stateFile{PID: os.Getppid(), ID: "y", Phase: phaseReady, URL: "s3://other/app.db", Latest: 77}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Status(db)
+	var other *OtherReplicaError
+	if err != nil || !errors.As(s.Err, &other) || s.Latest.TXID == 77 {
+		t.Fatalf("Status with a holder of another replica: %+v %v", s, err)
 	}
 }
