@@ -250,8 +250,8 @@ func restoreTarget(name string) error {
 // restorePlan lists the files to apply, in order, to restore TXID txid
 // (the last when 0), or the state before at (when set): the newest
 // snapshot that fits, then each time the file of any level that goes on
-// from the TXIDs so far and reaches furthest, as litestream restore picks
-// them. Files may overlap the TXIDs before them. A gap is an error.
+// from the TXIDs so far and reaches furthest.
+// Files may overlap the TXIDs before them. A gap is an error.
 func restorePlan(ctx context.Context, c *s3.Client, path string, txid ltx.TXID, at time.Time) (plan, files []remoteFile, err error) {
 	files, err = listRemote(ctx, c, path)
 	if err != nil {
@@ -333,8 +333,7 @@ func planFiles(ctx context.Context, c *s3.Client, files []remoteFile, txid ltx.T
 	// with the TXIDs, so the files of the level that end after it are after
 	// at too, as long as the replicator's clock does not go back. Across
 	// levels they need not: a snapshot reads its time after its TXID. The
-	// times of the other files left out are trusted, as litestream restore
-	// trusts them.
+	// times of the other files left out are trusted.
 	if !at.IsZero() {
 		first := map[int]*remoteFile{}
 		for i := range files {

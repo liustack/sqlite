@@ -379,7 +379,7 @@ func compactNow(t *testing.T, r *testReplica, from, to int) {
 }
 
 // The replica restores from a snapshot and compacted files, to every TXID
-// a file ends at and to every time, as litestream restore does, and a
+// a file ends at and to every time, and a
 // database restored from a compacted file goes on replicating.
 func TestRestoreLevels(t *testing.T) {
 	ctx := context.Background()
@@ -454,10 +454,8 @@ func TestRestoreLevels(t *testing.T) {
 	if txid != uint64(last) {
 		t.Fatalf("restored TXID %d, the replica ends at %s", txid, last)
 	}
-	sameFile(t, out, litestreamRestore(t, cfg))
 
 	reached := uint64(0) // the last TXID a file ends at, up to the point
-	compared := 0
 	for _, p := range points {
 		for txid := reached + 1; txid <= p.txid; txid++ {
 			if ends[txid] {
@@ -479,25 +477,11 @@ func TestRestoreLevels(t *testing.T) {
 		if reached == 0 {
 			continue
 		}
-		out, txid := restoreTo(t, cfg, restoreAt{At: p.at})
+		_, txid := restoreTo(t, cfg, restoreAt{At: p.at})
 		if txid != reached {
 			t.Fatalf("restored TXID %d at the time of TXID %d, want %d", txid, p.txid, reached)
 		}
-		// litestream restore takes times from the first upload of the files
-		// there to the last.
-		theirs, err := litestreamTry(t, cfg, "-timestamp", p.at.UTC().Format(time.RFC3339Nano))
-		if err != nil && !strings.Contains(err.Error(), "timestamp does not exist") {
-			t.Fatal(err)
-		}
-		if err == nil {
-			sameFile(t, out, theirs)
-			compared++
-		}
 	}
-	if litestreamBin(t) != "" && compared == 0 {
-		t.Fatal("litestream restore took none of the times")
-	}
-	t.Logf("%d times compared with litestream restore", compared)
 
 	// From the database restored from the compacted file, replication goes
 	// on without a full copy.

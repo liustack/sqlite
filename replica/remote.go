@@ -22,7 +22,7 @@ import (
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
-// The replica is laid out as Litestream's S3 backend lays it out:
+// The replica is laid out in the bucket as
 // <path>/<level, 4 hex digits>/<min>-<max>.ltx, with the time of the file
 // in metadata. The replicator writes level 0.
 const (
