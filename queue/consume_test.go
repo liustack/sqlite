@@ -730,48 +730,53 @@ func TestConsumeOnError(t *testing.T) {
 // A message whose hold ended before it had a result, as when the process
 // that took it died, is taken again, and the take counts: a message taken
 // MaxAttempts times is dead, without going to a handler. A Consume waits
-// for a hold to end as for a message to come due, not for the poll.
+// for a hold to end as for a message to come due, not for the poll. The
+// message comes after a sleep, a look and a take (trials).
 func TestHoldEnded(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	now := time.Now()
-	ended := insert(t, db, "jobs", stateTaken, 1, now.Add(-time.Millisecond), "ended")
-	last := insert(t, db, "jobs", stateTaken, 3, now.Add(-time.Millisecond), "last")
-	held := insert(t, db, "jobs", stateTaken, 1, now.Add(300*time.Millisecond), "held")
-	type call struct {
-		m  Message
-		at time.Time
-	}
-	calls := make(chan call, 4)
-	rs := &reports{}
-	tr := &takeTrace{}
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		calls <- call{*m, time.Now()}
-		return nil
-	}, MaxAttempts(3), rs.option(), tr.option())
-	c := recv(t, calls, "a message is handled")
-	if c.m.ID != ended || c.m.Attempt != 2 {
-		t.Fatalf("first handled: %+v, want message %d at attempt 2", c.m, ended)
-	}
-	c = recv(t, calls, "a second message is handled")
-	// The hold ends at the run_at the row has, in milliseconds: up to 1 ms
-	// before now+300ms, as the millisecond is rounded down.
-	ends := time.UnixMilli(ms(now.Add(300 * time.Millisecond)))
-	if c.m.ID != held || c.m.Attempt != 2 || c.at.Before(ends) || c.at.After(now.Add(600*time.Millisecond)) {
-		t.Fatalf("then handled: %+v %v after, want message %d at attempt 2 300ms after. Each step, from when it started: %s", c.m, c.at.Sub(now), held, tr.since(now))
-	}
-	r := rowOf(t, db, last)
-	if r.state != stateDead || r.attempt != 3 || r.err.String != leaseEnded {
-		t.Fatalf("the message taken for the last time: %+v, want it dead", r)
-	}
-	if l := rs.lines(); len(l) != 1 || !strings.HasPrefix(l[0], "dead ") || !strings.Contains(l[0], fmt.Sprintf("id=%d attempt=3", last)) {
-		t.Fatalf("records: %q, want the death of message %d", l, last)
-	}
-	select {
-	case c := <-calls:
-		t.Fatalf("handled %+v too", c.m)
-	case <-time.After(100 * time.Millisecond):
-	}
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		now := time.Now()
+		ended := insert(t, db, "jobs", stateTaken, 1, now.Add(-time.Millisecond), "ended")
+		last := insert(t, db, "jobs", stateTaken, 3, now.Add(-time.Millisecond), "last")
+		held := insert(t, db, "jobs", stateTaken, 1, now.Add(300*time.Millisecond), "held")
+		type call struct {
+			m  Message
+			at time.Time
+		}
+		calls := make(chan call, 4)
+		rs := &reports{}
+		steps := &takeTrace{}
+		consume(t, q, func(ctx context.Context, m *Message) error {
+			calls <- call{*m, time.Now()}
+			return nil
+		}, MaxAttempts(3), rs.option(), steps.option())
+		c := recv(t, calls, "a message is handled")
+		if c.m.ID != ended || c.m.Attempt != 2 {
+			t.Fatalf("first handled: %+v, want message %d at attempt 2", c.m, ended)
+		}
+		c = recv(t, calls, "a second message is handled")
+		// The hold ends at the run_at the row has, in milliseconds: up to 1
+		// ms before now+300ms, as the millisecond is rounded down.
+		ends := time.UnixMilli(ms(now.Add(300 * time.Millisecond)))
+		if c.m.ID != held || c.m.Attempt != 2 || c.at.Before(ends) {
+			t.Fatalf("then handled: %+v %v after, want message %d at attempt 2 300ms after. Each step, from when it started: %s", c.m, c.at.Sub(now), held, steps.since(now))
+		}
+		tr.late(fmt.Sprintf("message %d handled again (each step, from when it started: %s)", held, steps.since(now)), now, c.at, 0, 600*time.Millisecond)
+		r := rowOf(t, db, last)
+		if r.state != stateDead || r.attempt != 3 || r.err.String != leaseEnded {
+			t.Fatalf("the message taken for the last time: %+v, want it dead", r)
+		}
+		if l := rs.lines(); len(l) != 1 || !strings.HasPrefix(l[0], "dead ") || !strings.Contains(l[0], fmt.Sprintf("id=%d attempt=3", last)) {
+			t.Fatalf("records: %q, want the death of message %d", l, last)
+		}
+		select {
+		case c := <-calls:
+			t.Fatalf("handled %+v too", c.m)
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
 }
 
 // A commit of this process wakes Consume at once, a message published with

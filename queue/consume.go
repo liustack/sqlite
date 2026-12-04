@@ -123,10 +123,10 @@ type consumeConfig struct {
 	// started and how long it ran ("take"), its wait for the write lock
 	// counted, and the same of each read of what it took ("fetch"), of
 	// each look for when the next message is due ("next"), and of each
-	// sleep before the next look ("sleep"). It also gets each try of a
-	// renewal of the holds, from the time its pace counts from ("renew",
-	// or "renew failed"), and each write that gives back messages taken
-	// ahead ("give back").
+	// sleep before the next look ("sleep"), after how long it was to sleep at
+	// most ("deadline"). It also gets each try of a renewal of the holds,
+	// from the time its pace counts from ("renew", or "renew failed"), and
+	// each write that gives back messages taken ahead ("give back").
 	trace func(step string, start time.Time, d time.Duration)
 }
 
@@ -863,11 +863,11 @@ func (c *consumer) run(ctx context.Context) error {
 			// the last worker busy: wait for a worker, the poll or the
 			// workers to count as stuck, so that a busy worker costs no
 			// statement per message.
-			d := time.Until(lastNext.Add(c.cfg.t.poll))
-			if !allStuck && stuck.After(time.Now()) {
-				d = min(d, time.Until(stuck))
+			until := lastNext.Add(c.cfg.t.poll)
+			if !allStuck && stuck.After(time.Now()) && stuck.Before(until) {
+				until = stuck
 			}
-			sleep(d, ctx.Done(), c.freed, nil)
+			c.sleep(until, ctx.Done(), c.freed, nil)
 			continue
 		}
 		// The signal is read before the table, so that a commit after the
@@ -935,12 +935,20 @@ func (c *consumer) run(ctx context.Context) error {
 		}
 		wait = c.cfg.t.retryWait[0]
 		if !until.IsZero() {
-			slept := time.Now()
-			sleep(time.Until(until), ctx.Done(), fired, freed)
-			if c.cfg.trace != nil {
-				c.cfg.trace("sleep", slept, time.Since(slept))
-			}
+			c.sleep(until, ctx.Done(), fired, freed)
 		}
+	}
+}
+
+// sleep sleeps until until, or until one of a, b and d is ready, and tells
+// the trace how long it was to sleep at most and how long it slept.
+func (c *consumer) sleep(until time.Time, a, b, d <-chan struct{}) {
+	slept := time.Now()
+	most := time.Until(until)
+	sleep(most, a, b, d)
+	if c.cfg.trace != nil {
+		c.cfg.trace("deadline", slept, most)
+		c.cfg.trace("sleep", slept, time.Since(slept))
 	}
 }
 
