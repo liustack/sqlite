@@ -413,31 +413,34 @@ func TestConsumeWorkers(t *testing.T) {
 
 // A handled message with a key keeps the key, with no body, for 24 hours:
 // the same key publishes nothing until then.
+// A time past its bound is explained by the disk or a stall (trials).
 func TestConsumeKeyed(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	publish(t, q, "x", Dedup("k"))
-	handled := make(chan time.Time, 2)
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		handled <- time.Now()
-		return nil
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		publish(t, q, "x", Dedup("k"))
+		handled := make(chan time.Time, 2)
+		consume(t, q, func(ctx context.Context, m *Message) error {
+			handled <- time.Now()
+			return nil
+		})
+		at := recv(t, handled, "the message is handled")
+		eventually(t, 5*time.Second, "the message is handled", func() bool {
+			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) == 1
+		})
+		r := rowsOf(t, db, defaultTable, "1")[0]
+		if len(r.body) != 0 || r.key.String != "k" || r.err.Valid {
+			t.Fatalf("the row of a handled message with a key: %+v", r)
+		}
+		// 24h from the write of the result, which follows the call.
+		tr.late(fmt.Sprintf("the key is kept %v after the message was handled, want 24h. The end of the key came", time.UnixMilli(r.runAt).Sub(at)), at.Add(24*time.Hour), time.UnixMilli(r.runAt), -time.Second, time.Second)
+		publish(t, q, "x again", Dedup("k"))
+		time.Sleep(100 * time.Millisecond)
+		if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 1 || len(handled) != 0 {
+			t.Fatalf("%d rows and %d more handled after the key was published again, want 1 and none", n, len(handled))
+		}
 	})
-	at := recv(t, handled, "the message is handled")
-	eventually(t, 5*time.Second, "the message is handled", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) == 1
-	})
-	r := rowsOf(t, db, defaultTable, "1")[0]
-	if len(r.body) != 0 || r.key.String != "k" || r.err.Valid {
-		t.Fatalf("the row of a handled message with a key: %+v", r)
-	}
-	if keep := time.UnixMilli(r.runAt).Sub(at); keep < 24*time.Hour-time.Second || keep > 24*time.Hour+time.Second {
-		t.Fatalf("the key is kept %v after the message was handled, want 24h", keep)
-	}
-	publish(t, q, "x again", Dedup("k"))
-	time.Sleep(100 * time.Millisecond)
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 1 || len(handled) != 0 {
-		t.Fatalf("%d rows and %d more handled after the key was published again, want 1 and none", n, len(handled))
-	}
 }
 
 // A message whose handler fails comes again after the backoff of its
@@ -1822,81 +1825,86 @@ func databaseErrors(t *testing.T, rs *reports) []*DatabaseError {
 // errorEvery, the result among them. sqlite.Stats shows the
 // last error, when it came and how many statements failed, and keeps them
 // once the database works.
+// A time past its bound is explained by the disk or a stall (trials).
 func TestConsumeFails(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "q.db")
-	db := openPath(t, path)
-	q := newQueue(t, db, "jobs")
-	publish(t, q, "first")
-	var works func()
-	failing := make(chan struct{})
-	var mu sync.Mutex
-	handled := map[string]int{}
-	rs := &reports{}
-	r := consume(t, q, func(ctx context.Context, m *Message) error {
-		if string(m.Body) == "first" {
-			works = failWrites(t, db)
-			close(failing)
+	trials(t, func(t *testing.T, tr *trial) {
+		path := filepath.Join(t.TempDir(), "q.db")
+		db := openPath(t, path)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		publish(t, q, "first")
+		var works func()
+		failing := make(chan struct{})
+		var mu sync.Mutex
+		handled := map[string]int{}
+		rs := &reports{}
+		r := consume(t, q, func(ctx context.Context, m *Message) error {
+			if string(m.Body) == "first" {
+				works = failWrites(t, db)
+				close(failing)
+			}
+			mu.Lock()
+			handled[string(m.Body)]++
+			mu.Unlock()
+			return nil
+		}, Workers(2), rs.option(), timed(func(t *timing) {
+			shortRetry(t)
+		}))
+		recv(t, failing, "the first message is handled, and the database fails")
+		for i := range 10 {
+			publish(t, q, strconv.Itoa(i))
 		}
+		time.Sleep(1500 * time.Millisecond)
+		r.alive(t)
+		c := reportedConsume(t, path)
+		// The result is tried each 50ms at most: 1.5 seconds make more than 10.
+		if c.LastError == nil || !strings.Contains(c.LastError.Error(), "disk is full") ||
+			c.Errors < 10 || c.Workers != 2 || c.StuckWorkers != 0 {
+			t.Fatalf("sqlite.Stats of the Consume: %+v, want it failing for more than a second", c)
+		}
+		tr.late("sqlite.Stats was read after the last error it shows:", c.LastErrorAt, time.Now(), 0, 500*time.Millisecond)
+		if b, err := json.Marshal(c); err != nil || !strings.Contains(string(b), `"LastError":"`) || !strings.Contains(string(b), "disk is full") {
+			t.Fatalf("sqlite.Stats of the Consume in JSON: %s, %v, want LastError as its text", b, err)
+		}
+		if s, err := q.Stats(t.Context()); err != nil || len(s) != 1 || s[0].Held != 1 || s[0].Waiting != 10 {
+			t.Fatalf("Stats: %+v, %v, want the first held, its result not written, and the others waiting", s, err)
+		}
+		works()
+		eventually(t, 5*time.Second, "each message is handled", func() bool {
+			return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		})
+		r.alive(t)
 		mu.Lock()
-		handled[string(m.Body)]++
+		for b, n := range handled {
+			if n != 1 {
+				t.Errorf("%s handled %d times, want once", b, n)
+			}
+		}
+		if len(handled) != 11 {
+			t.Errorf("%d messages handled, want 11", len(handled))
+		}
 		mu.Unlock()
-		return nil
-	}, Workers(2), rs.option(), timed(func(t *timing) {
-		shortRetry(t)
-	}))
-	recv(t, failing, "the first message is handled, and the database fails")
-	for i := range 10 {
-		publish(t, q, strconv.Itoa(i))
-	}
-	time.Sleep(1500 * time.Millisecond)
-	r.alive(t)
-	c := reportedConsume(t, path)
-	// The result is tried each 50ms at most: 1.5 seconds make more than 10.
-	if c.LastError == nil || !strings.Contains(c.LastError.Error(), "disk is full") || time.Since(c.LastErrorAt) > 500*time.Millisecond ||
-		c.Errors < 10 || c.Workers != 2 || c.StuckWorkers != 0 {
-		t.Fatalf("sqlite.Stats of the Consume: %+v, want it failing for more than a second", c)
-	}
-	if b, err := json.Marshal(c); err != nil || !strings.Contains(string(b), `"LastError":"`) || !strings.Contains(string(b), "disk is full") {
-		t.Fatalf("sqlite.Stats of the Consume in JSON: %s, %v, want LastError as its text", b, err)
-	}
-	if s, err := q.Stats(t.Context()); err != nil || len(s) != 1 || s[0].Held != 1 || s[0].Waiting != 10 {
-		t.Fatalf("Stats: %+v, %v, want the first held, its result not written, and the others waiting", s, err)
-	}
-	works()
-	eventually(t, 5*time.Second, "each message is handled", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		// The last error stays, and no more come.
+		after := consumesOf(q)[0]
+		time.Sleep(200 * time.Millisecond)
+		if c := consumesOf(q)[0]; c.LastError == nil || !strings.Contains(c.LastError.Error(), "disk is full") ||
+			c.Errors != after.Errors || !c.LastErrorAt.Equal(after.LastErrorAt) || after.Errors < 10 {
+			t.Fatalf("the Consume once the database works: %+v, then %+v, want the last error kept and no new one", after, c)
+		}
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		var ops []string
+		for _, e := range databaseErrors(t, rs) {
+			if !strings.Contains(e.Err.Error(), "disk is full") || e.Skipped != 0 || slices.Contains(ops, e.Op) {
+				t.Fatalf("OnError got %v, want one of each kind of statement that failed", rs.errors())
+			}
+			ops = append(ops, e.Op)
+		}
+		if !slices.Contains(ops, "result") {
+			t.Fatalf("OnError got %v, want the result that failed among them", rs.errors())
+		}
 	})
-	r.alive(t)
-	mu.Lock()
-	for b, n := range handled {
-		if n != 1 {
-			t.Errorf("%s handled %d times, want once", b, n)
-		}
-	}
-	if len(handled) != 11 {
-		t.Errorf("%d messages handled, want 11", len(handled))
-	}
-	mu.Unlock()
-	// The last error stays, and no more come.
-	after := consumesOf(q)[0]
-	time.Sleep(200 * time.Millisecond)
-	if c := consumesOf(q)[0]; c.LastError == nil || !strings.Contains(c.LastError.Error(), "disk is full") ||
-		c.Errors != after.Errors || !c.LastErrorAt.Equal(after.LastErrorAt) || after.Errors < 10 {
-		t.Fatalf("the Consume once the database works: %+v, then %+v, want the last error kept and no new one", after, c)
-	}
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	var ops []string
-	for _, e := range databaseErrors(t, rs) {
-		if !strings.Contains(e.Err.Error(), "disk is full") || e.Skipped != 0 || slices.Contains(ops, e.Op) {
-			t.Fatalf("OnError got %v, want one of each kind of statement that failed", rs.errors())
-		}
-		ops = append(ops, e.Op)
-	}
-	if !slices.Contains(ops, "result") {
-		t.Fatalf("OnError got %v, want the result that failed among them", rs.errors())
-	}
 }
 
 // Consume handles its own subscription only.
@@ -2643,47 +2651,60 @@ func TestClosedLookalike(t *testing.T) {
 // errorEvery, no more, and each after the first says how many it did not
 // get since the one before: with Stats, which counts each, nothing is
 // lost.
+// A time past its bound is explained by the disk or a stall (trials).
 func TestConsumeErrorsLimited(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
-		t.Fatal(err)
-	}
-	publish(t, q, "x")
-	rs := &reports{}
-	every := 200 * time.Millisecond
-	start := time.Now()
-	r := consume(t, q, func(context.Context, *Message) error { return nil }, Workers(1), rs.option(), timed(func(t *timing) {
-		shortRetry(t)
-		t.errorEvery = every
-	}))
-	time.Sleep(1200 * time.Millisecond)
-	r.alive(t)
-	errs := databaseErrors(t, rs)
-	c := consumesOf(q)[0]
-	if most := int(time.Since(start)/every) + 1; len(errs) < 3 || len(errs) > most {
-		t.Fatalf("OnError got %d errors in %v, want one each %v: %v", len(errs), time.Since(start), every, errs)
-	}
-	sum := 0
-	for i, e := range errs {
-		if e.Op != "result" || i == 0 && e.Skipped != 0 || i > 0 && e.Skipped == 0 {
-			t.Fatalf("OnError got %v, want the results that failed, the first alone and each other with those skipped since", errs)
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+			t.Fatal(err)
 		}
-		sum += 1 + e.Skipped
-	}
-	// Those skipped since the last told are counted by Stats only.
-	if c.Errors < int64(sum) || c.Errors > int64(sum)+int64(every/(10*time.Millisecond))+2 {
-		t.Fatalf("OnError counted %d failures, told and skipped, and Stats %d", sum, c.Errors)
-	}
-	if _, err := db.Exec(`DROP TRIGGER fail`); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, 5*time.Second, "the result is written", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		publish(t, q, "x")
+		rs := &reports{}
+		every := 200 * time.Millisecond
+		start := time.Now()
+		r := consume(t, q, func(context.Context, *Message) error { return nil }, Workers(1), rs.option(), timed(func(t *timing) {
+			shortRetry(t)
+			t.errorEvery = every
+		}))
+		time.Sleep(1200 * time.Millisecond)
+		r.alive(t)
+		errs := databaseErrors(t, rs)
+		c := consumesOf(q)[0]
+		now := time.Now()
+		if most := int(now.Sub(start)/every) + 1; len(errs) > most {
+			t.Fatalf("OnError got %d errors in %v, want one each %v: %v", len(errs), now.Sub(start), every, errs)
+		}
+		if len(errs) < 3 {
+			// Three take two errorEvery after the first, and the result tried
+			// again in between: Consume ran for less than three when the disk
+			// held the database or the process could not run for the rest.
+			lost, seen := tr.held(start, now)
+			tr.add(trialFail{fmt.Sprintf("OnError got %d errors in %v, want one each %v: the disk held the database or the process could not run for %v of it: %s", len(errs), now.Sub(start), every, lost.Round(time.Millisecond), seen), now.Sub(start)-lost < 3*every})
+			return
+		}
+		sum := 0
+		for i, e := range errs {
+			if e.Op != "result" || i == 0 && e.Skipped != 0 || i > 0 && e.Skipped == 0 {
+				t.Fatalf("OnError got %v, want the results that failed, the first alone and each other with those skipped since", errs)
+			}
+			sum += 1 + e.Skipped
+		}
+		// Those skipped since the last told are counted by Stats only.
+		if c.Errors < int64(sum) || c.Errors > int64(sum)+int64(every/(10*time.Millisecond))+2 {
+			t.Fatalf("OnError counted %d failures, told and skipped, and Stats %d", sum, c.Errors)
+		}
+		if _, err := db.Exec(`DROP TRIGGER fail`); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, 5*time.Second, "the result is written", func() bool {
+			return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		})
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
 	})
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // With one worker and no prefetch, the worker is busy after each take:
