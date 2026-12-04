@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: 7bcbb1cdda15
+translatedFrom: cb1d71714bde
 ---
 
 # 合并提交的规则
@@ -41,7 +41,7 @@ translatedFrom: 7bcbb1cdda15
 
 ## 二、哪些连接能互相代跑
 
-5. **只有同一个文件、同一个合并 key 的连接才会合批代跑。** key 由规范化后的文件名和 URI 参数、按顺序的 `_pragma` 设置，以及 Go 函数和虚表模块的那一组构成（`sqlite.go` 的 `NewConnector`）。DSN 相同、用同一批 `Register` 建的两个连接器共用一个 key。用 `NewConnector(dsn, opts...)` 自带选项的连接器有自己的 key。注册在建连接器那一刻读取，之后的 `Register` 不改变已有的连接器。代跑的连接必须有调用方连接的一切，语句才能得到同样的结果。
+5. **只有同一个文件、同一个合并 key 的连接才会合批代跑。** key 由规范化后的文件名和 URI 参数、按顺序的 `_pragma` 设置，以及 Go 函数、虚表模块和 `WithAuthorizer`、`WithLimit`、`WithDefensive` 这些 SQLite 规则的那一组构成（`sqlite.go` 的 `NewConnector`）。规则在连接打开时设好，之后不再变，所以合并到别的连接上跑的语句，规则和在自己连接上一样。DSN 相同、用同一批 `Register` 建的两个连接器共用一个 key。用 `NewConnector(dsn, opts...)` 自带选项的连接器有自己的 key。注册在建连接器那一刻读取，之后的 `Register` 不改变已有的连接器。代跑的连接必须有调用方连接的一切，语句才能得到同样的结果。
 6. **永久退出合并的连接**（不把语句交进队列，也不替别人跑）：
    - 准备过会改连接的语句：ATTACH、DETACH、建或删临时对象，或者带参数的 PRAGMA。带参数的 PRAGMA 即使只写文件也算，比如 `user_version=1`、`journal_mode=WAL`。例外是只读表或索引的那些（`table_info`、`table_xinfo`、`index_info`、`index_xinfo`、`index_list`、`foreign_key_list`、`foreign_key_check`、`integrity_check`、`quick_check`），`optimize`，以及不带 schema 或带 `main.` 的 `wal_checkpoint` 和 `table_list`。从准备那一刻算，不管它有没有执行、准备有没有成功
    - 以只读方式打开

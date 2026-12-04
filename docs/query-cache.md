@@ -27,6 +27,8 @@ The driver decides this for its callers too. The rules below keep one promise: *
 
 A caller's own `*sql.Stmt` is not managed by the driver: the caller controls its lifetime, as with any driver.
 
+On a database with an authorizer (`WithAuthorizer`), the statements of package `queue` are the driver's own, which the authorizer is not asked about. The query and write caches do not keep them, as the same SQL from the program must be asked about, and the batch cache keeps them apart from it.
+
 ## 2. What the query cache keeps
 
 1. **Only read-only statements that read only the main database.** `sqlite3_stmt_readonly` must be true, `goClassify` must not mark it `GO_PRIVATE` (no temp database, attached database, Go table, table whose name starts with `pragma_`, or PRAGMA), and it must not be an `EXPLAIN`. SQLite does not call the authorizer for columns compared by `USING` or `NATURAL JOIN`, so `goClassify` misses any table named only there. For a Go table, the Go module's `xBestIndex` reports it instead, so its reads are still not kept. Temp and attached databases are missed there, but keeping such a read does no harm: the ATTACH or temporary object it needs, and the DETACH or drop that ends it, both empty the cache (rule 6). A pragma table missed there does no harm either: it runs its PRAGMA again each time it is read.

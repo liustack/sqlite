@@ -284,6 +284,21 @@ db, err := sqlite.Open("app.db",
 
 `sqlite.Register` gives them to every database opened after it, with `sql.Open` too. An error or a panic in a function or a virtual table fails its statement, not the connection.
 
+SQLite's own controls on what SQL may do are options too, set on every connection of the database:
+
+```go
+db, err := sqlite.Open("app.db",
+	sqlite.WithAuthorizer(rules),              // sqlite3_set_authorizer
+	sqlite.WithLimit(sqlite.LimitAttached, 0), // sqlite3_limit
+	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
+```
+
+- `WithAuthorizer`: SQLite calls `rules` as it prepares each statement of your program, once for each table, column, function, PRAGMA and the like it uses, and `rules` allows, denies or ignores each. The statements the driver runs itself (`BEGIN`, `COMMIT`, the savepoints of group commit, its PRAGMAs, the SQL of the queue) never reach it. One for each database.
+- `WithLimit`: one of SQLite's [run-time limits](https://sqlite.org/limits.html), here no `ATTACH` at all.
+- `WithDefensive`: SQL can no longer corrupt the database on purpose, as with `PRAGMA writable_schema=ON`.
+
+These are SQLite's interfaces, and the driver promises nothing about security with them. They are not a sandbox: the rules are your program's own, and so is what they let through. SQLite's advice for SQL you do not trust is at [sqlite.org/security.html](https://sqlite.org/security.html), and SQLite has gaps no rule closes: `mode=ro` does not stop `ATTACH`, the columns compared through `USING` or `NATURAL JOIN` are not reported to the authorizer, and the function calls of generated columns are checked only when the schema is read (`PRAGMA trusted_schema=OFF` helps there). Writes merge only between connections of the same rules.
+
 Common functions come ready in packages under `ext/`: [`regexp`](https://pkg.go.dev/github.com/liustack/sqlite/ext/regexp) (the `REGEXP` operator, `regexp_like`, `regexp_substr`, `regexp_replace`), [`uuid`](https://pkg.go.dev/github.com/liustack/sqlite/ext/uuid), [`hash`](https://pkg.go.dev/github.com/liustack/sqlite/ext/hash) (md5, sha1, sha256, sha512, crc32), [`stats`](https://pkg.go.dev/github.com/liustack/sqlite/ext/stats) (variance and standard deviation), [`unicode`](https://pkg.go.dev/github.com/liustack/sqlite/ext/unicode) (upper and lower case and a case-blind collation for every script), [`csv`](https://pkg.go.dev/github.com/liustack/sqlite/ext/csv) (a CSV file as a table), [`series`](https://pkg.go.dev/github.com/liustack/sqlite/ext/series) (`generate_series`) and [`vec`](https://pkg.go.dev/github.com/liustack/sqlite/ext/vec) (vector distances, to find the rows nearest to an embedding). Each is one option, and `sqlite.Join` hands several over as one:
 
 ```go
