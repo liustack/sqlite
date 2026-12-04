@@ -384,8 +384,8 @@ func TestPrefetchGiveBackNotWorked(t *testing.T) {
 	if c := consumesOf(q); len(c) != 1 || c[0].LastError == nil || !strings.Contains(c[0].LastError.Error(), "renewal refused") {
 		t.Fatalf("the Consume: %+v, want it failing", c)
 	}
-	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Recovered {
-		t.Fatalf("OnError got %v, want the failure as it began, and not its end", errs)
+	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Op != "renew" {
+		t.Fatalf("OnError got %v, want the first renewal that failed", errs)
 	}
 }
 
@@ -969,7 +969,7 @@ func TestPrefetchRenewRetry(t *testing.T) {
 // ahead that left without a handler, as it goes back: a renewal then would
 // keep it held for a hold more if the give-back failed.
 func TestPrefetchRenewing(t *testing.T) {
-	c := &consumer{cfg: consumeConfig{t: timing{renew: time.Second}}, held: map[holdKey]*job{}, notes: newNotifier(nil)}
+	c := &consumer{cfg: consumeConfig{t: timing{renew: time.Second}}, held: map[holdKey]*job{}, notes: newNotifier(nil, errorEvery)}
 	ahead := &job{token: 1, holdEnds: time.Now().Add(time.Hour)}
 	left := &job{token: 2, holdEnds: time.Now().Add(time.Hour)}
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -998,7 +998,7 @@ func TestPrefetchCancelAt(t *testing.T) {
 	ahead := &job{ahead: true, token: 1, holdEnds: now.Add(5 * time.Second)}
 	running := &job{worker: true, token: 2, ctx: ended, cancel: cancel, holdEnds: now.Add(3 * time.Second)}
 	returned := &job{returned: true, token: 3, holdEnds: now.Add(2 * time.Second)}
-	c := &consumer{cfg: consumeConfig{t: timing{renew: renew}}, held: map[holdKey]*job{}, notes: newNotifier(nil)}
+	c := &consumer{cfg: consumeConfig{t: timing{renew: renew}}, held: map[holdKey]*job{}, notes: newNotifier(nil, errorEvery)}
 	for _, j := range []*job{ahead, running, returned} {
 		c.held[j.key()] = j
 	}
@@ -1115,7 +1115,7 @@ func TestPrefetchForgetRace(t *testing.T) {
 		held:  map[holdKey]*job{},
 		freed: make(chan struct{}, 1),
 		busy:  1,
-		notes: newNotifier(nil),
+		notes: newNotifier(nil, errorEvery),
 	}
 	// Without and with a renewal that extended the hold before.
 	for _, renewed := range []bool{false, true} {

@@ -9,16 +9,67 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// While OnError does not return, the database fails and works again a
-// thousand times and handlers get stuck and return: the errors that wait
-// for OnError stay few, at most 2 of the database and 2 for each worker.
-// Once OnError returns, it gets each failure that began with its end, in
-// order, and the last of each says how things stand now.
+// dbErr is a *DatabaseError of kind k with the error msg.
+func dbErr(k stmtKind, msg string) *DatabaseError {
+	return &DatabaseError{Queue: "jobs", Op: k.String(), Err: errors.New(msg), kind: k}
+}
+
+// Of each kind of statement, OnError gets at most one *DatabaseError each
+// errorEvery: the first at once, also the first after a quiet time, and
+// the next one it gets carries how many of its kind it did not get. Each
+// kind counts on its own.
+func TestDatabaseErrorsLimited(t *testing.T) {
+	out := make(chan error, 8)
+	n := newNotifier(func(err error) { out <- err }, errorEvery)
+	defer n.end()
+	t0 := time.Now()
+	var got []string
+	told := func() {
+		t.Helper()
+		e := recv(t, out, "OnError gets the error").(*DatabaseError)
+		got = append(got, fmt.Sprintf("%s %v skipped %d", e.Op, e.Err, e.Skipped))
+	}
+	n.database(dbErr(takeStmt, "t0"), t0)
+	told()
+	n.database(dbErr(takeStmt, "t1"), t0.Add(time.Second))
+	n.database(dbErr(renewStmt, "r1"), t0.Add(time.Second))
+	told()
+	n.database(dbErr(takeStmt, "t2"), t0.Add(2*time.Second))
+	n.database(dbErr(takeStmt, "t3"), t0.Add(errorEvery-time.Millisecond))
+	n.database(dbErr(takeStmt, "t4"), t0.Add(errorEvery))
+	told()
+	// Quiet for a minute: the next comes at once, with none skipped.
+	n.database(dbErr(takeStmt, "t5"), t0.Add(time.Minute))
+	told()
+	n.database(dbErr(renewStmt, "r2"), t0.Add(time.Minute))
+	told()
+	if len(out) != 0 {
+		t.Fatalf("OnError got %v more", <-out)
+	}
+	want := []string{"take t0 skipped 0", "renew r1 skipped 0", "take t4 skipped 3", "take t5 skipped 0", "renew r2 skipped 0"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("OnError got %q, want %q", got, want)
+	}
+	e := dbErr(takeStmt, "disk is full")
+	e.Skipped = 3
+	if s := e.Error(); !strings.Contains(s, "take failed") || !strings.Contains(s, "disk is full") || !strings.Contains(s, "3 more take errors") {
+		t.Fatalf("the text %q does not say what failed, and how many more", s)
+	}
+}
+
+// While OnError does not return, each kind of statement fails a thousand
+// times, each past errorEvery after the last, and handlers get stuck and
+// return: the errors that wait for OnError stay few, at most one of each
+// kind and 2 for each worker. Once OnError returns, it gets them in the
+// order they came, and no failure is lost from the counts: each told
+// counts itself and those skipped before it.
 func TestOnErrorWaitingBounded(t *testing.T) {
 	const workers = 3
 	release := make(chan struct{})
@@ -35,65 +86,89 @@ func TestOnErrorWaitingBounded(t *testing.T) {
 			<-release
 		}
 	}
-	c := &consumer{q: &Queue{name: "jobs"}, cfg: consumeConfig{workers: workers}, notes: newNotifier(f)}
+	n := newNotifier(f, errorEvery)
 	var once sync.Once
 	free := func() { once.Do(func() { close(release) }) }
-	// Freed first, so that end does not wait for ever on a failure.
-	defer c.notes.end()
+	// Freed first, so that end does not wait for ever on f.
+	defer n.end()
 	defer free()
-	c.failed(errors.New("fail 0"), takeStmt)
+	t0 := time.Now()
+	n.database(dbErr(takeStmt, "0"), t0)
 	recv(t, first, "OnError gets the first failure")
+	added := map[stmtKind]int{takeStmt: 1}
 	most := 0
 	stuck := map[int64]bool{}
 	for i := 1; i <= 1000; i++ {
-		c.worked(takeStmt)
-		c.failed(fmt.Errorf("fail %d", i), takeStmt)
+		at := t0.Add(time.Duration(i) * errorEvery)
+		for k := range numKinds {
+			n.database(dbErr(k, strconv.Itoa(i)), at)
+			added[k]++
+		}
 		// Up to workers handlers stuck at once, each returning later.
 		id := int64(i)
-		c.mu.Lock()
-		c.notes.add(&StuckError{Queue: "jobs", ID: id, Attempt: 1, run: holdKey{id, 1}})
+		n.add(&StuckError{Queue: "jobs", ID: id, Attempt: 1, run: holdKey{id, 1}})
 		stuck[id] = true
 		if old := id - workers + 1; old > 0 {
-			c.notes.add(&StuckError{Queue: "jobs", ID: old, Attempt: 1, Returned: true, run: holdKey{old, 1}})
+			n.add(&StuckError{Queue: "jobs", ID: old, Attempt: 1, Returned: true, run: holdKey{old, 1}})
 			delete(stuck, old)
 		}
-		c.mu.Unlock()
-		most = max(most, c.notes.waiting())
+		most = max(most, n.waiting())
 	}
-	if limit := 2 + 2*workers; most > limit {
+	if limit := int(numKinds) + 2*workers; most > limit {
 		t.Fatalf("up to %d errors waited for OnError, want %d at most", most, limit)
 	}
 	free()
-	eventually(t, 5*time.Second, "OnError gets what waits", func() bool { return c.notes.waiting() == 0 })
-	time.Sleep(50 * time.Millisecond)
+	eventually(t, 5*time.Second, "OnError gets what waits", func() bool { return n.waiting() == 0 })
+	// One more of each kind, long after, carries what was skipped since.
+	for k := range numKinds {
+		n.database(dbErr(k, "last"), t0.Add(time.Hour*24))
+		added[k]++
+	}
+	eventually(t, 5*time.Second, "OnError gets the last of each kind", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		last := 0
+		for _, err := range got {
+			if d, ok := err.(*DatabaseError); ok && d.Err.Error() == "last" {
+				last++
+			}
+		}
+		return last == int(numKinds)
+	})
 	mu.Lock()
 	defer mu.Unlock()
-	var db []*DatabaseError
+	counted := map[string]int{}
+	// The number in the error of each kind grows: "0", then 1 to 1000,
+	// then "last".
+	lastAt := map[string]int{}
+	for k := range numKinds {
+		lastAt[k.String()] = -1
+	}
 	stuckSeen := map[int64][]bool{}
 	for _, err := range got {
 		var d *DatabaseError
 		var s *StuckError
 		switch {
 		case errors.As(err, &d):
-			db = append(db, d)
+			counted[d.Op] += 1 + d.Skipped
+			i, _ := strconv.Atoi(d.Err.Error())
+			if d.Err.Error() == "last" {
+				i = 1 << 30
+			}
+			if i <= lastAt[d.Op] {
+				t.Fatalf("%s: error %v came after %d, want them in order", d.Op, d.Err, lastAt[d.Op])
+			}
+			lastAt[d.Op] = i
 		case errors.As(err, &s):
 			stuckSeen[s.ID] = append(stuckSeen[s.ID], s.Returned)
 		default:
 			t.Fatalf("OnError got %v", err)
 		}
 	}
-	// The database: began and recovered in turn, each recovered with the
-	// Since of the began before it, and failing at the end, as it is.
-	for i, d := range db {
-		if d.Recovered != (i%2 == 1) || d.Recovered && !d.Since.Equal(db[i-1].Since) {
-			t.Fatalf("database error %d of %d: %v (recovered %v), want began and recovered in turn", i, len(db), d, d.Recovered)
+	for k, want := range added {
+		if counted[k.String()] != want {
+			t.Fatalf("%s: OnError counted %d failures, told and skipped, want %d", k, counted[k.String()], want)
 		}
-	}
-	if len(db) == 0 || db[len(db)-1].Recovered {
-		t.Fatalf("%d database errors, the last recovered: want it failing, as it is", len(db))
-	}
-	if last := db[len(db)-1].Err.Error(); len(db) > 1 && last == "fail 0" {
-		t.Fatalf("the last failure given: %q, want a later one", last)
 	}
 	// Each handler: stuck, then returned, never returned alone, and stuck
 	// at the end for those stuck now.
@@ -126,7 +201,7 @@ func TestStuckPairsByRun(t *testing.T) {
 			close(started)
 			<-release
 		}
-	})
+	}, errorEvery)
 	defer n.end()
 	t0 := time.Now()
 	a := &StuckError{Queue: "jobs", ID: 1, Attempt: 1, Started: t0, run: holdKey{1, 10}}
@@ -148,11 +223,9 @@ func TestStuckPairsByRun(t *testing.T) {
 	}
 }
 
-// Folding keeps the order in which things happened across the errors of
-// the database and of handlers stuck: a failure that ended, began again
-// and ended again while f did not return reaches f as one failure that
-// ended at the last end, after a handler stuck in between.
-func TestFoldKeepsOrder(t *testing.T) {
+// While OnError does not return, the errors of the database and of
+// handlers stuck that wait reach it in the order they came.
+func TestOnErrorInOrder(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	out := make(chan error, 8)
 	first := true
@@ -163,31 +236,26 @@ func TestFoldKeepsOrder(t *testing.T) {
 			close(started)
 			<-release
 		}
-	})
+	}, errorEvery)
 	defer n.end()
-	a := time.Now()
-	b, c := a.Add(time.Second), a.Add(2*time.Second)
-	n.add(&DatabaseError{Queue: "jobs", Since: a, Tries: 1})
-	recv(t, started, "f gets the failure")
-	n.add(&DatabaseError{Queue: "jobs", Since: a, Tries: 1, Recovered: true, at: b})
-	n.add(&DatabaseError{Queue: "jobs", Since: b, Tries: 1})
-	n.add(&StuckError{Queue: "jobs", ID: 7, Started: b, run: holdKey{7, 1}})
-	n.add(&DatabaseError{Queue: "jobs", Since: b, Tries: 1, Recovered: true, at: c})
+	t0 := time.Now()
+	n.database(dbErr(takeStmt, "a"), t0)
+	recv(t, started, "f gets the first")
+	n.add(&StuckError{Queue: "jobs", ID: 7, Started: t0, run: holdKey{7, 1}})
+	n.database(dbErr(renewStmt, "b"), t0)
+	n.add(&StuckError{Queue: "jobs", ID: 8, Started: t0, run: holdKey{8, 1}})
+	n.database(dbErr(resultStmt, "c"), t0)
 	close(release)
 	var got []string
-	for range 3 {
+	for range 5 {
 		switch e := recv(t, out, "f gets the next").(type) {
 		case *DatabaseError:
-			if e.Recovered {
-				got = append(got, fmt.Sprintf("failure from %v recovered at %v", e.Since.Sub(a), e.at.Sub(a)))
-			} else {
-				got = append(got, fmt.Sprintf("failure from %v", e.Since.Sub(a)))
-			}
+			got = append(got, e.Op+" "+e.Err.Error())
 		case *StuckError:
 			got = append(got, fmt.Sprintf("stuck %d", e.ID))
 		}
 	}
-	want := []string{"failure from 0s", "stuck 7", "failure from 0s recovered at 2s"}
+	want := []string{"take a", "stuck 7", "renew b", "stuck 8", "result c"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("f got %q, want %q", got, want)
 	}
@@ -202,7 +270,7 @@ func TestStuckInOrder(t *testing.T) {
 		q:     &Queue{name: "jobs"},
 		cfg:   consumeConfig{workers: n, maxRun: time.Minute, t: timing{stuck: time.Second, poll: time.Second}},
 		held:  map[holdKey]*job{},
-		notes: newNotifier(func(err error) { out <- err }),
+		notes: newNotifier(func(err error) { out <- err }, errorEvery),
 	}
 	defer c.notes.end()
 	t0 := time.Now().Add(-time.Hour)

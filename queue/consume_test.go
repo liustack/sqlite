@@ -1147,10 +1147,10 @@ func TestNotHeldRecord(t *testing.T) {
 	}
 }
 
-// A renewal that works after some that failed says the database works
-// again, also with each worker busy: OnError gets one *DatabaseError as the
-// renewals begin to fail, and one as they work again. The first two
-// renewals fail, 10ms and 20ms apart.
+// Renewals that fail are tried again, also with each worker busy, and the
+// message is handled once one works. OnError gets one *DatabaseError of the
+// two that failed, 10ms and 20ms apart, as they come within errorEvery,
+// and Stats counts both.
 func TestRenewRecovers(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -1186,16 +1186,15 @@ func TestRenewRecovers(t *testing.T) {
 	if n := renewals.Load(); n < 3 {
 		t.Fatalf("%d renewals, want 2 that failed and then one that worked", n)
 	}
-	eventually(t, 5*time.Second, "OnError hears the renewals work again", func() bool { return len(rs.errors()) == 2 })
+	if c := consumesOf(q); len(c) != 1 || c[0].Errors != 2 {
+		t.Fatalf("the Consume: %+v, want 2 errors", c)
+	}
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	errs := rs.errors()
-	var began, ended *DatabaseError
-	if len(errs) != 2 || !errors.As(errs[0], &began) || !errors.As(errs[1], &ended) ||
-		began.Recovered || !ended.Recovered || ended.Tries != 2 || !ended.Since.Equal(began.Since) ||
-		began.Err.Error() != "renewal refused" || ended.Err.Error() != "renewal refused" {
-		t.Fatalf("OnError got %v, want the failure as it began and as it ended, after 2 tries", errs)
+	errs := databaseErrors(t, rs)
+	if len(errs) != 1 || errs[0].Op != "renew" || errs[0].Skipped != 0 || errs[0].Err.Error() != "renewal refused" {
+		t.Fatalf("OnError got %v, want the first renewal that failed", errs)
 	}
 }
 
@@ -1763,8 +1762,9 @@ func databaseErrors(t *testing.T, rs *reports) []*DatabaseError {
 // When the database fails, Consume does not return, however long it
 // fails: it tries again, the result of a handler that returned too, and
 // goes on once the database works. Each message is handled once, the one
-// whose result waited too: its hold was not over. OnError hears once that
-// the database fails, and once that it works again. sqlite.Stats shows the
+// whose result waited too: its hold was not over. OnError hears once of
+// each kind of statement that failed, as they fail for less than
+// errorEvery, the result among them. sqlite.Stats shows the
 // last error, when it came and how many statements failed, and keeps them
 // once the database works.
 func TestConsumeFails(t *testing.T) {
@@ -1822,7 +1822,6 @@ func TestConsumeFails(t *testing.T) {
 		t.Errorf("%d messages handled, want 11", len(handled))
 	}
 	mu.Unlock()
-	eventually(t, 5*time.Second, "OnError hears the database works again", func() bool { return len(rs.errors()) == 2 })
 	// The last error stays, and no more come.
 	after := consumesOf(q)[0]
 	time.Sleep(200 * time.Millisecond)
@@ -1833,10 +1832,15 @@ func TestConsumeFails(t *testing.T) {
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	errs := databaseErrors(t, rs)
-	if len(errs) != 2 || errs[0].Recovered || !errs[1].Recovered || !errs[0].Since.Equal(errs[1].Since) || errs[1].Tries < 10 ||
-		!strings.Contains(errs[0].Err.Error(), "disk is full") || !strings.Contains(errs[1].Err.Error(), "disk is full") {
-		t.Fatalf("OnError got %v, want the failure once as it began and once as it ended", errs)
+	var ops []string
+	for _, e := range databaseErrors(t, rs) {
+		if !strings.Contains(e.Err.Error(), "disk is full") || e.Skipped != 0 || slices.Contains(ops, e.Op) {
+			t.Fatalf("OnError got %v, want one of each kind of statement that failed", rs.errors())
+		}
+		ops = append(ops, e.Op)
+	}
+	if !slices.Contains(ops, "result") {
+		t.Fatalf("OnError got %v, want the result that failed among them", rs.errors())
 	}
 }
 
@@ -1985,13 +1989,14 @@ func TestConsumeStartFails(t *testing.T) {
 	}
 	rename("hidden", defaultTable+"_subs")
 	recv(t, handled, "the message is handled once the database works")
-	eventually(t, 5*time.Second, "OnError hears the database works again", func() bool { return len(rs.errors()) == 2 })
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
+	// The reads failed for a second, each 50ms at most: OnError got the
+	// first, and none of the others within errorEvery.
 	errs := databaseErrors(t, rs)
-	if len(errs) != 2 || errs[0].Recovered || !errs[1].Recovered || errs[1].Tries < 10 || !strings.Contains(errs[1].Err.Error(), "no such table") {
-		t.Fatalf("OnError got %v, want the failure once as it began and once as it ended", errs)
+	if len(errs) != 1 || errs[0].Op != "read" || errs[0].Skipped != 0 || !strings.Contains(errs[0].Err.Error(), "no such table") {
+		t.Fatalf("OnError got %v, want the first read that failed", errs)
 	}
 	if c := consumesOf(q); len(c) != 0 {
 		t.Fatalf("Consumes once Consume returned: %+v", c)
@@ -2095,10 +2100,10 @@ func TestWriteWaitsForConnection(t *testing.T) {
 	db := openDB(t, "_pragma=busy_timeout(200)")
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = time.Hour }))
 	// No round of cleanup in the test: one that waited for a connection
-	// would fail, and its failure would be over only with the next round.
+	// would fail, and could be told first.
 	q.cl.wait()
 	if done, ok := q.cl.claim(time.Hour, true); ok {
-		q.cl.end(done, false)
+		q.cl.end(done)
 	}
 	db.SetMaxOpenConns(2)
 	publish(t, q, "x")
@@ -2120,7 +2125,7 @@ func TestWriteWaitsForConnection(t *testing.T) {
 	}
 	close(ret) // its result waits for a connection
 	eventually(t, 5*time.Second, "OnError hears of the wait that ended", func() bool { return len(rs.errors()) > 0 })
-	if errs := databaseErrors(t, rs); errs[0].Recovered || !errors.Is(errs[0], context.DeadlineExceeded) {
+	if errs := databaseErrors(t, rs); errs[0].Op != "result" || !errors.Is(errs[0], context.DeadlineExceeded) {
 		t.Fatalf("OnError got %v, want the error of a wait for a connection that ended", errs[0])
 	}
 	time.Sleep(500 * time.Millisecond)
@@ -2130,10 +2135,6 @@ func TestWriteWaitsForConnection(t *testing.T) {
 	}
 	eventually(t, 10*time.Second, "the result is written", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
-	})
-	eventually(t, 5*time.Second, "OnError hears the database works again", func() bool {
-		errs := databaseErrors(t, rs)
-		return len(errs) == 2 && errs[1].Recovered
 	})
 }
 
@@ -2288,18 +2289,19 @@ func TestResultNotWritten(t *testing.T) {
 	eventually(t, 5*time.Second, "the result is written", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
 	})
-	eventually(t, 5*time.Second, "OnError hears the database works again", func() bool { return len(rs.errors()) == 2 })
 	select {
 	case a := <-attempts:
 		t.Fatalf("attempt %d, want none after the first", a)
 	default:
 	}
-	if errs := databaseErrors(t, rs); errs[0].Recovered || !errs[1].Recovered || errs[1].Tries < 10 {
-		t.Fatalf("OnError got %v, want the failure once as it began and once as it ended", errs)
-	}
+	// The result failed for a second, each 50ms at most: OnError got the
+	// first, and none of the others within errorEvery.
 	time.Sleep(200 * time.Millisecond)
-	if n := len(rs.errors()); n != 2 {
-		t.Fatalf("OnError got %d errors, want 2", n)
+	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Op != "result" || errs[0].Skipped != 0 {
+		t.Fatalf("OnError got %v, want the first result that failed", errs)
+	}
+	if c := consumesOf(q); len(c) != 1 || c[0].Errors < 10 {
+		t.Fatalf("the Consume: %+v, want 10 errors or more", c)
 	}
 }
 
@@ -2422,180 +2424,6 @@ func TestResultNotWrittenAtStop(t *testing.T) {
 	if want := []string{"dead false, not written true, retry at 0001-01-01 00:00:00 +0000 UTC"}; !slices.Equal(got, want) {
 		t.Fatalf("OnError got %q, want %q", got, want)
 	}
-}
-
-// A result that Consume gives up on as it returns, while the database
-// fails to take it, does not end the failure: OnError hears that the result
-// was not written, and not that the database works again.
-func TestGiveUpResultNotRecovered(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	publish(t, q, "m")
-	if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
-		t.Fatal(err)
-	}
-	began, recovered := make(chan struct{}, 1), make(chan struct{}, 1)
-	var notWritten atomic.Bool
-	r := consume(t, q, func(context.Context, *Message) error { return nil }, Workers(1), OnError(func(err error) {
-		var d *DatabaseError
-		var m *MessageError
-		switch {
-		case errors.As(err, &d) && d.Recovered:
-			recovered <- struct{}{}
-		case errors.As(err, &d):
-			began <- struct{}{}
-		case errors.As(err, &m) && m.NotWritten:
-			notWritten.Store(true)
-			// Consume does not return before this does: a recovery told as
-			// the result was given up comes in the meantime.
-			select {
-			case <-recovered:
-				t.Error("OnError heard the database works again, while it still fails to take the result")
-			case <-time.After(300 * time.Millisecond):
-			}
-		}
-	}), timed(func(t *timing) {
-		shortRetry(t)
-		t.shutdown, t.cancelled = 40*time.Millisecond, 30*time.Millisecond
-	}))
-	recv(t, began, "the result fails")
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatalf("Consume returned %v", err)
-	}
-	if !notWritten.Load() {
-		t.Fatal("OnError did not hear that the result was not written")
-	}
-	if s, _ := stateOf(t, db, 1); s != stateTaken {
-		t.Fatalf("the message is in state %d, want still taken", s)
-	}
-}
-
-// While the result of a handler cannot be written, the database fails for
-// Consume, also when renewals work in between, however long between two
-// tries of the result: OnError hears once that it began, and not that it
-// ended.
-func TestFailureNotOverWhileResultFails(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
-		t.Fatal(err)
-	}
-	publish(t, q, "m")
-	rs := &reports{}
-	r := consume(t, q, func(context.Context, *Message) error { return nil }, rs.option(), timed(func(t *timing) {
-		t.lease, t.renew, t.poll = time.Second, 20*time.Millisecond, 5*time.Millisecond
-		t.shutdown, t.cancelled = 50*time.Millisecond, 50*time.Millisecond
-		shortRetry(t)
-	}))
-	time.Sleep(time.Second)
-	r.alive(t)
-	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Recovered {
-		t.Fatalf("OnError got %v, want the failure as it began, and not its end", errs)
-	}
-}
-
-// A take that failed is over once no message is left to take, as another
-// Consume took them: the database takes writes again. OnError hears that
-// the failure ended, and Stats no longer shows it.
-func TestFailureOverWhenNothingToTake(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	if _, err := db.Exec(`CREATE TRIGGER no_take BEFORE UPDATE ON ` + defaultTable + `
-		WHEN NEW.state = 1 BEGIN SELECT RAISE(ABORT, 'no take'); END`); err != nil {
-		t.Fatal(err)
-	}
-	publish(t, q, "m")
-	rs := &reports{}
-	consume(t, q, func(context.Context, *Message) error { return nil }, rs.option(), timed(func(t *timing) {
-		shortRetry(t)
-		t.retryWait = [2]time.Duration{time.Second, time.Second}
-	}))
-	eventually(t, 5*time.Second, "the take fails", func() bool { return len(rs.errors()) == 1 })
-	if _, err := db.Exec(`DROP TRIGGER no_take`); err != nil {
-		t.Fatal(err)
-	}
-	// Another Consume takes the message while the first waits to try again.
-	handled := make(chan struct{}, 1)
-	consume(t, q, func(context.Context, *Message) error {
-		handled <- struct{}{}
-		return nil
-	})
-	recv(t, handled, "the other Consume handles the message")
-	eventually(t, 5*time.Second, "OnError hears the failure is over", func() bool {
-		errs := databaseErrors(t, rs)
-		return len(errs) == 2 && errs[1].Recovered
-	})
-}
-
-// A take that fails is over only once a take works, or once no message is
-// left to take: a renewal of the holds that works says nothing of takes,
-// as on a full disk a renewal, which changes rows in place, may work while
-// a take does not. OnError hears once that the database fails, and Stats
-// shows it, while the renewals work.
-func TestTakeFailureNotOverByRenewal(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	publish(t, q, "a")
-	started := make(chan struct{})
-	rs := &reports{}
-	renewals, counting := countSteps("renew")
-	r := consume(t, q, func(ctx context.Context, _ *Message) error {
-		close(started)
-		<-ctx.Done()
-		return nil
-	}, Workers(2), rs.option(), counting, timed(func(t *timing) {
-		t.renew, t.poll = 20*time.Millisecond, 10*time.Millisecond
-		t.retryWait = [2]time.Duration{40 * time.Millisecond, 60 * time.Millisecond}
-		t.shutdown = 20 * time.Millisecond
-	}))
-	recv(t, started, "the handler of a starts")
-	if _, err := db.Exec(`CREATE TRIGGER no_take BEFORE UPDATE OF attempt ON ` + defaultTable + `
-		WHEN NEW.attempt > OLD.attempt BEGIN SELECT RAISE(ABORT, 'no take'); END`); err != nil {
-		t.Fatal(err)
-	}
-	publish(t, q, "b")
-	eventually(t, 5*time.Second, "the take of b fails", func() bool { return len(rs.errors()) > 0 })
-	before := renewals.Load()
-	eventually(t, 5*time.Second, "the hold of a is renewed", func() bool { return renewals.Load() >= before+5 })
-	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Recovered {
-		t.Fatalf("OnError got %v, want the failure as it began, and not its end", errs)
-	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 0`); n != 1 {
-		t.Fatalf("%d messages wait untaken, want b", n)
-	}
-	r.stop(t, 5*time.Second)
-}
-
-// A round of cleanup that failed is over once a round of the queue works,
-// whichever Consume of the same database runs it: they take turns with the
-// rounds. OnError of the Consume whose round failed hears that the
-// failure is over, and Stats no longer shows it.
-func TestCleanFailureOverByAnyRound(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = time.Hour }))
-	peer := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 25 * time.Millisecond }))
-	insertDead(t, db, "jobs", "", time.Now().Add(-365*24*time.Hour), "old", "")
-	if _, err := db.Exec(`CREATE TRIGGER no_clean BEFORE UPDATE ON ` + defaultTable + `
-		WHEN NEW.state = 2 BEGIN SELECT RAISE(ABORT, 'no cleanup'); END`); err != nil {
-		t.Fatal(err)
-	}
-	rs := &reports{}
-	consume(t, q, func(context.Context, *Message) error { return nil }, rs.option())
-	eventually(t, 5*time.Second, "the round of cleanup fails", func() bool { return len(rs.errors()) == 1 })
-	if _, err := db.Exec(`DROP TRIGGER no_clean`); err != nil {
-		t.Fatal(err)
-	}
-	// Its first round comes as it starts, past the hour of q, once its own
-	// 25ms since the last round passed.
-	time.Sleep(50 * time.Millisecond)
-	consume(t, peer, func(context.Context, *Message) error { return nil })
-	eventually(t, 5*time.Second, "the other Consume cleans up", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
-	})
-	eventually(t, 5*time.Second, "OnError hears the failure is over", func() bool {
-		errs := databaseErrors(t, rs)
-		return len(errs) == 2 && errs[1].Recovered
-	})
 }
 
 // When the read of the messages a give-back left held fails partway,
@@ -2723,4 +2551,51 @@ func TestClosedLookalike(t *testing.T) {
 		t.Fatal(err)
 	}
 	recv(t, handled, "the message is handled once the take works")
+}
+
+// While a result keeps failing, OnError gets one *DatabaseError of it each
+// errorEvery, no more, and each after the first says how many it did not
+// get since the one before: with Stats, which counts each, nothing is
+// lost.
+func TestConsumeErrorsLimited(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "x")
+	rs := &reports{}
+	every := 200 * time.Millisecond
+	start := time.Now()
+	r := consume(t, q, func(context.Context, *Message) error { return nil }, Workers(1), rs.option(), timed(func(t *timing) {
+		shortRetry(t)
+		t.errorEvery = every
+	}))
+	time.Sleep(1200 * time.Millisecond)
+	r.alive(t)
+	errs := databaseErrors(t, rs)
+	c := consumesOf(q)[0]
+	if most := int(time.Since(start)/every) + 1; len(errs) < 3 || len(errs) > most {
+		t.Fatalf("OnError got %d errors in %v, want one each %v: %v", len(errs), time.Since(start), every, errs)
+	}
+	sum := 0
+	for i, e := range errs {
+		if e.Op != "result" || i == 0 && e.Skipped != 0 || i > 0 && e.Skipped == 0 {
+			t.Fatalf("OnError got %v, want the results that failed, the first alone and each other with those skipped since", errs)
+		}
+		sum += 1 + e.Skipped
+	}
+	// Those skipped since the last told are counted by Stats only.
+	if c.Errors < int64(sum) || c.Errors > int64(sum)+int64(every/(10*time.Millisecond))+2 {
+		t.Fatalf("OnError counted %d failures, told and skipped, and Stats %d", sum, c.Errors)
+	}
+	if _, err := db.Exec(`DROP TRIGGER fail`); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, "the result is written", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+	})
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
 }

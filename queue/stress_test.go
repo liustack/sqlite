@@ -1544,9 +1544,10 @@ func TestConsumeDiskFull(t *testing.T) {
 	eventually(t, 5*time.Second, "the message is gone", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
 	})
-	eventually(t, 5*time.Second, "OnError hears the database works again", func() bool { return len(rs.errors()) == 2 })
-	if errs := databaseErrors(t, rs); errs[0].Recovered || !errs[1].Recovered || !strings.Contains(errs[1].Err.Error(), "full") {
-		t.Fatalf("OnError got %v, want the failure once as it began and once as it ended", errs)
+	for _, e := range databaseErrors(t, rs) {
+		if !strings.Contains(e.Err.Error(), "full") {
+			t.Fatalf("OnError got %v, want the errors of a full disk", rs.errors())
+		}
 	}
 	var ok string
 	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&ok); err != nil || ok != "ok" {

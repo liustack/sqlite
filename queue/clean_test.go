@@ -179,7 +179,7 @@ func TestCleanerPerDB(t *testing.T) {
 		t.Fatal("a database opened again cleans up with the cleaner of the first")
 	}
 	if done, ok := b.cl.claim(b.lim.every, false); ok {
-		b.cl.end(done, false)
+		b.cl.end(done)
 		t.Fatal("a round may start within every of the first use of the database opened again")
 	}
 }
@@ -606,7 +606,7 @@ func TestKeyKeptFromWrite(t *testing.T) {
 }
 
 // A round of cleanup of a Consume that fails is a failure of the database:
-// OnError hears of it and Stats shows it, until a round works.
+// OnError hears of it and Stats shows it.
 func TestCleanFailsTold(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 200 * time.Millisecond }))
@@ -620,16 +620,9 @@ func TestCleanFailsTold(t *testing.T) {
 	consume(t, q, func(context.Context, *Message) error { return nil }, rs.option())
 	eventually(t, 5*time.Second, "OnError hears the round failed", func() bool {
 		errs := databaseErrors(t, rs)
-		return len(errs) == 1 && strings.Contains(errs[0].Err.Error(), "no drop")
+		return len(errs) == 1 && errs[0].Op == "cleanup" && strings.Contains(errs[0].Err.Error(), "no drop")
 	})
 	if c := consumesOf(q); len(c) != 1 || c[0].LastError == nil || !strings.Contains(c[0].LastError.Error(), "no drop") {
 		t.Fatalf("the Consume: %+v, want it failing", c)
 	}
-	if _, err := db.Exec(`DROP TRIGGER no_drop`); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, 5*time.Second, "OnError hears a round works", func() bool {
-		errs := databaseErrors(t, rs)
-		return len(errs) == 2 && errs[1].Recovered
-	})
 }

@@ -898,7 +898,7 @@ func TestDefaultTakesNothingWithSubscriptions(t *testing.T) {
 			} else {
 				publish(t, q, "x")
 			}
-			c := &consumer{q: q, cfg: consumeConfig{dead: dead, maxAttempts: defaultMaxAttempts, t: defaultTiming()}, sql: q.consumeSQL(dead), notes: newNotifier(nil)}
+			c := &consumer{q: q, cfg: consumeConfig{dead: dead, maxAttempts: defaultMaxAttempts, t: defaultTiming()}, sql: q.consumeSQL(dead), notes: newNotifier(nil, errorEvery)}
 			if until, err := c.next(t.Context()); err != nil || !until.IsZero() {
 				t.Fatalf("next: %v, %v, want a message due", until, err)
 			}

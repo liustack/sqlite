@@ -408,7 +408,7 @@ func TestNoRenewalAfterStop(t *testing.T) {
 			cfg:   consumeConfig{t: timing{lease: time.Hour, renew: 10 * time.Millisecond, retryWait: [2]time.Duration{5 * time.Millisecond, 50 * time.Millisecond}}},
 			held:  map[holdKey]*job{j.key(): j},
 			quit:  make(chan struct{}),
-			notes: newNotifier(nil),
+			notes: newNotifier(nil, errorEvery),
 		}
 		done := make(chan struct{})
 		go func() {

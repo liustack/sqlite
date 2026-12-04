@@ -85,10 +85,6 @@ type cleaner struct {
 	last int64
 	// done is closed when the round that runs ends, nil when none runs.
 	done chan struct{}
-	// watchers are called after each round that works, whoever ran it:
-	// the Consumes of the queue, for which a round that failed is then
-	// over (watch).
-	watchers map[*func()]struct{}
 }
 
 // cleanerKey is a queue of a database: table is the name of its table in
@@ -139,39 +135,12 @@ func (c *cleaner) claim(every time.Duration, first bool) (chan struct{}, bool) {
 	return c.done, true
 }
 
-// end says that the round claim gave done to ended, and whether it
-// worked: then it calls the watchers, with no lock held.
-func (c *cleaner) end(done chan struct{}, worked bool) {
+// end says that the round claim gave done to ended.
+func (c *cleaner) end(done chan struct{}) {
 	c.mu.Lock()
 	c.done = nil
-	var call []func()
-	if worked {
-		for f := range c.watchers {
-			call = append(call, *f)
-		}
-	}
 	c.mu.Unlock()
 	close(done)
-	for _, f := range call {
-		f()
-	}
-}
-
-// watch has f called after each round of the queue that works, until the
-// func it gives is called.
-func (c *cleaner) watch(f func()) (unwatch func()) {
-	k := &f
-	c.mu.Lock()
-	if c.watchers == nil {
-		c.watchers = map[*func()]struct{}{}
-	}
-	c.watchers[k] = struct{}{}
-	c.mu.Unlock()
-	return func() {
-		c.mu.Lock()
-		delete(c.watchers, k)
-		c.mu.Unlock()
-	}
 }
 
 // running says whether a round runs.
@@ -205,8 +174,8 @@ func (q *Queue) startClean() {
 		return
 	}
 	go func() {
-		err := q.round(context.Background(), "publish")
-		q.cl.end(done, err == nil)
+		defer q.cl.end(done)
+		q.round(context.Background(), "publish")
 	}()
 }
 

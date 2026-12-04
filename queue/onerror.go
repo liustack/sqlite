@@ -15,18 +15,19 @@ import (
 // OnError has Consume give f each error it meets and does not return, as
 // it goes on. Each is one of these, which errors.As tells apart:
 //
-//   - *MessageError: a handler failed or panicked, a message died, or the
-//     result of a handler was not written as its message was no longer
-//     held for it.
-//   - *DatabaseError: the database began to fail for Consume, once, and
-//     works again, once more.
+//   - *MessageError: a handler failed or panicked, a message died, a
+//     message taken and not run could not be given back, or the result of
+//     a handler was not written.
+//   - *DatabaseError: a statement of the database failed, Consume tries
+//     again. Of each kind of statement (Op), f gets at most one each 5
+//     seconds, and the next one it gets says how many it did not.
 //   - *StuckError: a handler ran past MaxRun and has not returned 30
 //     seconds after its context was cancelled, and later returned.
 //
 // Without OnError, Consume gives them to no one and writes no log:
-// sqlite.Stats still shows a database that fails and workers that are
-// stuck. To log each, give OnError(func(err error) { slog.Error("queue",
-// "err", err) }).
+// sqlite.Stats still shows the last error of the database, how many came,
+// and the workers that are stuck. To log each, give OnError(func(err
+// error) { slog.Error("queue", "err", err) }).
 //
 // f is called with no lock of Consume held, and may run in several
 // goroutines at once. A *MessageError comes in the goroutine of the worker
@@ -35,22 +36,18 @@ import (
 // the take that made the message dead started: a slow f slows the
 // handling of messages, but never lets the hold of a message end. A
 // *DatabaseError and a *StuckError come in a goroutine of their own, one
-// at a time and in the order they happened, so that the renewals of the
+// at a time and in the order Consume met them, so that the renewals of the
 // holds never wait for f. While f does not return, those that wait are
-// kept few, at most 2 of the database and 2 for each worker: a failure
-// that began and ended before f heard of it, and failed again, is one
-// failure, and a handler stuck that returned before f heard of it is not
-// told. Each that began is followed by its end, and the last says how
-// things stand.
+// kept few, at most one of each kind of statement and 2 for each worker:
+// an error of a kind that still waits counts in the Skipped of the next of
+// that kind, and a handler stuck that returned before f heard of it is
+// not told.
 //
 // f may cancel the context of Consume, which then stops as when the
 // context ends, but f must not wait for Consume to return. As it returns,
-// Consume waits for the calls of f that run, and makes no new call of the
+// Consume waits for the call of f that runs, and makes no new call of the
 // goroutine of its own: a *DatabaseError or a *StuckError that still
-// waits is dropped. When it returns while the database fails, the
-// failure has no end: the last *DatabaseError says that the database
-// fails, and each result Consume gave up on has its *MessageError with
-// NotWritten. An f that never returns keeps Consume from returning.
+// waits is dropped. An f that never returns keeps Consume from returning.
 // A panic in f is not recovered: it ends the program, as a panic in any
 // goroutine does.
 func OnError(f func(error)) ConsumeOption {
@@ -143,30 +140,33 @@ func (p *PanicError) Error() string {
 	return fmt.Sprintf("panic: %v\n\n%s", p.Value, p.Stack)
 }
 
-// DatabaseError says that the database fails for a Consume, or works for
-// it again. Consume tries again on its own, and goes on once it works.
+// DatabaseError says that a statement of the database failed for a
+// Consume. Consume tries again on its own, and goes on once it works.
 type DatabaseError struct {
 	// Queue and Sub are the queue and the subscription of the Consume.
 	Queue, Sub string
-	// Since is when the database began to fail, with no success since.
-	Since time.Time
-	// Tries is how many statements failed since then.
-	Tries int
-	// Err is the last error of the database.
+	// Op is the kind of statement that failed: "read", a look for
+	// messages or for the subscription, "take", "renew", a renewal of the
+	// holds, "result", the write of the result of a handler, or "cleanup",
+	// a round of cleanup.
+	Op string
+	// Err is the error of the database.
 	Err error
-	// Recovered says the database works again: the failure that began at
-	// Since is over.
-	Recovered bool
-	// at is when the failure was over, with Recovered.
-	at time.Time
+	// Skipped is how many statements of the same Op failed since the last
+	// *DatabaseError of that Op that OnError got or that waited for it,
+	// and were not given to OnError: at most one of each Op is, each 5
+	// seconds.
+	Skipped int
+	// kind is Op, for the notifier.
+	kind stmtKind
 }
 
 func (e *DatabaseError) Error() string {
-	if e.Recovered {
-		return fmt.Sprintf("queue %q sub %q: the database works again after %v and %d failed tries, the last: %v",
-			e.Queue, e.Sub, e.at.Sub(e.Since).Round(time.Millisecond), e.Tries, e.Err)
+	s := fmt.Sprintf("queue %q sub %q: %s failed, Consume tries again: %v", e.Queue, e.Sub, e.Op, e.Err)
+	if e.Skipped > 0 {
+		s += fmt.Sprintf(" (%d more %s errors since the last one told)", e.Skipped, e.Op)
 	}
-	return fmt.Sprintf("queue %q sub %q: the database fails, Consume tries again: %v", e.Queue, e.Sub, e.Err)
+	return s
 }
 
 func (e *DatabaseError) Unwrap() error { return e.Err }
@@ -203,24 +203,33 @@ func (e *StuckError) Error() string {
 		e.Queue, e.Sub, e.ID, e.Attempt)
 }
 
+// errorEvery is how often a *DatabaseError of each kind of statement may
+// go to OnError at most.
+const errorEvery = 5 * time.Second
+
 // notifier gives the errors of the database and of handlers stuck to the
-// OnError of a Consume, in a goroutine of its own, in order. While f does
-// not return, it keeps the errors that wait few: each fails and works again
-// in turn, so a pair that waits whole is folded into the failure around it,
-// and a handler stuck that returned before f heard of it is dropped. At
-// most 2 errors of the database wait, and 2 for each worker, as no more
-// than Workers handlers are stuck at once (fold).
+// OnError of a Consume, in a goroutine of its own, in the order they came.
+// While f does not return, it keeps the errors that wait few: at most one
+// *DatabaseError of each kind waits, and a handler stuck that returned
+// before f heard of it is dropped, so no more than one of each kind and 2
+// for each worker wait, as no more than Workers handlers are stuck at once.
 type notifier struct {
-	f  func(error)
-	mu sync.Mutex
+	f func(error)
+	// every is how often a *DatabaseError of each kind may go to f at
+	// most: errorEvery, shorter in tests.
+	every time.Duration
+	mu    sync.Mutex
 	// list is the errors that wait, in the order they came, each a
 	// *DatabaseError or a *StuckError.
 	list []error
-	// began is the Since of the last *DatabaseError that began and was
-	// given or waits, and folded the tries of the failures folded into it:
-	// the one that says it is over carries them.
-	began  time.Time
-	folded int
+	// kinds is what each kind of statement told: when its last
+	// *DatabaseError was added to list, whether it still waits there, and
+	// how many were skipped since.
+	kinds [numKinds]struct {
+		last    time.Time
+		waits   bool
+		skipped int
+	}
 	// ended is set once end is called: no error is given after.
 	ended bool
 	wake  chan struct{}
@@ -229,16 +238,16 @@ type notifier struct {
 
 // newNotifier gives the notifier of f, and starts its goroutine unless f is
 // nil.
-func newNotifier(f func(error)) *notifier {
-	n := &notifier{f: f, wake: make(chan struct{}, 1), done: make(chan struct{})}
+func newNotifier(f func(error), every time.Duration) *notifier {
+	n := &notifier{f: f, every: every, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	if f != nil {
 		go n.run()
 	}
 	return n
 }
 
-// add has run give err, a *DatabaseError or a *StuckError, to f.
-func (n *notifier) add(err error) {
+// add has run give err, a *StuckError, to f.
+func (n *notifier) add(err *StuckError) {
 	if n.f == nil {
 		return
 	}
@@ -249,64 +258,57 @@ func (n *notifier) add(err error) {
 	}
 	n.fold(err)
 	n.mu.Unlock()
+	n.poke()
+}
+
+// database has run give e to f, unless one of its kind was added less
+// than every before now, or still waits: then it counts in the Skipped of
+// the next of its kind that f gets.
+func (n *notifier) database(e *DatabaseError, now time.Time) {
+	if n.f == nil {
+		return
+	}
+	n.mu.Lock()
+	if n.ended {
+		n.mu.Unlock()
+		return
+	}
+	k := &n.kinds[e.kind]
+	if k.waits || !k.last.IsZero() && now.Sub(k.last) < n.every {
+		k.skipped++
+		n.mu.Unlock()
+		return
+	}
+	e.Skipped, k.skipped = k.skipped, 0
+	k.last, k.waits = now, true
+	n.list = append(n.list, e)
+	n.mu.Unlock()
+	n.poke()
+}
+
+// poke wakes run.
+func (n *notifier) poke() {
 	select {
 	case n.wake <- struct{}{}:
 	default:
 	}
 }
 
-// fold adds err to the list, or folds it into what waits. n.mu is held.
-func (n *notifier) fold(err error) {
-	switch e := err.(type) {
-	case *DatabaseError:
-		i := slices.IndexFunc(n.list, func(w error) bool { _, ok := w.(*DatabaseError); return ok })
-		var first, second *DatabaseError
-		if i >= 0 {
-			first = n.list[i].(*DatabaseError)
-			if j := slices.IndexFunc(n.list[i+1:], func(w error) bool { _, ok := w.(*DatabaseError); return ok }); j >= 0 {
-				second = n.list[i+1+j].(*DatabaseError)
-			}
+// fold adds e to the list, or drops it with the error that says the
+// handler got stuck when that one still waits. n.mu is held.
+func (n *notifier) fold(e *StuckError) {
+	if e.Returned {
+		k := slices.IndexFunc(n.list, func(w error) bool {
+			s, ok := w.(*StuckError)
+			return ok && !s.Returned && s.run == e.run
+		})
+		if k >= 0 {
+			// f did not hear it was stuck: it hears of neither.
+			n.list = slices.Delete(n.list, k, k+1)
+			return
 		}
-		switch {
-		case !e.Recovered && second != nil && !first.Recovered:
-			// Began, recovered and began again while f did not hear: one
-			// failure, which began as the first did.
-			n.folded += second.Tries
-			n.list = slices.DeleteFunc(n.list, func(w error) bool { return w == error(second) })
-		case !e.Recovered:
-			n.began = e.Since
-			n.list = append(n.list, e)
-		case second != nil && first.Recovered:
-			// Recovered, began and recovered again while f did not hear: the
-			// failure f heard of goes on until now. Its end goes where the
-			// last end came, after what came in between, as a handler stuck.
-			r := *first
-			r.Tries += e.Tries
-			r.Err, r.at = e.Err, e.at
-			n.began = r.Since
-			n.list = slices.DeleteFunc(n.list, func(w error) bool { return w == error(first) || w == error(second) })
-			n.list = append(n.list, &r)
-		default:
-			r := *e
-			r.Since = n.began
-			r.Tries += n.folded
-			n.folded = 0
-			n.list = append(n.list, &r)
-		}
-	case *StuckError:
-		if e.Returned {
-			k := slices.IndexFunc(n.list, func(w error) bool {
-				s, ok := w.(*StuckError)
-				return ok && !s.Returned && s.run == e.run
-			})
-			if k >= 0 {
-				// f did not hear it was stuck: it hears of neither.
-				n.list = slices.Delete(n.list, k, k+1)
-				return
-			}
-		}
-		n.list = append(n.list, e)
 	}
+	n.list = append(n.list, e)
 }
 
 // run gives the errors to f, one at a time, until end is called. It closes
@@ -327,6 +329,9 @@ func (n *notifier) run() {
 			}
 			err := n.list[0]
 			n.list = slices.Delete(n.list, 0, 1)
+			if d, ok := err.(*DatabaseError); ok {
+				n.kinds[d.kind].waits = false
+			}
 			n.mu.Unlock()
 			n.f(err)
 		}
@@ -343,10 +348,7 @@ func (n *notifier) end() {
 	n.ended = true
 	n.list = nil
 	n.mu.Unlock()
-	select {
-	case n.wake <- struct{}{}:
-	default:
-	}
+	n.poke()
 	<-n.done
 }
 
