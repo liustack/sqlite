@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/internal/vfs"
 )
 
 // clockSlack is how far two readings of a clock can be off from the time
@@ -432,28 +434,10 @@ func TestNoRenewalAfterStop(t *testing.T) {
 // Consume returns on time while renewals fail: the wait before the next try
 // ends as Consume stops, and a try that waits for the write lock waits no
 // longer than busy_timeout. These guard the time Consume takes to stop, and
-// pass with tries only at each renewal too.
+// pass with tries only at each renewal too. Consume returns once the
+// message is given back, after a commit (trials, for refused).
 func TestStopWhileRenewalsFail(t *testing.T) {
-	t.Run("refused", func(t *testing.T) {
-		db := openDB(t)
-		q := newQueue(t, db, "jobs")
-		rw := watchRenewals(t, db, 9*time.Second, func() error { return errors.New("renewal refused") })
-		publish(t, q, "m")
-		u := newUntilDone(1)
-		// The next try would come 2s after the first.
-		r := consume(t, q, u.h, Workers(1), rw.option(), timed(func(t *timing) {
-			t.lease, t.renew, t.shutdown, t.retryWait = 9*time.Second, 3*time.Second, 0, [2]time.Duration{2 * time.Second, 5 * time.Second}
-		}))
-		recv(t, u.started, "the handler runs")
-		eventually(t, 10*time.Second, "a try fails", func() bool { return len(rw.failed()) > 0 })
-		stopped := time.Now()
-		if err := r.stop(t, 5*time.Second); err != nil {
-			t.Fatal(err)
-		}
-		if d := time.Since(stopped); d > time.Second {
-			t.Fatalf("Consume returned %v after its context ended", d)
-		}
-	})
+	t.Run("refused", func(t *testing.T) { trials(t, stopWhileRefused(0)) })
 	t.Run("locked", func(t *testing.T) {
 		const busy, cancelled = 300 * time.Millisecond, 500 * time.Millisecond
 		db := openDB(t, "_pragma=busy_timeout(300)")
@@ -482,4 +466,56 @@ func TestStopWhileRenewalsFail(t *testing.T) {
 			t.Fatalf("Consume returned %v after its context ended", d)
 		}
 	})
+}
+
+// A sync of the WAL of 2.5s in the write that gives the message back as
+// Consume stops makes the trial of TestStopWhileRenewalsFail/refused fail,
+// and the slow sync explains it.
+func TestStopWhileRenewalsFailSlowSync(t *testing.T) {
+	tr := runTrial(t, stopWhileRefused(2500*time.Millisecond))
+	if !tr.failed() || !tr.explained() {
+		t.Fatalf("with a sync of 2.5s as Consume stops:\n%s\nwant Consume late while the disk held the database", tr)
+	}
+	t.Logf("%s", tr)
+}
+
+// stopWhileRefused gives a trial of TestStopWhileRenewalsFail/refused, with
+// the first sync of the WAL once Consume stops sync long, when it is not
+// zero.
+func stopWhileRefused(sync time.Duration) func(t *testing.T, tr *trial) {
+	return func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		var stopping atomic.Bool
+		if sync > 0 {
+			var path string
+			if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+				t.Fatal(err)
+			}
+			var once atomic.Bool
+			vfs.SetFault(func(p string, op vfs.Op) int {
+				if op == vfs.OpSync && p == path+"-wal" && stopping.Load() && once.CompareAndSwap(false, true) {
+					time.Sleep(sync)
+				}
+				return vfs.OK
+			})
+			t.Cleanup(func() { vfs.SetFault(nil) })
+		}
+		rw := watchRenewals(t, db, 9*time.Second, func() error { return errors.New("renewal refused") })
+		publish(t, q, "m")
+		u := newUntilDone(1)
+		// The next try would come 2s after the first.
+		r := consume(t, q, u.h, Workers(1), rw.option(), timed(func(t *timing) {
+			t.lease, t.renew, t.shutdown, t.retryWait = 9*time.Second, 3*time.Second, 0, [2]time.Duration{2 * time.Second, 5 * time.Second}
+		}))
+		recv(t, u.started, "the handler runs")
+		eventually(t, 10*time.Second, "a try fails", func() bool { return len(rw.failed()) > 0 })
+		stopping.Store(true)
+		stopped := time.Now()
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		tr.late("Consume returned after its context ended", stopped, time.Now(), 0, time.Second)
+	}
 }
