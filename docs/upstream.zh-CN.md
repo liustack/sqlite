@@ -1,4 +1,4 @@
-<!-- translatedFrom: b383f8745b65 -->
+<!-- translatedFrom: 3b447eedb930 -->
 # 上游
 
 [English](upstream.md) · 简体中文
@@ -57,4 +57,4 @@
 
 最低支持 Go 1.26.6，对应 `go.mod` 的 `go` 行。1.26.6 之前，复制 goroutine 的栈时，被 Go 注入调用的栈帧（比如出错的生成函数被注入 `sigpanic`）会留着指向旧栈的帧指针，执行跟踪器和 block、mutex 两种 profile 可能顺着它读（`runtime/stack.go` 的 `adjustframe`）。Go 1.26 的 `database/sql` 没有 `RowsColumnScanner`，所以 `Scan` 通过 `Next` 读行，分配的内存更多（`scan_go127.go` 只在 Go 1.27 上编译）。结果是一样的。
 
-`scripts/go-versions.sh` 会用最低 Go 版本，以及到 `internal/goversion` 拦下的版本为止每个小版本的最新补丁版，各跑一遍测试。每周的 `go-latest` 工作流会在每个平台上跑这个脚本，还会用最新稳定版 Go 加 `sqlite_anygo` 跑测试，尽早发现会弄坏汇编、且测试能看出来的 Go 版本。
+`scripts/go-versions.sh` 会用最低 Go 版本，以及到 `internal/goversion` 拦下的版本为止每个小版本的最新补丁版，各跑一遍测试。每天的 `go-latest` 工作流会在每个平台上跑这个脚本，也会拿 `internal/goversion` 拦下的那个 Go 的最新候选版（加 `sqlite_anygo`，`GO_VERSIONS_NEXT=1` 会给出它的名字）跑一遍，还会用最新稳定版 Go 加 `sqlite_anygo` 跑测试，尽早发现会弄坏汇编、且测试能看出来的 Go 版本。

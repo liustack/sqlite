@@ -36,7 +36,7 @@ With `SQLITE3` set to a sqlite3 shell, `TestInteropShell` has it write the same 
 
 On Windows, CI puts test temporary files and Go caches on D: where the runner has one, as amd64 does ([.github/actions/windows-disk](../.github/actions/windows-disk/action.yml)), and runs packages one at a time (`-p 1`). On the system disk of those runners, a flush has waited more than five seconds, making tests with many writers run past their busy timeout.
 
-CI runs the `make check` tests on all six targets using both the lowest supported Go and Go 1.27. It runs darwin/amd64 on an Intel Mac because Rosetta on arm64 runners now and then gets a result wrong, with no driver code in the process. `scripts/go-versions.sh` runs the tests with every Go release the module supports, and the weekly `go-latest` workflow runs it on every target (see [upstream.md](upstream.md#moving-to-a-new-go)).
+CI runs the `make check` tests on all six targets using both the lowest supported Go and Go 1.27. It runs darwin/amd64 on an Intel Mac because Rosetta on arm64 runners now and then gets a result wrong, with no driver code in the process. `scripts/go-versions.sh` runs the tests with every Go release the module supports, and the daily `go-latest` workflow runs it on every target, and on the newest release candidate of the next Go (see [upstream.md](upstream.md#moving-to-a-new-go)).
 
 The `weekly` workflow runs checks that take too long for every push:
 
