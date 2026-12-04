@@ -484,7 +484,7 @@ func TestStmtPreparedAgainFollowsArguments(t *testing.T) {
 				args := namedArgs([]any{int64(5), j})
 				var n int64
 				if batch {
-					s, err := c.cached(q)
+					s, err := c.cached(q, false)
 					if err != nil {
 						t.Fatal(err)
 					}

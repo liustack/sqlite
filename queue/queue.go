@@ -224,7 +224,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		return nil, err
 	}
 	var ms int64
-	if err := db.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&ms); err != nil {
+	if err := db.QueryRowContext(ctx, `PRAGMA busy_timeout`, queuehook.Own{}).Scan(&ms); err != nil {
 		return nil, err
 	}
 	q.wait = time.Duration(ms) * time.Millisecond
@@ -349,7 +349,7 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 	var have int
 	err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
 		WHERE type = 'table' AND name IN (?1, ?2) OR type = 'index' AND tbl_name = ?1 AND name IN (?3, ?4, ?5)`,
-		table, subs, table+"_due", table+"_key", table+"_dead").Scan(&have)
+		table, subs, table+"_due", table+"_key", table+"_dead", queuehook.Own{}).Scan(&have)
 	if err != nil {
 		return err
 	}
@@ -385,7 +385,7 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 				PRIMARY KEY (queue, sub)
 			) STRICT, WITHOUT ROWID`,
 		} {
-			if _, err := tx.ExecContext(ctx, s); err != nil {
+			if _, err := tx.ExecContext(ctx, s, queuehook.Own{}); err != nil {
 				return fmt.Errorf("queue: table %s: %w", table, err)
 			}
 		}
@@ -403,7 +403,7 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 
 // checkColumns checks that table has the columns want.
 func (q *Queue) checkColumns(ctx context.Context, table string, want []string) error {
-	rows, err := q.db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?1, 'main')`, table)
+	rows, err := q.db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?1, 'main')`, table, queuehook.Own{})
 	if err != nil {
 		return err
 	}
@@ -448,7 +448,7 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 	left := q.cleanSQL().left
 	var added int64
 	for _, s := range names {
-		n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at) VALUES (?1, ?2, `+nowMS+`) ON CONFLICT DO NOTHING`, q.name, s))
+		n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at) VALUES (?1, ?2, `+nowMS+`) ON CONFLICT DO NOTHING`, q.name, s, queuehook.Own{}))
 		if err != nil {
 			return err
 		}
@@ -461,7 +461,7 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 		// some: the subscription would hand out what was published before
 		// it was declared.
 		var have bool
-		if err := tx.QueryRowContext(ctx, left, q.name, s).Scan(&have); err != nil {
+		if err := tx.QueryRowContext(ctx, left, q.name, s, queuehook.Own{}).Scan(&have); err != nil {
 			return err
 		}
 		if have {
@@ -469,7 +469,7 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 		}
 	}
 	var total int64
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+q.subs+` WHERE queue = ?1`, q.name).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+q.subs+` WHERE queue = ?1`, q.name, queuehook.Own{}).Scan(&total); err != nil {
 		return err
 	}
 	if total > maxSubscriptions {
@@ -531,10 +531,10 @@ func (q *Queue) handOverSQL() handOverSQL {
 // run hands over up to n messages of the default subscription of queue in
 // state, in tx, and says how many.
 func (s handOverSQL) run(ctx context.Context, tx *sql.Tx, queue string, state, n int) (int64, error) {
-	if _, err := tx.ExecContext(ctx, s.copy, queue, state, n, queuehook.Wake{}); err != nil {
+	if _, err := tx.ExecContext(ctx, s.copy, queue, state, n, queuehook.Wake{}, queuehook.Own{}); err != nil {
 		return 0, err
 	}
-	return changed(tx.ExecContext(ctx, s.drop, queue, state, n))
+	return changed(tx.ExecContext(ctx, s.drop, queue, state, n, queuehook.Own{}))
 }
 
 // handOver hands the messages of the default subscription that are not
@@ -550,7 +550,7 @@ func (q *Queue) handOver(ctx context.Context) error {
 	rctx, cancel := context.WithTimeout(ctx, q.wait)
 	var subs int
 	var left bool
-	err := q.db.QueryRowContext(rctx, s.left, q.name).Scan(&subs, &left)
+	err := q.db.QueryRowContext(rctx, s.left, q.name, queuehook.Own{}).Scan(&subs, &left)
 	cancel()
 	if err != nil || subs == 0 || !left {
 		return err
@@ -638,7 +638,7 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 	s := q.cleanSQL()
 	var at sql.NullInt64
 	var left bool
-	if err := q.db.QueryRowContext(ctx, `SELECT (SELECT declared_at FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2), (`+s.left+`)`, q.name, name).Scan(&at, &left); err != nil {
+	if err := q.db.QueryRowContext(ctx, `SELECT (SELECT declared_at FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2), (`+s.left+`)`, q.name, name, queuehook.Own{}).Scan(&at, &left); err != nil {
 		return err
 	}
 	if !at.Valid && !left {
@@ -646,7 +646,7 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 	}
 	keep := q.lim.keepKey.Milliseconds()
 	for {
-		if err := q.batches(ctx, s.drop, q.name, name, keep, q.lim.batch, at); err != nil {
+		if err := q.batches(ctx, s.drop, q.name, name, keep, q.lim.batch, at, queuehook.Own{}); err != nil {
 			return err
 		}
 		if !at.Valid {
@@ -660,7 +660,7 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 			break
 		}
 	}
-	return q.batches(ctx, s.sweep, q.name, name, time.Now().UnixMilli(), q.lim.batch)
+	return q.batches(ctx, s.sweep, q.name, name, time.Now().UnixMilli(), q.lim.batch, queuehook.Own{})
 }
 
 // undeclareHook, when set by a test, is called before each transaction of
@@ -695,11 +695,11 @@ func (q *Queue) undeclare(ctx context.Context, name string, keep, at int64) (don
 	defer tx.Rollback()
 	// The first statement writes: a deferred transaction takes the write
 	// lock with it, and reads what is there then.
-	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, keep, q.lim.batch, at))
+	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, keep, q.lim.batch, at, queuehook.Own{}))
 	if err != nil || n >= int64(q.lim.batch) {
 		return false, err
 	}
-	m, err := changed(tx.ExecContext(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3`, q.name, name, at))
+	m, err := changed(tx.ExecContext(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3`, q.name, name, at, queuehook.Own{}))
 	if err != nil || m == 0 {
 		// Not declared at at any more: the drop above changed nothing.
 		return err == nil, err
@@ -736,7 +736,7 @@ func (q *Queue) checkSub(subs []string, named bool, sub string) error {
 
 // subscriptions gives the named subscriptions of the queue.
 func (q *Queue) subscriptions(ctx context.Context) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, `SELECT sub FROM `+q.subs+` WHERE queue = ?1 ORDER BY sub`, q.name)
+	rows, err := q.db.QueryContext(ctx, `SELECT sub FROM `+q.subs+` WHERE queue = ?1 ORDER BY sub`, q.name, queuehook.Own{})
 	if err != nil {
 		return nil, err
 	}

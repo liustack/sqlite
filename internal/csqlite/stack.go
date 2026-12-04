@@ -31,7 +31,8 @@ const (
 	// the int goClassify writes the kind of a statement to as it is
 	// prepared, the int that says the connection merges (SetMerging), then
 	// the connection, then the int that says it refuses the PRAGMAs
-	// a replicated database must not run (SetGuard).
+	// a replicated database must not run (SetGuard), then the int that
+	// says it asks an authorizer (SetAuthorizer).
 	classifyOffset = 64
 	classifySize   = 24
 	// rollbackOffset is the word go_count_rollbacks (engine/os.c) counts
@@ -81,6 +82,13 @@ type stack struct {
 	collatePanic string
 	// db is the connection on the stack, for go_collate_failed.
 	db uintptr
+	// auth is the authorizer of the connection, nil for none
+	// (Conn.SetAuthorizer). authErr is the first error or panic of it
+	// during the call of C running now, which denied a statement, until the
+	// error of the call is made (errOf). Only the goroutine that runs the C
+	// touches them.
+	auth    Authorizer
+	authErr error
 	// open holds the handles of the files SQLite opened for the connection
 	// and has not closed, in the order it opened them. Only the goroutine
 	// that runs the C touches it, and Close once no C runs.

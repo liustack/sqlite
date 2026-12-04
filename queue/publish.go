@@ -79,7 +79,7 @@ func (q *Queue) statement(body []byte, opts []PublishOption) (query string, args
 		query = q.publishKey
 		args = append(args, c.key)
 	}
-	return query, append(args, queuehook.Wake{}), nil
+	return query, append(args, queuehook.Wake{}, queuehook.Own{}), nil
 }
 
 // runAt is the run_at of a message published at now that may be handed out

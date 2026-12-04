@@ -200,7 +200,11 @@ func (s *stmt) prepareAgain() error {
 	if s.rows != nil {
 		return errors.New("sqlite: the rows of the statement are still open")
 	}
+	// With the mark the statement had: the driver's own, or the program's.
+	own := s.c.own
+	s.c.own = s.s.Own()
 	p, _, err := s.c.prepareOne(context.Background(), s.sql)
+	s.c.own = own
 	if err != nil {
 		return err
 	}

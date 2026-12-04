@@ -40,7 +40,7 @@ func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 		return nil, c.refusal() // before Stats counts a statement found or prepared
 	}
 	c.queryTick++
-	if s := c.queries[query]; s != nil && s.rows == nil {
+	if s := c.queries[query]; s != nil && s.rows == nil && !c.own {
 		s.used = c.queryTick
 		c.hits.Add(1)
 		return s, nil
@@ -51,7 +51,7 @@ func (c *conn) queryStmt(ctx context.Context, query string) (*stmt, error) {
 		return nil, err
 	}
 	s := newStmt(c, p, sql, true)
-	if c.c.Broken() || !p.ReadOnly() || p.Private() || p.IsExplain() || c.queries[query] != nil {
+	if c.c.Broken() || !p.ReadOnly() || p.Private() || p.IsExplain() || p.Own() || c.queries[query] != nil {
 		return s, nil
 	}
 	size := p.MemUsed() + len(query)

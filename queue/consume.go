@@ -432,7 +432,7 @@ func (c *consumer) readSubs(ctx context.Context) (subs []string, declared []int6
 // declarations gives the named subscriptions of the queue, by name, and
 // when each was declared.
 func (q *Queue) declarations(ctx context.Context) (subs []string, declared []int64, err error) {
-	rows, err := q.db.QueryContext(ctx, `SELECT sub, declared_at FROM `+q.subs+` WHERE queue = ?1 ORDER BY sub`, q.name)
+	rows, err := q.db.QueryContext(ctx, `SELECT sub, declared_at FROM `+q.subs+` WHERE queue = ?1 ORDER BY sub`, q.name, queuehook.Own{})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -998,7 +998,7 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	defer cancel()
 	var waiting, held *int64
 	var there, open bool
-	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub, c.declared).Scan(&waiting, &held, &there, &open); err != nil {
+	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub, c.declared, queuehook.Own{}).Scan(&waiting, &held, &there, &open); err != nil {
 		return time.Time{}, err
 	}
 	if !there {
@@ -1043,14 +1043,14 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 // does not keep it from reading what it took.
 func (c *consumer) take(ctx context.Context, free, ahead int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
-	query, args := c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free, c.cfg.maxAttempts)
+	query, args := c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free, c.cfg.maxAttempts, queuehook.Own{})
 	if c.cfg.prefetch > 0 {
 		// The messages taken ahead hold at most aheadBytes of bodies. Only
 		// this take adds to them, and until it ends they only go.
 		c.mu.Lock()
 		left := c.cfg.aheadBytes - c.aheadBytes
 		c.mu.Unlock()
-		query, args = c.sql.takeAhead, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free+ahead, c.cfg.maxAttempts, free, left)
+		query, args = c.sql.takeAhead, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free+ahead, c.cfg.maxAttempts, free, left, queuehook.Own{})
 	}
 	// The hold counts from when the statement runs, after this. That of a
 	// message taken ahead ends up to ahead milliseconds later (takeAhead):
@@ -1243,7 +1243,7 @@ func (c *consumer) leaseMS() int64 {
 // fetch reads on conn the messages still held for token. A message whose
 // hold ended and that another Consume took is not.
 func (c *consumer) fetch(ctx context.Context, conn *sql.Conn, token int64) ([]*job, error) {
-	rows, err := conn.QueryContext(ctx, c.sql.fetch, c.q.name, c.cfg.sub, token)
+	rows, err := conn.QueryContext(ctx, c.sql.fetch, c.q.name, c.cfg.sub, token, queuehook.Own{})
 	if err != nil {
 		return nil, err
 	}
@@ -1272,7 +1272,7 @@ func (c *consumer) fetch(ctx context.Context, conn *sql.Conn, token int64) ([]*j
 func (c *consumer) release(conn *sql.Conn, token int64) ([]goneRow, error) {
 	sctx, cancel := c.q.stmtCtx(c.bg)
 	defer cancel()
-	_, err := c.q.execOn(sctx, conn, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{})
+	_, err := c.q.execOn(sctx, conn, c.sql.release, c.q.name, c.cfg.sub, token, queuehook.Wake{}, queuehook.Own{})
 	if err == nil {
 		return nil, nil
 	}
@@ -1283,7 +1283,7 @@ func (c *consumer) release(conn *sql.Conn, token int64) ([]goneRow, error) {
 	if c.cfg.onError == nil {
 		return nil, err
 	}
-	rows, rerr := conn.QueryContext(c.bg, c.sql.taken, c.q.name, c.cfg.sub, token)
+	rows, rerr := conn.QueryContext(c.bg, c.sql.taken, c.q.name, c.cfg.sub, token, queuehook.Own{})
 	if rerr != nil {
 		return []goneRow{{}}, err
 	}
@@ -1345,7 +1345,7 @@ type goneRow struct {
 // died reads on conn the messages that the take for token made dead, or
 // gave up, up to an error.
 func (c *consumer) died(ctx context.Context, conn *sql.Conn, token int64) ([]goneRow, error) {
-	rows, err := conn.QueryContext(ctx, c.sql.died, c.q.name, c.cfg.sub, token)
+	rows, err := conn.QueryContext(ctx, c.sql.died, c.q.name, c.cfg.sub, token, queuehook.Own{})
 	if err != nil {
 		return nil, err
 	}
@@ -1460,7 +1460,7 @@ func (c *consumer) giveBack(js []*job) {
 	list, err := json.Marshal(pairs)
 	if err == nil {
 		start := time.Now()
-		_, err = c.q.write(c.bg, c.sql.giveBack, string(list), queuehook.Wake{})
+		_, err = c.q.write(c.bg, c.sql.giveBack, string(list), queuehook.Wake{}, queuehook.Own{})
 		if c.cfg.trace != nil {
 			c.cfg.trace("give back", start, time.Since(start))
 		}
@@ -1675,16 +1675,16 @@ func (c *consumer) write(j *job, r result) (sql.Result, error) {
 	switch r.kind {
 	case done:
 		if j.keyed {
-			return q.write(c.bg, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds())
+			return q.write(c.bg, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds(), queuehook.Own{})
 		}
-		return q.write(c.bg, c.sql.done, j.m.ID, j.token)
+		return q.write(c.bg, c.sql.done, j.m.ID, j.token, queuehook.Own{})
 	case retry:
-		return q.write(c.bg, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{})...)
+		return q.write(c.bg, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{}, queuehook.Own{})...)
 	case dead:
 		// A Consume of the dead messages waits for one that died.
-		return q.write(c.bg, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{})...)
+		return q.write(c.bg, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{}, queuehook.Own{})...)
 	default: // again
-		return q.write(c.bg, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
+		return q.write(c.bg, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{}, queuehook.Own{})
 	}
 }
 
@@ -1850,7 +1850,7 @@ func (c *consumer) renew() (err error) {
 		// Read to the end: the renewal commits as its rows are done. A
 		// query is in no batch of group commit, so no other caller can end
 		// it.
-		rows, err := conn.QueryContext(ctx, c.sql.renew, c.leaseMS(), string(list))
+		rows, err := conn.QueryContext(ctx, c.sql.renew, c.leaseMS(), string(list), queuehook.Own{})
 		if err != nil {
 			return err
 		}

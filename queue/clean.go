@@ -228,7 +228,7 @@ func (q *Queue) clean(ctx context.Context) error {
 	}
 	s := q.cleanSQL()
 	rctx, cancel := context.WithTimeout(ctx, q.wait)
-	have, err := q.strings(rctx, s.subs, q.name)
+	have, err := q.strings(rctx, s.subs, q.name, queuehook.Own{})
 	cancel()
 	if err != nil {
 		return err
@@ -239,17 +239,17 @@ func (q *Queue) clean(ctx context.Context) error {
 	due := now.Add(-q.lim.stale).UnixMilli()
 	for _, sub := range have {
 		for _, state := range []int{stateWaiting, stateTaken} {
-			if err := q.batches(ctx, s.stale, q.name, sub, state, now.UnixMilli(), why, due, batch, queuehook.Wake{}); err != nil {
+			if err := q.batches(ctx, s.stale, q.name, sub, state, now.UnixMilli(), why, due, batch, queuehook.Wake{}, queuehook.Own{}); err != nil {
 				return err
 			}
 		}
-		if err := q.batches(ctx, s.expired, q.name, sub, keep, now.Add(-q.lim.deadFor).UnixMilli(), batch); err != nil {
+		if err := q.batches(ctx, s.expired, q.name, sub, keep, now.Add(-q.lim.deadFor).UnixMilli(), batch, queuehook.Own{}); err != nil {
 			return err
 		}
-		if err := q.batches(ctx, s.over, q.name, sub, keep, q.lim.maxDead, batch); err != nil {
+		if err := q.batches(ctx, s.over, q.name, sub, keep, q.lim.maxDead, batch, queuehook.Own{}); err != nil {
 			return err
 		}
-		if err := q.batches(ctx, s.sweep, q.name, sub, now.UnixMilli(), batch); err != nil {
+		if err := q.batches(ctx, s.sweep, q.name, sub, now.UnixMilli(), batch, queuehook.Own{}); err != nil {
 			return err
 		}
 	}

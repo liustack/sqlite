@@ -232,7 +232,7 @@ func (c *Conn) Backup(src *Conn, held func() error) error {
 // pageCount is the size of the main database of c in pages, as PRAGMA
 // page_count gives it.
 func (c *Conn) pageCount() (int64, error) {
-	s, _, err := c.Prepare("PRAGMA main.page_count")
+	s, _, err := c.PrepareOwn("PRAGMA main.page_count")
 	if err != nil {
 		return 0, err
 	}

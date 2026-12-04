@@ -566,6 +566,7 @@ var goasmKeep = []any{
 	go_create_function,
 	go_create_module,
 	go_create_window,
+	go_db_config,
 	go_init,
 	go_page_count,
 	go_query_only,

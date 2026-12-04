@@ -2344,7 +2344,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xaa0f03e9
 	WORD $0x54000560
 	WORD $0x394001e9
-	WORD $0x3400b3e9
+	WORD $0x3400b2a9
 	WORD $0x910005ea
 	WORD $0xcb0b01e9
 	WORD $0xf240095f
@@ -2535,7 +2535,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xaa1603e9
 	WORD $0x54000560
 	WORD $0x394002c9
-	WORD $0x3400a149
+	WORD $0x34009ec9
 	WORD $0x910006ca
 	WORD $0xcb0b02c9
 	WORD $0xf240095f
@@ -2732,7 +2732,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0x54005282
 	WORD $0xd1000508
 	WORD $0xf100011f
-	WORD $0x540091ed
+	WORD $0x5400922d
 	WORD $0x9102018c
 	WORD $0x17ffffeb
 	WORD $0xf100817f
@@ -2936,7 +2936,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xb9014aa9
 	WORD $0xb9409508
 	WORD $0x6b08013f
-	WORD $0x54006d8c
+	WORD $0x54006dcc
 	WORD $0x910741d4
 	WORD $0x910021d5
 	WORD $0xaa1003f6
@@ -3095,7 +3095,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xaa1603e9
 	WORD $0x54000560
 	WORD $0x394002c9
-	WORD $0x340066a9
+	WORD $0x34006449
 	WORD $0x910006ca
 	WORD $0xcb0b02c9
 	WORD $0xf240095f
@@ -3614,7 +3614,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xf940daac
 	WORD $0xf9003bf6
 	WORD $0xa90d53e0
-	WORD $0xb500138c
+	WORD $0xb50013cc
 	WORD $0xb941aaa9
 	WORD $0x11000529
 	WORD $0xb901aaa9
@@ -3631,7 +3631,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xf94037e8
 	WORD $0xaa0003ec
 	WORD $0xf940c108
-	WORD $0xb4001560
+	WORD $0xb40015a0
 	WORD $0xa94e37ef
 	WORD $0xb200c3f0
 	WORD $0xa94c83f5
@@ -3769,6 +3769,8 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xf940c108
 	WORD $0xf2802010
 	WORD $0x17fffa61
+	WORD $0xaa0f03ea
+	WORD $0x17fffac7
 	WORD $0xf9400189
 	WORD $0xa94e37ef
 	WORD $0xa94d53e0
@@ -3778,9 +3780,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xf900daa9
 	WORD $0xb201c3f1
 	WORD $0x910006eb
-	WORD $0x17fffdfd
-	WORD $0xaa0f03ea
-	WORD $0x17fffabd
+	WORD $0x17fffdfb
 	WORD $0xd1005d08
 	WORD $0xf100011f
 	WORD $0x54ff53cc
@@ -3801,6 +3801,8 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xf940c108
 	WORD $0xf2802010
 	WORD $0x17fffa8d
+	WORD $0xaa1603ea
+	WORD $0x17fffb8c
 	WORD $0xa94e37ef
 	WORD $0xb200c3f0
 	WORD $0xa94c83f5
@@ -3809,7 +3811,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xf9403ff3
 	WORD $0xb201c3f1
 	WORD $0xf9406ff4
-	WORD $0x17fffdeb
+	WORD $0x17fffde9
 	WORD $0xf9407ff7
 	MOVD $·engine_rodata+36323(SB), R22
 	WORD $0x910741d4
@@ -3819,9 +3821,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xf9000ff6
 	WORD $0xf90013f7
 	BL ·sqlite3ErrorMsg(SB)
-	WORD $0x17fffd14
-	WORD $0xaa1603ea
-	WORD $0x17fffb78
+	WORD $0x17fffd12
 	WORD $0xd1008108
 	WORD $0xf100011f
 	WORD $0x54ff50cc
@@ -3894,6 +3894,8 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xf9407fee
 	WORD $0xf94077ed
 	WORD $0x17fffc63
+	WORD $0xaa1603ea
+	WORD $0x17fffd7c
 	WORD $0xa9044ff4
 	WORD $0xaa0e03f4
 	WORD $0xf9006be0
@@ -3912,9 +3914,7 @@ TEXT ·codeReturningTrigger(SB), $248-40
 	WORD $0xa9463ff1
 	WORD $0xf940c108
 	WORD $0xa94743f7
-	WORD $0x17fffb60
-	WORD $0xaa1603ea
-	WORD $0x17fffd69
+	WORD $0x17fffb5e
 	WORD $0xa90753f6
 	WORD $0xaa0e03f4
 	WORD $0xf9006be0

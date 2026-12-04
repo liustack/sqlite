@@ -1,0 +1,456 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+//go:build ((linux || darwin) && (amd64 || arm64)) || (windows && (amd64 || arm64))
+
+package sqlite
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// isAuth says err is SQLite's SQLITE_AUTH.
+func isAuth(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code() == AUTH
+}
+
+// An authorizer that denies ATTACH fails it with SQLITE_AUTH, also with the
+// file name in a parameter, which SQLite does not tell the authorizer, and
+// leaves the other statements alone.
+func TestAuthorizerDeniesAttach(t *testing.T) {
+	var mu sync.Mutex
+	var files []string
+	db := fOpen(t, "file:"+mPath(t), WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		if a == ActionAttach {
+			mu.Lock()
+			files = append(files, arg3)
+			mu.Unlock()
+			return AuthDeny, nil
+		}
+		return AuthAllow, nil
+	}))
+	mExec(t, db, `CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)`)
+	other := filepath.Join(t.TempDir(), "other.db")
+	if _, err := db.Exec(`ATTACH '` + other + `' AS o`); !isAuth(err) {
+		t.Fatalf("ATTACH of a literal name: %v, want SQLITE_AUTH", err)
+	}
+	if _, err := db.Exec(`ATTACH ? AS o`, other); !isAuth(err) {
+		t.Fatalf("ATTACH of a parameter: %v, want SQLITE_AUTH", err)
+	}
+	if _, err := os.Stat(other); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the file of the ATTACH: %v", err)
+	}
+	if got := strings.Join(files, "|"); got != other+"|" {
+		t.Errorf("the authorizer was told %q", got)
+	}
+	if n := mCount(t, db, `SELECT count(*) FROM t`); n != 2 {
+		t.Fatalf("SELECT count(*) = %d", n)
+	}
+	if got := fString(t, db, `SELECT group_concat(x) FROM t WHERE x > ?`, 0); got != "1,2" {
+		t.Fatalf("SELECT = %q", got)
+	}
+}
+
+// The statements the driver runs itself never reach the authorizer: the
+// PRAGMAs of the DSN and those it reads, BEGIN and COMMIT of a transaction,
+// and BEGIN, SAVEPOINT, RELEASE and COMMIT of a batch of group commit. A
+// rule that denies all of them leaves the driver working, and holds for
+// the program's own.
+func TestAuthorizerOwnStatements(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[AuthAction][]string{}
+	deny := map[AuthAction]bool{ActionTransaction: true, ActionSavepoint: true, ActionPragma: true, ActionAttach: true, ActionDetach: true}
+	rules := WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		mu.Lock()
+		seen[a] = append(seen[a], arg3+" "+arg4)
+		mu.Unlock()
+		if deny[a] {
+			return AuthDeny, nil
+		}
+		return AuthAllow, nil
+	})
+	p := mPath(t)
+	db := fOpen(t, "file:"+p+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=wal_autocheckpoint(2)", rules)
+	db.SetMaxOpenConns(12)
+	mExec(t, db, `CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); CREATE TABLE h(x)`)
+
+	// A transaction, and one that only reads.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, tx, `INSERT INTO t(v) VALUES (zeroblob(10000))`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	rtx, err := db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := rtx.QueryRow(`SELECT count(*) FROM t`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("count %d, %v", n, err)
+	}
+	if err := rtx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Group commit: writes queued behind a transaction of the same
+	// connector run in one batch.
+	sc, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wl *writeLock
+	sc.Raw(func(dc any) error { wl = dc.(*conn).wl; return nil })
+	sc.Close()
+	commits0, merged0 := wl.stats.commits.Load(), wl.stats.merged.Load()
+	release := holdWrites(t, db)
+	const writers = 8
+	errs := make(chan error, writers)
+	for range writers {
+		go func() {
+			_, err := db.Exec(`INSERT INTO t(v) VALUES (zeroblob(10000))`)
+			errs <- err
+		}()
+	}
+	release(writers)
+	for range writers {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	if c, m := wl.stats.commits.Load()-commits0, wl.stats.merged.Load()-merged0; c != 1 || m != writers {
+		t.Errorf("%d batch commits of %d statements, want 1 of %d", c, m, writers)
+	}
+	if n := mCount(t, db, `SELECT count(*) FROM t`); n != writers+1 {
+		t.Fatalf("%d rows, want %d", n, writers+1)
+	}
+
+	// What the driver did came to the authorizer as nothing.
+	mu.Lock()
+	for _, a := range []AuthAction{ActionTransaction, ActionSavepoint, ActionPragma} {
+		if len(seen[a]) > 0 {
+			t.Errorf("action %d reached the authorizer: %q", a, seen[a])
+		}
+	}
+	mu.Unlock()
+
+	// The program's own are denied.
+	for _, q := range []string{`BEGIN`, `SAVEPOINT s`, `PRAGMA user_version`, `PRAGMA user_version = 3`} {
+		if _, err := db.Exec(q); !isAuth(err) {
+			t.Errorf("%s: %v, want SQLITE_AUTH", q, err)
+		}
+	}
+}
+
+// Group commit merges writes only between connections of the same rules: a
+// write of a connector with an authorizer never runs on a connection
+// without one, nor the other way round. The rule here makes a column read
+// as NULL (AuthIgnore), so a write that ran under the wrong rules stores
+// the wrong value.
+func TestAuthorizerOwnKey(t *testing.T) {
+	ignore := WithAuthorizer(func(a AuthAction, table, column, schema, trigger string) (AuthResult, error) {
+		if a == ActionRead && table == "s" && column == "secret" {
+			return AuthIgnore, nil
+		}
+		return AuthAllow, nil
+	})
+	p := mPath(t)
+	ruled := fOpen(t, "file:"+p, ignore)
+	plain := fOpen(t, "file:"+p)
+	other := fOpen(t, "file:"+p+"?_pragma=cache_size(-1000)")
+	for _, db := range []*sql.DB{ruled, plain, other} {
+		db.SetMaxOpenConns(8)
+	}
+	mExec(t, plain, `CREATE TABLE s(secret); INSERT INTO s VALUES ('x'); CREATE TABLE a(v, who)`)
+	if got := fString(t, ruled, `SELECT ifnull(secret, 'null') FROM s`); got != "null" {
+		t.Fatalf("the rule reads %q", got)
+	}
+	key := func(db *sql.DB) string {
+		c, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		var k string
+		c.Raw(func(dc any) error { k = dc.(*conn).key; return nil })
+		return k
+	}
+	if key(ruled) == key(plain) {
+		t.Fatal("a connector with an authorizer shares its key with one without")
+	}
+	sc, err := plain.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wl *writeLock
+	sc.Raw(func(dc any) error { wl = dc.(*conn).wl; return nil })
+	sc.Close()
+	commits0, merged0 := wl.stats.commits.Load(), wl.stats.merged.Load()
+
+	const n = 4
+	release := holdWrites(t, other)
+	errs := make(chan error, 2*n)
+	for i := range 2 * n {
+		db, who := ruled, "ruled"
+		if i%2 == 1 {
+			db, who = plain, "plain"
+		}
+		go func() {
+			_, err := db.Exec(`INSERT INTO a(v, who) SELECT secret, ? FROM s`, who)
+			errs <- err
+		}()
+	}
+	release(2 * n)
+	for range 2 * n {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	if c, m := wl.stats.commits.Load()-commits0, wl.stats.merged.Load()-merged0; c != 2 || m != 2*n {
+		t.Errorf("%d batch commits of %d statements, want 2 of %d", c, m, 2*n)
+	}
+	for who, want := range map[string]string{"ruled": "null", "plain": "x"} {
+		got := fString(t, plain, `SELECT group_concat(ifnull(v, 'null')) FROM a WHERE who = ?`, who)
+		if got != strings.TrimSuffix(strings.Repeat(want+",", n), ",") {
+			t.Errorf("the writes of %s stored %q", who, got)
+		}
+	}
+}
+
+// WithLimit(LimitAttached, 0) stops ATTACH, on every connection.
+func TestLimitAttached(t *testing.T) {
+	other := filepath.Join(t.TempDir(), "other.db")
+	db := fOpen(t, "file:"+mPath(t), WithLimit(LimitAttached, 0))
+	db.SetMaxOpenConns(2)
+	c1, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	for _, c := range []interface {
+		ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error)
+	}{c1, db} {
+		if _, err := c.ExecContext(t.Context(), `ATTACH ? AS o`, other); err == nil || !strings.Contains(err.Error(), "too many attached databases") {
+			t.Fatalf("ATTACH: %v", err)
+		}
+	}
+	// Without it, the same ATTACH works.
+	free := fOpen(t, "file:"+mPath(t))
+	c, err := free.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(t.Context(), `ATTACH ? AS o`, other); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLimitRefused(t *testing.T) {
+	for name, opt := range map[string]Option{
+		"negative limit": WithLimit(Limit(-1), 1),
+		"unknown limit":  WithLimit(Limit(15), 1),
+		"negative value": WithLimit(LimitLength, -1),
+	} {
+		if _, err := NewConnector(":memory:", opt); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	db := fOpen(t, ":memory:", WithLimit(LimitLength, 100), WithLimit(LimitLength, 50))
+	if _, err := db.Exec(`SELECT zeroblob(60)`); err == nil || !strings.Contains(err.Error(), "too big") {
+		t.Errorf("a value past the later limit: %v", err)
+	}
+}
+
+// WithDefensive stops PRAGMA writable_schema=ON: SQLite leaves it off
+// without an error, and the schema cannot be written.
+func TestDefensive(t *testing.T) {
+	for _, defensive := range []bool{false, true} {
+		var opts []Option
+		if defensive {
+			opts = append(opts, WithDefensive())
+		}
+		db := fOpen(t, "file:"+mPath(t), opts...)
+		db.SetMaxOpenConns(1)
+		mExec(t, db, `CREATE TABLE t(x)`)
+		mExec(t, db, `PRAGMA writable_schema=ON`)
+		on := mCount(t, db, `PRAGMA writable_schema`)
+		_, err := db.Exec(`UPDATE sqlite_schema SET sql = sql WHERE name = 't'`)
+		if defensive {
+			if on != 0 || err == nil {
+				t.Errorf("defensive: writable_schema %d, the write of the schema gave %v", on, err)
+			}
+		} else if on != 1 || err != nil {
+			t.Errorf("not defensive: writable_schema %d, the write of the schema gave %v", on, err)
+		}
+	}
+}
+
+func allowAll(AuthAction, string, string, string, string) (AuthResult, error) { return AuthAllow, nil }
+
+// A connector has one authorizer at most.
+func TestAuthorizerOnce(t *testing.T) {
+	resetRegistry(t)
+	if _, err := NewConnector(":memory:", WithAuthorizer(allowAll), WithAuthorizer(allowAll)); err == nil {
+		t.Error("two authorizers accepted")
+	}
+	if _, err := NewConnector(":memory:", Join(WithAuthorizer(allowAll), WithAuthorizer(allowAll))); err == nil {
+		t.Error("two authorizers in a Join accepted")
+	}
+	if _, err := Open(":memory:", WithAuthorizer(allowAll), WithAuthorizer(allowAll)); err == nil {
+		t.Error("Open with two authorizers succeeded")
+	}
+	if _, err := NewConnector(":memory:", WithAuthorizer(nil)); err == nil {
+		t.Error("a nil authorizer accepted")
+	}
+	Register(WithAuthorizer(allowAll))
+	if _, err := NewConnector(":memory:", WithAuthorizer(allowAll)); err == nil {
+		t.Error("an authorizer beside a registered one accepted")
+	}
+	if _, err := NewConnector(":memory:"); err != nil {
+		t.Error(err)
+	}
+}
+
+// A panic or an error in the authorizer fails the statement it was asked
+// about, and nothing else: the connection and its transaction go on.
+func TestAuthorizerPanic(t *testing.T) {
+	errNo := errors.New("not this one")
+	db := fOpen(t, "file:"+mPath(t), WithAuthorizer(func(a AuthAction, table, column, schema, trigger string) (AuthResult, error) {
+		if a == ActionRead && table == "boom" {
+			panic("kaboom")
+		}
+		if a == ActionRead && table == "fail" {
+			return AuthAllow, errNo
+		}
+		return AuthAllow, nil
+	}))
+	db.SetMaxOpenConns(1)
+	mExec(t, db, `CREATE TABLE t(x); CREATE TABLE boom(x); CREATE TABLE fail(x)`)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, tx, `INSERT INTO t VALUES (1)`)
+	err = tx.QueryRow(`SELECT x FROM boom`).Scan(new(any))
+	if !isAuth(err) || !strings.Contains(err.Error(), "kaboom") {
+		t.Errorf("a panic: %v", err)
+	}
+	_, err = tx.Exec(`INSERT INTO t SELECT x FROM fail`)
+	if !isAuth(err) || !errors.Is(err, errNo) {
+		t.Errorf("an error: %v", err)
+	}
+	mExec(t, tx, `INSERT INTO t VALUES (2)`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fString(t, db, `SELECT group_concat(x) FROM t`); got != "1,2" {
+		t.Errorf("rows %q", got)
+	}
+	// A second panic is told too.
+	if _, err := db.Exec(`INSERT INTO t SELECT x FROM boom`); !isAuth(err) || !strings.Contains(err.Error(), "kaboom") {
+		t.Errorf("a panic again: %v", err)
+	}
+}
+
+// The action codes, results and limits are SQLite's, as in sqlite3.h.
+func TestAuthorizerConstantsMatchHeader(t *testing.T) {
+	f, err := os.Open("engine/sqlite3.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	header := map[string]int{}
+	// The action codes are the block from SQLITE_CREATE_INDEX to
+	// SQLITE_RECURSIVE.
+	actions := map[string]bool{}
+	inActions := false
+	re := regexp.MustCompile(`^#define (SQLITE_\w+)\s+(\d+)\b`)
+	s := bufio.NewScanner(f)
+	for s.Scan() {
+		m := re.FindStringSubmatch(s.Text())
+		if m == nil {
+			continue
+		}
+		n, _ := strconv.Atoi(m[2])
+		header[m[1]] = n
+		if m[1] == "SQLITE_CREATE_INDEX" {
+			inActions = true
+		}
+		if inActions {
+			actions[m[1]] = true
+		}
+		if m[1] == "SQLITE_RECURSIVE" {
+			inActions = false
+		}
+	}
+	for name, v := range authConstants() {
+		got, ok := header[name]
+		if !ok || got != v {
+			t.Errorf("%s: %d here, %d (found %v) in sqlite3.h", name, v, got, ok)
+		}
+	}
+	// Every action code and limit of the header has a constant.
+	ours := authConstants()
+	for name := range header {
+		if (strings.HasPrefix(name, "SQLITE_LIMIT_") || actions[name]) && !hasKey(ours, name) {
+			t.Errorf("%s has no constant", name)
+		}
+	}
+}
+
+func hasKey(m map[string]int, k string) bool { _, ok := m[k]; return ok }
+
+var allActions = []struct {
+	a AuthAction
+	c string
+}{
+	{ActionCreateIndex, "SQLITE_CREATE_INDEX"}, {ActionCreateTable, "SQLITE_CREATE_TABLE"},
+	{ActionCreateTempIndex, "SQLITE_CREATE_TEMP_INDEX"}, {ActionCreateTempTable, "SQLITE_CREATE_TEMP_TABLE"},
+	{ActionCreateTempTrigger, "SQLITE_CREATE_TEMP_TRIGGER"}, {ActionCreateTempView, "SQLITE_CREATE_TEMP_VIEW"},
+	{ActionCreateTrigger, "SQLITE_CREATE_TRIGGER"}, {ActionCreateView, "SQLITE_CREATE_VIEW"},
+	{ActionDelete, "SQLITE_DELETE"}, {ActionDropIndex, "SQLITE_DROP_INDEX"}, {ActionDropTable, "SQLITE_DROP_TABLE"},
+	{ActionDropTempIndex, "SQLITE_DROP_TEMP_INDEX"}, {ActionDropTempTable, "SQLITE_DROP_TEMP_TABLE"},
+	{ActionDropTempTrigger, "SQLITE_DROP_TEMP_TRIGGER"}, {ActionDropTempView, "SQLITE_DROP_TEMP_VIEW"},
+	{ActionDropTrigger, "SQLITE_DROP_TRIGGER"}, {ActionDropView, "SQLITE_DROP_VIEW"},
+	{ActionInsert, "SQLITE_INSERT"}, {ActionPragma, "SQLITE_PRAGMA"}, {ActionRead, "SQLITE_READ"},
+	{ActionSelect, "SQLITE_SELECT"}, {ActionTransaction, "SQLITE_TRANSACTION"}, {ActionUpdate, "SQLITE_UPDATE"},
+	{ActionAttach, "SQLITE_ATTACH"}, {ActionDetach, "SQLITE_DETACH"}, {ActionAlterTable, "SQLITE_ALTER_TABLE"},
+	{ActionReindex, "SQLITE_REINDEX"}, {ActionAnalyze, "SQLITE_ANALYZE"},
+	{ActionCreateVtable, "SQLITE_CREATE_VTABLE"}, {ActionDropVtable, "SQLITE_DROP_VTABLE"},
+	{ActionFunction, "SQLITE_FUNCTION"}, {ActionSavepoint, "SQLITE_SAVEPOINT"}, {ActionRecursive, "SQLITE_RECURSIVE"},
+}
+
+func authConstants() map[string]int {
+	m := map[string]int{
+		"SQLITE_OK": int(AuthAllow), "SQLITE_DENY": int(AuthDeny), "SQLITE_IGNORE": int(AuthIgnore),
+		"SQLITE_LIMIT_LENGTH": int(LimitLength), "SQLITE_LIMIT_SQL_LENGTH": int(LimitSQLLength),
+		"SQLITE_LIMIT_COLUMN": int(LimitColumn), "SQLITE_LIMIT_EXPR_DEPTH": int(LimitExprDepth),
+		"SQLITE_LIMIT_COMPOUND_SELECT": int(LimitCompoundSelect), "SQLITE_LIMIT_VDBE_OP": int(LimitVDBEOp),
+		"SQLITE_LIMIT_FUNCTION_ARG": int(LimitFunctionArg), "SQLITE_LIMIT_ATTACHED": int(LimitAttached),
+		"SQLITE_LIMIT_LIKE_PATTERN_LENGTH": int(LimitLikePatternLength),
+		"SQLITE_LIMIT_VARIABLE_NUMBER":     int(LimitVariableNumber),
+		"SQLITE_LIMIT_TRIGGER_DEPTH":       int(LimitTriggerDepth), "SQLITE_LIMIT_WORKER_THREADS": int(LimitWorkerThreads),
+		"SQLITE_LIMIT_PARSER_DEPTH": int(LimitParserDepth), "SQLITE_LIMIT_SCHEMA": int(LimitSchema),
+		"SQLITE_LIMIT_TRIGGER_STEPS": int(LimitTriggerSteps),
+	}
+	for _, a := range allActions {
+		m[a.c] = int(a.a)
+	}
+	return m
+}

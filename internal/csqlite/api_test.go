@@ -337,7 +337,7 @@ func TestNoStatement(t *testing.T) {
 
 // sqliteFinds says SQLite prepares a statement from sql, or fails.
 func sqliteFinds(c *Conn, sql string) bool {
-	s, _, err := c.prepare(sql)
+	s, _, err := c.prepare(sql, false)
 	if s != nil {
 		s.Finalize()
 	}

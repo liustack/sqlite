@@ -252,7 +252,7 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn := &conn{c: cc, begin: c.begin, key: c.key, walLimit: c.walLimit, sharedMemory: c.sharedMemory(), queues: &c.queues, connector: c}
+	conn := &conn{c: cc, begin: c.begin, key: c.key, walLimit: c.walLimit, sharedMemory: c.sharedMemory(), queues: &c.queues, connector: c, ruled: c.opts.auth != nil}
 	// A PRAGMA of the DSN may wait for a lock.
 	conn.waitCtx = ctx
 	conn.settingUp = true
@@ -460,7 +460,7 @@ func (c *conn) setWAL(stmt string) error {
 
 // journalMode is the journal mode of the main database, read.
 func (c *conn) journalMode() (mode string, err error) {
-	s, _, err := c.c.Prepare("PRAGMA main.journal_mode")
+	s, _, err := c.c.PrepareOwn("PRAGMA main.journal_mode")
 	if err != nil {
 		return "", err
 	}
@@ -534,7 +534,7 @@ func (c *conn) pragmaWrites(stmt string) (bool, error) {
 	was := c.c.ChangedItself()
 	defer c.c.SetChangedItself(was)
 	for first := true; ; first = false {
-		s, tail, err := c.c.Prepare(stmt)
+		s, tail, err := c.c.PrepareOwn(stmt)
 		if err != nil {
 			if first {
 				return false, err
@@ -628,7 +628,7 @@ func pragmaParts(p string) (schema, name, rest string) {
 
 // pragmaInt reads the value of a PRAGMA that is a number.
 func pragmaInt(c *csqlite.Conn, name string) (int64, error) {
-	s, _, err := c.Prepare("PRAGMA " + name)
+	s, _, err := c.PrepareOwn("PRAGMA " + name)
 	if err != nil {
 		return 0, err
 	}

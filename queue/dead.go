@@ -101,7 +101,7 @@ func (q *Queue) Dead(ctx context.Context, n int, opts ...DeadOption) ([]DeadMess
 	if err := q.checkSub(subs, c.named, c.sub); err != nil {
 		return nil, err
 	}
-	rows, err := q.db.QueryContext(ctx, q.deadSQL().list, q.name, c.sub, c.after, n)
+	rows, err := q.db.QueryContext(ctx, q.deadSQL().list, q.name, c.sub, c.after, n, queuehook.Own{})
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +128,7 @@ func (q *Queue) Dead(ctx context.Context, n int, opts ...DeadOption) ([]DeadMess
 func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
 	return q.byIDs(ctx, ids, func(ctx context.Context, list string) (int64, error) {
-		return changed(q.exec(ctx, s.requeue, q.name, list, time.Now().UnixMilli(), queuehook.Wake{}))
+		return changed(q.exec(ctx, s.requeue, q.name, list, time.Now().UnixMilli(), queuehook.Wake{}, queuehook.Own{}))
 	})
 }
 
@@ -144,11 +144,11 @@ func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 func (q *Queue) Delete(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
 	return q.byIDs(ctx, ids, func(ctx context.Context, list string) (int64, error) {
-		kept, err := changed(q.exec(ctx, s.keep, q.name, list, q.lim.keepKey.Milliseconds()))
+		kept, err := changed(q.exec(ctx, s.keep, q.name, list, q.lim.keepKey.Milliseconds(), queuehook.Own{}))
 		if err != nil {
 			return 0, err
 		}
-		removed, err := changed(q.exec(ctx, s.remove, q.name, list))
+		removed, err := changed(q.exec(ctx, s.remove, q.name, list, queuehook.Own{}))
 		return kept + removed, err
 	})
 }

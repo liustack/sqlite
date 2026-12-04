@@ -269,6 +269,12 @@ const (
 	// mayWrite: the statement may write though sqlite3_stmt_readonly says it
 	// does not (PRAGMA optimize, which runs ANALYZE inside it).
 	mayWrite = 32
+	// quietStep is the host's: the statement is the host's own on a
+	// connection with an authorizer (PrepareOwn). It steps with the
+	// authorizer off, so that what SQLite prepares as it runs (a pragma
+	// table runs its PRAGMA, FTS5 reads its tables) is not asked about
+	// either.
+	quietStep = 1 << 30
 )
 
 // Spent says SQLite ran out of memory, failed to read or write a file or
@@ -309,6 +315,14 @@ func (c *Conn) errOf(r int) error {
 	}
 	if r == OK || r == Row || r == Done {
 		return nil
+	}
+	if e := c.st.authErr; e != nil {
+		// The authorizer failed or panicked, and its statement was
+		// denied.
+		c.st.authErr = nil
+		if r&0xff == sqliteAuth {
+			return &Error{code: r, msg: "not authorized: " + errText(e), err: e}
+		}
 	}
 	if refused := c.st.refused; refused != nil {
 		// An open of a main database, as the connection opened or for an
@@ -352,10 +366,15 @@ func (c *Conn) Close() error {
 	return c.st.free()
 }
 
-// Exec runs one or more statements that return no rows.
+// Exec runs one or more statements that return no rows. They are the
+// host's own: the authorizer (SetAuthorizer) is not asked about them.
 func (c *Conn) Exec(sql string) error {
 	if err := c.brokenErr(); err != nil {
 		return err
+	}
+	if c.st.auth != nil {
+		c.setAsk(false)
+		defer c.setAsk(true)
 	}
 	if len(sql) > big {
 		p := stageAlloc(uintptr(len(sql) + 1))
@@ -382,8 +401,22 @@ func (c *Conn) execResult(r int32) error {
 }
 
 // Prepare compiles the first statement of sql. tail is the rest of sql. A
-// nil statement with no error is sql with no statement in it.
+// nil statement with no error is sql with no statement in it. The
+// authorizer (SetAuthorizer) is asked about it, as SQLite prepares it now
+// and again later.
 func (c *Conn) Prepare(sql string) (s *Stmt, tail string, err error) {
+	return c.prepareMarked(sql, false)
+}
+
+// PrepareOwn is Prepare for a statement of the host's own (a BEGIN, a
+// PRAGMA it reads, the SQL of the queue): the authorizer is not asked about
+// it, now or when SQLite prepares it again, nor about what SQLite prepares
+// as it runs (Step turns it off, quietStep).
+func (c *Conn) PrepareOwn(sql string) (s *Stmt, tail string, err error) {
+	return c.prepareMarked(sql, true)
+}
+
+func (c *Conn) prepareMarked(sql string, own bool) (s *Stmt, tail string, err error) {
 	c.justChanged = false
 	if err := c.brokenErr(); err != nil {
 		return nil, "", err
@@ -394,12 +427,12 @@ func (c *Conn) Prepare(sql string) (s *Stmt, tail string, err error) {
 		// Exec after its statements committed.
 		return nil, "", nil
 	}
-	return c.prepare(sql)
+	return c.prepare(sql, own)
 }
 
 // prepare is Prepare once the connection is known to work and sql is given
-// to SQLite.
-func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
+// to SQLite. own marks a statement of the host's own (PrepareOwn).
+func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 	a := c.args()
 	pStmt := a.word()
 	pTail := a.word()
@@ -416,6 +449,13 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 	}
 	w := (*int32)(at(c.classifyWord()))
 	*w = 0
+	c.st.authErr = nil
+	// The host's own statement is prepared with the authorizer off, and
+	// steps so (quietStep).
+	quiet := own && c.st.auth != nil
+	if quiet {
+		c.setAsk(false)
+	}
 	r := int32(sqlite3_prepare_v2(a.top, c.db, z, uintptr(len(sql)), pStmt, pTail))
 	kind := *w
 	if kind&readsWALAuto != 0 && int32(go_wal_give(a.top, c.db)) != 0 {
@@ -430,6 +470,9 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 		r = int32(sqlite3_prepare_v2(a.top, c.db, z, uintptr(len(sql)), pStmt, pTail))
 		kind = *w
 		go_wal_take(a.top, c.db)
+	}
+	if quiet {
+		c.setAsk(true)
 	}
 	c.justChanged = kind&changesConn != 0
 	if c.justChanged {
@@ -449,6 +492,9 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 		return nil, tail, nil
 	}
 	writes := int32(sqlite3_stmt_readonly(a.top, p)) == 0 || kind&mayWrite != 0
+	if quiet {
+		kind |= quietStep
+	}
 	if int32(sqlite3_stmt_isexplain(a.top, p)) != 0 {
 		// EXPLAIN lists the program of the statement and runs none of it.
 		// goClassify saw the INSERT of an EXPLAIN INSERT, and SQLite counts
@@ -457,7 +503,7 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 		kind &^= writesMain
 		writes = false
 	}
-	return &Stmt{c: c, p: p, kind: kind, writes: writes}, tail, nil
+	return &Stmt{c: c, p: p, kind: kind, writes: writes, own: own}, tail, nil
 }
 
 // NoStatement says that SQLite would prepare no statement from sql, and
@@ -704,6 +750,8 @@ type Stmt struct {
 	// kept: what the statement wrote before its last step failed stays
 	// (Kept).
 	kept bool
+	// own says the statement is the host's own (PrepareOwn).
+	own bool
 }
 
 // lost says whether a statement that writes lost its transaction while it
@@ -723,7 +771,7 @@ func (s *Stmt) lost() bool {
 // it is sorted again first (Sort).
 func (s *Stmt) Mergeable() bool {
 	s.Sort()
-	return s.kind == writesMain
+	return s.kind&^quietStep == writesMain
 }
 
 // Sort sorts the statement again when SQLite prepared it again since it was
@@ -742,7 +790,8 @@ func (s *Stmt) Sort() error {
 		return nil
 	}
 	kind, err := s.classify()
-	s.kind = kind
+	// quietStep is the statement's for its life.
+	s.kind = kind | s.kind&quietStep
 	if err == nil {
 		s.sorted = p
 	}
@@ -757,7 +806,7 @@ func (s *Stmt) Reclassify() { s.sorted = -1 }
 // goClassify sees now. SQLite prepares it again in sqlite3_step from the
 // same SQL and the same schema. One that does not prepare is private.
 func (s *Stmt) classify() (int32, error) {
-	t, _, err := s.c.Prepare(cstring(sqlite3_sql(s.c.sp, s.p)))
+	t, _, err := s.c.prepareMarked(cstring(sqlite3_sql(s.c.sp, s.p)), s.own)
 	if err != nil {
 		return private, err
 	}
@@ -865,16 +914,30 @@ func (s *Stmt) Step() (bool, error) {
 	}
 	// A statement that reads PRAGMA wal_autocheckpoint is prepared again by
 	// SQLite each time it runs, so it runs with SQLite's own automatic
-	// checkpoints in place, as it was prepared (Prepare).
-	given := s.kind&readsWALAuto != 0 && int32(go_wal_give(s.c.sp, s.c.db)) != 0
+	// checkpoints in place, as it was prepared (Prepare). One of the host's
+	// own on a connection with an authorizer runs with the authorizer off
+	// (quietStep).
+	slow := s.kind&(readsWALAuto|quietStep) != 0
+	given := false
+	if slow {
+		given = s.kind&readsWALAuto != 0 && int32(go_wal_give(s.c.sp, s.c.db)) != 0
+		if s.kind&quietStep != 0 {
+			s.c.setAsk(false)
+		}
+	}
 	r := int32(sqlite3_step(s.c.sp, s.p))
 	// A callback that panicked during the step leaves no trace in r: the
 	// row it gave, or its end, may be wrong.
 	if err := s.c.brokenErr(); err != nil {
 		return false, err
 	}
-	if given {
-		go_wal_take(s.c.sp, s.c.db)
+	if slow {
+		if given {
+			go_wal_take(s.c.sp, s.c.db)
+		}
+		if s.kind&quietStep != 0 {
+			s.c.setAsk(true)
+		}
 	}
 	switch r {
 	case Row:

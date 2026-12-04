@@ -8,6 +8,8 @@ package queue
 import (
 	"context"
 	"time"
+
+	"github.com/liustack/sqlite/internal/queuehook"
 )
 
 // SubStats is how the messages of a subscription stand.
@@ -55,7 +57,7 @@ func (q *Queue) statsSQL() string {
 // Stats reads an entry of an index for each message of the queue, so with
 // a large backlog it takes longer.
 func (q *Queue) Stats(ctx context.Context) ([]SubStats, error) {
-	rows, err := q.db.QueryContext(ctx, q.statsSQL(), q.name)
+	rows, err := q.db.QueryContext(ctx, q.statsSQL(), q.name, queuehook.Own{})
 	if err != nil {
 		return nil, err
 	}

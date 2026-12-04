@@ -194,6 +194,9 @@ type request struct {
 	// wake says the statement carried queuehook.Wake: the connection that
 	// runs it fires the signal of the file as it gives the lock back.
 	wake bool
+	// own says the statement is the driver's own (conn.own): the
+	// connection that runs it prepares it so.
+	own bool
 	// effects says the statement called a Go function that may have side
 	// effects (one not marked Innocuous): its batch commits after it.
 	effects bool
@@ -605,7 +608,7 @@ func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.
 		return nil, errBusy
 	}
 	l.seq++
-	req := &request{ctx: ctx, key: c.key, sql: s.sql, args: args, done: make(chan struct{}), lastID: c.c.LastInsertRowID(), seq: l.seq, wake: c.wake}
+	req := &request{ctx: ctx, key: c.key, sql: s.sql, args: args, done: make(chan struct{}), lastID: c.c.LastInsertRowID(), seq: l.seq, wake: c.wake, own: s.s.Own()}
 	c.wake = false // it goes with the request, to the connection that runs it
 	// The wait starts before a batch can take the request.
 	start := clock()
@@ -935,7 +938,7 @@ func (c *conn) runOne(r *request) (outcome, error) {
 	if r.err = r.ctx.Err(); r.err != nil {
 		return skipped, nil
 	}
-	s, err := c.cached(r.sql)
+	s, err := c.cached(r.sql, r.own)
 	if errors.Is(err, errNotHere) {
 		return notHere, nil
 	}
@@ -1131,12 +1134,25 @@ func answer(reqs []*request, err error) {
 	}
 }
 
-// cached is a statement of the connection's cache for the queue's SQL.
-func (c *conn) cached(sql string) (*stmt, error) {
-	if s := c.cache[sql]; s != nil {
+// cached is a statement of the connection's cache for the queue's SQL. own
+// says it is the driver's own, which the program's authorizer is not asked
+// about (conn.own): it is kept apart from the same SQL of the program.
+func (c *conn) cached(sql string, own bool) (*stmt, error) {
+	key := sql
+	if own {
+		key = ownKey(sql)
+	}
+	if s := c.cache[key]; s != nil {
 		return s, nil
 	}
-	p, tail, err := c.c.Prepare(sql)
+	var p *csqlite.Stmt
+	var tail string
+	var err error
+	if own {
+		p, tail, err = c.c.PrepareOwn(sql)
+	} else {
+		p, tail, err = c.c.Prepare(sql)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1157,9 +1173,14 @@ func (c *conn) cached(sql string) (*stmt, error) {
 		}
 	}
 	s := newStmt(c, p, sql, false)
-	c.cache[sql] = s
+	c.cache[key] = s
 	return s, nil
 }
+
+// ownKey is the key of the batch cache for sql, the driver's own (cached).
+// The SQL of the program never starts with a NUL: SQLite would read none
+// of it, and no statement of it would come to a batch.
+func ownKey(sql string) string { return "\x00own\x00" + sql }
 
 // controlFault is nil but in tests (fault_test.go), which set it to make a
 // statement of execCached fail as one could: a ROLLBACK the connection could
@@ -1182,7 +1203,7 @@ func (c *conn) execCached(sql string) error {
 	}
 	s := c.control[sql]
 	if s == nil {
-		p, tail, err := c.c.Prepare(sql)
+		p, tail, err := c.c.PrepareOwn(sql)
 		if err != nil {
 			return err
 		}

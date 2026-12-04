@@ -43,7 +43,14 @@ type conn struct {
 	// wake says a statement of the write the connection is in, or is about
 	// to run, carried queuehook.Wake: the signal of the file fires as the
 	// write ends (writeLock.release).
-	wake        bool
+	wake bool
+	// ruled says the connector gave an authorizer (WithAuthorizer). own says
+	// the call running now carried queuehook.Own on such a connection: its
+	// statements are the driver's own, which the authorizer is not asked
+	// about. They are not kept for queries and writes, which the program's
+	// SQL could find by its text, and in the batch cache are kept apart
+	// (ownKey).
+	ruled, own  bool
 	busyTimeout time.Duration
 	walLimit    int64            // the WAL is started over once it is longer, in bytes: 0 for never (wallimit.go)
 	replicated  bool             // the connection is set up for replication of its file: its replicator checkpoints (replhook.go)
@@ -174,7 +181,14 @@ func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string
 		return nil, "", driver.ErrBadConn
 	}
 	c.waitCtx = ctx
-	s, tail, err := c.c.Prepare(query)
+	var s *csqlite.Stmt
+	var tail string
+	var err error
+	if c.own {
+		s, tail, err = c.c.PrepareOwn(query)
+	} else {
+		s, tail, err = c.c.Prepare(query)
+	}
 	c.waitCtx = nil
 	if err != nil {
 		err = ctxErr(ctx, err)
@@ -453,7 +467,7 @@ func (c *conn) execAll(ctx context.Context, query string, args []driver.NamedVal
 			}
 			return nil, c.refusal()
 		}
-		if first && !c.private() {
+		if first && !c.private() && !c.own {
 			if s := c.writes[whole]; s != nil {
 				c.hits.Add(1)
 				return c.execKept(ctx, whole, s, args)
@@ -484,7 +498,7 @@ func (c *conn) execAll(ctx context.Context, query string, args []driver.NamedVal
 			part[i].Ordinal = i + 1 // its place in this statement
 		}
 		r, err := st.exec(ctx, part)
-		if first && err == nil && csqlite.NoStatement(tail) && c.keepsWrite(st) {
+		if first && err == nil && csqlite.NoStatement(tail) && !c.own && c.keepsWrite(st) {
 			c.keepWrite(whole, st)
 		} else {
 			st.Close() // st.s, which prepareAgain may have replaced
@@ -638,11 +652,16 @@ func (c *conn) unmark() {
 	if !c.writing {
 		c.wake = false
 	}
+	c.own = false
 }
 
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
-	if _, ok := v.Value.(queuehook.Wake); ok {
+	switch v.Value.(type) {
+	case queuehook.Wake:
 		c.wake = true
+		return driver.ErrRemoveArgument
+	case queuehook.Own:
+		c.own = c.ruled
 		return driver.ErrRemoveArgument
 	}
 	var err error

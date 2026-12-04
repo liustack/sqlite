@@ -76,6 +76,11 @@ type options struct {
 	funcs      []function
 	collations []collation
 	modules    []module
+	// auth, limits and defensive are the rules of WithAuthorizer,
+	// WithLimit (each the limit and its value) and WithDefensive.
+	auth      csqlite.Authorizer
+	limits    [][2]int
+	defensive bool
 }
 
 type function struct {
@@ -296,8 +301,9 @@ var ownOptions atomic.Uint64
 
 // applyOptions gives the options of a new connector: Register's, then its
 // own. The second result goes into the connector's key, so that group
-// commit merges only between connections of the same functions. Connectors
-// with options of their own never share it, as functions cannot be compared.
+// commit merges only between connections of the same functions and rules
+// (WithAuthorizer, WithLimit, WithDefensive). Connectors with options of
+// their own never share it, as functions cannot be compared.
 func applyOptions(own []Option) (options, string, error) {
 	registry.Lock()
 	global, gen := registry.opts, registry.gen
@@ -320,9 +326,12 @@ func applyOptions(own []Option) (options, string, error) {
 	return o, "", nil
 }
 
-// setUp gives a new connection the functions, collations and modules of the
-// options.
+// setUp gives a new connection the rules, functions, collations and modules
+// of the options.
 func (o *options) setUp(c *csqlite.Conn) error {
+	if err := o.setUpRules(c); err != nil {
+		return err
+	}
 	for _, f := range o.funcs {
 		var err error
 		switch {

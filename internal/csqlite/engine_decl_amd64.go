@@ -583,6 +583,7 @@ func go_create_collation(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func go_create_function(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
 func go_create_module(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
 func go_create_window(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
+func go_db_config(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func go_init(a0 uintptr) uintptr
 func go_page_count(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func go_query_only(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
@@ -1990,6 +1991,7 @@ var missingNames = []string{}
 // Host callbacks the engine calls (implemented in Go):
 //   free ii>v
 //   host_access iiii>i
+//   host_authorize iiiiii>i
 //   host_busy iii>i
 //   host_check_reserved_lock iii>i
 //   host_chunk_size iii>v

@@ -397,7 +397,10 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    host's: R*Tree prepares writes of its shadow tables when a connection
    first uses one of its tables. What they do is not the statement's, so
    they never add GO_WRITES_MAIN. They may still add GO_PRIVATE and GO_STATE,
-   which only stop merging. */
+   which only stop merging.
+
+   When the program gave rules of its own, goClassify asks them last
+   (host_authorize), for every statement but the host's own. */
 #define GO_WRITES_MAIN 1
 #define GO_PRIVATE 2
 #define GO_STATE 4
@@ -462,16 +465,20 @@ static int infoPragma(const char *name) {
    with the connection it is installed on. merging is GO_MERGING while the
    connection runs a statement of another connection's caller, and
    goClassify makes it GO_REFUSED when it refuses one (goClassify). guard is
-   not 0 on a connection to a replicated database (goGuarded). */
+   not 0 on a connection to a replicated database (goGuarded). ask is not 0
+   on a connection whose program gave rules of its own (host_authorize),
+   but while the host prepares or runs a statement of its own. */
 struct goClassifyWord {
   int flags;
   int merging;
   sqlite3 *db;
   int guard;
+  int ask;
 };
 _Static_assert(__builtin_offsetof(struct goClassifyWord, merging) == 4, "goClassifyWord.merging");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, db) == 8, "goClassifyWord.db");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, guard) == 16, "goClassifyWord.guard");
+_Static_assert(__builtin_offsetof(struct goClassifyWord, ask) == 20, "goClassifyWord.ask");
 #define GO_MERGING 1
 #define GO_REFUSED 2
 
@@ -608,8 +615,16 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
     top->nErr++;
   }
   w->flags |= f;
+  /* The program's rules, after the driver's own: about the statements of
+     the program and those SQLite prepares for them, not about the host's
+     own, for which the host turns ask off. */
+  if (w->ask) return host_authorize(op, a, b, db, trigger);
   return SQLITE_OK;
 }
+
+/* go_db_config turns the boolean option op of sqlite3_db_config on db on
+   (on 1) or off (on 0). */
+int go_db_config(sqlite3 *db, int op, int on) { return sqlite3_db_config(db, op, on, (int *)0); }
 
 /* go_classify installs goClassify on db with the word it writes to. */
 int go_classify(sqlite3 *db, struct goClassifyWord *w) {
