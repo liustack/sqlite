@@ -205,14 +205,24 @@ type ConsumeStats struct {
 	// seconds after its context was cancelled. When the two are equal, it
 	// takes no message. A gauge.
 	Workers, StuckWorkers int64
-	// FailingSince is when the database began to fail for it: the zero
-	// time while it works, which it counts as again once what failed works
-	// again, reads once a read works, writes once a write works, and the
-	// result of a handler once it is written. LastError is the last error
-	// of the database since then, "" while it works.
-	FailingSince time.Time
-	LastError    string
+	// LastError is the last error of the database it met since it started,
+	// nil before the first, and kept once the database works again: in
+	// JSON, its text, or null. LastErrorAt is when it came, and Errors
+	// counts the statements of the database that failed for it, also those
+	// whose error OnError did not get. A Consume whose Errors grows between
+	// two reports cannot reach its database, and tries again by itself.
+	LastError   error
+	LastErrorAt time.Time
+	Errors      int64
 }
+
+// textError is an error that encodes as its text in JSON, for
+// ConsumeStats.LastError.
+type textError struct{ err error }
+
+func (e textError) Error() string                { return e.err.Error() }
+func (e textError) Unwrap() error                { return e.err }
+func (e textError) MarshalText() ([]byte, error) { return []byte(e.err.Error()), nil }
 
 // ReplicaStats is how replication of a file stands, as the Status of
 
@@ -267,10 +277,14 @@ func Stats() Report {
 	}
 	slices.SortStableFunc(r.Files, func(a, b FileStats) int { return strings.Compare(a.Path, b.Path) })
 	for _, c := range queuehook.Consumes() {
-		r.Consumes = append(r.Consumes, ConsumeStats{
+		s := ConsumeStats{
 			Path: c.Path, Table: c.Table, Queue: c.Queue, Sub: c.Sub, Dead: c.Dead,
-			Workers: int64(c.Workers), StuckWorkers: int64(c.Stuck), FailingSince: c.FailingSince, LastError: c.LastError,
-		})
+			Workers: int64(c.Workers), StuckWorkers: int64(c.Stuck), LastErrorAt: c.LastErrorAt, Errors: c.Errors,
+		}
+		if c.LastError != nil {
+			s.LastError = textError{c.LastError}
+		}
+		r.Consumes = append(r.Consumes, s)
 	}
 	return r
 }

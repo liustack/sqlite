@@ -213,11 +213,11 @@ type ConsumeState struct {
 	// Workers is how many workers it has, and Stuck how many of them are
 	// held by a handler that ran past MaxRun and did not return since.
 	Workers, Stuck int
-	// FailingSince is when the database began to fail for it, the zero
-	// time while it works, and LastError the last error of the database
-	// since then, "" while it works.
-	FailingSince time.Time
-	LastError    string
+	// LastError is the last error of the database it met, nil before the
+	// first, LastErrorAt when it came, and Errors how many it met.
+	LastError   error
+	LastErrorAt time.Time
+	Errors      int64
 }
 
 // Consuming adds a Consume of the queue, which state tells how it stands,

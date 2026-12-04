@@ -639,13 +639,12 @@ type consumer struct {
 	// freed gets a value when a message leaves held, or its worker.
 	freed chan struct{}
 	// failing is when the database began to fail, zero while it works,
-	// lastErr its last error and tries how many statements failed since.
+	// and tries how many statements failed since.
 	// open is the kinds of statements that failed and have not worked
 	// since, and openResults how many results of handlers failed and are
 	// not written (job.failedResult): the failure is over once neither is
 	// left (clear).
 	failing     time.Time
-	lastErr     error
 	tries       int
 	open        stmtKind
 	openResults int
@@ -653,6 +652,12 @@ type consumer struct {
 	// returns or as the database was closed (dropResult): the failure does
 	// not end, as the database never took that result.
 	gaveUp bool
+	// lastErr is the last error of the database, lastErrAt when it came,
+	// and errs how many came, for sqlite.Stats: kept once the database
+	// works again.
+	lastErr   error
+	lastErrAt time.Time
+	errs      int64
 	// stuck is how many workers are held by a handler that is stuck
 	// (job.stuck), and stuckScan when run last looked for new ones.
 	stuck     int
@@ -770,7 +775,8 @@ func (c *consumer) fail(err error) {
 		c.failing, c.tries = time.Now(), 0
 		c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: c.failing, Tries: 1, Err: err})
 	}
-	c.lastErr = err
+	c.lastErr, c.lastErrAt = err, time.Now()
+	c.errs++
 	c.tries++
 }
 
@@ -830,7 +836,7 @@ func (c *consumer) clear(k stmtKind) {
 		return
 	}
 	c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: c.failing, Tries: c.tries, Err: c.lastErr, Recovered: true, at: time.Now()})
-	c.failing, c.lastErr, c.tries = time.Time{}, nil, 0
+	c.failing, c.tries = time.Time{}, 0
 }
 
 // findStuck marks the handlers that became stuck since it last looked, and
@@ -872,11 +878,10 @@ func (c *consumer) findStuck(now bool) {
 func (c *consumer) state() queuehook.ConsumeState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s := queuehook.ConsumeState{Sub: c.cfg.sub, Dead: c.cfg.dead, Workers: c.cfg.workers, Stuck: c.stuck, FailingSince: c.failing}
-	if c.lastErr != nil {
-		s.LastError = c.lastErr.Error()
+	return queuehook.ConsumeState{
+		Sub: c.cfg.sub, Dead: c.cfg.dead, Workers: c.cfg.workers, Stuck: c.stuck,
+		LastError: c.lastErr, LastErrorAt: c.lastErrAt, Errors: c.errs,
 	}
-	return s
 }
 
 // closedDB says err is that of a database the program closed. err must be

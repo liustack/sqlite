@@ -1534,7 +1534,7 @@ func TestConsumeDiskFull(t *testing.T) {
 		t.Fatalf("%s handled with the disk full", b)
 	default:
 	}
-	if c := reportedConsume(t, path); c.FailingSince.IsZero() || !strings.Contains(c.LastError, "full") {
+	if c := reportedConsume(t, path); c.Errors == 0 || c.LastError == nil || !strings.Contains(c.LastError.Error(), "full") {
 		t.Fatalf("sqlite.Stats of the Consume: %+v, want it failing on a full disk", c)
 	}
 	full.Store(false)

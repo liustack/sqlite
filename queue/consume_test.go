@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1763,8 +1764,9 @@ func databaseErrors(t *testing.T, rs *reports) []*DatabaseError {
 // fails: it tries again, the result of a handler that returned too, and
 // goes on once the database works. Each message is handled once, the one
 // whose result waited too: its hold was not over. OnError hears once that
-// the database fails, and once that it works again, and sqlite.Stats shows
-// the failure while it lasts.
+// the database fails, and once that it works again. sqlite.Stats shows the
+// last error, when it came and how many statements failed, and keeps them
+// once the database works.
 func TestConsumeFails(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	db := openPath(t, path)
@@ -1794,8 +1796,13 @@ func TestConsumeFails(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond)
 	r.alive(t)
 	c := reportedConsume(t, path)
-	if c.FailingSince.IsZero() || time.Since(c.FailingSince) < time.Second || !strings.Contains(c.LastError, "disk is full") || c.Workers != 2 || c.StuckWorkers != 0 {
+	// The result is tried each 50ms at most: 1.5 seconds make more than 10.
+	if c.LastError == nil || !strings.Contains(c.LastError.Error(), "disk is full") || time.Since(c.LastErrorAt) > 500*time.Millisecond ||
+		c.Errors < 10 || c.Workers != 2 || c.StuckWorkers != 0 {
 		t.Fatalf("sqlite.Stats of the Consume: %+v, want it failing for more than a second", c)
+	}
+	if b, err := json.Marshal(c); err != nil || !strings.Contains(string(b), `"LastError":"`) || !strings.Contains(string(b), "disk is full") {
+		t.Fatalf("sqlite.Stats of the Consume in JSON: %s, %v, want LastError as its text", b, err)
 	}
 	if s, err := q.Stats(t.Context()); err != nil || len(s) != 1 || s[0].Held != 1 || s[0].Waiting != 10 {
 		t.Fatalf("Stats: %+v, %v, want the first held, its result not written, and the others waiting", s, err)
@@ -1815,11 +1822,14 @@ func TestConsumeFails(t *testing.T) {
 		t.Errorf("%d messages handled, want 11", len(handled))
 	}
 	mu.Unlock()
-	eventually(t, 5*time.Second, "the Consume no longer fails", func() bool {
-		c := consumesOf(q)[0]
-		return c.FailingSince.IsZero() && c.LastError == ""
-	})
 	eventually(t, 5*time.Second, "OnError hears the database works again", func() bool { return len(rs.errors()) == 2 })
+	// The last error stays, and no more come.
+	after := consumesOf(q)[0]
+	time.Sleep(200 * time.Millisecond)
+	if c := consumesOf(q)[0]; c.LastError == nil || !strings.Contains(c.LastError.Error(), "disk is full") ||
+		c.Errors != after.Errors || !c.LastErrorAt.Equal(after.LastErrorAt) || after.Errors < 10 {
+		t.Fatalf("the Consume once the database works: %+v, then %+v, want the last error kept and no new one", after, c)
+	}
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -1970,7 +1980,7 @@ func TestConsumeStartFails(t *testing.T) {
 	}))
 	time.Sleep(time.Second)
 	r.alive(t)
-	if c := consumesOf(q); len(c) != 1 || c[0].FailingSince.IsZero() || !strings.Contains(c[0].LastError, "no such table") {
+	if c := consumesOf(q); len(c) != 1 || c[0].Errors == 0 || c[0].LastError == nil || !strings.Contains(c[0].LastError.Error(), "no such table") {
 		t.Fatalf("the Consume as it starts: %+v, want it failing", c)
 	}
 	rename("hidden", defaultTable+"_subs")
@@ -2515,11 +2525,6 @@ func TestFailureOverWhenNothingToTake(t *testing.T) {
 		errs := databaseErrors(t, rs)
 		return len(errs) == 2 && errs[1].Recovered
 	})
-	for _, c := range consumesOf(q) {
-		if !c.FailingSince.IsZero() {
-			t.Fatalf("a Consume still fails: %+v", c)
-		}
-	}
 }
 
 // A take that fails is over only once a take works, or once no message is
@@ -2554,9 +2559,6 @@ func TestTakeFailureNotOverByRenewal(t *testing.T) {
 	eventually(t, 5*time.Second, "the hold of a is renewed", func() bool { return renewals.Load() >= before+5 })
 	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Recovered {
 		t.Fatalf("OnError got %v, want the failure as it began, and not its end", errs)
-	}
-	if c := consumesOf(q); len(c) != 1 || c[0].FailingSince.IsZero() {
-		t.Fatalf("Stats shows %+v, want the Consume failing", c)
 	}
 	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 0`); n != 1 {
 		t.Fatalf("%d messages wait untaken, want b", n)
@@ -2594,11 +2596,6 @@ func TestCleanFailureOverByAnyRound(t *testing.T) {
 		errs := databaseErrors(t, rs)
 		return len(errs) == 2 && errs[1].Recovered
 	})
-	for _, c := range consumesOf(q) {
-		if !c.FailingSince.IsZero() {
-			t.Fatalf("a Consume still fails: %+v", c)
-		}
-	}
 }
 
 // When the read of the messages a give-back left held fails partway,

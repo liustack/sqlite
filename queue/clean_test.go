@@ -622,7 +622,7 @@ func TestCleanFailsTold(t *testing.T) {
 		errs := databaseErrors(t, rs)
 		return len(errs) == 1 && strings.Contains(errs[0].Err.Error(), "no drop")
 	})
-	if c := consumesOf(q); len(c) != 1 || c[0].FailingSince.IsZero() {
+	if c := consumesOf(q); len(c) != 1 || c[0].LastError == nil || !strings.Contains(c[0].LastError.Error(), "no drop") {
 		t.Fatalf("the Consume: %+v, want it failing", c)
 	}
 	if _, err := db.Exec(`DROP TRIGGER no_drop`); err != nil {

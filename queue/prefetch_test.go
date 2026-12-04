@@ -381,7 +381,7 @@ func TestPrefetchGiveBackNotWorked(t *testing.T) {
 	})
 	time.Sleep(500 * time.Millisecond)
 	r.alive(t)
-	if c := consumesOf(q); len(c) != 1 || c[0].FailingSince.IsZero() || !strings.Contains(c[0].LastError, "renewal refused") {
+	if c := consumesOf(q); len(c) != 1 || c[0].LastError == nil || !strings.Contains(c[0].LastError.Error(), "renewal refused") {
 		t.Fatalf("the Consume: %+v, want it failing", c)
 	}
 	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Recovered {

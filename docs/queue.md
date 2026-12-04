@@ -392,7 +392,7 @@ Each cleanup round (below) counts these same fields. `sqlite.Stats()` returns wh
 | --- | --- |
 | `Path`, `Table`, `Queue`, `Sub`, `Dead` | The file, the table and the queue of the `Consume`, its subscription, and whether it hands out dead messages. |
 | `Workers`, `StuckWorkers` | How many workers it has, and how many are held by a handler that ran past `MaxRun` and has not returned 30 seconds after its context was cancelled. When the two are equal, it takes no message. |
-| `FailingSince`, `LastError` | When the database began to fail for it, and the last error since. The zero time and `""` while the database works, which it counts as again once what failed works again ([Errors](#errors)). |
+| `LastError`, `LastErrorAt`, `Errors` | The last error of the database it met, `nil` before the first, when it came, and how many statements of the database failed for it since it started. They stay once the database works again: an `Errors` that grows between two looks says the database fails now ([Errors](#errors)). |
 
 ## What the queue keeps, and for how long
 

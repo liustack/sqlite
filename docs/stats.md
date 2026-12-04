@@ -64,7 +64,7 @@ A queue's numbers come from its last cleanup round, which runs at most once a mi
 | `Path`, `Table`, `Queue` | The file of the queue, the table of its messages, and its name. |
 | `Sub`, `Dead` | The subscription the `Consume` handles, `""` for the default one, and whether it hands out dead messages. |
 | `Workers`, `StuckWorkers` | How many workers it has, and how many are held by a handler that ran past `MaxRun` and has not returned 30 seconds after its context was cancelled. A gauge. |
-| `FailingSince`, `LastError` | When the database began to fail for it, and the last error since. The zero time and `""` while the database works. It counts as working again once each kind of statement that failed works again: reads once a read works, takes once a take works, renewals of the holds once a renewal works, and the result of a handler once it is written ([queue.md](queue.md#errors)). |
+| `LastError`, `LastErrorAt`, `Errors` | The last error of the database it met, when it came, and how many statements of the database failed for it since it started. `LastError` is `null` before the first error, its text in JSON, and stays once the database works again. `Consume` tries again by itself after each ([queue.md](queue.md#errors)). |
 
 ## Reading it
 
@@ -76,7 +76,7 @@ A queue's numbers come from its last cleanup round, which runs at most once a mi
 - `Misses` that grow as fast as `Hits` come from queries whose SQL differs each time, such as `IN` lists of different lengths.
 - A `WAL.SizeBytes` that keeps growing means reads hold the WAL: see [wal-growth.md](wal-growth.md).
 - A growing `OldestWaitTime` on a queue means no `Consume` is keeping up with the subscription.
-- A `Consume` with a `FailingSince` set cannot reach its database: it tries again by itself, and `LastError` says why. One whose `StuckWorkers` equals its `Workers` takes no message until a handler returns ([queue.md](queue.md#errors)).
+- A `Consume` whose `Errors` grows between two reports cannot reach its database, or cannot run some of its statements: it tries again by itself, and `LastError` says why. One whose `StuckWorkers` equals its `Workers` takes no message until a handler returns ([queue.md](queue.md#errors)).
 - A replica whose `UploadedTXID` stays behind `StagedTXID` while `PendingBytes` grows cannot reach its store: `UploadError` says why.
 
 ## What it leaves out
