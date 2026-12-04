@@ -38,9 +38,6 @@ func attachOpen(ctx context.Context, path string, committed func(frames, salt ui
 	if err != nil {
 		return nil, err
 	}
-	// Written through an earlier write lock of the file: looked up before
-	// writeLocks, as it may read the file system.
-	before := wasWritten(identify(path, file))
 	writeLocks.Lock()
 	l := findWriteLock(file)
 	if l == nil {
@@ -50,6 +47,14 @@ func attachOpen(ctx context.Context, path string, committed func(frames, salt ui
 	// while it is waited for.
 	l.refs++
 	writeLocks.Unlock()
+	// Written through an earlier write lock of the file, which its last
+	// connection retired: looked up once l has its reference, so that a
+	// write after the lookup is one of l (wrote). Without writeLocks, as it
+	// may read the file system.
+	before := wasWritten(identify(path, file))
+	if writtenLookedUp != nil {
+		writtenLookedUp()
+	}
 	if err := l.acquire(ctx, math.MaxInt64); err != nil {
 		closeWriteLock(l, nil)
 		return nil, err
@@ -133,7 +138,6 @@ func follow(ctx context.Context, path string) (unfollow func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	before := wasWritten(identify(path, file))
 	writeLocks.Lock()
 	l := findWriteLock(file)
 	if l == nil {
@@ -141,6 +145,11 @@ func follow(ctx context.Context, path string) (unfollow func(), err error) {
 	}
 	l.refs++
 	writeLocks.Unlock()
+	// As in attachOpen: once l has its reference.
+	before := wasWritten(identify(path, file))
+	if writtenLookedUp != nil {
+		writtenLookedUp()
+	}
 	if err := l.acquire(ctx, math.MaxInt64); err != nil {
 		closeWriteLock(l, nil)
 		return nil, err
@@ -560,3 +569,7 @@ func wasWritten(id fileID) bool {
 	})
 	return slices.ContainsFunc(written.files, id.same)
 }
+
+// writtenLookedUp, when set by a test, runs once AttachOpen or Follow
+// looked up the files written.
+var writtenLookedUp func()

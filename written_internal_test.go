@@ -77,3 +77,50 @@ func TestWroteRecordInodeReuse(t *testing.T) {
 		}
 	}
 }
+
+// A write that commits and lets go of the file's last connection while
+// AttachOpen and Follow look up the files written still fails them: the
+// lookup comes once the attach holds the file's write lock, which then
+// stays.
+func TestWroteRecordWhileAttaching(t *testing.T) {
+	for _, follow := range []bool{false, true} {
+		name := filepath.Join(t.TempDir(), "x.db")
+		db, err := Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Ping(); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		path := name
+		if p, err := filepath.EvalSymlinks(name); err == nil {
+			path = p
+		}
+		writtenLookedUp = func() {
+			writtenLookedUp = nil
+			db, err := Open(name)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer db.Close()
+			if _, err := db.Exec("CREATE TABLE t(x)"); err != nil {
+				t.Error(err)
+			}
+		}
+		var end func()
+		if follow {
+			end, err = replhook.Follow(context.Background(), path)
+		} else {
+			end, err = replhook.AttachOpen(context.Background(), path, nil, nil)
+		}
+		writtenLookedUp = nil
+		if err == nil {
+			end()
+			t.Fatalf("follow %v: a write as the attach looked up the files written went unseen", follow)
+		} else if !errors.Is(err, replhook.ErrWritten) {
+			t.Fatal(err)
+		}
+	}
+}
