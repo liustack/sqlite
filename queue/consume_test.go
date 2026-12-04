@@ -310,41 +310,43 @@ func TestConsumeOptions(t *testing.T) {
 }
 
 // A message whose handler returns nil is handled once and deleted. The
-// handler gets its ID, body, attempt and time of publishing.
+// handler gets its ID, body, attempt and time of publishing. Consume then
+// returns at once after its context ended (trials).
 func TestConsume(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	before := time.Now()
-	for _, b := range []string{"a", "b", "c"} {
-		publish(t, q, b)
-	}
-	after := time.Now()
-	var mu sync.Mutex
-	var got []Message
-	r := consume(t, q, func(ctx context.Context, m *Message) error {
-		mu.Lock()
-		got = append(got, *m)
-		mu.Unlock()
-		return nil
-	})
-	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
-	start := time.Now()
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatalf("Consume after its context ended: %v", err)
-	}
-	if took := time.Since(start); took > 100*time.Millisecond {
-		t.Fatalf("Consume with no handler running returned %v after its context ended, want at once", took)
-	}
-	slices.SortFunc(got, func(a, b Message) int { return int(a.ID - b.ID) })
-	if len(got) != 3 {
-		t.Fatalf("%d messages handled, want 3: %+v", len(got), got)
-	}
-	for i, m := range got {
-		if m.ID != int64(i+1) || string(m.Body) != string(rune('a'+i)) || m.Attempt != 1 ||
-			m.PublishedAt.Before(before.Truncate(time.Millisecond)) || m.PublishedAt.After(after) {
-			t.Errorf("message %d: %+v", i, m)
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		before := time.Now()
+		for _, b := range []string{"a", "b", "c"} {
+			publish(t, q, b)
 		}
-	}
+		after := time.Now()
+		var mu sync.Mutex
+		var got []Message
+		r := consume(t, q, func(ctx context.Context, m *Message) error {
+			mu.Lock()
+			got = append(got, *m)
+			mu.Unlock()
+			return nil
+		})
+		eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+		start := time.Now()
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatalf("Consume after its context ended: %v", err)
+		}
+		tr.late("Consume with no handler running returned after its context ended", start, time.Now(), 0, 100*time.Millisecond)
+		slices.SortFunc(got, func(a, b Message) int { return int(a.ID - b.ID) })
+		if len(got) != 3 {
+			t.Fatalf("%d messages handled, want 3: %+v", len(got), got)
+		}
+		for i, m := range got {
+			if m.ID != int64(i+1) || string(m.Body) != string(rune('a'+i)) || m.Attempt != 1 ||
+				m.PublishedAt.Before(before.Truncate(time.Millisecond)) || m.PublishedAt.After(after) {
+				t.Errorf("message %d: %+v", i, m)
+			}
+		}
+	})
 }
 
 // Messages are taken oldest first: by when they come due, then by the order
@@ -1735,40 +1737,44 @@ func slowWALSync(t *testing.T, db *sql.DB, on *atomic.Bool, d time.Duration) {
 	t.Cleanup(func() { vfs.SetFault(nil) })
 }
 
-// When the database is closed, Consume returns at once, and cancels the
-// handlers that run.
+// When the database is closed, Consume returns at once (trials), and
+// cancels the handlers that run.
 func TestConsumeClosed(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	publish(t, q, "x")
-	cancelled := make(chan error, 1)
-	r := consume(t, q, func(ctx context.Context, m *Message) error {
-		<-ctx.Done()
-		cancelled <- context.Cause(ctx)
-		return ctx.Err()
-	})
-	eventually(t, 5*time.Second, "the message is taken", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 1
-	})
-	start := time.Now()
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	err := r.wait(t, 5*time.Second)
-	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "database is closed") || took > 1500*time.Millisecond {
-		t.Fatalf("Consume when the database is closed: %v after %v", err, took)
-	}
-	select {
-	case cause := <-cancelled:
-		if !errors.Is(cause, errClosed) {
-			t.Fatalf("the handler was cancelled by %v", cause)
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		publish(t, q, "x")
+		cancelled := make(chan error, 1)
+		r := consume(t, q, func(ctx context.Context, m *Message) error {
+			<-ctx.Done()
+			cancelled <- context.Cause(ctx)
+			return ctx.Err()
+		})
+		eventually(t, 5*time.Second, "the message is taken", func() bool {
+			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 1
+		})
+		start := time.Now()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("the handler was not cancelled")
-	}
-	if err := q.Consume(t.Context(), func(context.Context, *Message) error { return nil }); err == nil || !strings.Contains(err.Error(), "database is closed") {
-		t.Fatalf("Consume on a closed database: %v", err)
-	}
+		err := r.wait(t, 5*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Fatalf("Consume when the database is closed: %v", err)
+		}
+		tr.late("Consume returned after the database was closed", start, time.Now(), 0, 1500*time.Millisecond)
+		select {
+		case cause := <-cancelled:
+			if !errors.Is(cause, errClosed) {
+				t.Fatalf("the handler was cancelled by %v", cause)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("the handler was not cancelled")
+		}
+		if err := q.Consume(t.Context(), func(context.Context, *Message) error { return nil }); err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Fatalf("Consume on a closed database: %v", err)
+		}
+	})
 }
 
 // failWrites makes each write of the table of messages fail, as on a full
@@ -2050,91 +2056,94 @@ func TestConsumeStartFails(t *testing.T) {
 }
 
 // A take that waits for the write lock as ctx ends does not run, and
-// Consume does not wait for it: it returns at once, while a transaction of
-// the program holds the lock for longer. The message was never taken.
+// Consume does not wait for it: it returns at once (trials), while a
+// transaction of the program holds the lock for longer. The message was
+// never taken.
 func TestConsumeEndsTaking(t *testing.T) {
-	db := openDB(t, "_pragma=busy_timeout(10000)")
-	q := newQueue(t, db, "jobs")
-	publish(t, q, "x")
-	tx, err := db.Begin() // holds the write lock
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	r := consume(t, q, func(context.Context, *Message) error {
-		t.Error("a message was handled after Consume stopped")
-		return nil
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t, "_pragma=busy_timeout(10000)")
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		publish(t, q, "x")
+		tx, err := db.Begin() // holds the write lock
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		r := consume(t, q, func(context.Context, *Message) error {
+			t.Error("a message was handled after Consume stopped")
+			return nil
+		})
+		time.Sleep(300 * time.Millisecond) // the take waits for the lock
+		start := time.Now()
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		tr.late("Consume returned after its context ended, with its take waiting for the write lock,", start, time.Now(), 0, time.Second)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		var state, attempt int
+		if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		if state != stateWaiting || attempt != 0 {
+			t.Fatalf("the message is in state %d, attempt %d, want waiting (0), never taken", state, attempt)
+		}
 	})
-	time.Sleep(300 * time.Millisecond) // the take waits for the lock
-	start := time.Now()
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("Consume returned %v after its context ended, with its take waiting for the write lock", took)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	var state, attempt int
-	if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
-		t.Fatal(err)
-	}
-	if state != stateWaiting || attempt != 0 {
-		t.Fatalf("the message is in state %d, attempt %d, want waiting (0), never taken", state, attempt)
-	}
 }
 
 // A take that waits in a batch of group commit as ctx ends, behind a write
 // of the program that calls a Go function that does not return, does not
-// run, and Consume returns at once. The write of the program commits once
-// the function returns, and the message was never taken.
+// run, and Consume returns at once (trials). The write of the program
+// commits once the function returns, and the message was never taken.
 func TestStopLeavesTakeInBatch(t *testing.T) {
-	db, b := blockingDB(t)
-	q := newQueue(t, db, "jobs")
-	publish(t, q, "m")
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS counts (n INTEGER NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := db.Begin() // holds the write lock
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrote := make(chan error, 1)
-	go func() {
-		_, err := db.Exec(`INSERT INTO counts VALUES (ifnull(block(), 1))`)
-		wrote <- err
-	}()
-	time.Sleep(100 * time.Millisecond) // the write of the program waits first
-	r := consume(t, q, func(context.Context, *Message) error {
-		t.Error("a message was handled after Consume stopped")
-		return nil
+	trials(t, func(t *testing.T, tr *trial) {
+		db, b := blockingDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		publish(t, q, "m")
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS counts (n INTEGER NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := db.Begin() // holds the write lock
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrote := make(chan error, 1)
+		go func() {
+			_, err := db.Exec(`INSERT INTO counts VALUES (ifnull(block(), 1))`)
+			wrote <- err
+		}()
+		time.Sleep(100 * time.Millisecond) // the write of the program waits first
+		r := consume(t, q, func(context.Context, *Message) error {
+			t.Error("a message was handled after Consume stopped")
+			return nil
+		})
+		time.Sleep(200 * time.Millisecond) // the take waits behind it
+		committed := make(chan error, 1)
+		go func() { committed <- tx.Commit() }() // runs the batch
+		recv(t, b.in, "the write of the program runs")
+		start := time.Now()
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		tr.late("Consume returned after its context ended, with its take waiting behind a Go function,", start, time.Now(), 0, time.Second)
+		close(b.release)
+		if err := recv(t, wrote, "the write of the program returns"); err != nil {
+			t.Fatalf("the write of the program: %v", err)
+		}
+		if err := recv(t, committed, "the transaction commits"); err != nil {
+			t.Fatal(err)
+		}
+		var state, attempt int
+		if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
+			t.Fatal(err)
+		}
+		if state != stateWaiting || attempt != 0 {
+			t.Fatalf("the message is in state %d, attempt %d, want waiting (0), never taken", state, attempt)
+		}
 	})
-	time.Sleep(200 * time.Millisecond) // the take waits behind it
-	committed := make(chan error, 1)
-	go func() { committed <- tx.Commit() }() // runs the batch
-	recv(t, b.in, "the write of the program runs")
-	start := time.Now()
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("Consume returned %v after its context ended, with its take waiting behind a Go function", took)
-	}
-	close(b.release)
-	if err := recv(t, wrote, "the write of the program returns"); err != nil {
-		t.Fatalf("the write of the program: %v", err)
-	}
-	if err := recv(t, committed, "the transaction commits"); err != nil {
-		t.Fatal(err)
-	}
-	var state, attempt int
-	if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
-		t.Fatal(err)
-	}
-	if state != stateWaiting || attempt != 0 {
-		t.Fatalf("the message is in state %d, attempt %d, want waiting (0), never taken", state, attempt)
-	}
 }
 
 // With every connection of the pool taken, a write of Consume waits for
@@ -2185,27 +2194,28 @@ func TestWriteWaitsForConnection(t *testing.T) {
 }
 
 // Once ctx ended, Consume does not wait for a connection to look for
-// messages either.
+// messages either (trials).
 func TestConsumeEndsLooking(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	db.SetMaxOpenConns(1)
-	r := consume(t, q, func(context.Context, *Message) error { return nil },
-		timed(func(t *timing) { t.poll = 50 * time.Millisecond }))
-	time.Sleep(100 * time.Millisecond) // Consume started and looks each poll
-	tx, err := db.Begin()              // holds the one connection
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	time.Sleep(200 * time.Millisecond) // Consume waits for the connection
-	start := time.Now()
-	if err := r.stop(t, 10*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("Consume returned %v after its context ended", took)
-	}
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		db.SetMaxOpenConns(1)
+		r := consume(t, q, func(context.Context, *Message) error { return nil },
+			timed(func(t *timing) { t.poll = 50 * time.Millisecond }))
+		time.Sleep(100 * time.Millisecond) // Consume started and looks each poll
+		tx, err := db.Begin()              // holds the one connection
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		time.Sleep(200 * time.Millisecond) // Consume waits for the connection
+		start := time.Now()
+		if err := r.stop(t, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		tr.late("Consume returned after its context ended", start, time.Now(), 0, time.Second)
+	})
 }
 
 // A handler that returns while Consume waits for a connection to see
@@ -2251,9 +2261,9 @@ func TestStuckAfterPing(t *testing.T) {
 }
 
 // When the database is closed while each worker is busy, Consume returns
-// within a poll and cancels the handlers: also when each handler ran past
-// MaxRun, so that there is no hold to renew, and when each worker counts
-// as stuck.
+// within a poll (trials) and cancels the handlers: also when each handler
+// ran past MaxRun, so that there is no hold to renew, and when each worker
+// counts as stuck.
 func TestConsumeClosedBusy(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -2262,41 +2272,45 @@ func TestConsumeClosedBusy(t *testing.T) {
 	}{{"busy", false, 0}, {"past MaxRun", true, time.Hour}, {"stuck", true, 10 * time.Millisecond}} {
 		stuck := c.stuck
 		t.Run(c.name, func(t *testing.T) {
-			db := openDB(t)
-			q := newQueue(t, db, "jobs")
-			publish(t, q, "x")
-			release := make(chan struct{})
-			defer close(release)
-			cancelled := make(chan error, 1)
-			opts := []ConsumeOption{Workers(1)}
-			if stuck {
-				opts = append(opts, MaxRun(50*time.Millisecond), timed(func(t *timing) { t.stuck = c.counts }))
-			}
-			r := consume(t, q, func(ctx context.Context, m *Message) error {
+			trials(t, func(t *testing.T, tr *trial) {
+				db := openDB(t)
+				tr.watch(t, db)
+				q := newQueue(t, db, "jobs")
+				publish(t, q, "x")
+				release := make(chan struct{})
+				defer close(release)
+				cancelled := make(chan error, 1)
+				opts := []ConsumeOption{Workers(1)}
+				if stuck {
+					opts = append(opts, MaxRun(50*time.Millisecond), timed(func(t *timing) { t.stuck = c.counts }))
+				}
+				r := consume(t, q, func(ctx context.Context, m *Message) error {
+					if !stuck {
+						<-ctx.Done()
+						cancelled <- context.Cause(ctx)
+					}
+					<-release
+					return nil
+				}, opts...)
+				eventually(t, 5*time.Second, "the message is taken", func() bool {
+					return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 1
+				})
+				time.Sleep(100 * time.Millisecond) // past MaxRun
+				start := time.Now()
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				err := r.wait(t, 5*time.Second)
+				if err == nil || !strings.Contains(err.Error(), "database is closed") {
+					t.Fatalf("Consume when the database is closed: %v", err)
+				}
+				tr.late("Consume returned after the database was closed (within a poll)", start, time.Now(), 0, 1500*time.Millisecond)
 				if !stuck {
-					<-ctx.Done()
-					cancelled <- context.Cause(ctx)
+					if cause := recv(t, cancelled, "the handler is cancelled"); !errors.Is(cause, errClosed) {
+						t.Fatalf("the handler was cancelled by %v", cause)
+					}
 				}
-				<-release
-				return nil
-			}, opts...)
-			eventually(t, 5*time.Second, "the message is taken", func() bool {
-				return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 1
 			})
-			time.Sleep(100 * time.Millisecond) // past MaxRun
-			start := time.Now()
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			err := r.wait(t, 5*time.Second)
-			if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "database is closed") || took > 1500*time.Millisecond {
-				t.Fatalf("Consume when the database is closed: %v after %v, want it within a poll", err, took)
-			}
-			if !stuck {
-				if cause := recv(t, cancelled, "the handler is cancelled"); !errors.Is(cause, errClosed) {
-					t.Fatalf("the handler was cancelled by %v", cause)
-				}
-			}
 		})
 	}
 }
