@@ -361,6 +361,14 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if err != nil {
 		return nil, err
 	}
+	// SQLite keeps a WAL for each name of the file, and the lock of the
+	// staging is by name: a process that opened another name would
+	// replicate the file too, from a WAL of its own.
+	if n, err := links(name, file); err != nil {
+		return nil, err
+	} else if n > 1 {
+		return nil, fmt.Errorf("replica: %s has %d names (hard links): a replicated database has one, remove the others", name, n)
+	}
 	running.Lock()
 	for _, n := range running.dbs {
 		if os.SameFile(file, n.file) {

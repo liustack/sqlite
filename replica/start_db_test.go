@@ -1307,3 +1307,20 @@ func TestStartStaleFillMark(t *testing.T) {
 		t.Fatalf("the database: %d %v", x, err)
 	}
 }
+
+// A database file with another name (a hard link) is refused: SQLite keeps
+// a WAL and a lock of the staging for each name, so a process that opens
+// it by the other name would replicate it too.
+func TestStartRefusesHardLink(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	if err := os.Link(name, name+"-alias"); err != nil {
+		t.Skip(err)
+	}
+	db := openApp(t, name)
+	err := Start(context.Background(), db, cfg.store(), cfg.options()...)
+	if err == nil || !strings.Contains(err.Error(), "2 names") {
+		t.Fatalf("Start of a file with two names: %v", err)
+	}
+}
