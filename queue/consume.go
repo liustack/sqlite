@@ -644,6 +644,10 @@ type consumer struct {
 	tries       int
 	open        stmtKind
 	openResults int
+	// gaveUp says that Consume gave up on a result that failed, as it
+	// returns or as the database was closed (dropResult): the failure does
+	// not end, as the database never took that result.
+	gaveUp bool
 	// stuck is how many workers are held by a handler that is stuck
 	// (job.stuck), and stuckScan when run last looked for new ones.
 	stuck     int
@@ -788,7 +792,8 @@ func (c *consumer) nothingDue() {
 }
 
 // wroteResult notes that the result of j is written, a write that worked,
-// and dropResult that it will not be, as Consume returns.
+// and dropResult that it will not be, as Consume returns or as the database
+// was closed: a result that failed then keeps the failure on (gaveUp).
 func (c *consumer) wroteResult(j *job) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -799,8 +804,10 @@ func (c *consumer) wroteResult(j *job) {
 func (c *consumer) dropResult(j *job) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if j.failedResult {
+		c.gaveUp = true
+	}
 	c.unresult(j)
-	c.clear(0)
 }
 
 // unresult takes the result of j out of those that failed. c.mu is held.
@@ -816,10 +823,11 @@ func (c *consumer) unresult(j *job) {
 // is over, and OnError gets a *DatabaseError that says so. While a write
 // that failed has no write after it to try, as when no message is left to
 // handle, the failure goes on: a full disk is not told over before a write
-// works. c.mu is held.
+// works. Once Consume gave up on a result that failed, the failure is
+// never over. c.mu is held.
 func (c *consumer) clear(k stmtKind) {
 	c.open &^= k
-	if c.failing.IsZero() || c.open != 0 || c.openResults > 0 {
+	if c.failing.IsZero() || c.open != 0 || c.openResults > 0 || c.gaveUp {
 		return
 	}
 	c.notes.add(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Since: c.failing, Tries: c.tries, Err: c.lastErr, Recovered: true, at: time.Now()})

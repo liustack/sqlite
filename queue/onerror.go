@@ -47,7 +47,10 @@ import (
 // context ends, but f must not wait for Consume to return. As it returns,
 // Consume waits for the calls of f that run, and makes no new call of the
 // goroutine of its own: a *DatabaseError or a *StuckError that still
-// waits is dropped. An f that never returns keeps Consume from returning.
+// waits is dropped. When it returns while the database fails, the
+// failure has no end: the last *DatabaseError says that the database
+// fails, and each result Consume gave up on has its *MessageError with
+// NotWritten. An f that never returns keeps Consume from returning.
 // A panic in f is not recovered: it ends the program, as a panic in any
 // goroutine does.
 func OnError(f func(error)) ConsumeOption {

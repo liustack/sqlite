@@ -2414,6 +2414,52 @@ func TestResultNotWrittenAtStop(t *testing.T) {
 	}
 }
 
+// A result that Consume gives up on as it returns, while the database
+// fails to take it, does not end the failure: OnError hears that the result
+// was not written, and not that the database works again.
+func TestGiveUpResultNotRecovered(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "m")
+	if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	began, recovered := make(chan struct{}, 1), make(chan struct{}, 1)
+	var notWritten atomic.Bool
+	r := consume(t, q, func(context.Context, *Message) error { return nil }, Workers(1), OnError(func(err error) {
+		var d *DatabaseError
+		var m *MessageError
+		switch {
+		case errors.As(err, &d) && d.Recovered:
+			recovered <- struct{}{}
+		case errors.As(err, &d):
+			began <- struct{}{}
+		case errors.As(err, &m) && m.NotWritten:
+			notWritten.Store(true)
+			// Consume does not return before this does: a recovery told as
+			// the result was given up comes in the meantime.
+			select {
+			case <-recovered:
+				t.Error("OnError heard the database works again, while it still fails to take the result")
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	}), timed(func(t *timing) {
+		shortRetry(t)
+		t.shutdown, t.cancelled = 40*time.Millisecond, 30*time.Millisecond
+	}))
+	recv(t, began, "the result fails")
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatalf("Consume returned %v", err)
+	}
+	if !notWritten.Load() {
+		t.Fatal("OnError did not hear that the result was not written")
+	}
+	if s, _ := stateOf(t, db, 1); s != stateTaken {
+		t.Fatalf("the message is in state %d, want still taken", s)
+	}
+}
+
 // While the result of a handler cannot be written, the database fails for
 // Consume, also when renewals work in between, however long between two
 // tries of the result: OnError hears once that it began, and not that it
