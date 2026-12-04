@@ -283,9 +283,6 @@ func (r *replicator) putFile(ctx context.Context, level int, name string) error 
 	} else if err != nil {
 		return err
 	}
-	if level == 0 {
-		r.mark(h)
-	}
 	r.addFile(remoteFile{level: level, min: h.MinTXID, max: h.MaxTXID, key: key, size: st.Size(), modified: r.sched.now()})
 	r.top = max(r.top, h.MaxTXID)
 	r.setStatus(func(s *State) {

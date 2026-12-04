@@ -490,14 +490,6 @@ func DropFill(path string) error {
 	return syncDir(filepath.Dir(fillName(path)))
 }
 
-// WALEnd is where in the WAL the staged file of header h ends: the salt of
-// the WAL generation as the driver reads it (csqlite.Conn.WALNow), and the
-// last frame of that generation the file holds.
-func WALEnd(h ltx.Header) (salt, frame uint32) {
-	s, end := walPos(h)
-	return binary.NativeEndian.Uint32(s[:4]), end
-}
-
 // StagedFiles are the staged files of the capturer, in TXID order (their
 // headers and trailers, not checked).
 func (c *Capturer) StagedFiles() ([]StagedFile, error) { return stagedFiles(c.dir) }

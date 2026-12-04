@@ -241,9 +241,6 @@ type replicator struct {
 
 	mu     sync.Mutex
 	status State
-	// marks is how far each of the last generations of the WAL was
-	// uploaded, for the state file, under mu.
-	marks []walMark
 	// failing says the last upload failed, and failedAt is when the last
 	// EventUploadFailed went, under mu.
 	failing  bool
@@ -619,7 +616,6 @@ func (r *replicator) resume(ctx context.Context, lk *capture.StagingLock) error 
 		// What the other process uploaded, until verify knows.
 		uploaded = ltx.TXID(old.Latest)
 		r.status.Latest = Point{TXID: old.Latest, Time: old.LatestTime}
-		r.marks = old.WAL
 	}
 	r.status.Phase = PhaseReplicating
 	if err := r.writeState(phaseStarting); err != nil {
@@ -759,8 +755,8 @@ func find(ctx context.Context, db *sql.DB) (*node, error) {
 // p holds every commit made before the call. Use it before answering a
 // request whose write must not be lost with the machine.
 //
-// In a process that follows another, Sync waits until that process
-// uploaded the commits of this one, and makes no request.
+// Sync runs in the process that replicates the database. In a process that
+// follows another of the machine, it fails at once with ErrNotReplicator.
 func Sync(ctx context.Context, db *sql.DB) (p Point, err error) {
 	n, err := find(ctx, db)
 	if err != nil {
@@ -770,38 +766,20 @@ func Sync(ctx context.Context, db *sql.DB) (p Point, err error) {
 }
 
 func (n *node) sync(ctx context.Context) (Point, error) {
-	frames, salt, committed := replhook.LastCommit(n.name)
-	for {
-		if r := n.holder(); r != nil {
-			if err := r.Sync(ctx); err != nil {
-				return Point{}, err
-			}
-			return r.Status().Latest, nil
-		}
-		st, ok, err := readStateFile(n.name)
-		live := err == nil && ok && st.live()
-		if live && (!committed || covers(st.WAL, salt, frames)) {
-			return Point{TXID: st.Latest, Time: st.LatestTime}, nil
-		}
-		select {
-		case <-ctx.Done():
-			if live {
-				if herr := st.err(); herr != nil {
-					return Point{}, fmt.Errorf("replica: pid %d, which replicates %s, has not uploaded the last commit of this process: %w: %w", st.PID, n.name, ctx.Err(), herr)
-				}
-				return Point{}, fmt.Errorf("replica: pid %d, which replicates %s, has not uploaded the last commit of this process: %w", st.PID, n.name, ctx.Err())
-			}
-			return Point{}, fmt.Errorf("replica: no process replicates %s now: %w", n.name, ctx.Err())
-		case <-n.stop.Done():
-			return Point{}, errClosed
-		case <-time.After(syncPoll):
-		}
+	r := n.holder()
+	if r == nil {
+		return Point{}, fmt.Errorf("%w: %s", ErrNotReplicator, n.name)
 	}
+	if err := r.Sync(ctx); err != nil {
+		return Point{}, err
+	}
+	return r.Status().Latest, nil
 }
 
-// syncPoll is how often Sync in a process that follows reads the state
-// file.
-const syncPoll = 20 * time.Millisecond
+// ErrNotReplicator is the error of Sync in a process that follows another
+// process of the machine, which uploads the writes of both: call Sync in
+// the process that replicates the database (State.Replicator).
+var ErrNotReplicator = errors.New("replica: another process of this machine replicates the database: call Sync in that process")
 
 // Status is where replication of the database of db is now. In a process
 // that follows another, it is what that process last wrote in the state
@@ -866,9 +844,6 @@ func (r *replicator) writeStateHeld() error {
 		st = r.status
 		r.mu.Unlock()
 	}
-	r.mu.Lock()
-	s.WAL = append([]walMark(nil), r.marks...)
-	r.mu.Unlock()
 	s.Latest, s.LatestTime, s.Pending = st.Latest.TXID, st.Latest.Time, st.Pending
 	if st.Lag > 0 {
 		s.Oldest = time.Now().Add(-st.Lag).UnixMilli()
@@ -877,15 +852,6 @@ func (r *replicator) writeStateHeld() error {
 		s.ErrKind, s.Err = errKind(st.Err), st.Err.Error()
 	}
 	return writeStateFile(r.name, s)
-}
-
-// mark notes that the staged file of header h is uploaded, for the state
-// file.
-func (r *replicator) mark(h ltx.Header) {
-	salt, frame := capture.WALEnd(h)
-	r.mu.Lock()
-	r.marks = addMark(r.marks, salt, frame, uint64(h.MaxTXID))
-	r.mu.Unlock()
 }
 
 // stats is Status for sqlite.Stats.

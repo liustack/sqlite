@@ -388,12 +388,11 @@ func TestNonHolderStatus(t *testing.T) {
 	}
 }
 
-// Sync in a process that does not hold the lock returns once the holder
-// uploaded its commits, across a WAL that started over too. While the
-// holder cannot upload, it waits until ctx ends and says why.
+// Sync in a process that does not hold the lock fails at once with
+// ErrNotReplicator, which says to call it where the database is
+// replicated, and makes no request.
 func TestNonHolderSync(t *testing.T) {
-	cfg, cnt := countingStore(t, multiConfig(t))
-	cfg.checkpointFrames = 20
+	cfg := multiConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	startOn(t, db, cfg)
@@ -402,38 +401,13 @@ func TestNonHolderSync(t *testing.T) {
 	b.must("open " + name)
 	b.must("start " + cfg.URL)
 	b.must("exec CREATE TABLE b(x)")
-	b.must("exec INSERT INTO b VALUES (1)")
-	b.must("sync 10000")
-	if n := count(t, cfg, "b"); n != 1 {
-		t.Fatalf("%d rows after Sync", n)
+	start := time.Now()
+	_, err := b.do("sync 10000")
+	if err == nil || !strings.Contains(err.Error(), ErrNotReplicator.Error()) {
+		t.Fatalf("Sync in the process that follows: %v", err)
 	}
-	// A commit, then the holder writes past its checkpoint: the WAL starts
-	// over before the Sync.
-	b.must("exec INSERT INTO b VALUES (2)")
-	salt := func() string {
-		w, err := os.ReadFile(name + "-wal")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(w[16:24])
-	}
-	was := salt()
-	for i := 0; salt() == was; i++ {
-		if i == 500 {
-			t.Fatal("the WAL did not start over")
-		}
-		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
-		time.Sleep(time.Millisecond)
-	}
-	b.must("sync 10000")
-	if n := count(t, cfg, "b"); n != 2 {
-		t.Fatalf("%d rows after Sync across a new WAL", n)
-	}
-	cnt.down.Store(1)
-	defer cnt.down.Store(0)
-	b.must("exec INSERT INTO b VALUES (3)")
-	if _, err := b.do("sync 5000"); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("Sync while the holder cannot upload: %v", err)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Sync waited %v", d)
 	}
 }
 
@@ -770,5 +744,60 @@ func TestFollowerRefusesAttach(t *testing.T) {
 	if _, err := c.ExecContext(ctx, "ATTACH ? AS r", name); err == nil {
 		c.ExecContext(ctx, "CREATE TABLE r.v(x)")
 		t.Fatal("ATTACH of a followed file")
+	}
+}
+
+// Sync right after a write that group commit merged with others, in the
+// process that replicates, returns a state that holds the write: the
+// caller of a merged write is woken once the batch committed, and Sync
+// reads the WAL as SQLite sees it then.
+func TestHolderSyncAfterMergedWrite(t *testing.T) {
+	cfg := multiConfig(t)
+	cfg.SyncInterval = time.Hour
+	name := filepath.Join(t.TempDir(), "app.db")
+	db := openApp(t, name)
+	startOn(t, db, cfg)
+	run(t, db, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	const n = 32
+	txids := make([]uint64, n)
+	errs := make(chan error, n)
+	for i := range n {
+		go func() {
+			if _, err := db.Exec("INSERT INTO t VALUES (?)", i); err != nil {
+				errs <- err
+				return
+			}
+			p, err := Sync(context.Background(), db)
+			txids[i] = p.TXID
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := map[uint64]map[int]bool{}
+	for i, txid := range txids {
+		if at[txid] == nil {
+			name := filepath.Join(t.TempDir(), "check.db")
+			if _, err := restore(context.Background(), name, cfg, restoreAt{TXID: txid}); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := openDB(t, name).Query("SELECT id FROM t")
+			if err != nil {
+				t.Fatal(err)
+			}
+			at[txid] = map[int]bool{}
+			for rows.Next() {
+				var id int
+				rows.Scan(&id)
+				at[txid][id] = true
+			}
+			rows.Close()
+		}
+		if !at[txid][i] {
+			t.Errorf("write %d is not in TXID %d, which its Sync returned", i, txid)
+		}
 	}
 }

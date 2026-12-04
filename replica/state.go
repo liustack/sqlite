@@ -30,11 +30,9 @@ type stateFile struct {
 	Phase string `json:"phase"` // phaseStarting, phaseReady or phaseClosed
 	URL   string `json:"url"`   // of the replica, which holds no secret
 
-	// Latest is the newest state uploaded, and WAL where in the WAL each
-	// of the last generations was uploaded up to, oldest first.
+	// Latest is the newest state uploaded.
 	Latest     uint64    `json:"latest_txid,omitempty"`
 	LatestTime time.Time `json:"latest_time,omitzero"`
-	WAL        []walMark `json:"wal,omitempty"`
 
 	// What keeps the replica behind: the kind of the error (errKind) and
 	// its text.
@@ -53,45 +51,6 @@ const (
 	phaseReady    = "ready"    // the other processes may write
 	phaseClosed   = "closed"   // db.Close let the lock go
 )
-
-// walMark is how far a generation of the WAL was uploaded: up to frame
-// Frame of the WAL of salt Salt (csqlite.Conn.WALNow), in TXID.
-type walMark struct {
-	Salt  uint32 `json:"salt"`
-	Frame uint32 `json:"frame"`
-	TXID  uint64 `json:"txid"`
-}
-
-// walMarks is how many generations of the WAL the state file keeps.
-const walMarks = 64
-
-// addMark adds to marks the upload of TXID txid, which ends at frame frame
-// of the WAL of salt salt.
-func addMark(marks []walMark, salt, frame uint32, txid uint64) []walMark {
-	if n := len(marks); n > 0 && marks[n-1].Salt == salt {
-		if txid > marks[n-1].TXID {
-			marks[n-1] = walMark{salt, frame, txid}
-		}
-		return marks
-	}
-	marks = append(marks, walMark{salt, frame, txid})
-	if len(marks) > walMarks {
-		marks = marks[len(marks)-walMarks:]
-	}
-	return marks
-}
-
-// covers says the uploads marks says hold frame frame of the WAL of salt
-// salt: that generation was uploaded past it, or a later one was uploaded,
-// which the holder starts only once it staged all of the one before.
-func covers(marks []walMark, salt, frame uint32) bool {
-	for i, m := range marks {
-		if m.Salt == salt {
-			return i < len(marks)-1 || m.Frame >= frame
-		}
-	}
-	return false
-}
 
 // The kinds of error of the state file.
 const (

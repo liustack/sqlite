@@ -31,7 +31,6 @@ func init() {
 	replhook.TryLock = tryLockFile
 	replhook.SetStats = setReplicaStats
 	replhook.Follow = follow
-	replhook.LastCommit = lastCommit
 }
 
 // attachOpen is replhook.AttachOpen.
@@ -191,23 +190,6 @@ func follow(ctx context.Context, path string) (unfollow func(), err error) {
 			closeWriteLock(l, nil)
 		})
 	}, nil
-}
-
-// lastCommit is replhook.LastCommit.
-func lastCommit(path string) (frames, salt uint32, ok bool) {
-	file, err := fileOf(path)
-	if err != nil {
-		return 0, 0, false
-	}
-	writeLocks.Lock()
-	l := findWriteLock(file)
-	writeLocks.Unlock()
-	if l == nil {
-		return 0, 0, false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return uint32(l.walLast), l.walLastSalt, l.walKnown
 }
 
 // probe looks whether another process holds the lock of the staging of

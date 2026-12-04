@@ -142,12 +142,6 @@ func Held(db string) bool {
 // over.
 var Follow func(ctx context.Context, path string) (unfollow func(), err error)
 
-// LastCommit is the WAL of the database file path as the last writer of
-// this process that gave the file's write lock back saw it: its length in
-// frames, and its salt (csqlite.Conn.WALNow). ok is false when no writer
-// of this process did while the driver had the file open.
-var LastCommit func(path string) (frames, salt uint32, ok bool)
-
 // NoLock says err, of opening LockFile, means there is no lock file: no
 // process replicates the database. Any other error does not tell.
 func NoLock(err error) bool {
