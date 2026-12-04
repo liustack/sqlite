@@ -22,7 +22,7 @@ func checked(t *testing.T) int {
 		t.Fatal(err)
 	}
 	line := regexp.MustCompile(`(?m)^//go:build go1\.(\d+) && !sqlite_anygo$`).FindSubmatch(b)
-	name := regexp.MustCompile(`(?m)^var _ = liustack_sqlite_is_checked_up_to_go1_(\d+)_see_`).FindSubmatch(b)
+	name := regexp.MustCompile(`(?m)^var _ = this_liustack_sqlite_release_checked_up_to_go1_(\d+)_update_`).FindSubmatch(b)
 	if line == nil || name == nil {
 		t.Fatalf("newer.go has no build line or no name of the form the test reads:\n%s", b)
 	}

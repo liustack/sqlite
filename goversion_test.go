@@ -49,7 +49,7 @@ func TestNewerGoStopsTheDriver(t *testing.T) {
 		if !strings.HasPrefix(l, "internal/goversion/newer.go:") && !strings.HasPrefix(l, `internal\goversion\newer.go:`) {
 			t.Fatalf("the build with %s said\n%s\nwant only the errors of internal/goversion", newer, out)
 		}
-		named = named || strings.Contains(l, "liustack_sqlite_is_checked_up_to_go1_")
+		named = named || strings.Contains(l, "this_liustack_sqlite_release_checked_up_to_go1_")
 	}
 	if !named {
 		t.Fatalf("the build with %s said\n%s\nwant the error that names the Go the engine was checked with", newer, out)
