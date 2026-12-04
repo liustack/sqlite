@@ -1467,12 +1467,20 @@ type version struct {
 	prev [2]uint32
 }
 
+// captureHook, when set by a test, runs as a capture starts, before it reads
+// the WAL (true), and as it ends (false).
+var captureHook func(start bool)
+
 // capture stages the frames committed since the last step. It returns the
 // number of frames in the WAL. Once the WAL is lost it does nothing: the
 // frames it would read no longer go on from what is staged.
 func (c *Capturer) capture() (uint32, error) {
 	if c.lost != nil {
 		return 0, nil
+	}
+	if captureHook != nil {
+		captureHook(true)
+		defer captureHook(false)
 	}
 	if err := c.beginRead(); err != nil {
 		return 0, err

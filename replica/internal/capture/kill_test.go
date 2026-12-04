@@ -17,13 +17,20 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/superfly/ltx"
 )
 
 // The kill helper stages the changes of the database named in its
 // environment while it writes to it, until it is killed.
 const killEnv = "CAPTURE_TEST_KILL_DB"
+
+// killSlowEnv, when set, is how long each sync of the staging folder of the
+// kill helper waits first, as on a disk that syncs slowly.
+const killSlowEnv = "CAPTURE_TEST_KILL_SLOW"
 
 // Writers 0 to 3 commit transactions of rowsPerTx rows, all with the same
 // k, and delete those of k-50: every k of a writer has rowsPerTx rows or
@@ -43,6 +50,24 @@ func killHelper(name string) int {
 	fail := func(err error) int {
 		fmt.Println("error:", err)
 		return 1
+	}
+	// When the capturer reads the WAL and names a file, in order with the
+	// commits (killEvent), once the helper said it is ready.
+	var said atomic.Bool
+	captureHook = func(start bool) {
+		switch {
+		case !said.Load():
+		case start:
+			fmt.Println("read")
+		default:
+			fmt.Println("done")
+		}
+	}
+	if d, err := time.ParseDuration(os.Getenv(killSlowEnv)); err == nil && d > 0 {
+		syncDir = func(dir string) error {
+			time.Sleep(d)
+			return syncDirFS(dir)
+		}
 	}
 	c, err := Open(context.Background(), name, Options{
 		Interval:         5 * time.Millisecond,
@@ -74,6 +99,23 @@ func killHelper(name string) int {
 		return fail(err)
 	}
 	fmt.Println("ready", c.FullCopies())
+	said.Store(true)
+	SetTrace(func(ch Change) {
+		if ch.Kind != ChangeRename {
+			return
+		}
+		if _, txid, err := ltx.ParseFilename(filepath.Base(ch.To)); err == nil {
+			fmt.Println("placed", int(txid))
+		}
+	})
+	// The clock of the helper: a line each tick it runs, none while the
+	// machine does not run it.
+	go func() {
+		for {
+			time.Sleep(tick)
+			fmt.Println("tick")
+		}
+	}()
 	errs := make(chan error)
 	for w := range 4 {
 		go func() {
@@ -136,10 +178,18 @@ func killHelper(name string) int {
 // TestKill kills a process that writes and stages, many times. After each
 // kill the staged files rebuild a database at a commit: whole, with every
 // transaction there entirely or not at all, never a transaction that did
-// not commit, and with the commits made well before the kill. The next
-// process goes on from the staged files without a full copy. At the end the
-// staged files rebuild the database exactly.
-func TestKill(t *testing.T) {
+// not commit, and with each commit made before a step read the WAL, as
+// checkKill checks. The next process goes on from the staged files without
+// a full copy. At the end the staged files rebuild the database exactly.
+func TestKill(t *testing.T) { testKill(t, 12, 0) }
+
+// TestKillSlowDisk is TestKill on a disk where each sync of the staging
+// folder takes 500 ms: a commit is staged later, by the step after it, but
+// no less.
+func TestKillSlowDisk(t *testing.T) { testKill(t, 4, 500*time.Millisecond) }
+
+// testKill kills the helper rounds times, its folder syncs slowed by slow.
+func testKill(t *testing.T, rounds int, slow time.Duration) {
 	if testing.Short() {
 		t.Skip("kills processes")
 	}
@@ -148,10 +198,9 @@ func TestKill(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := filepath.Join(t.TempDir(), "kill.db")
-	rounds := 12
 	for round := range rounds {
 		cmd := exec.Command(exe, "-test.run=^$")
-		cmd.Env = append(os.Environ(), killEnv+"="+name)
+		cmd.Env = append(os.Environ(), killEnv+"="+name, killSlowEnv+"="+slow.String())
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -173,13 +222,14 @@ func TestKill(t *testing.T) {
 			cmd.Wait()
 			t.Fatalf("round %d: the helper said %q, want ready with no full copy", round, line)
 		}
-		// Kill at a random time after the first commit. Commits reported
-		// more than safe before the kill must be staged.
-		const safe = 300 * time.Millisecond
-		killAt := time.Now().Add(time.Duration(50+rand.IntN(400)) * time.Millisecond)
-		staged := 0
-		var commits []int
-		var times []time.Time
+		// Kill at a random time after the first commit.
+		wait := time.Duration(50+rand.IntN(400)) * time.Millisecond
+		if slow > 0 {
+			// As late as can be: the commits of the first step wait longest.
+			wait = 450 * time.Millisecond
+		}
+		killAt := time.Now().Add(wait)
+		var events []killEvent
 	read:
 		for {
 			select {
@@ -188,34 +238,32 @@ func TestKill(t *testing.T) {
 					cmd.Wait()
 					t.Fatalf("round %d: the helper stopped", round)
 				}
-				k, err := strconv.Atoi(strings.TrimPrefix(line, "committed "))
-				if err != nil {
+				e, ok := parseKillEvent(line)
+				if !ok {
 					cmd.Process.Kill()
 					cmd.Wait()
 					t.Fatalf("round %d: the helper said %q", round, line)
 				}
-				commits, times = append(commits, k), append(times, time.Now())
+				events = append(events, e)
 			case <-time.After(time.Until(killAt)):
 				break read
 			}
 		}
 		cmd.Process.Kill()
-		killed := time.Now()
 		cmd.Wait()
-		for range lines {
-		}
-		for i, at := range times {
-			if killed.Sub(at) > safe {
-				staged = commits[i]
+		// What the helper said before it died, read after the kill.
+		for line := range lines {
+			if e, ok := parseKillEvent(line); ok {
+				events = append(events, e)
 			}
 		}
 
 		out, txid := rebuild(t, StageDir(realPath(t, name)))
 		k := check(t, out)
-		if k < staged {
-			t.Fatalf("round %d: the staged files hold writer 0 to k=%d, k=%d was committed %v before the kill", round, k, staged, safe)
+		if err := checkKill(events, txid, k); err != nil {
+			t.Fatalf("round %d: the staged files end at TXID %s, writer 0 at k=%d: %v", round, txid, k, err)
 		}
-		t.Logf("round %d: TXID %s, writer 0 at k=%d, %d commits reported", round, txid, k, len(commits))
+		t.Logf("round %d: TXID %s, writer 0 at k=%d, %d events", round, txid, k, len(events))
 	}
 	c := open(t, name, testOptions(t))
 	if c.FullCopies() != 0 {
@@ -266,4 +314,133 @@ func check(t *testing.T, name string) int {
 		t.Fatal(err)
 	}
 	return k
+}
+
+// A killEvent is a line of the kill helper: a commit of writer 0 (n is its
+// k), a capture that starts to read the WAL or ends, a staged file placed
+// under its name (n is its TXID), or a tick of the helper's clock. The
+// helper prints them in the order they happen.
+type killEvent struct {
+	what string // "committed", "read", "done", "placed", "tick"
+	n    int
+}
+
+func parseKillEvent(line string) (killEvent, bool) {
+	what, n, _ := strings.Cut(line, " ")
+	e := killEvent{what: what}
+	switch what {
+	case "read", "done", "tick":
+		return e, n == ""
+	case "committed", "placed":
+		var err error
+		e.n, err = strconv.Atoi(n)
+		return e, err == nil
+	}
+	return e, false
+}
+
+// tick is the time between two ticks of the helper, and idleTicks the most
+// ticks the capturer may spend out of a capture while a commit waits: 300 ms
+// of the helper's running, for Interval and the step's lock.
+const (
+	tick      = 10 * time.Millisecond
+	idleTicks = 30
+)
+
+// checkKill checks the staged files of a killed helper, which end at TXID
+// txid and hold writer 0 up to k, against what the helper said (events)
+// from ready to its kill.
+//
+// A capture reads the WAL after the file before it was placed: a commit
+// said before the file txid-1 was placed is in the files up to txid. How
+// long a capture takes is the disk's (it creates, writes, syncs and renames
+// a file and syncs its folder), and is not bounded here. While a commit not
+// staged waits, the capturer must not stay out of a capture for idleTicks
+// ticks. The time the machine does not run the helper has no ticks.
+func checkKill(events []killEvent, txid ltx.TXID, k int) error {
+	placed := -1
+	for i, e := range events {
+		if e.what == "placed" && ltx.TXID(e.n) < txid {
+			placed = i
+		}
+	}
+	for _, e := range events[:placed+1] {
+		if e.what == "committed" && e.n > k {
+			return fmt.Errorf("k=%d was committed before TXID %s was placed, and is not staged", e.n, ltx.TXID(events[placed].n))
+		}
+	}
+	// Whether the capturer is out of a capture: a capture that started
+	// before ready ends first.
+	idle := true
+	for _, e := range events {
+		if e.what == "read" || e.what == "done" {
+			idle = e.what == "read"
+			break
+		}
+	}
+	waiting, ticks := false, 0
+	for _, e := range events {
+		switch {
+		case e.what == "read":
+			idle, ticks = false, 0
+		case e.what == "done":
+			idle, ticks = true, 0
+		case e.what == "committed" && e.n > k:
+			waiting = true
+		case e.what == "tick" && idle && waiting:
+			if ticks++; ticks >= idleTicks {
+				return fmt.Errorf("the capturer was out of a capture for %d ticks of %v while k=%d waited", ticks, tick, k+1)
+			}
+		}
+	}
+	return nil
+}
+
+// TestCheckKill checks checkKill on made-up helpers: a slow capture passes,
+// and so does a helper the machine stops, but a capturer idle while a
+// commit waits fails, and so does a file placed after a commit it should
+// hold.
+func TestCheckKill(t *testing.T) {
+	parse := func(s string) []killEvent {
+		var events []killEvent
+		for _, f := range strings.Split(s, ",") {
+			f = strings.TrimSpace(f)
+			if n, err := strconv.Atoi(f); err == nil {
+				// A number alone is that many ticks.
+				for range n {
+					events = append(events, killEvent{what: "tick"})
+				}
+				continue
+			}
+			e, ok := parseKillEvent(f)
+			if !ok {
+				t.Fatalf("event %q", f)
+			}
+			events = append(events, e)
+		}
+		return events
+	}
+	for _, c := range []struct {
+		name   string
+		events string
+		txid   ltx.TXID
+		k      int
+		ok     bool
+	}{
+		{"slow capture", "read, committed 1, placed 2, 100, done", 2, 0, true},
+		{"never idle long", "committed 1, read, placed 2, done, 29, read, 100", 2, 0, true},
+		{"capture under way at ready", "committed 1, 50, done, read", 1, 0, true},
+		{"stopped by the machine", "committed 1, read, placed 2, done, 5", 2, 0, true},
+		{"idle", "committed 1, read, placed 2, done, 30", 2, 0, false},
+		{"idle since ready", "committed 1, 30", 1, 0, false},
+		{"idle before the commit", "read, placed 2, done, 29, committed 1, 29", 2, 0, true},
+		{"idle, nothing waits", "committed 1, read, placed 2, done, 30", 2, 1, true},
+		{"missed", "committed 1, read, placed 2, done, read, placed 3, done", 3, 0, false},
+		{"in the next", "read, committed 1, placed 2, done, read, placed 3", 3, 1, true},
+	} {
+		err := checkKill(parse(c.events), c.txid, c.k)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
 }
