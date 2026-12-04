@@ -1020,21 +1020,31 @@ func (c *conn) runOne(r *request) (outcome, error) {
 		r.err = ctxErr(r.ctx, err)
 		return ended, err
 	}
-	// A statement that failed may have kept rows too (OR FAIL). SQLite
-	// rolls a statement it undoes back to its count of deferred foreign
-	// keys, so a count left here is this statement's.
-	undo := false
-	if c.c.DeferredFKs() {
+	// Alone, a statement that fails goes with its autocommit transaction,
+	// unless a constraint of ON CONFLICT FAIL failed: then SQLite commits
+	// the rows written before it (sqlite3VdbeHalt). Only a constraint gives
+	// FAIL. In a transaction SQLite undoes a statement that failed only with
+	// a statement journal, which it keeps only for a statement that can fail
+	// after it wrote (many rows, triggers). A write of one row has none, as
+	// SQLite takes it to fail before it writes. An FTS5 insert does write
+	// first: its tokenizer runs after the row reached the content table. So
+	// a failure other than a constraint is undone here.
+	var se *Error
+	undo := err != nil && (!errors.As(err, &se) || se.Code() != CONSTRAINT)
+	// A statement that failed of a constraint may have kept rows (OR
+	// FAIL). SQLite rolls a statement it undoes back to its count of
+	// deferred foreign keys, so a count left here is this statement's.
+	if !undo && c.c.DeferredFKs() {
 		err, undo = errForeignKey, true
 	}
-	if c.c.VirtualTablesInTx() {
+	if !undo && c.c.VirtualTablesInTx() {
 		// FTS5 writes the terms of an INSERT to its index only at the next
 		// SAVEPOINT or at COMMIT, so a failure to write them (a broken
 		// index, a full disk) would fall on the next statement of the batch
 		// or on all of them. A SAVEPOINT of its own writes them now, inside
-		// the statement's SAVEPOINT, also after the statement failed, which
-		// may leave terms. When it fails, the statement is undone: alone, its
-		// COMMIT would have failed.
+		// the statement's SAVEPOINT, also the terms of rows a statement that
+		// failed of a constraint kept (OR FAIL). When it fails, the statement
+		// is undone: alone, its COMMIT would have failed.
 		if ferr := c.flushVirtualTables(); ferr != nil {
 			if c.c.AutoCommit() {
 				r.err = ferr // the failure ended the transaction
