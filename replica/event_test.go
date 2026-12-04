@@ -64,13 +64,21 @@ func (e *events) wait(t *testing.T, k EventKind) Event {
 	}
 }
 
-// countHandler is a slog.Handler that counts the records it gets.
+// countHandler is a slog.Handler that counts the records it gets, and keeps
+// the message of the first in lastMessage.
 type countHandler struct{ n *atomic.Int64 }
 
-func (h countHandler) Enabled(context.Context, slog.Level) bool  { return true }
-func (h countHandler) Handle(context.Context, slog.Record) error { h.n.Add(1); return nil }
-func (h countHandler) WithAttrs([]slog.Attr) slog.Handler        { return h }
-func (h countHandler) WithGroup(string) slog.Handler             { return h }
+var lastMessage atomic.Value
+
+func (h countHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h countHandler) Handle(_ context.Context, r slog.Record) error {
+	if h.n.Add(1) == 1 {
+		lastMessage.Store(r.Message)
+	}
+	return nil
+}
+func (h countHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h countHandler) WithGroup(string) slog.Handler      { return h }
 
 // The library prints nothing: with the store down, a full copy, staging
 // stopped at its limit and a database apart from its replica, stderr and
@@ -167,7 +175,7 @@ func TestNoOutput(t *testing.T) {
 	w.Close()
 	<-read
 	if printed.Len() > 0 || logged.Load() > 0 {
-		t.Fatalf("printed %q, logged %d records", printed.String(), logged.Load())
+		t.Fatalf("printed %q, logged %d records, the first %q", printed.String(), logged.Load(), lastMessage.Load())
 	}
 }
 

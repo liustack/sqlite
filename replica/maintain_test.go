@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -226,8 +227,12 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 		director(req)
 		req.Host = host
 	}
+	// What the proxy and its server say goes nowhere: a test that holds the
+	// library to printing nothing (TestNoOutput) counts the records of
+	// the log package.
+	proxy.ErrorLog = log.New(io.Discard, "", 0)
 	cnt.proxy = proxy
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		cnt.n.Add(1)
 		if f := cnt.serve.Load(); f != nil && (*f)(w, req) {
 			return
@@ -268,6 +273,8 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 		}
 		proxy.ServeHTTP(w, req)
 	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.Start()
 	t.Cleanup(srv.Close)
 	q.Set("endpoint", srv.URL)
 	u.RawQuery = q.Encode()
