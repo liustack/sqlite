@@ -401,8 +401,8 @@ func TestCaptureCheckpoint(t *testing.T) {
 
 // crashImage copies the files of the database name, its WAL and its staging
 // folder, as a crash of the process would leave them: nothing is closed or
-// checkpointed. The lock of the staging went with the process: the copy has
-// the file, empty, and windows would not let its locked bytes be read. It
+// checkpointed. The locks of the staging went with the process: the copy has
+// their files, which hold nothing and read as any other while held. It
 // returns the name of the copy.
 func crashImage(t *testing.T, name string) string {
 	t.Helper()
@@ -425,11 +425,9 @@ func crashImage(t *testing.T, name string) string {
 		if d.IsDir() {
 			return os.MkdirAll(to, 0o755)
 		}
-		var b []byte
-		if p != "lock" {
-			if b, err = fs.ReadFile(staged, p); err != nil {
-				return err
-			}
+		b, err := fs.ReadFile(staged, p)
+		if err != nil {
+			return err
 		}
 		return os.WriteFile(to, b, 0o644)
 	})

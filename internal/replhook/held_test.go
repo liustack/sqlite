@@ -1,0 +1,62 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package replhook_test
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/liustack/sqlite/internal/replhook"
+)
+
+// A lock file stays readable to other handles while its lock is held,
+// exclusive or shared, so that a copy of the staging folder, by a backup or
+// a test, never fails on it. On Windows a locked byte cannot be read
+// through another handle, so the lock lies past the end of the file.
+func TestLockFileReadable(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "lock")
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
+		t.Fatalf("LockExclusive = %v, %v", ok, err)
+	}
+	if !replhook.HeldFile(name) {
+		t.Fatal("a lock file locked by another handle is not held")
+	}
+	g, err := os.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	if ok, err := replhook.LockExclusive(g); ok || err != nil {
+		t.Fatalf("LockExclusive of a held lock = %v, %v", ok, err)
+	}
+	if _, ok := replhook.LockShared(g); ok {
+		t.Fatal("LockShared of a held lock succeeded")
+	}
+	if _, err := os.ReadFile(name); err != nil {
+		t.Fatalf("read while the lock is held: %v", err)
+	}
+
+	shared := filepath.Join(t.TempDir(), "start")
+	h, err := os.OpenFile(shared, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	unlock, ok := replhook.LockShared(h)
+	if !ok {
+		t.Fatal("LockShared of a free lock failed")
+	}
+	defer unlock()
+	if _, err := os.ReadFile(shared); err != nil {
+		t.Fatalf("read while the lock is held shared: %v", err)
+	}
+}

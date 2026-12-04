@@ -14,6 +14,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The locks of lock files are flocks, of the whole file: an flock refuses
+// no read or write, so a lock file stays readable while it is held, as on
+// windows, where the lock lies past the end of the file (held_windows.go).
+// An flock belongs to the open file, as a LockFileEx lock to its handle:
+// two opens of one file in one process exclude each other, and closing one
+// lets go of its own lock only. fcntl locks would do neither.
+
 // heldFile says a process holds the lock of the open lock file f: a shared
 // lock of it is refused.
 func heldFile(f *os.File) bool {
