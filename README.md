@@ -335,6 +335,7 @@ The driver registers as `sqlite`, as modernc.org/sqlite and glebarez/go-sqlite d
 | [Replication](docs/replication.md) | You want a copy of the database in S3, R2 or MinIO, or to restore one |
 | [A queue in the database](docs/queue.md) | You want emails and webhooks sent in the background, tried again when they fail, and none lost when the process dies |
 | [The queue beside RabbitMQ, BullMQ and honker](docs/queue-compared.md) | You want to know whether one table in the database is enough, with no RabbitMQ and no Redis |
+| [Laravel for Go](docs/laravel-go.md) | You build a Laravel for Go app on SQLite and want this driver and its queue in it |
 | [When every core is busy](docs/busy-cores.md) | A read or a write waits tens of milliseconds or more now and then, or you run on one core or two |
 | [The numbers of the driver](docs/stats.md) | You want a status page or metrics that show how the database is doing: commits, waits, errors, the WAL, memory, queues and the replica |
 | [Upstream](docs/upstream.md) | You want to know which SQLite it is, or how it moves to a new one |
