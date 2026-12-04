@@ -180,13 +180,25 @@ func (c *Conn) Checkpoint(mode int) (log, ckpt int, err error) {
 // held, when not nil, runs once the backup holds the write transaction of
 // c's database, before it copies anything: no connection, of any process,
 // can commit to it meanwhile. An error of held gives up the backup, which
-// wrote nothing, and is returned.
+// wrote nothing, and is returned. With held, a source with no page is
+// refused before anything is written.
 func (c *Conn) Backup(src *Conn, held func() error) error {
 	if err := c.brokenErr(); err != nil {
 		return err
 	}
 	if err := src.brokenErr(); err != nil {
 		return err
+	}
+	if held != nil {
+		// From a source with no page, the step of zero pages below ends the
+		// backup: it writes an empty database over c's before held runs.
+		n, err := src.pageCount()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return &Error{code: 1, msg: "the database to copy has no page"}
+		}
 	}
 	a := c.args()
 	main := a.str("main")
@@ -196,8 +208,12 @@ func (c *Conn) Backup(src *Conn, held func() error) error {
 	}
 	if held != nil {
 		// Zero pages: it begins the write transaction and copies nothing.
+		// Done would say it copied the whole source, which has pages.
 		if r := int32(sqlite3_backup_step(a.top, b, 0)); r != OK {
 			sqlite3_backup_finish(a.top, b)
+			if r == Done {
+				return &Error{code: 1, msg: "the backup ended before it held the write transaction"}
+			}
 			return c.err(int(r))
 		}
 		if err := held(); err != nil {
@@ -211,4 +227,22 @@ func (c *Conn) Backup(src *Conn, held func() error) error {
 		return c.err(int(r))
 	}
 	return c.err(int(f))
+}
+
+// pageCount is the size of the main database of c in pages, as PRAGMA
+// page_count gives it.
+func (c *Conn) pageCount() (int64, error) {
+	s, _, err := c.Prepare("PRAGMA main.page_count")
+	if err != nil {
+		return 0, err
+	}
+	defer s.Finalize()
+	row, err := s.Step()
+	if err != nil {
+		return 0, err
+	}
+	if !row {
+		return 0, &Error{code: 1, msg: "PRAGMA page_count gave no row"}
+	}
+	return s.ColumnInt64(0), nil
 }

@@ -249,3 +249,30 @@ func TestWALNow(t *testing.T) {
 		t.Fatalf("%d frames without a WAL", n)
 	}
 }
+
+// A backup from a source with no page must not replace the destination
+// before held ran: held is what keeps a database that holds data from being
+// written over.
+func TestBackupEmptySource(t *testing.T) {
+	w, _, _ := walDB(t)
+	src := open(t, filepath.Join(t.TempDir(), "empty.db")) // no page yet
+	ran := false
+	err := w.Backup(src, func() error {
+		ran = true
+		return errors.New("refused")
+	})
+	if err == nil {
+		t.Fatalf("Backup from an empty source: no error (held ran: %v)", ran)
+	}
+	s, _, err := w.Prepare("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("the destination lost its table: %v", err)
+	}
+	defer s.Finalize()
+	if row, err := s.Step(); err != nil || !row {
+		t.Fatal(row, err)
+	}
+	if n := s.ColumnInt64(0); n != 20 {
+		t.Fatalf("%d rows, want 20", n)
+	}
+}
