@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/queuehook"
+	"github.com/liustack/sqlite/internal/vfs"
 )
 
 // heldBodies gives the bodies of the messages held, by id.
@@ -889,80 +890,214 @@ func settled[T comparable](t *testing.T, read func() T) T {
 // first take. The first two tries, at 1s and 1.15s, fail, and the third,
 // at 1.45s, works, well before the holds would go at 2.7s. Past the end of
 // the first holds, at 3.7s, the same takes still hold the three messages.
+// A third try that waits on the disk past 2.7s cancels the handler and
+// gives back the messages taken ahead instead (trials).
 func TestPrefetchRenewRetry(t *testing.T) {
-	const lease, renew = 3700 * time.Millisecond, time.Second
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	for _, b := range []string{"a", "b", "c"} {
-		publish(t, q, b)
+	trials(t, prefetchRenewRetryTrial(0, 0))
+}
+
+// A sync of the WAL in the third try longer than the time it has cancels
+// the handler and gives back the messages taken ahead, and the trial tells
+// why. So does one after a take that took longer than a renewal: the
+// first renewal finds nothing held, and the tries come a renewal later.
+func TestPrefetchRenewRetrySlowSync(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		take, try time.Duration
+	}{
+		{"try", 0, 1400 * time.Millisecond},
+		{"take and try", 1200 * time.Millisecond, 1400 * time.Millisecond},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tr := runTrial(t, prefetchRenewRetryTrial(c.take, c.try))
+			if !tr.failed() || !tr.explained() {
+				t.Fatalf("with a sync of %v in the take and of %v in the third try:\n%s\nwant the handler cancelled while the disk held the database", c.take, c.try, tr)
+			}
+			t.Logf("%s", tr)
+		})
 	}
-	var tries atomic.Int32
-	rw := watchRenewals(t, db, lease, func() error {
-		if tries.Add(1) <= 2 {
-			return errors.New("renewal refused")
+}
+
+// prefetchRenewRetryTrial gives a trial of TestPrefetchRenewRetry, with the
+// first sync of the WAL once Consume starts takeSync long, and the sync of
+// the WAL in the third try trySync long, when they are not zero.
+func prefetchRenewRetryTrial(takeSync, trySync time.Duration) func(t *testing.T, tr *trial) {
+	return func(t *testing.T, tr *trial) {
+		const lease, renew, wait = 3700 * time.Millisecond, time.Second, 150 * time.Millisecond
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		for _, b := range []string{"a", "b", "c"} {
+			publish(t, q, b)
 		}
-		return nil
-	})
-	type call struct {
-		body    string
-		attempt int
-	}
-	started := make(chan struct{}, 1)
-	cause := make(chan error, 1)
-	release := make(chan struct{})
-	calls := make(chan call, 4)
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		if string(m.Body) == "a" {
-			started <- struct{}{}
-			select {
-			case <-ctx.Done():
-				cause <- context.Cause(ctx)
-				<-release // keeps the worker
-			case <-release:
+		var tries atomic.Int32
+		var consuming atomic.Bool // Consume started
+		if takeSync > 0 || trySync > 0 {
+			var path string
+			if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+				t.Fatal(err)
+			}
+			var take, try atomic.Bool
+			vfs.SetFault(func(p string, op vfs.Op) int {
+				if op != vfs.OpSync || p != path+"-wal" {
+					return vfs.OK
+				}
+				switch {
+				case takeSync > 0 && consuming.Load() && tries.Load() == 0 && take.CompareAndSwap(false, true):
+					time.Sleep(takeSync)
+				case trySync > 0 && tries.Load() == 3 && try.CompareAndSwap(false, true):
+					time.Sleep(trySync)
+				}
+				return vfs.OK
+			})
+			t.Cleanup(func() { vfs.SetFault(nil) })
+		}
+		rw := watchRenewals(t, db, lease, func() error {
+			if tries.Add(1) <= 2 {
+				return errors.New("renewal refused")
+			}
+			return nil
+		})
+		// When a hold could not be renewed in time: a was cancelled, or b
+		// and c went back.
+		var mu sync.Mutex
+		var ended []time.Time
+		end := func(at time.Time) {
+			mu.Lock()
+			ended = append(ended, at)
+			mu.Unlock()
+		}
+		type call struct {
+			body    string
+			attempt int
+		}
+		started := make(chan struct{}, 1)
+		cause := make(chan error, 1)
+		release := make(chan struct{})
+		calls := make(chan call, 8)
+		consuming.Store(true)
+		r := consume(t, q, func(ctx context.Context, m *Message) error {
+			if string(m.Body) == "a" {
+				started <- struct{}{}
+				select {
+				case <-ctx.Done():
+					at := time.Now()
+					cause <- context.Cause(ctx)
+					if errors.Is(context.Cause(ctx), errHoldNotRenewed) {
+						end(at)
+					}
+					<-release // keeps the worker
+				case <-release:
+				}
+			}
+			calls <- call{string(m.Body), m.Attempt}
+			return nil
+		}, Workers(1), Prefetch(2), rw.option(), consumeFunc(func(c *consumeConfig) {
+			renewals := c.trace
+			c.trace = func(step string, start time.Time, d time.Duration) {
+				renewals(step, start, d)
+				if step == "give back" {
+					end(start)
+				}
+			}
+		}), timed(func(t *timing) {
+			t.lease, t.renew, t.retryWait = lease, renew, [2]time.Duration{wait, 5 * time.Second}
+		}))
+		recv(t, started, "a runs")
+		taken := time.Now()
+		holds := func() []string {
+			return column(t, db, `SELECT CAST(body AS TEXT) || ' ' || token || ' ' || attempt FROM `+defaultTable+` WHERE state = ? ORDER BY id`, stateTaken)
+		}
+		before := holds()
+		if len(before) != 3 {
+			t.Fatalf("held: %q, want a, b and c", before)
+		}
+		time.Sleep(time.Until(taken.Add(lease + 500*time.Millisecond)))
+		// A hold that ended by now shows below: a sent its cause, or b and
+		// c are back.
+		mu.Lock()
+		gone := len(ended) > 0
+		mu.Unlock()
+		var failed []string
+		select {
+		case err := <-cause:
+			failed = append(failed, fmt.Sprintf("the context of a ended with %v, want it to run on", err))
+		default:
+		}
+		if after := holds(); !slices.Equal(after, before) {
+			failed = append(failed, fmt.Sprintf("held past the first holds: %q, want the same takes as at first, %q", after, before))
+		}
+		var refused, worked int
+		for _, try := range rw.all() {
+			if try.failed {
+				refused++
+			} else {
+				worked++
 			}
 		}
-		calls <- call{string(m.Body), m.Attempt}
-		return nil
-	}, Workers(1), Prefetch(2), rw.option(), timed(func(t *timing) {
-		t.lease, t.renew, t.retryWait = lease, renew, [2]time.Duration{150 * time.Millisecond, 5 * time.Second}
-	}))
-	recv(t, started, "a runs")
-	taken := time.Now()
-	holds := func() []string {
-		return column(t, db, `SELECT CAST(body AS TEXT) || ' ' || token || ' ' || attempt FROM `+defaultTable+` WHERE state = ? ORDER BY id`, stateTaken)
-	}
-	before := holds()
-	if len(before) != 3 {
-		t.Fatalf("held: %q, want a, b and c", before)
-	}
-	time.Sleep(time.Until(taken.Add(lease + 500*time.Millisecond)))
-	select {
-	case err := <-cause:
-		t.Fatalf("the context of a ended with %v, want it to run on", err)
-	default:
-	}
-	if after := holds(); !slices.Equal(after, before) {
-		t.Fatalf("held past the first holds: %q, want the same takes as at first, %q", after, before)
-	}
-	var failed, worked int
-	for _, try := range rw.all() {
-		if try.failed {
-			failed++
-		} else {
-			worked++
+		if refused != 2 || worked == 0 {
+			failed = append(failed, fmt.Sprintf("%d tries failed and %d worked, want 2 that failed, then tries that work", refused, worked))
 		}
-	}
-	if failed != 2 || worked == 0 {
-		t.Fatalf("%d tries failed and %d worked, want 2 that failed, then tries that work", failed, worked)
-	}
-	close(release)
-	got := map[string]int{}
-	for range 3 {
-		c := recv(t, calls, "a message is handled")
-		got[c.body] = c.attempt
-	}
-	if want := map[string]int{"a": 1, "b": 1, "c": 1}; !maps.Equal(got, want) {
-		t.Fatalf("handled at attempts %v, want %v", got, want)
+		close(release)
+		// Once a hold ended the trial failed, and b and c are handled only
+		// once taken again, a write that waits on the disk too: the test
+		// does not wait for them.
+		if !gone {
+			got := map[string]int{}
+			for range 3 {
+				c := recv(t, calls, "a message is handled")
+				got[c.body] = c.attempt
+			}
+			if want := map[string]int{"a": 1, "b": 1, "c": 1}; !maps.Equal(got, want) {
+				failed = append(failed, fmt.Sprintf("handled at attempts %v, want %v", got, want))
+			}
+		}
+		if gone && len(failed) == 0 {
+			failed = append(failed, "b and c were given back")
+		}
+		// The next trial runs alone: a renewal of this Consume would call
+		// the refuse of the next.
+		if err := r.stop(t, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if len(failed) == 0 {
+			return
+		}
+		what := strings.Join(failed, ", ")
+		mu.Lock()
+		defer mu.Unlock()
+		if len(ended) == 0 {
+			tr.fail("%s", what)
+			return
+		}
+		at := slices.MinFunc(ended, func(a, b time.Time) int { return a.Compare(b) })
+		// The hold cancelled at at started with the take, a hold less a
+		// renewal before at, or with a try that worked after the two that
+		// fail: the try that would have kept it was due a renewal after
+		// that one started. After the take it is the third try, wait and
+		// twice wait after the first, which comes a renewal after the take,
+		// or after a try that found nothing held as the take had not ended.
+		// That the take had not ended needs the disk to explain it too. A
+		// try counts when it ended wait before at or earlier: one that
+		// ended as the cancel came is the late one.
+		take := at.Add(-(lease - renew))
+		due := take.Add(renew + 3*wait)
+		fails := 0
+		for _, try := range rw.all() {
+			if !try.end.Before(at.Add(-wait)) {
+				break
+			}
+			switch {
+			case try.failed:
+				fails++
+			case fails == 0:
+				tr.late("a renewal found the take not ended", take, try.start, 0, wait)
+				due = try.start.Add(renew + 3*wait)
+			default:
+				due = try.start.Add(renew)
+			}
+		}
+		tr.heldSince(what+": a was cancelled or b and c went back", due, at, wait)
 	}
 }
 

@@ -42,6 +42,32 @@ Retrain the profile (`engine/pgo/train.sh`, then `make gen` for both targets) on
 
 After an upgrade, SQLite may call a new libc function. Pull it from musl at the same commit: add it to the list in `engine/libc/vendor.sh`, run the script against a musl checkout at that commit, and declare it in the standard C header where it belongs.
 
+## Go versions
+
+The driver builds with Go 1.26.6 and every Go 1.27 patch release, with no cgo and no C compiler. Each day, CI runs the tests on every target with Go 1.26.6 and with the newest patch release of each minor version, so a new patch release is tested the day it comes out.
+
+A patch release is never stopped. Only a new minor release (Go 1.28 next, Go ships one in February and one in August) stops the build until it is checked. CI runs the tests on each of its release candidates, and a patch release of the driver lets it build within 1 to 2 days of Go's release.
+
+### Why a new minor release is stopped
+
+SQLite's C is compiled by LLVM to Go assembly, which is checked in. That assembly relies on details of Go that the Go 1 compatibility promise does not cover: how a stack is laid out, which registers the runtime uses, the names the linker gives. A new minor release can change them without a compile error, and then a program could fail as it runs. The build stops with a clear error instead, until the new Go is checked. Go's own crypto and math packages carry assembly for the same reason, and are checked with each release too.
+
+### To build before the driver lets it
+
+`-tags sqlite_anygo` skips the check, at your own risk:
+
+```sh
+go build -tags sqlite_anygo ./...
+```
+
+### Is the new Go supported yet
+
+[CHANGELOG.md](../CHANGELOG.md) names the release that lets it build. Then:
+
+```sh
+go get github.com/liustack/sqlite@latest
+```
+
 ## Moving to a new Go
 
 The Go assembly in `internal/csqlite` was generated with Go 1.27.2 and tested on Go 1.26 and 1.27. `go.mod` requires 1.26.6 or later. Newer Go versions stop the build through `internal/goversion` (`newer.go` uses the build line `go1.28 && !sqlite_anygo`) because the assembly has not been verified on them. Building with `-tags sqlite_anygo` bypasses this check. The assembly relies on Go details outside the Go 1 compatibility promise:
@@ -67,4 +93,4 @@ To support a newer Go version, run these steps with that release:
 
 The minimum Go version is 1.26.6, matching the `go` line in `go.mod`. Before 1.26.6, copying a goroutine's stack left an old-stack frame pointer in any frame where Go injected a call (such as injecting `sigpanic` into a faulting generated function), which the execution tracer and the block and mutex profiles may follow (`adjustframe` in `runtime/stack.go`). On Go 1.26, `database/sql` lacks `RowsColumnScanner`, so `Scan` reads rows through `Next` and allocates more (`scan_go127.go` is built only on Go 1.27). The results are the same.
 
-`scripts/go-versions.sh` runs the tests on the minimum Go version and on the latest patch release of each minor version up to the one `internal/goversion` blocks. The weekly `go-latest` workflow runs this script on every target, and also runs the tests on the latest stable Go with `sqlite_anygo` to catch early any release that breaks the assembly in a way the tests see.
+`scripts/go-versions.sh` runs the tests on the minimum Go version and on the latest patch release of each minor version up to the one `internal/goversion` blocks. The daily `go-latest` workflow runs this script on every target, runs it on the newest release candidate of the Go that `internal/goversion` blocks (with `sqlite_anygo`, `GO_VERSIONS_NEXT=1` names it), and also runs the tests on the latest stable Go with `sqlite_anygo` to catch early any release that breaks the assembly in a way the tests see.

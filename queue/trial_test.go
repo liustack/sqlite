@@ -144,9 +144,18 @@ func (tr *trial) late(what string, from, to time.Time, lo, hi time.Duration) {
 // within renew of it. It is explained when, of that time, the disk held
 // the database or the process could not run for all but a renewal at most.
 func (tr *trial) holdEnded(what string, at time.Time, lease, renew time.Duration) {
-	had := lease - 2*renew
-	lost, seen := tr.held(at.Add(-had), at)
-	tr.add(trialFail{fmt.Sprintf("%s, as the hold could not be renewed: in the %v before, the disk held the database or the process could not run for %v: %s", what, had, lost.Round(time.Millisecond), seen), lost >= had-renew})
+	tr.heldSince(what, at.Add(-(lease - 2*renew)), at, renew)
+}
+
+// heldSince tells of what a hold that could not be renewed in time did at
+// at, as holdEnded does, when the renewal that would have kept it was due
+// at due: a test whose first tries fail on purpose knows when. It is
+// explained when, of the time from due to at, the disk held the database
+// or the process could not run for all but slack at most.
+func (tr *trial) heldSince(what string, due, at time.Time, slack time.Duration) {
+	had := at.Sub(due)
+	lost, seen := tr.held(due, at)
+	tr.add(trialFail{fmt.Sprintf("%s, as the hold could not be renewed: in the %v before, the disk held the database or the process could not run for %v: %s", what, had, lost.Round(time.Millisecond), seen), lost >= had-slack})
 }
 
 // fail records a failure that no wait explains.
