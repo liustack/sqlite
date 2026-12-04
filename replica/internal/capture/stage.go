@@ -321,11 +321,12 @@ var ErrStagedElsewhere = errors.New("capture: another process replicates the dat
 var errStagedElsewhere = ErrStagedElsewhere
 
 // Replicated says a process holds the lock of the staging of the database
-// path, this one too: it replicates the database.
+// path, this one too: it replicates the database. A lock this process
+// cannot open counts as held (replhook.Held).
 func Replicated(path string) bool {
 	f, err := os.OpenFile(replhook.LockFile(path), os.O_RDWR, 0)
 	if err != nil {
-		return false
+		return !replhook.NoLock(err)
 	}
 	defer f.Close() // lets the lock go
 	return errors.Is(lockFile(f), errStagedElsewhere)

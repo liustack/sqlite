@@ -11,8 +11,10 @@ package replhook
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -114,12 +116,13 @@ func LockFile(db string) string {
 // Held says another process holds the lock of the staging of the database
 // file db, LockFile(db): it replicates db. It takes a shared lock of the
 // file for a moment, so a process that tries to take the lock just then
-// fails, and tries again. It creates nothing, and a lock file that is not
-// there is held by no one.
+// fails, and tries again. It creates nothing. A lock file that is not
+// there is held by no one, and one this process cannot open, such as one
+// of another user, is held: the process that holds it may be uploading.
 func Held(db string) bool {
 	f, err := os.Open(LockFile(db))
 	if err != nil {
-		return false
+		return !NoLock(err)
 	}
 	defer f.Close()
 	return heldFile(f)
@@ -142,3 +145,9 @@ var Follow func(ctx context.Context, path string) (unfollow func(), err error)
 // frames, and its salt (csqlite.Conn.WALNow). ok is false when no writer
 // of this process did while the driver had the file open.
 var LastCommit func(path string) (frames, salt uint32, ok bool)
+
+// NoLock says err, of opening LockFile, means there is no lock file: no
+// process replicates the database. Any other error does not tell.
+func NoLock(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
