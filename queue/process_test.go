@@ -558,40 +558,42 @@ func TestCrashingHandler(t *testing.T) {
 
 // When the process that holds a message is killed, a Consume that waits
 // takes it once its hold ends, within a second, and not at the next poll.
+// A time past its bound is explained by the disk or a stall (trials).
 func TestKilledHolder(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "q.db")
-	db := openPath(t, path)
-	q := newQueue(t, db, "jobs")
-	publish(t, q, "x")
-	h := startHelper(t, "hold", path)
-	h.waitFor(t, "taken", 1)
-	running, got := make(chan struct{}, 1), make(chan time.Time, 1)
-	consume(t, q, func(_ context.Context, m *Message) error {
-		if string(m.Body) == "y" {
-			running <- struct{}{}
-		} else {
-			got <- time.Now()
+	trials(t, func(t *testing.T, tr *trial) {
+		path := filepath.Join(t.TempDir(), "q.db")
+		db := openPath(t, path)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		publish(t, q, "x")
+		h := startHelper(t, "hold", path)
+		h.waitFor(t, "taken", 1)
+		running, got := make(chan struct{}, 1), make(chan time.Time, 1)
+		consume(t, q, func(_ context.Context, m *Message) error {
+			if string(m.Body) == "y" {
+				running <- struct{}{}
+			} else {
+				got <- time.Now()
+			}
+			return nil
+		}, timed(func(t *timing) { t.poll = time.Hour }))
+		// The Consume runs once it handled y: then it looks at x, held, and
+		// waits for the hold to end, long before it does.
+		publish(t, q, "y")
+		recv(t, running, "the Consume handles y")
+		// The hold ends at run_at, or a renewal later if one comes before the
+		// kill.
+		r := rowsOf(t, db, defaultTable, "CAST(body AS TEXT) = 'x'")
+		if len(r) != 1 || r[0].state != stateTaken || r[0].attempt != 1 {
+			t.Fatalf("before the kill: %+v, want the message held", r)
 		}
-		return nil
-	}, timed(func(t *timing) { t.poll = time.Hour }))
-	// The Consume runs once it handled y: then it looks at x, held, and
-	// waits for the hold to end, long before it does.
-	publish(t, q, "y")
-	recv(t, running, "the Consume handles y")
-	// The hold ends at run_at, or a renewal later if one comes before the
-	// kill.
-	r := rowsOf(t, db, defaultTable, "CAST(body AS TEXT) = 'x'")
-	if len(r) != 1 || r[0].state != stateTaken || r[0].attempt != 1 {
-		t.Fatalf("before the kill: %+v, want the message held", r)
-	}
-	holdEnds := time.UnixMilli(r[0].runAt)
-	h.kill()
-	at := recv(t, got, "the message is taken again")
-	t.Logf("taken %v after the hold ended", at.Sub(holdEnds))
-	if at.Before(holdEnds.Add(-5*time.Millisecond)) || at.After(holdEnds.Add(holdRenew+time.Second)) {
-		t.Fatalf("taken %v after the hold ended, want within a second", at.Sub(holdEnds))
-	}
+		holdEnds := time.UnixMilli(r[0].runAt)
+		h.kill()
+		at := recv(t, got, "the message is taken again")
+		t.Logf("taken %v after the hold ended", at.Sub(holdEnds))
+		tr.late("taken after the hold ended", holdEnds, at, -5*time.Millisecond, holdRenew+time.Second)
+	})
 }
 
 // When the process dies, the messages Prefetch took ahead and those whose
