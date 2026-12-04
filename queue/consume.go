@@ -288,10 +288,10 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // writes nothing to the database: what such a handler returns later is not
 // written, and its message comes again. Messages taken as ctx ended go back
 // at once, the take not counted: if that write fails, OnError gets its
-// error, and they come again once their hold ends. With Prefetch, the
-// messages taken ahead also go back at once, the take not counted, and
-// Consume waits for the results being written as it waits for the
-// handlers.
+// error, and those still held come again once their hold ends. With
+// Prefetch, the messages taken ahead also go back at once, the take not
+// counted, and Consume waits for the results being written as it waits for
+// the handlers.
 //
 // Consume returns only when it cannot go on, and never nil:
 //
@@ -1367,9 +1367,10 @@ func (c *consumer) release(conn *sql.Conn, token int64) ([]goneRow, error) {
 }
 
 // reportNotGivenBack tells OnError of each message of back, taken and not
-// run, that a give-back failed to give back with err: it comes again once
-// its hold ends, the take counted. A message of ID 0 stands for those of a
-// take that could not be read: all, or the rest after those before it.
+// run, that a give-back failed to give back with err: if it is still
+// held, it comes again once its hold ends, the take counted. A message of
+// ID 0 stands for those of a take that could not be read: all, or the rest
+// after those before it.
 func (c *consumer) reportNotGivenBack(back []goneRow, err error) {
 	if c.cfg.onError == nil {
 		return
@@ -1384,7 +1385,7 @@ func (c *consumer) reportNotGivenBack(back []goneRow, err error) {
 type notGivenBack struct{ err error }
 
 func (e *notGivenBack) Error() string {
-	return "queue: messages taken and not handled were not given back, they come again once their hold ends, the take counted: " + e.err.Error()
+	return "queue: messages taken and not handled were not given back: those still held come again once their hold ends, the take counted: " + e.err.Error()
 }
 
 func (e *notGivenBack) Unwrap() error { return e.err }
@@ -1514,12 +1515,12 @@ func (c *consumer) watchHold(j *job) {
 
 // giveBack gives back with one write the messages of js, taken ahead and
 // out of ahead (unahead), as if they were not taken, and drops them. If
-// the write fails, they come again once their hold ends, the take counted,
-// and OnError hears of each: no handler ran them. The write is tried once:
-// the renewals failed, or Consume stops. Its success or failure is not
-// one of the database (worked, failed): renewals that fail still do, and a
-// message not given back is told on its own, not hidden in a failure
-// OnError heard of already.
+// the write fails, those still held come again once their hold ends, the
+// take counted, and OnError hears of each: no handler ran them. The write
+// is tried once: the renewals failed, or Consume stops. Its success or
+// failure is not one of the database (worked, failed): renewals that fail
+// still do, and a message not given back is told on its own, not hidden in
+// a failure OnError heard of already.
 func (c *consumer) giveBack(js []*job) {
 	pairs := make([][2]int64, len(js))
 	for i, j := range js {

@@ -86,8 +86,10 @@ type MessageError struct {
 	NotWritten bool
 	// NotGivenBack says that the message was taken, and no handler ran it:
 	// taken ahead with Prefetch, or taken as Consume stopped. The write that
-	// gives it back, the take not counted, failed with Err, and it comes
-	// again once its hold ends, the take counted. ID is 0 for the messages
+	// gives it back, the take not counted, failed with Err. If it is still
+	// held, it comes again once its hold ends, the take counted: Consume
+	// does not look whether it is, and Delete may have deleted it, or
+	// Unsubscribe removed it, in the meantime. ID is 0 for the messages
 	// of a take that Consume could not read: all of them, or, after those it
 	// read, the rest, so that a last one with ID 0 says the list is not
 	// complete.
@@ -104,7 +106,7 @@ func (e *MessageError) Error() string {
 	var what string
 	switch {
 	case e.NotGivenBack:
-		what = "taken and not given back: it comes again once its hold ends, the take counted, and no handler ran it"
+		what = "taken and not given back, and no handler ran it: if it is still held, it comes again once its hold ends, the take counted"
 	case e.NotWritten && e.stopped:
 		what = "result not written: Consume stopped before the database took it"
 	case e.NotWritten:

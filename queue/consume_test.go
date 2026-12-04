@@ -2643,6 +2643,47 @@ func TestNotGivenBackReadCut(t *testing.T) {
 	}
 }
 
+// A message taken ahead that could not be given back may no longer be
+// held, as when Delete deleted it meanwhile: OnError hears that it was not
+// given back, and that it comes again only if it is still held, not that
+// it comes again.
+func TestNotGivenBackDeleted(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for _, body := range []string{"a", "b", "c"} {
+		insertDead(t, db, "jobs", "", time.Now(), body, "")
+	}
+	rs := &reports{}
+	started := make(chan struct{})
+	r := consume(t, q, func(ctx context.Context, _ *Message) error {
+		close(started)
+		<-ctx.Done()
+		return nil
+	}, Dead(), Workers(1), Prefetch(2), rs.option(), timed(func(t *timing) { t.shutdown = 30 * time.Millisecond }))
+	recv(t, started, "the handler of a starts")
+	eventually(t, 5*time.Second, "b and c are taken ahead", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 4`) == 3
+	})
+	if n, err := q.Delete(t.Context(), 2); n != 1 || err != nil {
+		t.Fatalf("Delete: %d, %v", n, err)
+	}
+	if _, err := db.Exec(`CREATE TRIGGER no_give_back BEFORE UPDATE OF dead_attempt ON ` + defaultTable + `
+		WHEN NEW.dead_attempt < OLD.dead_attempt BEGIN SELECT RAISE(ABORT, 'no give back'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if ids := notGivenBackOf(t, rs, "no give back"); !slices.Equal(ids, []int64{2, 3}) {
+		t.Fatalf("OnError heard of IDs %v not given back, want 2 and 3", ids)
+	}
+	for _, err := range rs.errors() {
+		if s := err.Error(); !strings.Contains(s, "if it is still held") {
+			t.Errorf("OnError got %q, which says the message comes again, though it may be deleted", s)
+		}
+	}
+}
+
 // notGivenBackOf gives the IDs of the messages OnError heard were not given
 // back with an error that has want, and fails the test on any error of
 // another type.
