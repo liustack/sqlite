@@ -335,8 +335,9 @@ func (n *node) holder() *replicator {
 // no such write, and a write through another database's connection that
 // attached the file (ATTACH) is not seen. The database must be in WAL mode.
 //
-// When the database holds nothing (no page but the first, nothing in
-// sqlite_schema) and the replica holds a database, the process that holds
+// When the database is new (no page but the first, nothing in
+// sqlite_schema, and no change of its schema ever made: its schema cookie
+// is 0) and the replica holds a database, the process that holds
 // the lock restores the latest state of the replica into db, checking every
 // file as RestoreFile does, and the others wait for it. When the replica is
 // empty too, it starts the replica from the database. A database with data

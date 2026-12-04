@@ -1324,3 +1324,46 @@ func TestStartRefusesHardLink(t *testing.T) {
 		t.Fatalf("Start of a file with two names: %v", err)
 	}
 }
+
+// A database whose tables were all dropped, and then vacuumed down to one
+// page, holds nothing, but it is not new: its schema changed. Start goes on
+// from it with a full copy, and never restores the replica over the drop.
+func TestStartAfterDropAll(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	replicated(t, name, cfg, "INSERT INTO t VALUES (42)")
+	// Committed after the last step of the replicator, as when it was
+	// killed right after the drop.
+	outside(t, name, "DROP TABLE t", "VACUUM")
+	db := openApp(t, name)
+	r := startOn(t, db, cfg)
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d objects in the schema after Start (%v): the replica was restored over the drop", n, err)
+	}
+	if s := r.Status(); s.Restores != 0 || s.FullCopies != 1 {
+		t.Fatalf("Start after the drop: %d restores, %d full copies, want none and one", s.Restores, s.FullCopies)
+	}
+}
+
+// A new database, as sqlite.Open makes it with the PRAGMAs a DSN may set as
+// each connection opens, has a schema cookie of 0: Start takes it for
+// empty and restores the replica into it.
+func TestNewDatabaseCookie(t *testing.T) {
+	for _, dsn := range []string{"", "?_pragma=user_version(3)&_pragma=application_id(7)", "?_pragma=page_size(8192)&_pragma=auto_vacuum(incremental)", "?_pragma=journal_mode(wal)&_pragma=synchronous(full)"} {
+		name := filepath.Join(t.TempDir(), "app.db")
+		db, err := sqlite.Open(name + dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v int
+		if err := db.QueryRow("PRAGMA schema_version").Scan(&v); err != nil || v != 0 {
+			t.Fatalf("%q: schema_version %d %v", dsn, v, err)
+		}
+		run(t, db, "CREATE TABLE x(y)", "DROP TABLE x", "VACUUM")
+		if err := db.QueryRow("PRAGMA schema_version").Scan(&v); err != nil || v == 0 {
+			t.Fatalf("%q: schema_version %d after a drop and a vacuum, %v", dsn, v, err)
+		}
+		db.Close()
+	}
+}

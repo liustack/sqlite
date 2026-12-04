@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 233134f451aa
+translatedFrom: 6b1db948c9e7
 ---
 
 # 复制
@@ -75,7 +75,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 
 新机器上跑同样这几行。`sqlite.Open` 会建出一个空库，`Start` 发现库是空的、副本里有数据，就在返回之前把副本的最新状态恢复进这个库，做恢复会做的每一项核对（见[下文](#恢复成文件)）。`replica.OnEvent` 会收到一个带 TXID 的 `EventRestored`，`Status` 的 `Restores` 也会加一。
 
-「空」指库里没有数据：连同 WAL 里的内容一起看，`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。URL 的路径写错了会指向一个空副本，`Start` 分不清这和第一次启动，会在那里开一个新副本。新机器上 `Status` 的 `Restores` 是 0，说明这个 URL 下没有可恢复的东西：核对一下 URL。桶、endpoint 或凭证写错都会报错。
+「空」指这是一个新库，连同 WAL 里的内容一起看：`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页，而且它的 schema 从没改过（schema cookie 是 0，`PRAGMA schema_version` 读的就是它）。表全删光的库不算空：那是它自己的一个状态，`Start` 绝不会用副本盖掉它。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。URL 的路径写错了会指向一个空副本，`Start` 分不清这和第一次启动，会在那里开一个新副本。新机器上 `Status` 的 `Restores` 是 0，说明这个 URL 下没有可恢复的东西：核对一下 URL。桶、endpoint 或凭证写错都会报错。
 
 迁移在每台机器上都放在 `Start` 返回之后跑：先跑的迁移会在新库里建表，`Start` 就没法再把副本恢复进来，只能报 `replica.ErrDiverged`。另一个进程跑的迁移也一样，比如服务启动前先跑的一条命令：它也要同样打开数据库并先调用 `replica.Start`，再迁移、再关掉，或者等服务的 `Start` 返回之后再跑。
 

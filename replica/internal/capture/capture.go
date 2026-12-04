@@ -139,9 +139,10 @@ type State struct {
 	// Staged are the staged files in TXID order (their headers and
 	// trailers, not checked).
 	Staged []StagedFile
-	// Empty says the database holds no data: a page or none and nothing in
-	// sqlite_schema, read with the WAL. user_version, application_id and
-	// the frames that wrote them do not count: a Fill brings its own.
+	// Empty says the database is new: a page or none, nothing in
+	// sqlite_schema and a schema cookie of 0 (no change of the schema ever
+	// came), read with the WAL. user_version, application_id and the frames
+	// that wrote them do not count: a Fill brings its own.
 	Empty bool
 	// Tables says sqlite_schema holds a table.
 	Tables bool
@@ -535,7 +536,15 @@ func emptyIn(conn *csqlite.Conn) (bool, error) {
 	}
 	defer s.Finalize()
 	row, err := s.Step()
-	return err == nil && !row, err
+	if err != nil || row {
+		return false, err
+	}
+	// A database whose schema never changed: the schema cookie, which each
+	// change of the schema moves on, is still 0. One whose tables were all
+	// dropped, then vacuumed down to a page, is a state of its own, which
+	// a restore must never write over.
+	v, err := pragma(conn, "schema_version")
+	return err == nil && v == "0", err
 }
 
 // tables says sqlite_schema holds a table (State.Tables).
