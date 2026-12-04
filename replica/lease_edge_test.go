@@ -400,3 +400,86 @@ func TestLeaseFenceAfterRetention(t *testing.T) {
 		t.Fatalf("%d rows in the replica, want 3", n)
 	}
 }
+
+// A Start that lost the lease while it took the next TXID uploads nothing
+// more: its file of that TXID would take it from the machine that holds
+// the lease now, whose write of that TXID could then never be uploaded.
+func TestLeaseLostStarterUploadsNoFence(t *testing.T) {
+	ctx := context.Background()
+	cfg, cnt := countingStore(t, leaseConfig(t))
+	cfg.manual = true
+	nameB := onMachine(t)
+	b := openApp(t, nameB)
+	rb := startOn(t, b, cfg)
+	run(t, b, "INSERT INTO t VALUES (1)")
+	syncNow(t, &testReplica{rb, b})
+	// The write of row 2 stays staged on B, and the lease is not let go:
+	// the store refuses every PUT as B closes.
+	run(t, b, "INSERT INTO t VALUES (2)")
+	if err := rb.c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	down := func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodPut {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	}
+	cnt.serve.Store(&down)
+	b.Close()
+	cnt.serve.Store(nil)
+
+	// A, a new machine, takes the lease and stops before its fence, with
+	// its renewals frozen.
+	a := openApp(t, filepath.Join(t.TempDir(), "a.db"))
+	aAtFence, aGoOn, aLost := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var lostOnce sync.Once
+	freeze, freezing := frozen()
+	aErr := startAsync(ctx, a, cfg, freeze, OnEvent(func(e Event) {
+		if e.Kind == EventLeaseLost {
+			lostOnce.Do(func() { close(aLost) })
+		}
+	}), func(o *options) {
+		o.fenceHook = func() {
+			close(aAtFence)
+			<-aGoOn
+		}
+	})
+	waitPhase(t, a, PhaseWaitingLease)
+	skew(t, replhook.ClockSkew()+2*testLeaseTiming.ttl)
+	<-aAtFence
+
+	// B starts again, and takes the lease over from A.
+	b = openApp(t, nameB)
+	bAtFence, bGoOn := make(chan struct{}), make(chan struct{})
+	bErr := startAsync(ctx, b, cfg, func(o *options) {
+		o.fenceHook = func() {
+			close(bAtFence)
+			<-bGoOn
+		}
+	})
+	waitPhase(t, b, PhaseWaitingLease)
+	skew(t, replhook.ClockSkew()+2*testLeaseTiming.ttl)
+	<-bAtFence
+
+	// A's renewal finds the lease lost, then A goes on with its fence.
+	<-freezing
+	select {
+	case <-aLost:
+	case <-time.After(5 * time.Second):
+		t.Fatal("A did not find the lease lost")
+	}
+	close(aGoOn)
+	if err := <-aErr; !errors.Is(err, ErrConflict) {
+		t.Fatalf("A's Start: %v, want ErrConflict", err)
+	}
+	close(bGoOn)
+	if err := <-bErr; err != nil {
+		t.Fatalf("B's Start, which holds the lease: %v", err)
+	}
+	t.Cleanup(func() { a.Close(); b.Close() })
+	if n := count(t, cfg, "t"); n != 2 {
+		t.Fatalf("%d rows in the replica, want 2", n)
+	}
+}

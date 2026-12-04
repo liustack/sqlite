@@ -360,6 +360,27 @@ func (l *lease) live() bool {
 	return l.held && l.gone == nil && replhook.Clock() < l.deadline(l.sent)
 }
 
+// hold says the lease is held, with its deadline ahead. Past the deadline
+// it renews the lease once first. Lost for good, it is the loss.
+func (l *lease) hold(ctx context.Context) error {
+	if l.live() {
+		return nil
+	}
+	err := l.renew(ctx, nil)
+	l.mu.Lock()
+	gone := l.gone
+	l.mu.Unlock()
+	switch {
+	case gone != nil:
+		return gone
+	case err != nil:
+		return err
+	case !l.live():
+		return fmt.Errorf("replica: the lease of %s was not renewed in time", l.url)
+	}
+	return nil
+}
+
 // renewals renews the lease every renew, and every poll after a failure,
 // until stop or the loss.
 func (l *lease) renewals(stop <-chan struct{}, done chan<- struct{}) {

@@ -153,10 +153,20 @@ func (r *replicator) fence(ctx context.Context) error {
 	}
 	defer func() { <-r.busy }()
 	first := r.uploaded() + 1
+	// Each file goes only while the lease is held, with time left: once
+	// another machine took it over, a file of this one at the next TXID
+	// would take that TXID from it, and its writes there could never be
+	// uploaded.
+	if err := r.lease.hold(ctx); err != nil {
+		return err
+	}
 	if err := r.markFence(ctx, first); err != nil {
 		return err
 	}
 	for txid := first; txid <= r.c.Durable(); txid++ {
+		if err := r.lease.hold(ctx); err != nil {
+			return err
+		}
 		key, err := r.putLTX(ctx, 0, filepath.Join(r.c.Dir(), ltx.FormatFilename(txid, txid)))
 		switch {
 		case errors.Is(err, errTaken) && txid == first:
