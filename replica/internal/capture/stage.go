@@ -8,6 +8,7 @@ package capture
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -554,3 +555,15 @@ func SyncDir(dir string) error { return syncDir(dir) }
 // StagedFiles are the staged files of the capturer, in TXID order (their
 // headers and trailers, not checked).
 func (c *Capturer) StagedFiles() ([]StagedFile, error) { return stagedFiles(c.dir) }
+
+// StagedAndBase are StagedFiles and Base read together, between two steps
+// of the capturer, so that a file staged in between is in both or in
+// neither. ctx bounds the wait for a step.
+func (c *Capturer) StagedAndBase(ctx context.Context) (staged []StagedFile, txid ltx.TXID, post ltx.Checksum, err error) {
+	if err := c.mu.LockCtx(ctx); err != nil {
+		return nil, 0, 0, err
+	}
+	defer c.mu.Unlock()
+	staged, err = stagedFiles(c.dir)
+	return staged, c.txid, c.post, err
+}

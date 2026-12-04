@@ -117,6 +117,7 @@ type options struct {
 	onError          func(error)     // set by tests: gets each error of the background as it is reported
 	restoredHook     func()          // set by tests: runs once Start restored the replica beside the database
 	takeoverHook     func() error    // set by tests: runs once a process that waited took the lock, before it opens the staging, and its error fails the takeover
+	verifyHook       func()          // set by tests: runs as a process that took over checks the replica, once it read where the replica ends
 }
 
 // SyncInterval is the most time between a commit and its copy into the
@@ -786,7 +787,13 @@ func (r *replicator) verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	staged, err := r.c.StagedFiles()
+	if r.opt.verifyHook != nil {
+		r.opt.verifyHook()
+	}
+	// The staged files and the state the capturer goes on from, as one
+	// step of the capturer left them: a commit staged between two reads
+	// would be taken for another history.
+	staged, txid, post, err := r.c.StagedAndBase(ctx)
 	if err != nil {
 		return err
 	}
@@ -794,7 +801,6 @@ func (r *replicator) verify(ctx context.Context) error {
 	if len(staged) == 0 {
 		// Nothing staged: the capturer went on from a state of the
 		// replica (capture.Plan.At).
-		txid, post := r.c.Base()
 		on = txid == end.txid && post == end.post
 	} else if d, err := decide(end, capture.State{Staged: staged}, nil); err == nil && d == resume {
 		on = true

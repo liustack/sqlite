@@ -1011,3 +1011,61 @@ func TestTakeoverFails(t *testing.T) {
 		t.Fatalf("Status: %+v", s)
 	}
 }
+
+// A process that took over from a holder that staged nothing stages a
+// commit of its own as it checks the replica before its first upload: that
+// commit is not taken for another process's history.
+func TestTakeoverStagesAsItChecks(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	r := newReplica(t, name, cfg)
+	run(t, openDB(t, name), "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(capture.StageDir(r.name)); err != nil {
+		t.Fatal(err)
+	}
+	a := startProc(t, cfg)
+	a.must("open " + name)
+	a.must("start " + cfg.URL)
+	db := openApp(t, name)
+	var hooked atomic.Bool
+	hook := func() {
+		if hooked.Load() {
+			return
+		}
+		hooked.Store(true)
+		staged, err := capture.Staged(r.name)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := db.Exec("INSERT INTO t VALUES (2)"); err != nil {
+			t.Error(err)
+			return
+		}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if now, err := capture.Staged(r.name); err == nil && len(now) > len(staged) {
+				return
+			}
+		}
+		t.Error("the commit was not staged as the replica was checked")
+	}
+	if r := startOn(t, db, cfg, func(o *options) { o.verifyHook = hook }); r != nil {
+		t.Fatal("this process holds the lock")
+	}
+	a.must("close")
+	a.exit()
+	holderOf(t, db, 5*time.Second)
+	if _, err := Sync(context.Background(), db); err != nil {
+		t.Fatalf("Sync after taking over: %v", err)
+	}
+	if !hooked.Load() {
+		t.Fatal("the check before the first upload did not run")
+	}
+	if n := count(t, cfg, "t"); n != 2 {
+		t.Fatalf("%d rows in the replica", n)
+	}
+}
