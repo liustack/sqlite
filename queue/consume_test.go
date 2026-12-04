@@ -1526,8 +1526,8 @@ func TestMaxRun(t *testing.T) {
 
 // When each worker is held by a handler past MaxRun that does not return,
 // Consume does not return: it takes nothing until one returns, and then
-// goes on. OnError hears of each handler stuck, and of each that returned,
-// and sqlite.Stats counts the workers stuck.
+// goes on. OnError, even a slow one, hears of each handler stuck, and of
+// each that returned, and sqlite.Stats counts the workers stuck.
 func TestConsumeStuck(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -1538,6 +1538,11 @@ func TestConsumeStuck(t *testing.T) {
 	var started atomic.Int32
 	handled := make(chan string, 4)
 	rs := &reports{}
+	// A slow OnError, as a log on a slow disk: Consume goes on while it runs.
+	slow := OnError(func(err error) {
+		time.Sleep(20 * time.Millisecond)
+		rs.add(err)
+	})
 	r := consume(t, q, func(ctx context.Context, m *Message) error {
 		started.Add(1)
 		if c := release[string(m.Body)]; c != nil {
@@ -1545,7 +1550,7 @@ func TestConsumeStuck(t *testing.T) {
 		}
 		handled <- string(m.Body)
 		return nil
-	}, Workers(2), MaxRun(100*time.Millisecond), rs.option(), timed(func(t *timing) {
+	}, Workers(2), MaxRun(100*time.Millisecond), slow, timed(func(t *timing) {
 		t.stuck, t.poll = 200*time.Millisecond, 20*time.Millisecond
 	}))
 	eventually(t, 5*time.Second, "both workers count as stuck", func() bool {
@@ -1567,8 +1572,14 @@ func TestConsumeStuck(t *testing.T) {
 	}
 	eventually(t, 5*time.Second, "one worker counts as stuck", func() bool { return consumesOf(q)[0].Stuck == 1 })
 	r.alive(t)
+	// A *StuckError comes in a goroutine of its own: that a returned may
+	// come after c is handled and the worker no longer counts as stuck.
+	errs := rs.errors()
+	for end := time.Now().Add(5 * time.Second); len(errs) < 3 && time.Now().Before(end); errs = rs.errors() {
+		time.Sleep(5 * time.Millisecond)
+	}
 	var got []string
-	for _, err := range rs.errors() {
+	for _, err := range errs {
 		var s *StuckError
 		if !errors.As(err, &s) {
 			t.Fatalf("OnError got %v", err)
