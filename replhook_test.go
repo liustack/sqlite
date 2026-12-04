@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,14 +33,36 @@ func realName(t *testing.T, name string) string {
 	return c.Filename("main")
 }
 
-func TestAttach(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "x.db")
-	path := realName(t, name)
-	detach, err := replhook.Attach(path, nil)
+// setUpOutside runs queries on the database name, in WAL mode, from
+// outside the driver, as another program would: a write of this process
+// through the driver keeps the file from being attached for replication.
+func setUpOutside(t *testing.T, name string, queries ...string) {
+	t.Helper()
+	c, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replhook.Attach(path, nil); err == nil {
+	defer c.Close()
+	for _, q := range append([]string{"PRAGMA journal_mode=WAL"}, queries...) {
+		if err := c.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+// attachRepl attaches the file path for replication.
+func attachRepl(path string, committed func(frames, salt uint32, limit int64)) (detach func(), err error) {
+	return replhook.AttachOpen(context.Background(), path, committed, nil)
+}
+
+func TestAttach(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	path := realName(t, name)
+	detach, err := attachRepl(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := attachRepl(path, nil); err == nil {
 		t.Fatal("attached twice")
 	}
 	db := openDB(t, name)
@@ -103,11 +126,17 @@ func TestAttachOpen(t *testing.T) {
 	if err := db.Ping(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replhook.Attach(realName(t, name), nil); err == nil {
-		t.Fatal("attached a file the driver has open")
+	// Open, not written: attached, and its connection is guarded.
+	detach, err := attachRepl(realName(t, name), nil)
+	if err != nil {
+		t.Fatalf("attach a file the driver has open: %v", err)
 	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, csqlite.ErrGuarded) {
+		t.Errorf("PRAGMA wal_checkpoint on a connection open before: %v", err)
+	}
+	detach()
 	db.Close()
-	detach, err := replhook.Attach(realName(t, name), nil)
+	detach, err = attachRepl(realName(t, name), nil)
 	if err != nil {
 		t.Fatalf("attach once closed: %v", err)
 	}
@@ -116,8 +145,9 @@ func TestAttachOpen(t *testing.T) {
 
 // One file spelled two ways (case on a file system that ignores it, a short
 // 8.3 name on windows) is one file to the driver: attached under one name,
-// its connections under the other are guarded, and attaching it under the
-// other name while open fails.
+// its connections under the other are guarded, attaching it under the other
+// name while attached fails, and so does attaching it once written under the
+// other name.
 func TestAttachAlias(t *testing.T) {
 	dir := t.TempDir()
 	name := filepath.Join(dir, "x.db")
@@ -128,7 +158,7 @@ func TestAttachAlias(t *testing.T) {
 	if errA != nil || errB != nil || !os.SameFile(a, b) {
 		t.Skip("the file system tells case apart")
 	}
-	detach, err := replhook.Attach(path, nil)
+	detach, err := attachRepl(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,18 +169,18 @@ func TestAttachAlias(t *testing.T) {
 	if _, err := db.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, csqlite.ErrGuarded) {
 		t.Errorf("a connection under the other name: %v", err)
 	}
-	if _, err := replhook.Attach(realName(t, alias), nil); err == nil {
+	if _, err := attachRepl(realName(t, alias), nil); err == nil {
 		t.Error("attached under the other name")
 	}
 	db.Close()
 	detach()
 
 	db = openDB(t, alias)
-	if err := db.Ping(); err != nil {
+	if _, err := db.Exec("CREATE TABLE u(x)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replhook.Attach(path, nil); err == nil {
-		t.Error("attached a file open under the other name")
+	if _, err := attachRepl(path, nil); !errors.Is(err, replhook.ErrWritten) {
+		t.Errorf("attached a file written under the other name: %v", err)
 	}
 }
 
@@ -158,7 +188,7 @@ func TestAttachAlias(t *testing.T) {
 // it is exactly wal: one that SQLite reads as wal (w, wa) is refused too.
 func TestAttachJournalMode(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	detach, err := replhook.Attach(realName(t, name), nil)
+	detach, err := attachRepl(realName(t, name), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +215,7 @@ func TestAttachCommitted(t *testing.T) {
 	path := realName(t, name)
 	var calls []uint32
 	var lockErr error
-	detach, err := replhook.Attach(path, func(frames, salt uint32, limit int64) {
+	detach, err := attachRepl(path, func(frames, salt uint32, limit int64) {
 		calls = append(calls, frames)
 		if len(calls) == 1 {
 			// The lock is held: taking it again waits.
@@ -235,12 +265,8 @@ func TestAttachCommitted(t *testing.T) {
 func TestSQLAttachReplicated(t *testing.T) {
 	dir := t.TempDir()
 	a, b := filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")
-	dbb := openDB(t, b)
-	if _, err := dbb.Exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x)"); err != nil {
-		t.Fatal(err)
-	}
-	dbb.Close()
-	detach, err := replhook.Attach(realName(t, b), nil)
+	setUpOutside(t, b, "CREATE TABLE t(x)")
+	detach, err := attachRepl(realName(t, b), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +319,7 @@ func TestSQLAttachedFirst(t *testing.T) {
 	if _, err := db.Exec("ATTACH ? AS other", b); err != nil {
 		t.Fatal(err)
 	}
-	if detach, err := replhook.Attach(realName(t, b), nil); err == nil {
+	if detach, err := attachRepl(realName(t, b), nil); err == nil {
 		detach()
 		t.Fatal("attached a file a connection has attached")
 	}
@@ -306,14 +332,159 @@ func TestSQLAttachedFirst(t *testing.T) {
 	if err := other.Ping(); err != nil {
 		t.Fatal(err)
 	}
-	if detach, err := replhook.Attach(realName(t, b), nil); err == nil {
+	if detach, err := attachRepl(realName(t, b), nil); err == nil {
 		detach()
 		t.Fatal("attached a file the DSN of a connection attached")
 	}
 	other.Close()
-	detach, err := replhook.Attach(realName(t, b), nil)
+	detach, err := attachRepl(realName(t, b), nil)
 	if err != nil {
 		t.Fatalf("once detached: %v", err)
 	}
 	detach()
+}
+
+// holdStaging takes the lock of the staging of the database name as
+// another process would hold it, until the test ends: through a file of its
+// own, which this process does not know as its own lock.
+func holdStaging(t *testing.T, name string) {
+	t.Helper()
+	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(replhook.LockFile(name), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
+		t.Fatalf("lock: %v %v", ok, err)
+	}
+}
+
+// No connection of the process checkpoints a file another process
+// replicates: not one opened before that process took the lock, which the
+// driver has not set up for it yet, nor through PRAGMA wal_checkpoint, nor
+// through the C API.
+func TestNoCheckpointWhileReplicatedElsewhere(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	db, err := sql.Open("sqlite", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, "CREATE TABLE t(x)"); err != nil {
+		t.Fatal(err)
+	}
+	path := realName(t, name)
+	holdStaging(t, path)
+	var busy, log, done int
+	err = c.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &log, &done)
+	if err == nil && busy == 0 {
+		t.Errorf("PRAGMA wal_checkpoint(TRUNCATE) ran: %d %d %d", busy, log, done)
+	}
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := raw.Exec("SELECT 1 FROM sqlite_schema"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := raw.Checkpoint(csqlite.CheckpointPassive); err == nil {
+		t.Error("a checkpoint through the C API ran")
+	}
+	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() == 0 {
+		t.Fatalf("the WAL was checkpointed and cut: %v", err)
+	}
+}
+
+// While the note of a RemoveLocal that did not end is beside a database, no
+// connection opens it: not the pool, not an ATTACH, and no empty database
+// is made at its path. AllowOpen lets the process that removes it open it.
+func TestOpenWhileRemoving(t *testing.T) {
+	dir := t.TempDir()
+	name := realName(t, filepath.Join(dir, "app.db"))
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replhook.RemovingFile(name), []byte("app.db.removed-x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "RemoveLocal") {
+			t.Fatalf("opened a database whose RemoveLocal did not end: %v", err)
+		}
+	}
+	db, err := sql.Open("sqlite", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	refused(db.Ping())
+	other, err := sql.Open("sqlite", filepath.Join(dir, "other.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	_, err = other.Exec("ATTACH ? AS a", name)
+	refused(err)
+	if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a database was made at the path: %v", err)
+	}
+	allow := replhook.AllowOpen(name)
+	c, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+	allow()
+	if err != nil {
+		t.Fatalf("AllowOpen: %v", err)
+	}
+	c.Close()
+}
+
+// The last connection of a database closes with no checkpoint while a
+// process holds the lock of its staging: SQLite checkpoints then with no
+// lock of the shared memory, which CheckpointGuard would see. Once no
+// process does, it checkpoints and deletes the WAL as usual.
+func TestCloseLastWhileReplicated(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	path := realName(t, name)
+	write := func() {
+		t.Helper()
+		db, err := sql.Open("sqlite", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("CREATE TABLE IF NOT EXISTS t(x); INSERT INTO t VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(path+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(replhook.LockFile(path), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
+		t.Fatalf("lock: %v %v", ok, err)
+	}
+	write()
+	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() == 0 {
+		t.Fatalf("the last connection checkpointed and cut the WAL while the file is replicated: %v", err)
+	}
+	f.Close()
+	write()
+	if _, err := os.Stat(name + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the last connection left the WAL with no process replicating the file: %v", err)
+	}
 }

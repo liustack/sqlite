@@ -23,10 +23,10 @@ import (
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
-// ErrConflict is under the error of an upload the store refused because
-// the replica has another file of that TXID: another replicator writes to
-// the same path. The replicator stops uploading. Staging and checkpoints go
-// on, and the program's writes are not touched.
+// ErrConflict is under the error of the uploads, and of Start, when another
+// process replicates to the same replica: the store refused an upload
+// because the replica has another file of that TXID. Uploads stop. Staging
+// and checkpoints go on, and the program's writes are not touched.
 //
 // The replicator finds another one when the store refuses one of its
 // uploads, and, before an upload, when it has not checked for 5 minutes
@@ -34,19 +34,18 @@ import (
 // in normal running and after one of them could not reach the store, but
 // it is not a fence: in some races both still get files into the replica,
 // such as when the level 0 files one would find were deleted in between
-// its check and its upload. When a database moves to another
-// machine, make sure the old replicator stopped first (Config.SingleWriter
-// and a lock or lease of the program's own).
-var ErrConflict = errors.New("replica: another replicator writes to the replica")
+// its check and its upload. When a database moves to another machine, stop
+// the old program first.
+var ErrConflict = errors.New("replica: another process replicates to the replica")
 
 // run uploads the staged files as the capturer stages them, and then does
 // the other work on the replica that is due (maintain), until ctx is done.
 // Failed work is tried again later, longer after each failure up to a
 // minute, and new staged files wait for that try: a store that is down gets
 // few requests. After a conflict it only drops what is staged.
-func (r *Replica) run(ctx context.Context) {
+func (r *replicator) run(ctx context.Context) {
 	defer close(r.done)
-	if r.cfg.manual {
+	if r.opt.manual {
 		<-ctx.Done()
 		return
 	}
@@ -70,6 +69,10 @@ func (r *Replica) run(ctx context.Context) {
 			if !next.IsZero() {
 				due = time.After(time.Until(next))
 			}
+			if r.stale.Load() {
+				// The state file is written with the next try.
+				retry = time.After(wait)
+			}
 		case ctx.Err() != nil:
 			return
 		case errors.Is(err, ErrConflict):
@@ -88,7 +91,7 @@ func (r *Replica) run(ctx context.Context) {
 
 // work uploads what is staged, then does what maintain does, and returns
 // when to run maintain again.
-func (r *Replica) work(ctx context.Context) (time.Time, error) {
+func (r *replicator) work(ctx context.Context) (time.Time, error) {
 	if err := r.upload(ctx); err != nil {
 		return time.Time{}, err
 	}
@@ -108,31 +111,44 @@ func (r *Replica) work(ctx context.Context) (time.Time, error) {
 // and removes those uploaded but the last staged, which the capturer
 // resumes from. It records its error in the status. ctx bounds the wait
 // for another upload too.
-func (r *Replica) upload(ctx context.Context) error {
+func (r *replicator) upload(ctx context.Context) error {
 	select {
 	case r.busy <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	defer func() { <-r.busy }()
 	if r.closed {
+		<-r.busy
 		return errClosed
 	}
-	return r.uploadHeld(ctx)
+	err := r.uploadHeld(ctx)
+	<-r.busy
+	return err
 }
 
-// uploadHeld is upload, holding busy.
-func (r *Replica) uploadHeld(ctx context.Context) error {
-	err := r.uploadFiles(ctx)
-	r.setStatus(func(s *Status) {
+// uploadHeld is upload, holding busy. Every upload of the staged files goes
+// through it, also those in the middle of other work on the replica, so
+// that Status.Err and the state file always tell how the last one went.
+func (r *replicator) uploadHeld(ctx context.Context) (err error) {
+	err = r.verify(ctx)
+	if err == nil {
+		err = r.uploadFiles(ctx)
+	}
+	defer r.saveState()
+	r.setStatus(func(s *State) {
 		if !errors.Is(s.Err, ErrConflict) {
 			s.Err = err
 		}
 	})
+	if err == nil && r.succeeded() {
+		r.emit(Event{Kind: EventUploadsResumed})
+	}
 	return err
 }
 
-func (r *Replica) uploadFiles(ctx context.Context) error {
+// uploadFiles uploads the staged files not uploaded yet, for uploadHeld
+// alone.
+func (r *replicator) uploadFiles(ctx context.Context) error {
 	// Durable is 1 or more once capture.Open returns.
 	durable := r.c.Durable()
 	err := r.conflict()
@@ -140,9 +156,7 @@ func (r *Replica) uploadFiles(ctx context.Context) error {
 		if err = r.recheck(ctx); err != nil {
 			break
 		}
-		if err = r.put(ctx, txid); err == nil {
-			r.setStatus(func(s *Status) { s.Uploaded = uint64(txid) })
-		}
+		err = r.put(ctx, txid)
 	}
 	switch {
 	case err == nil:
@@ -158,6 +172,17 @@ func (r *Replica) uploadFiles(ctx context.Context) error {
 	return err
 }
 
+// uploadBetween uploads the files staged since the last upload, in the
+// middle of work on the replica that holds busy for as long as it makes
+// requests, such as a compaction: a commit then waits for one of its
+// requests, not for all of them. busy is held.
+func (r *replicator) uploadBetween(ctx context.Context) error {
+	if r.c.Durable() <= r.uploaded() {
+		return nil
+	}
+	return r.uploadHeld(ctx)
+}
+
 // recheck checks, when it last did longer than sched.recheck ago, that the
 // replica still ends where this replicator left it. It is a check made in
 // passing, not a fence: it finds another replicator that went on from the
@@ -167,7 +192,7 @@ func (r *Replica) uploadFiles(ctx context.Context) error {
 // race, such as one that starts after the check. Files past the end it
 // knows of that are its own staged files (an upload whose answer was lost)
 // are not another replicator's.
-func (r *Replica) recheck(ctx context.Context) error {
+func (r *replicator) recheck(ctx context.Context) error {
 	if r.sched.now().Sub(r.checked) < r.sched.recheck {
 		return nil
 	}
@@ -196,7 +221,7 @@ func (r *Replica) recheck(ctx context.Context) error {
 	}
 	if !ok {
 		err := fmt.Errorf("%w: the replica ends at TXID %s, not at %s where this replicator left it", ErrConflict, end, r.top)
-		r.setStatus(func(s *Status) { s.Err = err })
+		r.setStatus(func(s *State) { s.Err = err })
 		return err
 	}
 	r.checked = r.sched.now()
@@ -205,7 +230,7 @@ func (r *Replica) recheck(ctx context.Context) error {
 
 // ours reports whether f is a staged file of this replicator, uploaded as
 // level 0.
-func (r *Replica) ours(ctx context.Context, f remoteFile) (bool, error) {
+func (r *replicator) ours(ctx context.Context, f remoteFile) (bool, error) {
 	if f.level != 0 || f.min != f.max {
 		return false, nil
 	}
@@ -228,14 +253,14 @@ func (r *Replica) ours(ctx context.Context, f remoteFile) (bool, error) {
 }
 
 // put uploads the staged file of txid as level 0.
-func (r *Replica) put(ctx context.Context, txid ltx.TXID) error {
+func (r *replicator) put(ctx context.Context, txid ltx.TXID) error {
 	return r.putFile(ctx, 0, filepath.Join(r.c.Dir(), ltx.FormatFilename(txid, txid)))
 }
 
 // putFile uploads the LTX file name to level, once: a 412 means the key
 // has a file, which is the same one when an earlier try got no answer. It
 // adds the file to r.files.
-func (r *Replica) putFile(ctx context.Context, level int, name string) error {
+func (r *replicator) putFile(ctx context.Context, level int, name string) error {
 	f, err := os.Open(name)
 	if err != nil {
 		return err
@@ -273,7 +298,7 @@ func (r *Replica) putFile(ctx context.Context, level int, name string) error {
 		if info.Metadata[metaSHA256] != digest {
 			// At any level: the replicator stops for good.
 			err := fmt.Errorf("%w: %s has another file", ErrConflict, key)
-			r.setStatus(func(s *Status) { s.Err = err })
+			r.setStatus(func(s *State) { s.Err = err })
 			return err
 		}
 	} else if err != nil {
@@ -281,11 +306,16 @@ func (r *Replica) putFile(ctx context.Context, level int, name string) error {
 	}
 	r.addFile(remoteFile{level: level, min: h.MinTXID, max: h.MaxTXID, key: key, size: st.Size(), modified: r.sched.now()})
 	r.top = max(r.top, h.MaxTXID)
+	r.setStatus(func(s *State) {
+		if uint64(h.MaxTXID) > s.Latest.TXID {
+			s.Latest = Point{TXID: uint64(h.MaxTXID), Time: time.UnixMilli(h.Timestamp)}
+		}
+	})
 	return nil
 }
 
 // addFile adds f to r.files, in key order.
-func (r *Replica) addFile(f remoteFile) {
+func (r *replicator) addFile(f remoteFile) {
 	i, found := slices.BinarySearchFunc(r.files, f.key, func(g remoteFile, key string) int { return strings.Compare(g.key, key) })
 	if !found {
 		r.files = slices.Insert(r.files, i, f)

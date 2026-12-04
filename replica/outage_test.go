@@ -168,7 +168,7 @@ func TestOutage(t *testing.T) {
 		t.Fatalf("not caught up: %+v", s)
 	}
 	check("back", 1)
-	out, txid := restoreTo(t, cfg, RestoreOptions{})
+	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != r.Status().Uploaded || dump(t, out) != dump(t, name) {
 		t.Fatal("the replica does not restore the database")
 	}
@@ -191,7 +191,7 @@ func TestSyncStopped(t *testing.T) {
 		t.Fatal("Sync with the store down")
 	}
 	run(t, db, "INSERT INTO t VALUES (2)")
-	if err := r.c.Sync(context.Background()); !errors.Is(err, ErrStagingFull) {
+	if err := r.c.Sync(context.Background()); !errors.Is(err, capture.ErrStagingFull) {
 		t.Fatalf("staging past the limit: %v, want ErrStagingFull", err)
 	}
 	cnt.down.Store(0)
@@ -349,7 +349,7 @@ func TestSoak(t *testing.T) {
 		if txid < oldest || !ends[txid] {
 			continue
 		}
-		out, got := restoreTo(t, cfg, RestoreOptions{TXID: uint64(txid)})
+		out, got := restoreTo(t, cfg, restoreAt{TXID: uint64(txid)})
 		if got != uint64(txid) || dump(t, out) != want {
 			t.Fatalf("the restore of TXID %s", txid)
 		}
@@ -412,7 +412,7 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 // stopStaging gives a replicator whose staging stopped at the limit while
 // the store was down, with a row committed since, the store back up and the
 // database closed.
-func stopStaging(t *testing.T, cfg Config) (Config, *Replica, string) {
+func stopStaging(t *testing.T, cfg config) (config, *testReplica, string) {
 	t.Helper()
 	cfg, cnt := countingStore(t, cfg)
 	cfg.StagingLimit = 1
@@ -428,7 +428,7 @@ func stopStaging(t *testing.T, cfg Config) (Config, *Replica, string) {
 		t.Fatal("Sync with the store down")
 	}
 	run(t, db, "INSERT INTO t VALUES (2)")
-	if err := r.c.Sync(context.Background()); !errors.Is(err, ErrStagingFull) {
+	if err := r.c.Sync(context.Background()); !errors.Is(err, capture.ErrStagingFull) {
 		t.Fatalf("staging past the limit: %v, want ErrStagingFull", err)
 	}
 	cnt.down.Store(0)
@@ -441,7 +441,7 @@ func stopStaging(t *testing.T, cfg Config) (Config, *Replica, string) {
 // probe passes.
 func TestProbeLostAnswer(t *testing.T) {
 	cfg, cnt := countingStore(t, testConfig(t))
-	c, path, err := cfg.client()
+	c, path, err := cfg.store().client()
 	if err != nil {
 		t.Fatal(err)
 	}

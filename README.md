@@ -29,7 +29,7 @@ It is for Go programs that keep their data in SQLite and want to stay plain Go: 
 | :-- | :-- |
 | `database is locked` | 256 goroutines writing for 30 s: 0 locked, mattn 295 ([how](docs/database-is-locked.md)) |
 | One writer at a time | 64 goroutines, `synchronous=FULL`: 54,149 writes/s, mattn 804 ([group commit](docs/group-commit.md)) |
-| Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and a bad deploy rewinds to the second before it ([replication](docs/replication.md)) |
+| Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and if a deploy deletes the wrong rows, a copy from just before it is one call away ([replication](docs/replication.md)) |
 | Background jobs need Redis or RabbitMQ | Every message on the disk before the call returns: 64 goroutines publish 37,780 a second, a RabbitMQ quorum queue 18,295, and take about as many as it ([queue](docs/queue-compared.md)) |
 | cgo | No cgo, no C compiler, and reading one row by key takes 3.87 µs, mattn (cgo) 7.53 µs ([benchmarks](#benchmarks)) |
 
@@ -163,36 +163,34 @@ A transaction here reads two rows and updates them, and the work inside it holds
 
 ## Real-time backup to S3
 
-Your data outlives the machine. Every commit is in R2 about a second later, so if the VPS disappears, a new one is back where it stopped, and if a deploy deletes the wrong rows, you rewind to the second before it. On R2 it usually stays in the free tier.
+Your data outlives the machine. Every commit is in R2 about a second later, so if the VPS disappears, a new one is back where it stopped, and if a deploy deletes the wrong rows, a copy from just before it is one call away. On R2 it usually stays in the free tier.
 
-Start the replicator before you open the database, and every commit goes to S3, Cloudflare R2 or MinIO about a second later:
+Open the database, start replication on it, and every commit goes to S3, Cloudflare R2 or MinIO about a second later:
 
 ```go
-cfg := replica.Config{
-	URL: "s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region=auto",
-}
-r, err := replica.New(ctx, "app.db", cfg)
+db, err := sqlite.Open("app.db")
 if err != nil {
 	return err
 }
-defer r.Close()
-
-db, err := sqlite.Open("app.db")
+defer db.Close()
+err = replica.Start(ctx, db, replica.Store{
+	URL: "s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region=auto",
+})
 ```
 
-On a new machine one call brings the database back, as it is now or as it was at an earlier time, at least a day back by default:
+A database opened with `sql.Open("sqlite", "app.db")` is replicated the same way. Call `Start` before anything writes to the database, and `db.Close()` ends replication. On a new machine the same lines bring the database back: `Start` finds it empty and restores the replica into it. After a bad deploy, one call copies the database as it was at an earlier time into a file of its own, at least a day back by default, to take back what you need with new writes:
 
 ```go
-txid, err := replica.Restore(ctx, "app.db", cfg, replica.RestoreOptions{})
+p, err := replica.RestoreFile(ctx, "before.db", replica.Store{URL: url}, replica.At(t))
 ```
 
 - **Writes never wait for the upload.** A slow or unreachable store never slows a write or makes it fail. Changes wait on disk next to the database and go up once the store answers.
 - **Nothing else to deploy.** It is a package in your program, so the deploy stays one binary, with no Litestream process beside it.
 - **Every file is checked on restore**, then `PRAGMA integrity_check` runs, and a database already there is never written over.
 - **Litestream reads the same copy.** It is laid out as Litestream lays it out, and the tests have `litestream restore` rebuild it at every point and check it gives the same bytes.
-- **`r.Sync(ctx)` waits until what you committed is in the store**, for the writes that must be safe before you go on.
+- **`replica.Sync(ctx, db)` waits until what you committed is in the store**, for the writes that must be safe before you go on.
 
-Settings, how far behind the copy is, and its limits: [Replication](docs/replication.md).
+Settings, earlier states, moving to another machine, how far behind the copy is, and its limits: [Replication](docs/replication.md).
 
 ## Background jobs in your SQLite file
 

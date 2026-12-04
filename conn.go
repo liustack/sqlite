@@ -46,7 +46,9 @@ type conn struct {
 	wake        bool
 	busyTimeout time.Duration
 	walLimit    int64            // the WAL is started over once it is longer, in bytes: 0 for never (wallimit.go)
-	replicated  bool             // the file was replicated when the connection opened: its replicator checkpoints
+	replicated  bool             // the connection is set up for replication of its file: its replicator checkpoints (replhook.go)
+	replGen     uint32           // the writeLock.replGen it was set up for
+	walWas      int64            // the wal_autocheckpoint it had before it was set up for replication
 	attached    []attachment     // the files attached to the connection (replhook.go)
 	walEvery    int64            // an automatic checkpoint each so many frames of WAL: 0 for none (checkpoint.go)
 	walSQLite   bool             // SQLite runs the automatic checkpoints of the connection, not the driver
@@ -63,6 +65,18 @@ type conn struct {
 	// key is the connector's key: group commit merges only between
 	// connections of one key (writer.go).
 	key string
+	// connector is the connector that opened the connection, whose Close
+	// runs what replhook.Bind was given.
+	connector *Connector
+	// settingUp says the connection runs what its connector sets up as it
+	// opens: a write of a PRAGMA of the DSN is not a write of the program
+	// (writeLock.wrote).
+	settingUp bool
+	// holdFrames and holdSalt are the WAL as the connection took the write
+	// lock, while the file was not known to be written (walMoved): holdOK
+	// is false when the connection had not read the WAL then.
+	holdFrames, holdSalt uint32
+	holdOK               bool
 	// chosen says the driver chose begin, BEGIN IMMEDIATE: the DSN has no
 	// _txlock. A connection with PRAGMA query_only on, which cannot write,
 	// then starts its transactions with BEGIN: BEGIN IMMEDIATE would wait
@@ -251,7 +265,7 @@ func (c *conn) Close() error {
 	c.forgetLocks()
 	// Once the files are closed: until then they are open.
 	for _, a := range c.attached {
-		closeWriteLock(a.l, nil)
+		dropAttachment(a.l)
 	}
 	return err
 }
@@ -261,6 +275,9 @@ func (c *conn) Begin() (driver.Tx, error) {
 }
 
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if err := c.checkReplication(); err != nil {
+		return nil, c.noteErr(err)
+	}
 	t, err := c.beginTx(ctx, opts)
 	return t, c.noteErr(err)
 }
@@ -409,6 +426,9 @@ var errExecCut = errors.New("sqlite: the connection can no longer be used: the s
 // A statement that fails ends it: the statements before it stay done.
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	defer c.unmark()
+	if err := c.checkReplication(); err != nil {
+		return nil, c.noteErr(err)
+	}
 	r, err := c.execAll(ctx, query, args)
 	return r, c.noteErr(err)
 }
@@ -489,6 +509,9 @@ func (c *conn) execAll(ctx context.Context, query string, args []driver.NamedVal
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	defer c.unmark()
+	if err := c.checkReplication(); err != nil {
+		return nil, c.noteErr(err)
+	}
 	st, err := c.queryStmt(ctx, query)
 	if err != nil {
 		return nil, c.noteErr(err)

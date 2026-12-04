@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
-	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // writesAtOnce says a write of w goes through now, while something else of
@@ -120,13 +119,11 @@ func TestStaleWriteKeepsNoLock(t *testing.T) {
 // transaction still.
 func TestRefusedWriteIsNoCommit(t *testing.T) {
 	path := filePath(t, "a.db")
-	setup := openDB(t, "file:"+path)
-	if _, err := setup.Exec("CREATE TABLE t(a)"); err != nil {
-		t.Fatal(err)
-	}
-	setup.Close()
+	// From outside the driver: a write of the process through it would
+	// keep the file from being attached.
+	setUpOutside(t, filepath.FromSlash(path), "CREATE TABLE t(a)")
 	var calls atomic.Int64
-	detach, err := replhook.Attach(filepath.FromSlash(path), func(frames, salt uint32, limit int64) { calls.Add(1) })
+	detach, err := attachRepl(filepath.FromSlash(path), func(frames, salt uint32, limit int64) { calls.Add(1) })
 	if err != nil {
 		t.Fatal(err)
 	}

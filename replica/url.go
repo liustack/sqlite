@@ -28,7 +28,7 @@ func parseURL(raw string) (s3.Config, string, error) {
 		return s3.Config{}, "", fmt.Errorf("replica: the URL is %s://, not s3://", u.Scheme)
 	}
 	if u.User != nil {
-		return s3.Config{}, "", errors.New("replica: the URL holds a user: credentials go in Config.Credentials")
+		return s3.Config{}, "", errors.New("replica: the URL holds a user: credentials go in Store.Credentials")
 	}
 	path := strings.Trim(u.Path, "/")
 	if u.Host == "" || path == "" {

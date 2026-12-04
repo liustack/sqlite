@@ -167,7 +167,7 @@ func plRecord(t *testing.T, dir, stage string) (l *plLog, stop func()) {
 
 // plStore puts a proxy before the store of cfg that writes each upload and
 // delete of the replica into l, before the replicator gets the answer.
-func plStore(t *testing.T, cfg Config, l *plLog) Config {
+func plStore(t *testing.T, cfg config, l *plLog) config {
 	t.Helper()
 	u, err := url.Parse(cfg.URL)
 	if err != nil {
@@ -457,21 +457,14 @@ func TestPowerLoss(t *testing.T) {
 			}
 			name := filepath.Join(dir, "p.db")
 			dsn := "file:" + name + "?" + tc.pragmas
-			db, err := sql.Open("sqlite", dsn+"&_pragma=journal_mode(WAL)")
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, q := range []string{
+			// From outside the driver, as a program run before: a write of
+			// this process through it would make Start fail.
+			outside(t, name,
 				`CREATE TABLE t(txn INTEGER, i INTEGER, v BLOB)`,
 				`CREATE INDEX ti ON t(txn)`,
 				`CREATE TABLE last(n INTEGER)`,
-				`INSERT INTO last VALUES (-1)`,
-			} {
-				if _, err := db.Exec(q); err != nil {
-					t.Fatal(err)
-				}
-			}
-			db.Close()
+				`INSERT INTO last VALUES (-1)`)
+			var db *sql.DB
 
 			// The run that is logged: the replicator starts on the database,
 			// which has no replica yet, and a program writes. The staged
@@ -546,7 +539,7 @@ func TestPowerLoss(t *testing.T) {
 // plPlay plays a power loss at many moments of log, from the state start
 // on. cfg is the store without the proxy: each power loss gets a replica of
 // its own under the one of cfg.
-func plPlay(t *testing.T, tc plCase, cfg Config, start *plState, log []plEntry) {
+func plPlay(t *testing.T, tc plCase, cfg config, start *plState, log []plEntry) {
 	t.Helper()
 	seed := rand.Uint64()
 	rng := rand.New(rand.NewPCG(seed, 1))
@@ -598,7 +591,7 @@ func plPlay(t *testing.T, tc plCase, cfg Config, start *plState, log []plEntry) 
 // plLose builds in dir what a power loss of the given kind leaves of s, and
 // checks what the replica and the replicator make of it. It gives the
 // number of full copies the replicator staged.
-func plLose(t *testing.T, tc plCase, cfg Config, s *plState, dir string, kind int, rng *rand.Rand) (copies int, err error) {
+func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind int, rng *rand.Rand) (copies int, err error) {
 	t.Helper()
 	name := filepath.Join(dir, "p.db")
 	stage := capture.StageDir(name)
@@ -656,7 +649,7 @@ func plLose(t *testing.T, tc plCase, cfg Config, s *plState, dir string, kind in
 	// The machine is gone: the replica alone restores a database at a
 	// commit, with every commit a Sync returned after.
 	gone := filepath.Join(dir, "gone.db")
-	if _, err := Restore(ctx, gone, cfg, RestoreOptions{}); err == nil {
+	if _, err := restore(ctx, gone, cfg, restoreAt{}); err == nil {
 		last, err := plCheck(gone)
 		if err != nil {
 			return 0, fmt.Errorf("the replica alone: %w", err)
@@ -722,7 +715,7 @@ func plLose(t *testing.T, tc plCase, cfg Config, s *plState, dir string, kind in
 		return 0, fmt.Errorf("%d full copies: %v", copies, errs)
 	}
 	back := filepath.Join(dir, "back.db")
-	if _, err := Restore(ctx, back, cfg, RestoreOptions{}); err != nil {
+	if _, err := restore(ctx, back, cfg, restoreAt{}); err != nil {
 		return 0, fmt.Errorf("Restore: %w", err)
 	}
 	got, err := plCheck(back)

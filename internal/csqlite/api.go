@@ -310,6 +310,15 @@ func (c *Conn) errOf(r int) error {
 	if r == OK || r == Row || r == Done {
 		return nil
 	}
+	if refused := c.st.refused; refused != nil {
+		// An open of a main database, as the connection opened or for an
+		// ATTACH, that vfs.OpenGuard refused: its reason says more than
+		// SQLite's "unable to open database file".
+		c.st.refused = nil
+		if r&0xff == sqliteCantOpen {
+			return &Error{code: r, msg: refused.Error(), err: refused}
+		}
+	}
 	if c.db == 0 {
 		return &Error{code: r, msg: errstr(c.sp, r)}
 	}
@@ -866,6 +875,12 @@ func (s *Stmt) Step() (bool, error) {
 		return true, nil
 	case Done:
 		return false, nil
+	case sqliteAuth:
+		// SQLite prepared the statement again, and refused it.
+		if err := s.c.guardErr(r); err != nil {
+			return false, err
+		}
+		fallthrough
 	default:
 		return false, s.c.err(int(r))
 	}

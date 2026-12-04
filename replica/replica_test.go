@@ -35,18 +35,67 @@ func TestMain(m *testing.M) {
 	if name := os.Getenv(killEnvDB); name != "" {
 		os.Exit(killHelper(name, os.Getenv(killEnvURL)))
 	}
+	if os.Getenv(procEnv) != "" {
+		os.Exit(procHelper())
+	}
+	if name := os.Getenv(syncEnvDB); name != "" {
+		os.Exit(syncHelper(name, os.Getenv(syncEnvURL)))
+	}
 	code := m.Run()
 	s3test.Stop()
 	os.Exit(code)
 }
 
-// testConfig is a Config for a replica of its own on the test store, which
+// config is what a test replicates with: the Store, the options, and the
+// settings only tests have.
+type config struct {
+	URL          string
+	Credentials  CredentialsProvider
+	AllowHTTP    bool
+	SyncInterval time.Duration
+	SingleWriter bool
+	Retention    time.Duration
+	StagingLimit int64
+	// OnError gets each error of the background, as it is logged.
+	OnError func(error)
+	// DSN opens the database, "file:<name>?<DSN>", when not "".
+	DSN string
+
+	schedule         func(*schedule)
+	checkpointFrames uint32
+	manual           bool
+}
+
+func (c config) store() Store {
+	return Store{URL: c.URL, Credentials: c.Credentials, AllowHTTP: c.AllowHTTP}
+}
+
+func (c config) options() []Option {
+	opts := []Option{func(o *options) {
+		o.schedule, o.checkpointFrames, o.manual, o.onError = c.schedule, c.checkpointFrames, c.manual, c.OnError
+	}}
+	if c.SyncInterval > 0 {
+		opts = append(opts, SyncInterval(c.SyncInterval))
+	}
+	if c.Retention > 0 {
+		opts = append(opts, Retention(c.Retention))
+	}
+	if c.StagingLimit > 0 {
+		opts = append(opts, StagingLimit(c.StagingLimit))
+	}
+	if c.SingleWriter {
+		opts = append(opts, SingleWriter())
+	}
+	return opts
+}
+
+// testConfig is a config for a replica of its own on the test store, which
 // takes no step and compacts nothing in the background: the tests call Sync
 // and compact.
-func testConfig(t testing.TB) Config {
+func testConfig(t testing.TB) config {
 	t.Helper()
 	s, prefix := s3test.Store(t)
-	return Config{
+	return config{
 		URL: fmt.Sprintf("s3://%s/%s?endpoint=%s&region=%s", s.Bucket, strings.TrimSuffix(prefix, "/"),
 			url.QueryEscape(s.Endpoint), s.Region),
 		Credentials:  s.Credentials,
@@ -57,7 +106,52 @@ func testConfig(t testing.TB) Config {
 	}
 }
 
-func newReplica(t *testing.T, name string, cfg Config) *Replica {
+// A testReplica is a database a test opened and replicates: Close closes
+// the database, which ends replication.
+type testReplica struct {
+	*replicator
+	db *sql.DB
+}
+
+func (r *testReplica) Close() error { return r.db.Close() }
+
+// testStatus is Status, with the last TXID staged and the last uploaded.
+type testStatus struct {
+	State
+	Staged, Uploaded uint64
+}
+
+func (r *testReplica) Status() testStatus {
+	s := r.replicator.Status()
+	return testStatus{s, uint64(r.c.Durable()), s.Latest.TXID}
+}
+
+// startReplica opens the database name and starts replicating it with
+// cfg.
+func startReplica(ctx context.Context, name string, cfg config) (*testReplica, error) {
+	dsn := name
+	if cfg.DSN != "" {
+		dsn = "file:" + name + "?" + cfg.DSN
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	r, err := start(ctx, db, cfg.store(), cfg.options())
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &testReplica{r, db}, nil
+}
+
+// New starts replicating the database name, opened as a database the test
+// does not write to.
+func New(ctx context.Context, name string, cfg config) (*testReplica, error) {
+	return startReplica(ctx, name, cfg)
+}
+
+func newReplica(t *testing.T, name string, cfg config) *testReplica {
 	t.Helper()
 	r, err := New(context.Background(), name, cfg)
 	if err != nil {
@@ -65,6 +159,30 @@ func newReplica(t *testing.T, name string, cfg Config) *Replica {
 	}
 	t.Cleanup(func() { r.Close() })
 	return r
+}
+
+// restoreAt picks the state a test restores: a TXID, a time, or the
+// latest.
+type restoreAt struct {
+	TXID uint64
+	At   time.Time
+}
+
+func (o restoreAt) options() []RestoreOption {
+	var opts []RestoreOption
+	if o.TXID != 0 {
+		opts = append(opts, AtTXID(o.TXID))
+	}
+	if !o.At.IsZero() {
+		opts = append(opts, At(o.At))
+	}
+	return opts
+}
+
+// restore is RestoreFile with cfg and o, giving the TXID restored.
+func restore(ctx context.Context, name string, cfg config, o restoreAt) (uint64, error) {
+	p, err := RestoreFile(ctx, name, cfg.store(), o.options()...)
+	return p.TXID, err
 }
 
 func openDB(t *testing.T, name string) *sql.DB {
@@ -86,14 +204,14 @@ func run(t *testing.T, db *sql.DB, queries ...string) {
 	}
 }
 
-func syncNow(t *testing.T, r *Replica) {
+func syncNow(t *testing.T, r *testReplica) {
 	t.Helper()
 	if err := r.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func client(t *testing.T, cfg Config) (*s3.Client, string) {
+func client(t *testing.T, cfg config) (*s3.Client, string) {
 	t.Helper()
 	scfg, path, err := parseURL(cfg.URL)
 	if err != nil {
@@ -110,7 +228,7 @@ func client(t *testing.T, cfg Config) (*s3.Client, string) {
 // rebuild applies the replica's level 0 files, in order, to a new file,
 // checking every checksum on the way, and returns the file's name and the
 // last TXID.
-func rebuild(t *testing.T, cfg Config) (string, ltx.TXID) {
+func rebuild(t *testing.T, cfg config) (string, ltx.TXID) {
 	t.Helper()
 	c, path := client(t, cfg)
 	ctx := context.Background()
@@ -228,7 +346,7 @@ func dump(t *testing.T, name string) string {
 }
 
 // sameAs checks that the replica rebuilds the database name.
-func sameAs(t *testing.T, cfg Config, name string) ltx.TXID {
+func sameAs(t *testing.T, cfg config, name string) ltx.TXID {
 	t.Helper()
 	out, txid := rebuild(t, cfg)
 	if got, want := dump(t, out), dump(t, name); got != want {
@@ -278,8 +396,8 @@ func TestReplicate(t *testing.T) {
 func TestTwoDatabases(t *testing.T) {
 	dir := t.TempDir()
 	names := []string{filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")}
-	cfgs := []Config{testConfig(t), testConfig(t)}
-	var rs []*Replica
+	cfgs := []config{testConfig(t), testConfig(t)}
+	var rs []*testReplica
 	var dbs []*sql.DB
 	for i, name := range names {
 		rs = append(rs, newReplica(t, name, cfgs[i]))
@@ -318,19 +436,6 @@ func TestResume(t *testing.T) {
 	sameAs(t, cfg, name)
 	if n := r.c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies", n)
-	}
-}
-
-// New is refused once the program has the database open.
-func TestOpenFirst(t *testing.T) {
-	cfg := testConfig(t)
-	name := filepath.Join(t.TempDir(), "x.db")
-	db := openDB(t, name)
-	if err := db.Ping(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := New(context.Background(), name, cfg); err == nil {
-		t.Fatal("New with the database open: no error")
 	}
 }
 
@@ -395,8 +500,8 @@ func TestTwoReplicators(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
-// A replica written from another database is refused, and taken over with
-// FreshStart.
+// A replica written from another database is refused, with a message that
+// says where each is and what to do.
 func TestDiverged(t *testing.T) {
 	cfg := testConfig(t)
 	dir := t.TempDir()
@@ -405,21 +510,32 @@ func TestDiverged(t *testing.T) {
 	db := openDB(t, first)
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES ('a')")
 	syncNow(t, r)
+	end := r.Status().Uploaded
 
-	other := openDB(t, second)
-	run(t, other, "CREATE TABLE t(x)", "INSERT INTO t VALUES ('b')")
-	other.Close()
-	if _, err := New(context.Background(), second, cfg); !errors.Is(err, ErrDiverged) {
-		t.Fatalf("New of another database: %v, want ErrDiverged", err)
+	setUp(t, second, "INSERT INTO t VALUES ('b')")
+	_, err := New(context.Background(), second, cfg)
+	if !errors.Is(err, ErrDiverged) {
+		t.Fatalf("Start of another database: %v, want ErrDiverged", err)
 	}
-	if err := r.Close(); err != nil {
+	for _, want := range []string{ltx.TXID(end).String(), realPath(t, second), "replica.RemoveLocal", cfg.URL,
+		"before anything writes to the database, migrations too", "only goes forward"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error does not say %s: %v", want, err)
+		}
+	}
+
+}
+
+// realPath is the name SQLite gives the file name.
+func realPath(t *testing.T, name string) string {
+	t.Helper()
+	db := openDB(t, name)
+	var path string
+	if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&path); err != nil {
 		t.Fatal(err)
 	}
-	fresh := cfg
-	fresh.FreshStart = true
-	r2 := newReplica(t, second, fresh)
-	syncNow(t, r2)
-	sameAs(t, cfg, second)
+	db.Close()
+	return path
 }
 
 // Staged files of another replica start over at TXID 1 in an empty one.
@@ -484,7 +600,7 @@ func litestreamBin(t *testing.T) string {
 
 // litestreamRestore has litestream restore the replica of cfg with args,
 // and returns the file it wrote, "" without LITESTREAM.
-func litestreamRestore(t *testing.T, cfg Config, args ...string) string {
+func litestreamRestore(t *testing.T, cfg config, args ...string) string {
 	t.Helper()
 	out, err := litestreamTry(t, cfg, args...)
 	if err != nil {
@@ -494,7 +610,7 @@ func litestreamRestore(t *testing.T, cfg Config, args ...string) string {
 }
 
 // litestreamTry is litestreamRestore, with the error of litestream.
-func litestreamTry(t *testing.T, cfg Config, args ...string) (string, error) {
+func litestreamTry(t *testing.T, cfg config, args ...string) (string, error) {
 	t.Helper()
 	bin := litestreamBin(t)
 	if bin == "" {
@@ -524,11 +640,11 @@ func TestLitestreamRestore(t *testing.T) {
 	if got, want := dump(t, theirs), dump(t, name); got != want {
 		t.Fatalf("litestream restored\n%s\nthe database\n%s", got, want)
 	}
-	ours, _ := restoreTo(t, cfg, RestoreOptions{})
+	ours, _ := restoreTo(t, cfg, restoreAt{})
 	sameFile(t, ours, theirs)
 	// The same bytes at every TXID, and at the time after each.
 	for _, p := range points {
-		ours, _ := restoreTo(t, cfg, RestoreOptions{TXID: p.txid})
+		ours, _ := restoreTo(t, cfg, restoreAt{TXID: p.txid})
 		theirs := restore("-txid", fmt.Sprintf("%016x", p.txid))
 		sameFile(t, ours, theirs)
 		if got := dump(t, theirs); got != p.dump {
@@ -536,7 +652,7 @@ func TestLitestreamRestore(t *testing.T) {
 		}
 		// litestream restore refuses a time after the last file.
 		if p.txid != points[len(points)-1].txid {
-			ours, _ = restoreTo(t, cfg, RestoreOptions{At: p.at})
+			ours, _ = restoreTo(t, cfg, restoreAt{At: p.at})
 			sameFile(t, ours, restore("-timestamp", p.at.UTC().Format(time.RFC3339Nano)))
 		}
 	}
@@ -577,7 +693,7 @@ func TestStatusErr(t *testing.T) {
 	}))
 	defer srv.Close()
 	const secret = "secret-0123456789"
-	cfg := Config{
+	cfg := config{
 		URL:          "s3://bucket/app.db?endpoint=" + url.QueryEscape(srv.URL),
 		Credentials:  StaticCredentials(Credentials{AccessKeyID: "key", SecretAccessKey: secret}),
 		AllowHTTP:    true,
@@ -646,7 +762,7 @@ func TestNoSecrets(t *testing.T) {
 	}))
 	defer srv.Close()
 	var seen lockedBuilder
-	cfg := Config{
+	cfg := config{
 		URL:          "s3://bucket/app.db?endpoint=" + url.QueryEscape(srv.URL),
 		Credentials:  StaticCredentials(Credentials{AccessKeyID: "key", SecretAccessKey: secret, SessionToken: token}),
 		AllowHTTP:    true,
@@ -675,7 +791,7 @@ func TestNoSecrets(t *testing.T) {
 	fmt.Fprintf(&seen, "%v %+v\n", r.Status(), r.Status())
 	fmt.Fprintln(&seen, r.Close())
 	listOK.Store(false)
-	_, err = Restore(context.Background(), filepath.Join(t.TempDir(), "out.db"), cfg, RestoreOptions{})
+	_, err = restore(context.Background(), filepath.Join(t.TempDir(), "out.db"), cfg, restoreAt{})
 	fmt.Fprintln(&seen, err)
 	out := seen.String()
 	if !strings.Contains(out, "InvalidToken") {
@@ -741,7 +857,7 @@ func TestStaleReplicator(t *testing.T) {
 		t.Fatalf("%s is back: %v", key, err)
 	}
 	syncNow(t, a)
-	out, _ := restoreTo(t, cfg, RestoreOptions{})
+	out, _ := restoreTo(t, cfg, restoreAt{})
 	if dump(t, out) != dump(t, name) {
 		t.Fatal("the replica is not the first replicator's database")
 	}
@@ -784,7 +900,7 @@ func TestRecheckLostAnswer(t *testing.T) {
 	if err := r.Status().Err; err != nil {
 		t.Fatal(err)
 	}
-	out, _ := restoreTo(t, cfg, RestoreOptions{})
+	out, _ := restoreTo(t, cfg, restoreAt{})
 	if dump(t, out) != dump(t, name) {
 		t.Fatal("the replica is not the database")
 	}
@@ -818,8 +934,11 @@ func TestCloseHoldsStaging(t *testing.T) {
 			return
 		}
 		tried = true
-		var s *Replica
-		if s, newErr = New(context.Background(), name, other); newErr == nil {
+		var s *testReplica
+		// It waits for the lock, which Close holds while it uploads.
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		if s, newErr = New(ctx, name, other); newErr == nil {
 			s.Close()
 		}
 	}
@@ -835,7 +954,7 @@ func TestCloseHoldsStaging(t *testing.T) {
 	if !tried {
 		t.Fatal("Close uploaded nothing")
 	}
-	if newErr == nil || !strings.Contains(newErr.Error(), "another process replicates") {
+	if !errors.Is(newErr, context.DeadlineExceeded) {
 		t.Fatalf("New while Close uploads: %v, want the staging folder locked", newErr)
 	}
 	r = newReplica(t, name, cfg)
@@ -873,7 +992,7 @@ func TestCloseEndsSync(t *testing.T) {
 	go func() { closed <- r.Close() }()
 	select {
 	case <-closed:
-	case <-time.After(closeUpload + 5*time.Second):
+	case <-time.After(closeTime + 5*time.Second):
 		t.Fatal("Close did not return")
 	}
 	select {

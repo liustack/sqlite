@@ -1,4 +1,4 @@
-<!-- translatedFrom: 9bfac35d6858 -->
+<!-- translatedFrom: 4fce7a7f7a41 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -30,7 +30,7 @@
 | :-- | :-- |
 | `database is locked` | 256 个 goroutine 连写 30 秒，0 次 locked，mattn 295 次（[怎么做到的](docs/database-is-locked.zh-CN.md)） |
 | 一次只能一个写入者 | 64 个 goroutine、`synchronous=FULL`，每秒 54,149 次写，mattn 804 次（[合并提交](docs/group-commit.zh-CN.md)） |
-| 数据只在一台机器上 | 每次提交约一秒后就在 R2 里。换台机器从旧机器停下的地方接着跑，上线删错了数据也能倒回到删之前的那一秒（[复制](docs/replication.zh-CN.md)） |
+| 数据只在一台机器上 | 每次提交约一秒后就在 R2 里。换台机器从旧机器停下的地方接着跑，上线删错了数据，一个调用就能拿到删之前的一份拷贝（[复制](docs/replication.zh-CN.md)） |
 | 后台任务得上 Redis 或 RabbitMQ | 每条消息落盘后调用才返回：64 个 goroutine 每秒发布 37,780 条，RabbitMQ 仲裁队列 18,295 条，取走的和它差不多（[队列](docs/queue-compared.zh-CN.md)） |
 | cgo | 不用 cgo，不用 C 编译器，按主键读一行 3.87 µs，mattn（cgo）7.53 µs（[基准测试](#基准测试)） |
 
@@ -164,36 +164,34 @@ db, err := sqlite.Open("app.db")
 
 ## 实时备份到 S3
 
-你的数据比机器活得久。每次提交约一秒后就在 R2 里，所以 VPS 没了，新机器从它停下的地方接着跑，上线时误删了数据，倒回到删之前的那一秒就行。用 R2 的话，通常在免费额度内。
+你的数据比机器活得久。每次提交约一秒后就在 R2 里，所以 VPS 没了，新机器从它停下的地方接着跑，上线时误删了数据，一个调用就能拿到删之前的一份拷贝。用 R2 的话，通常在免费额度内。
 
-打开数据库之前先启动复制器，之后每次提交约一秒就传到 S3、Cloudflare R2 或 MinIO：
+打开数据库，在它上面启动复制，之后每次提交约一秒就传到 S3、Cloudflare R2 或 MinIO：
 
 ```go
-cfg := replica.Config{
-	URL: "s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region=auto",
-}
-r, err := replica.New(ctx, "app.db", cfg)
+db, err := sqlite.Open("app.db")
 if err != nil {
 	return err
 }
-defer r.Close()
-
-db, err := sqlite.Open("app.db")
+defer db.Close()
+err = replica.Start(ctx, db, replica.Store{
+	URL: "s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region=auto",
+})
 ```
 
-换一台机器，一个调用就把数据库恢复回来，可以是最新的样子，也可以是之前某个时间的样子，默认至少能回到一天前：
+用 `sql.Open("sqlite", "app.db")` 打开的库也一样复制。在任何东西写库之前调用 `Start`，`db.Close()` 结束复制。换一台新机器，同样这几行就把数据库带回来：`Start` 发现库是空的，把副本恢复进去。上线出了问题，一个调用就能把之前某个时间的库拷成一个单独的文件，默认至少能回到一天前，再用新的写入把要的数据要回来：
 
 ```go
-txid, err := replica.Restore(ctx, "app.db", cfg, replica.RestoreOptions{})
+p, err := replica.RestoreFile(ctx, "before.db", replica.Store{URL: url}, replica.At(t))
 ```
 
 - **写入从不等上传。** 存储慢了或者连不上，写入不会变慢，也不会失败。改动先存在数据库旁边的磁盘上，存储一恢复就传上去。
 - **不用多部署任何东西。** 它就是你程序里的一个包，部署的还是那一个二进制，旁边不用再跑 Litestream。
 - **恢复时每个文件都核对**，再跑一遍 `PRAGMA integrity_check`，已经在那里的数据库从不被覆盖。
 - **Litestream 也能读同一份副本。** 布局和 Litestream 一样，测试里让 `litestream restore` 在每个恢复点重建一遍，核对逐字节相同。
-- **`r.Sync(ctx)` 会等到已提交的内容进了存储**，给那些必须先存好再往下走的写入用。
+- **`replica.Sync(ctx, db)` 会等到已提交的内容进了存储**，给那些必须先存好再往下走的写入用。
 
-怎么配置、副本落后多少、有哪些限制：[复制](docs/replication.zh-CN.md)。
+怎么配置、怎么看之前的状态和换机器、副本落后多少、有哪些限制：[复制](docs/replication.zh-CN.md)。
 
 ## 后台任务就放在你的 SQLite 文件里
 

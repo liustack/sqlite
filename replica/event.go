@@ -1,0 +1,189 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package replica
+
+import (
+	"log/slog"
+	"slices"
+	"sync"
+	"time"
+)
+
+// OnEvent gets what replication does on its own and the errors of its work
+// in the background, as they happen. f is called in a goroutine of its own
+// for each database, one event at a time and in the order they came, with
+// no lock of the replica held: it may call Sync and Status. While f does
+// not return, at most one event of each kind waits for it, the latest: f
+// should return soon. db.Close gives f the events that wait, and returns
+// once f did: f must not call db.Close. Without OnEvent, nothing is
+// reported: Status says the same at any time. Nothing is ever printed.
+//
+//	replica.OnEvent(func(e replica.Event) { slog.Info("replica", "event", e) })
+func OnEvent(f func(Event)) Option { return func(o *options) { o.onEvent = f } }
+
+// An Event is something replication did, or failed to do, on its own.
+type Event struct {
+	Kind  EventKind
+	Path  string // the database
+	Time  time.Time
+	Err   error // for the kinds that fail, and why a full copy was staged
+	Point Point // for EventRestored and EventFullCopy
+}
+
+// LogValue gives the event to log/slog as a group: kind and path, and
+// txid and err when the event has them.
+func (e Event) LogValue() slog.Value {
+	attrs := []slog.Attr{slog.String("kind", e.Kind.String()), slog.String("path", e.Path)}
+	if e.Point.TXID > 0 {
+		attrs = append(attrs, slog.Uint64("txid", e.Point.TXID))
+	}
+	if e.Err != nil {
+		attrs = append(attrs, slog.String("err", e.Err.Error()))
+	}
+	return slog.GroupValue(attrs...)
+}
+
+// An EventKind says what an Event is.
+type EventKind int
+
+const (
+	EventRestored       EventKind = iota // Start restored the latest state into the database
+	EventFullCopy                        // a full copy was staged: Err says why
+	EventUploadFailed                    // the work in the background failed and is tried again: the first failure, then once a minute at most
+	EventUploadsResumed                  // uploads go through again
+	EventStagingFull                     // staging stopped at StagingLimit
+	EventConflict                        // another replicator wrote to the replica: uploads stopped
+	EventTookOver                        // this process took over from another of this machine
+	EventTakeoverFailed                  // this process could not take over from another of this machine, and tries again: the first failure, then once a minute at most
+)
+
+var eventNames = [...]string{"restored", "full-copy", "upload-failed", "uploads-resumed", "staging-full", "conflict",
+	"took-over", "takeover-failed"}
+
+func (k EventKind) String() string {
+	if k >= 0 && int(k) < len(eventNames) {
+		return eventNames[k]
+	}
+	return "unknown"
+}
+
+// Phase is what replication of a database does now.
+type Phase int
+
+const (
+	PhaseStarting     Phase = iota // Start runs: checks, or restores
+	PhaseWaitingLease              // Start waits for the lease another machine holds
+	PhaseReplicating               // this process uploads
+	PhaseFollowing                 // another process of this machine uploads (State.Replicator)
+	PhaseStopped                   // uploads stopped for good (ErrConflict): State.Err says why
+	PhaseClosed                    // db.Close ended it
+)
+
+var phaseNames = [...]string{"starting", "waiting-lease", "replicating", "following", "stopped", "closed"}
+
+func (p Phase) String() string {
+	if p >= 0 && int(p) < len(phaseNames) {
+		return phaseNames[p]
+	}
+	return "unknown"
+}
+
+// LeaseStatus is how the lease of the replica stands. Without Lease it is
+// nil.
+type LeaseStatus struct {
+	Holder     string // host:pid, this process when it holds it
+	Generation int64
+	Renewed    time.Duration // since the last renewal this machine saw
+	Refusing   bool          // writes are refused (ErrLeaseLost)
+}
+
+// notifier gives the events of a database to OnEvent: in a goroutine of its
+// own, so that OnEvent never runs with a lock of the replica held and the
+// work that met an event never waits for it, one at a time and in the
+// order they came. While f does not return, at most one event of each kind
+// waits: a newer one of the kind takes the place of the one that waits, at
+// the end of the list.
+type notifier struct {
+	f     func(Event)
+	path  string
+	mu    sync.Mutex
+	list  []Event
+	ended bool
+	wake  chan struct{}
+	done  chan struct{}
+}
+
+// newNotifier is the notifier of f for the database path, which runs its
+// goroutine unless f is nil.
+func newNotifier(f func(Event), path string) *notifier {
+	n := &notifier{f: f, path: path, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	if f != nil {
+		go n.run()
+	} else {
+		close(n.done)
+	}
+	return n
+}
+
+// add has f get e, with its path, and the time now if it has none. A nil
+// notifier, of a replicator that tells no one, drops e.
+func (n *notifier) add(e Event) {
+	if n == nil || n.f == nil {
+		return
+	}
+	e.Path = n.path
+	if e.Time.IsZero() {
+		e.Time = time.Now()
+	}
+	n.mu.Lock()
+	if n.ended {
+		n.mu.Unlock()
+		return
+	}
+	n.list = slices.DeleteFunc(n.list, func(w Event) bool { return w.Kind == e.Kind })
+	n.list = append(n.list, e)
+	n.mu.Unlock()
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run gives the events to f until end, and those that wait then.
+func (n *notifier) run() {
+	defer close(n.done)
+	for {
+		<-n.wake
+		for {
+			n.mu.Lock()
+			if len(n.list) == 0 {
+				ended := n.ended
+				n.mu.Unlock()
+				if ended {
+					return
+				}
+				break
+			}
+			e := n.list[0]
+			n.list = slices.Delete(n.list, 0, 1)
+			n.mu.Unlock()
+			n.f(e)
+		}
+	}
+}
+
+// end has f get the events that wait, and no more, and returns once it
+// got them.
+func (n *notifier) end() {
+	n.mu.Lock()
+	n.ended = true
+	n.mu.Unlock()
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+	<-n.done
+}

@@ -117,7 +117,7 @@ func (c *Capturer) prepare(ctx context.Context) error {
 		return errors.New("capture: closed")
 	}
 	if c.snap == nil {
-		conn, err := csqlite.Open(c.path, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+		conn, err := openConn(c.path, csqlite.OpenReadOnly|csqlite.OpenNoMutex)
 		if err != nil {
 			return err
 		}

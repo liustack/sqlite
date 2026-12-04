@@ -58,7 +58,7 @@ func defaultSchedule(retention time.Duration) schedule {
 // maintain compacts, takes a snapshot and deletes what retention lets go,
 // as far as each is due, and returns when it should run again: zero when
 // nothing is due until the database changes. Call it holding busy.
-func (r *Replica) maintain(ctx context.Context) (time.Time, error) {
+func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 	now := r.sched.now()
 	var next time.Time
 	soon := func(t time.Time) {
@@ -77,6 +77,11 @@ func (r *Replica) maintain(ctx context.Context) (time.Time, error) {
 			continue
 		}
 		did, err := r.compact(ctx, from, to)
+		if err == nil {
+			// Also what was staged as the compaction merged, uploaded and
+			// removed its files.
+			err = r.uploadBetween(ctx)
+		}
 		if err != nil {
 			return time.Time{}, err
 		}
@@ -104,7 +109,7 @@ func (r *Replica) maintain(ctx context.Context) (time.Time, error) {
 }
 
 // newest is when the store got the newest file of level, zero for none.
-func (r *Replica) newest(level int) time.Time {
+func (r *replicator) newest(level int) time.Time {
 	var t time.Time
 	for _, f := range r.files {
 		if f.level == level && f.modified.After(t) {
@@ -115,7 +120,7 @@ func (r *Replica) newest(level int) time.Time {
 }
 
 // last is the last TXID of level.
-func (r *Replica) last(level int) ltx.TXID {
+func (r *replicator) last(level int) ltx.TXID {
 	var txid ltx.TXID
 	for _, f := range r.files {
 		if f.level == level {
@@ -129,7 +134,7 @@ func (r *Replica) last(level int) ltx.TXID {
 // r.files. It deletes one at a time, the last TXID first, and stops at the
 // first error: what it leaves of a level is then the files that come first,
 // which lead to each of their TXIDs as before.
-func (r *Replica) remove(ctx context.Context, drop func(remoteFile) bool) error {
+func (r *replicator) remove(ctx context.Context, drop func(remoteFile) bool) error {
 	gone := make([]bool, len(r.files))
 	var err error
 	// r.files is in key order: by level, then by TXID.
@@ -153,7 +158,7 @@ func (r *Replica) remove(ctx context.Context, drop func(remoteFile) bool) error 
 // when it is older than keepL0, but the last level 0 file. A restore to a
 // time inside a level 1 file needs every level 0 file it holds up to that
 // time, so they go from the last. It returns when the next can go.
-func (r *Replica) dropLevel0(ctx context.Context, now time.Time) (time.Time, error) {
+func (r *replicator) dropLevel0(ctx context.Context, now time.Time) (time.Time, error) {
 	l0 := r.last(0)
 	holds := func(l1, f remoteFile) bool {
 		return f.level == 0 && f.max != l0 && f.min >= l1.min && f.max <= l1.max
@@ -180,7 +185,7 @@ func (r *Replica) dropLevel0(ctx context.Context, now time.Time) (time.Time, err
 // changed since the last snapshot, and a multiple of the snapshot interval
 // passed since it, or since the replica's first file when there is none.
 // It returns when the next is due, zero until the database changes.
-func (r *Replica) snapshot(ctx context.Context, now time.Time) (time.Time, error) {
+func (r *replicator) snapshot(ctx context.Context, now time.Time) (time.Time, error) {
 	if len(r.files) == 0 {
 		return time.Time{}, nil
 	}
@@ -210,7 +215,7 @@ func (r *Replica) snapshot(ctx context.Context, now time.Time) (time.Time, error
 	}
 	// The files up to the snapshot go first: the replica never ends at a
 	// snapshot whose level 0 files are not there.
-	if err := r.uploadFiles(ctx); err != nil {
+	if err := r.uploadHeld(ctx); err != nil {
 		return time.Time{}, err
 	}
 	if r.uploaded() < r.snapTXID {
@@ -233,7 +238,7 @@ func (r *Replica) snapshot(ctx context.Context, now time.Time) (time.Time, error
 // or before it and that the next level holds, once it checks that the kept
 // files restore every point from it to the end. It returns when it has
 // more to delete.
-func (r *Replica) retain(ctx context.Context, now time.Time) (time.Time, error) {
+func (r *replicator) retain(ctx context.Context, now time.Time) (time.Time, error) {
 	var snaps []remoteFile
 	for _, f := range r.files {
 		if f.level == snapshotLevel {
@@ -322,7 +327,7 @@ func chainEnd(files []remoteFile, from ltx.TXID) (ltx.TXID, bool) {
 }
 
 // dropProbes deletes the objects of probes older than keepProbe.
-func (r *Replica) dropProbes(ctx context.Context, now time.Time) error {
+func (r *replicator) dropProbes(ctx context.Context, now time.Time) error {
 	var errs []error
 	for o, err := range r.client.List(ctx, r.path+"/probe/", "") {
 		if err != nil {

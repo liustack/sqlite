@@ -29,9 +29,10 @@ const maxCompactInputs = 256
 // restore does, each the one that goes on and reaches furthest, so that a
 // file another holds (after an upload whose answer was lost) is passed
 // over. Each file is downloaded whole and checked before it is merged, and
-// the merged file is checked against them before it is uploaded. Call it
-// holding busy.
-func (r *Replica) compact(ctx context.Context, from, to int) (bool, error) {
+// the merged file is checked against them before it is uploaded. The files
+// staged meanwhile are uploaded between the downloads (uploadBetween). Call
+// it holding busy.
+func (r *replicator) compact(ctx context.Context, from, to int) (bool, error) {
 	done := r.last(to)
 	end := done
 	if done == 0 {
@@ -89,6 +90,9 @@ func (r *Replica) compact(ctx context.Context, from, to int) (bool, error) {
 			first = h
 		}
 		last, post = h, t.PostApplyChecksum
+		if err := r.uploadBetween(ctx); err != nil {
+			return false, err
+		}
 	}
 
 	name := filepath.Join(dir, ltx.FormatFilename(first.MinTXID, last.MaxTXID))
@@ -103,7 +107,7 @@ func (r *Replica) compact(ctx context.Context, from, to int) (bool, error) {
 
 // download downloads the file f into dir, checks it, and returns it open
 // at its start, with its header and trailer.
-func (r *Replica) download(ctx context.Context, f remoteFile, dir string) (*os.File, ltx.Header, ltx.Trailer, error) {
+func (r *replicator) download(ctx context.Context, f remoteFile, dir string) (*os.File, ltx.Header, ltx.Trailer, error) {
 	fail := func(err error) (*os.File, ltx.Header, ltx.Trailer, error) {
 		return nil, ltx.Header{}, ltx.Trailer{}, err
 	}

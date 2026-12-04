@@ -51,7 +51,7 @@ The fields keep their Go names in JSON. A duration is a `time.Duration` (nanosec
 | `Errors.Other`, `OtherCodes` | Every other error, and how many of each code, by its name in `codes.go`: `{"BUSY": 2, "ERROR": 5}`. |
 | `Statements.Hits`, `Misses` | `Query` and `Exec` calls that reused a statement kept by their connection, and calls that prepared it ([query-cache.md](query-cache.md)). |
 | `Queues` | Queues from package `queue` that this process opened on the file through a `*sql.DB` with a connection to it now, by table and then name. If two `*sql.DB`s opened the same queue, it appears once with the later count. |
-| `Replica` | Replication state of the file, matching `Status` in package `replica`. `null` when this process does not replicate the file. |
+| `Replica` | Replication state of the file, matching `replica.Status`: `Phase` (`"replicating"`, `"following"` while another process of the machine uploads, `"stopped"` after a conflict, and so on), `Replicator`, the pid of the process that uploads (0 for none), `LatestTXID` and `LatestTime`, the newest state in the replica and when it was staged, `LagTime`, how long the oldest commit not in the replica yet has waited (a gauge, 0 when none), `PendingBytes`, staged and not uploaded (a gauge), `Error`, what keeps the replica behind (`""` when nothing does), `Restores` and `FullCopies` with `LastRestore` and `LastFullCopy` (counters since `replica.Start`), and `LeaseHolder`, `LeaseRenewedTime` and `LeaseRefusing` (zero without a lease). In a process that follows, the numbers are the uploading process's, read from the state file beside the database. `null` when this process did not call `replica.Start` for the file. |
 
 `Errors` counts only SQLite errors. It does not count errors from an ended context or from the driver itself, such as a transaction that already ended or an argument it cannot bind.
 
@@ -77,7 +77,7 @@ A queue's numbers come from its last cleanup round, which runs at most once a mi
 - A `WAL.SizeBytes` that keeps growing means reads hold the WAL: see [wal-growth.md](wal-growth.md).
 - A growing `OldestWaitTime` on a queue means no `Consume` is keeping up with the subscription.
 - A `Consume` whose `Errors` grows between two reports cannot reach its database, or cannot run some of its statements: it tries again by itself, and `LastError` says why. One whose `StuckWorkers` equals its `Workers` takes no message until a handler returns ([queue.md](queue.md#errors)).
-- A replica whose `UploadedTXID` stays behind `StagedTXID` while `PendingBytes` grows cannot reach its store: `UploadError` says why.
+- A replica whose `LagTime` and `PendingBytes` keep growing cannot reach its store, or uploads slower than the database is written: `Error` says why when it is the store.
 
 ## What it leaves out
 

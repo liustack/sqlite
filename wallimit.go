@@ -59,7 +59,7 @@ func walNow(c *conn) (frames, salt uint32, ok bool) {
 // which holds the write lock l and has just committed: restartWAL then
 // looks closer. l.mu is held.
 func (c *conn) walOver(l *writeLock, frames int64) bool {
-	if c.walLimit <= 0 || c.replicated || c.closed || c.bad {
+	if c.walLimit <= 0 || l.replOn || c.closed || c.bad {
 		return false
 	}
 	size := l.walPage
@@ -79,6 +79,9 @@ func (c *conn) walOver(l *writeLock, frames int64) bool {
 // the write lock l and is out of any write transaction. It is called without
 // l.mu.
 func (c *conn) restartWAL(l *writeLock) {
+	if l.probe(l.path) {
+		return
+	}
 	// The page size changes only outside WAL mode. It is read at each try,
 	// which are few.
 	size, err := pragmaInt(c.c, "page_size")

@@ -8,8 +8,6 @@ package sqlite_test
 import (
 	"path/filepath"
 	"testing"
-
-	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // A PRAGMA of the DSN that writes the file gives the write lock back as a
@@ -18,7 +16,7 @@ import (
 func TestAttachCommittedDSNPragma(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	var calls []uint32
-	detach, err := replhook.Attach(realName(t, name), func(frames, salt uint32, limit int64) {
+	detach, err := attachRepl(realName(t, name), func(frames, salt uint32, limit int64) {
 		calls = append(calls, frames)
 	})
 	if err != nil {

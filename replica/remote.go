@@ -71,14 +71,17 @@ func listRemote(ctx context.Context, c *s3.Client, path string) ([]remoteFile, e
 	return files, nil
 }
 
-// remoteEnd is where the replica ends: its last TXID and the checksum of
-// the database there, TXID 0 for an empty replica.
+// remoteEnd is where the replica ends: its last TXID, the checksum of the
+// database there and the time of the file, TXID 0 for an empty replica.
 type remoteEnd struct {
-	txid ltx.TXID
-	post ltx.Checksum
+	txid  ltx.TXID
+	post  ltx.Checksum
+	time  time.Time
+	pages uint32 // the size of the database there
 }
 
-// readEnd reads the trailer of the last of the replica.s files.
+// readEnd reads the header and the trailer of the last of the replica's
+// files.
 func readEnd(ctx context.Context, c *s3.Client, files []remoteFile) (remoteEnd, error) {
 	var last remoteFile
 	for _, f := range files {
@@ -105,11 +108,15 @@ func readEnd(ctx context.Context, c *s3.Client, files []remoteFile) (remoteEnd, 
 	if len(b) != ltx.TrailerSize || t.UnmarshalBinary(b) != nil || t.PostApplyChecksum&ltx.ChecksumFlag == 0 {
 		return remoteEnd{}, fmt.Errorf("replica: %s has no trailer with a checksum", last.key)
 	}
-	return remoteEnd{txid: last.max, post: t.PostApplyChecksum}, nil
+	h, err := fileHeader(ctx, c, last.key)
+	if err != nil {
+		return remoteEnd{}, err
+	}
+	return remoteEnd{txid: last.max, post: t.PostApplyChecksum, time: time.UnixMilli(h.Timestamp), pages: h.Commit}, nil
 }
 
-// ErrNoConditionalWrites is the error of New on a store that does not
-// refuse a second write of a key with If-None-Match, which keeps two
+// ErrNoConditionalWrites is the error of Start on a store that does not
+// refuse a second write of a key (If-None-Match), which keeps two
 // replicators from writing over each other.
 var ErrNoConditionalWrites = errors.New("replica: the store does not refuse a second write of a key (If-None-Match)")
 

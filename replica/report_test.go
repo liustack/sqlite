@@ -48,8 +48,8 @@ func TestReportReplica(t *testing.T) {
 		t.Fatalf("sqlite.Stats of a replicated file: %+v", f)
 	}
 	s := r.Status()
-	if got := *f.Replica; got.StagedTXID != s.Staged || got.UploadedTXID != s.Uploaded || got.UploadedTXID == 0 ||
-		got.PendingBytes != s.Pending || got.UploadError != "" {
+	if got := *f.Replica; got.LatestTXID != s.Latest.TXID || got.LatestTXID == 0 || !got.LatestTime.Equal(s.Latest.Time) ||
+		got.LatestTime.IsZero() || got.LagTime != 0 || got.PendingBytes != s.Pending || got.Error != "" {
 		t.Fatalf("Replica %+v, Status %+v", got, s)
 	}
 	if f := reported(t, plain); f == nil || f.Replica != nil {

@@ -70,11 +70,43 @@ type writeLock struct {
 	refs int         // connections of the file, and 1 while attached
 	file os.FileInfo // the file, whatever name it is opened by
 	path string      // the name it was first opened by, for Stats
-	// attached says the file is replicated (replhook.Attach). Guarded by
+	// attached says the file is replicated (replhook.AttachOpen). Guarded by
 	// writeLocks.
 	attached bool
+	// follow says another process replicates the file and this one called
+	// replica.Start (replhook.Follow), and probed that another process
+	// holds the lock of its staging, as the driver last looked
+	// (replhook.Held), which it does as a connection opens and before a
+	// checkpoint. started is attached or follow, read without a lock. All
+	// three change with writeLocks and l.mu held.
+	follow, probed bool
+	started        atomic.Bool
+	// probeAt and probeSalt are the WAL as it was when the driver last
+	// looked while probed. Only the holder of the lock reads and writes
+	// them.
+	probeAt   int64
+	probeSalt uint32
+	// replOn says the connections of the file are set up for replication:
+	// attached, follow or probed, guarded by l.mu, for release. replGen
+	// counts the times it changed: a connection that last set itself up
+	// for another one does it again before its next statement
+	// (conn.checkReplication). Both change with writeLocks and l.mu held.
+	replOn  bool
+	replGen atomic.Uint32
+	// attachRefs counts the references of attachments (ATTACH) among refs.
+	// Guarded by writeLocks.
+	attachRefs int
+	// wrote says a statement of the program changed the file while it was
+	// not replicated, as far as this process saw, also through an earlier
+	// write lock of the file (written): replication may not start then
+	// (replhook.AttachOpen). Guarded by l.mu, and wroteSet is the same,
+	// read without it. walKnown says walLast and walLastSalt are what a
+	// writer saw.
+	wrote    bool
+	wroteSet atomic.Bool
+	walKnown bool
 	// committed is the replicator's, called as a writer gives the lock
-	// back (replhook.Attach).
+	// back (replhook.AttachOpen).
 	committed atomic.Pointer[func(frames, salt uint32, limit int64)]
 	stats     batchStats
 	// walSkip is the length of the WAL in frames below which no connection
@@ -271,12 +303,11 @@ func findWriteLock(file os.FileInfo) *writeLock {
 	return nil
 }
 
-// openWriteLock is the write lock of path for c, a new connection, and
-// whether the file is replicated.
-func openWriteLock(path string, c *conn) (l *writeLock, attached bool, err error) {
+// openWriteLock is the write lock of path for c, a new connection.
+func openWriteLock(path string, c *conn) (l *writeLock, err error) {
 	file, err := fileOf(path)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	writeLocks.Lock()
 	defer writeLocks.Unlock()
@@ -285,7 +316,8 @@ func openWriteLock(path string, c *conn) (l *writeLock, attached bool, err error
 	}
 	l.refs++
 	l.conns = append(l.conns, c)
-	return l, l.attached, nil
+	c.replGen = l.replGen.Load()
+	return l, nil
 }
 
 // closeWriteLock gives back a reference to l: of c, a connection of the
@@ -401,6 +433,16 @@ func (l *writeLock) release(c *conn) {
 			l.mu.Lock()
 		}
 		l.n.walFrames.Store(int64(frames))
+		if !l.started.Load() && !l.wrote && !c.settingUp && c.walMoved(l, frames, salt) {
+			l.wrote = true
+			l.wroteSet.Store(true)
+			markWritten(l.path, l.file)
+		}
+		if c.probeDue(l, int64(frames), salt) {
+			l.mu.Unlock()
+			l.probe(l.path)
+			l.mu.Lock()
+		}
 		if f := l.committed.Load(); f != nil {
 			l.mu.Unlock()
 			(*f)(frames, salt, c.walLimit)
@@ -424,7 +466,7 @@ func (l *writeLock) release(c *conn) {
 			c.checkpointAgain(l)
 			l.mu.Lock()
 		}
-		l.walLast, l.walLastSalt = int64(frames), salt
+		l.walLast, l.walLastSalt, l.walKnown = int64(frames), salt, true
 	}
 	// The connections the writer kept out of the file try again now,
 	// beside the next writer: which of them runs first is the
@@ -521,6 +563,7 @@ func (l *writeLock) take(c *conn, batch []*request) []*request {
 // handed the lock does not take a commit of its own. It reports false when
 // c cannot run req that way, which then runs alone.
 func (l *writeLock) lead(c *conn, req *request) bool {
+	c.noteWAL()
 	req.handed = false
 	req.done = make(chan struct{}) // runBatch closes it again
 	req.state.Store(reqWaiting)    // and starts it
@@ -747,7 +790,7 @@ func (c *conn) endWrite() {
 	}
 	// Still in its transaction: it committed nothing since it took the
 	// lock, as a commit would have ended the transaction. So there is no
-	// commit to report (replhook.Attach), no batch to run on it and no
+	// commit to report (replhook.AttachOpen), no batch to run on it and no
 	// WAL of its own to look at: its snapshot would stop a checkpoint.
 	c.runTime = 0
 	c.wl.release(nil)

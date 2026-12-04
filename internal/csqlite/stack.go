@@ -99,6 +99,10 @@ type stack struct {
 	// holding a lock (Conn.SetBusy). It runs on the goroutine that runs
 	// the C.
 	lockNote LockNote
+	// refused is why vfs.OpenGuard refused the last open of a main database
+	// of the connection, until the error of that open is made (errOf). Only
+	// the goroutine that runs the C touches it.
+	refused error
 	// interrupted gets a token from Conn.Interrupt, which ends the sleep
 	// of a wait for a lock. A token may be left from an interrupt with no
 	// wait: it ends one sleep early, and the lock is tried once more.
@@ -125,6 +129,14 @@ func fileOpened(sp, h uintptr) {
 	if v, ok := stacks.Load(stackBase(sp)); ok {
 		s := v.(*stack)
 		s.open = append(s.open, h)
+	}
+}
+
+// openRefused notes that vfs.OpenGuard refused an open of the connection on
+// the stack of sp for err, for the error of the call that opened (errOf).
+func openRefused(sp uintptr, err error) {
+	if v, ok := stacks.Load(stackBase(sp)); ok {
+		v.(*stack).refused = err
 	}
 }
 

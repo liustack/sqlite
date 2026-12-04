@@ -39,6 +39,14 @@ type File struct {
 	roShm    bool   // readonly_shm=1
 	chunk    int64  // SQLITE_FCNTL_CHUNK_SIZE
 	shm      *shm
+	// ckptDone lets go of what CheckpointGuard took for the checkpoint
+	// lock this File holds, nil for none.
+	ckptDone func()
+	// exclDone lets go of what ExclusiveGuard took for the EXCLUSIVE lock
+	// this File holds, nil for none.
+	exclDone func()
+	// onWriteLock runs once the File took WAL_WRITE_LOCK (SetOnWriteLock).
+	onWriteLock func() error
 
 	// Space for the arguments of the calls made for every page and every
 	// lock, so that they do not allocate.
@@ -388,12 +396,12 @@ func (f *File) unlockReadLock() {
 	f.unlockFile(sharedFirst, sharedSize)
 }
 
-// Lock raises the lock to level, as os_win's winLock, with the same
+// lockTo raises the lock to level, as os_win's winLock, with the same
 // intermediate states: SHARED -> RESERVED, RESERVED -> (PENDING) ->
 // EXCLUSIVE, PENDING -> EXCLUSIVE, and SHARED -> EXCLUSIVE for a hot
 // journal. A level that cannot be had now is SQLITE_BUSY, and the lock is
 // then left at the highest state reached.
-func (f *File) Lock(level int) int {
+func (f *File) lockTo(level int) int {
 	if f.lock >= level {
 		return OK
 	}
@@ -462,9 +470,9 @@ func (f *File) Lock(level int) int {
 	return OK
 }
 
-// Unlock lowers the lock to level, LockShared or LockNone, as os_win's
+// unlockTo lowers the lock to level, LockShared or LockNone, as os_win's
 // winUnlock.
-func (f *File) Unlock(level int) int {
+func (f *File) unlockTo(level int) int {
 	if f.lock <= level {
 		return OK
 	}

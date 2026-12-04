@@ -37,12 +37,29 @@ func testOptions(t *testing.T) Options {
 
 func open(t *testing.T, name string, opt Options) *Capturer {
 	t.Helper()
-	c, err := Open(name, opt)
+	c, err := Open(context.Background(), name, opt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
 	return c
+}
+
+// runOutside runs queries on the database name in WAL mode from outside the
+// driver, as a program run before or another process would: a write of
+// this process through the driver would keep Open from attaching it.
+func runOutside(t *testing.T, name string, queries ...string) {
+	t.Helper()
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for _, q := range append([]string{"PRAGMA journal_mode=WAL"}, queries...) {
+		if err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
 }
 
 func openApp(t *testing.T, name string) *sql.DB {
@@ -482,9 +499,7 @@ func TestResumeElsewhere(t *testing.T) {
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
 	db.Close()
 	c.Close()
-	db = openApp(t, name)
-	run(t, db, "INSERT INTO t VALUES (2)")
-	db.Close()
+	runOutside(t, name, "INSERT INTO t VALUES (2)")
 	var reported []error
 	opt := testOptions(t)
 	opt.OnError = func(err error) { reported = append(reported, err) }
@@ -615,8 +630,27 @@ func TestCheckpointLost(t *testing.T) {
 	if c.FullCopies() != 1 {
 		t.Fatalf("%d full copies", c.FullCopies())
 	}
-	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() != 0 {
-		t.Fatalf("the WAL was not checkpointed (%v)", err)
+	// Checkpointed: the database file alone holds both rows.
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alone := filepath.Join(t.TempDir(), "alone.db")
+	if err := os.WriteFile(alone, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := csqlite.Open(alone, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	s, _, err := ro.Prepare("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finalize()
+	if row, err := s.Step(); err != nil || !row || s.ColumnInt64(0) != 2 {
+		t.Fatalf("the WAL was not checkpointed: %v %v", row, err)
 	}
 	sameAs(t, c, name)
 }
@@ -625,7 +659,7 @@ func TestCheckpointLost(t *testing.T) {
 // it is, staged.
 func TestCloseBusy(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	c, err := Open(name, testOptions(t))
+	c, err := Open(context.Background(), name, testOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -722,9 +756,9 @@ func TestStartRestart(t *testing.T) {
 
 	var seen []StagedFile
 	opt := testOptions(t)
-	opt.Start = func(files []StagedFile) (*Restart, error) {
-		seen = files
-		return nil, nil
+	opt.Start = func(st State) (Plan, error) {
+		seen = st.Staged
+		return Plan{}, nil
 	}
 	c = open(t, name, opt)
 	if len(seen) != 4 {
@@ -743,12 +777,12 @@ func TestStartRestart(t *testing.T) {
 	}
 
 	stop := errors.New("refused")
-	opt.Start = func([]StagedFile) (*Restart, error) { return nil, stop }
-	if _, err := Open(name, opt); !errors.Is(err, stop) {
+	opt.Start = func(State) (Plan, error) { return Plan{}, stop }
+	if _, err := Open(context.Background(), name, opt); !errors.Is(err, stop) {
 		t.Fatalf("Open with a Start that fails: %v", err)
 	}
 
-	opt.Start = func([]StagedFile) (*Restart, error) { return &Restart{TXID: 10, Post: post}, nil }
+	opt.Start = func(State) (Plan, error) { return Plan{Restart: &Restart{TXID: 10, Post: post}}, nil }
 	c = open(t, name, opt)
 	entries, err := os.ReadDir(c.Dir())
 	if err != nil {
@@ -792,7 +826,7 @@ func TestRestartStopped(t *testing.T) {
 
 	const post = ltx.ChecksumFlag | 12345
 	opt := testOptions(t)
-	opt.Start = func([]StagedFile) (*Restart, error) { return &Restart{TXID: 2, Post: post}, nil }
+	opt.Start = func(State) (Plan, error) { return Plan{Restart: &Restart{TXID: 2, Post: post}}, nil }
 	fail := errors.New("no sync")
 	n := 0 // the first sync is of the drop of the files after TXID 2
 	syncDir = func(string) error {
@@ -801,7 +835,7 @@ func TestRestartStopped(t *testing.T) {
 		}
 		return fail
 	}
-	_, err := Open(name, opt)
+	_, err := Open(context.Background(), name, opt)
 	syncDir = syncDirFS
 	if !errors.Is(err, fail) {
 		t.Fatalf("Open: %v", err)
@@ -817,32 +851,6 @@ func TestRestartStopped(t *testing.T) {
 	c = open(t, name, opt)
 	if c.TXID() != 3 || c.FullCopies() != 0 {
 		t.Fatalf("TXID %s, %d full copies", c.TXID(), c.FullCopies())
-	}
-}
-
-// Stage places a file in an empty staging folder, and refuses one that
-// holds a staged file.
-func TestStage(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "x.db")
-	from := name + ".ltx"
-	if err := os.WriteFile(from, []byte("ltx"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := Stage(name, from, 7, 7); err != nil {
-		t.Fatal(err)
-	}
-	staged := filepath.Join(StageDir(name), ltx.FormatFilename(7, 7))
-	if b, err := os.ReadFile(staged); err != nil || string(b) != "ltx" {
-		t.Fatalf("staged: %q %v", b, err)
-	}
-	if err := os.WriteFile(from, []byte("other"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := Stage(name, from, 8, 8); err == nil {
-		t.Fatal("Stage into a folder with a staged file: no error")
-	}
-	if _, err := os.Stat(filepath.Join(StageDir(name), ltx.FormatFilename(8, 8))); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the second file was staged: %v", err)
 	}
 }
 
@@ -1031,17 +1039,12 @@ func TestStagingLimit(t *testing.T) {
 // also after a restart, nothing uploaded.
 func TestStagingLimitLarge(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	db := openApp(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	for range 50 {
-		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
-	}
-	db.Close()
+	runOutside(t, name, "CREATE TABLE t(x)", "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) INSERT INTO t SELECT randomblob(3000) FROM s")
 	opt := testOptions(t)
 	opt.Limit = 64 << 10
 	for range 2 {
 		c := open(t, name, opt)
-		db = openApp(t, name)
+		db := openApp(t, name)
 		for i := range 5 {
 			run(t, db, "INSERT INTO t VALUES (1)")
 			if err := c.Sync(context.Background()); err != nil {
@@ -1062,12 +1065,7 @@ func TestStagingLimitLarge(t *testing.T) {
 // full copy: past the limit staging stops all the same, the copies count.
 func TestStagingLimitLost(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	db := openApp(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	for range 50 {
-		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
-	}
-	db.Close()
+	runOutside(t, name, "CREATE TABLE t(x)", "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) INSERT INTO t SELECT randomblob(3000) FROM s")
 	opt := testOptions(t)
 	opt.Limit = 64 << 10
 	c := open(t, name, opt)
@@ -1820,12 +1818,7 @@ func TestSyncWaitsBounded(t *testing.T) {
 // copy until what is staged is uploaded.
 func TestStagingLimitReopen(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	db := openApp(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	for range 50 {
-		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
-	}
-	db.Close()
+	runOutside(t, name, "CREATE TABLE t(x)", "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) INSERT INTO t SELECT randomblob(3000) FROM s")
 	st, err := os.Stat(name)
 	if err != nil {
 		t.Fatal(err)
@@ -1849,7 +1842,7 @@ func TestStagingLimitReopen(t *testing.T) {
 	}
 	var c *Capturer
 	for i := range 5 {
-		c, err = Open(name, opt)
+		c, err = Open(context.Background(), name, opt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1899,10 +1892,8 @@ func TestStagingLimitReopen(t *testing.T) {
 // its staging.
 func TestOpenStagedElsewhere(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
-	db := openApp(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	db.Close()
-	unlock, err := lockStaging(name)
+	runOutside(t, name, "CREATE TABLE t(x)")
+	unlock, _, err := lockStaging(name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1911,7 +1902,7 @@ func TestOpenStagedElsewhere(t *testing.T) {
 	if err := os.MkdirAll(snap, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Open(name, testOptions(t))
+	c, err := Open(context.Background(), name, testOptions(t))
 	if err == nil {
 		c.Close()
 		t.Fatal("Open while another process stages")
@@ -1934,7 +1925,7 @@ func TestCloseHolds(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if d, err := Open(name, testOptions(t)); err == nil {
+	if d, err := Open(context.Background(), name, testOptions(t)); err == nil {
 		d.Close()
 		t.Fatal("Open while the staging folder is held")
 	} else if !errors.Is(err, errStagedElsewhere) {
@@ -1990,4 +1981,28 @@ func TestCloseStagingStopped(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A commit of another process that comes as Close ends, after its last
+// capture and before its connections close, stays in the WAL: the last
+// connection of the capturer does not checkpoint it as it closes, and the
+// next capturer stages it from there.
+func TestCloseLeavesCommitInWAL(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	runOutside(t, name, "CREATE TABLE t(x)")
+	opt := testOptions(t)
+	c := open(t, name, opt)
+	step(t, c)
+	closeWindow = func() { runOutside(t, name, "INSERT INTO t VALUES (1)") }
+	err := c.Close()
+	closeWindow = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = open(t, name, opt)
+	step(t, c)
+	if n := c.FullCopies(); n != 0 {
+		t.Fatalf("%d full copies: the commit was checkpointed unstaged as the capturer closed", n)
+	}
+	sameAs(t, c, name)
 }
