@@ -343,6 +343,7 @@ func TestConnectorClose(t *testing.T) {
 				t.Fatal(err)
 			}
 			var ran, removed int
+			var bind func(func() error) (func(), bool)
 			c := conns(t, db, 1)[0]
 			err = c.Raw(func(dc any) error {
 				path, onClose, err := replhook.Bind(dc)
@@ -353,7 +354,9 @@ func TestConnectorClose(t *testing.T) {
 					t.Errorf("Bind: %s, want %s", path, realName(t, name))
 				}
 				onClose(func() error { ran++; return errors.New("closed") })
-				onClose(func() error { removed++; return nil })()
+				remove, _ := onClose(func() error { removed++; return nil })
+				remove()
+				bind = onClose
 				return nil
 			})
 			if err != nil {
@@ -365,6 +368,10 @@ func TestConnectorClose(t *testing.T) {
 			}
 			if ran != 1 || removed != 0 {
 				t.Errorf("ran %d, removed ran %d", ran, removed)
+			}
+			// Once the pool closed, nothing more runs.
+			if _, ok := bind(func() error { ran++; return nil }); ok {
+				t.Error("onClose took a function after the pool closed")
 			}
 		})
 	}

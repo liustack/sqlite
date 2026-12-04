@@ -318,7 +318,7 @@ func (c *conn) walMoved(l *writeLock, frames, salt uint32) bool {
 }
 
 // bind is replhook.Bind.
-func bind(driverConn any) (path string, onClose func(f func() error) (remove func()), err error) {
+func bind(driverConn any) (path string, onClose func(f func() error) (remove func(), ok bool), err error) {
 	c, ok := driverConn.(*conn)
 	if !ok {
 		return "", nil, errors.New("sqlite: not a connection of this driver: a database opened with sqlite.Open, or sql.Open(\"sqlite\", ...), can be replicated")

@@ -810,3 +810,45 @@ func TestHolderSyncAfterMergedWrite(t *testing.T) {
 		}
 	}
 }
+
+// db.Close while Start waits for the holder ends Start with an error, and
+// leaves nothing behind: no node, and no waiter that takes over later.
+func TestCloseWhileStartWaits(t *testing.T) {
+	cfg := multiConfig(t)
+	history0(t, cfg)
+	name := filepath.Join(t.TempDir(), "app.db")
+	a := startProc(t, cfg)
+	a.must("open " + name)
+	if out := a.must("start-hang " + cfg.URL); out != "restoring" {
+		t.Fatalf("start-hang: %q", out)
+	}
+	db, err := sqlite.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() { started <- Start(context.Background(), db, cfg.store(), cfg.options()...) }()
+	time.Sleep(200 * time.Millisecond)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-started:
+		if err == nil {
+			t.Fatal("Start returned nil on a database closed as it waited")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start still waits after db.Close")
+	}
+	a.kill()
+	time.Sleep(500 * time.Millisecond)
+	running.Lock()
+	n := running.dbs[db]
+	running.Unlock()
+	if n != nil {
+		t.Fatal("a node of the closed database is left")
+	}
+	if capture.Replicated(name) {
+		t.Fatal("a process replicates the closed database")
+	}
+}

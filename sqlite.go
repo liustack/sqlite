@@ -162,9 +162,10 @@ type Connector struct {
 	// queues are the queues opened on the database of the connector, for
 	// Stats (queuehook.Register).
 	queues queuehook.Queues
-	// closers are run by Close, in order (onClose).
+	// closers are run by Close, in order (onClose). closed says Close ran.
 	closeMu sync.Mutex
 	closers []*func() error
+	closed  bool
 }
 
 // NewConnector parses dsn, for sql.OpenDB. Its connections get what
@@ -646,6 +647,7 @@ func (c *Connector) Close() error {
 	c.closeMu.Lock()
 	fs := c.closers
 	c.closers = nil
+	c.closed = true
 	c.closeMu.Unlock()
 	var errs []error
 	for _, f := range fs {
@@ -654,17 +656,22 @@ func (c *Connector) Close() error {
 	return errors.Join(errs...)
 }
 
-// onClose makes Close run f, until remove.
-func (c *Connector) onClose(f func() error) (remove func()) {
+// onClose makes Close run f, until remove. ok is false, and f never runs,
+// when Close ran already.
+func (c *Connector) onClose(f func() error) (remove func(), ok bool) {
 	p := &f
 	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		return nil, false
+	}
 	c.closers = append(c.closers, p)
 	c.closeMu.Unlock()
 	return func() {
 		c.closeMu.Lock()
 		c.closers = slices.DeleteFunc(c.closers, func(q *func() error) bool { return q == p })
 		c.closeMu.Unlock()
-	}
+	}, true
 }
 
 // Driver is the driver of the connector.

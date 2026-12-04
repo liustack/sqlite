@@ -279,6 +279,7 @@ type node struct {
 	stop   context.Context // done once db.Close starts
 	cancel context.CancelFunc
 	waited chan struct{} // closed once wait returned, or at once for a holder
+	setup  chan struct{} // closed once Start set n up, or gave up
 
 	mu       sync.Mutex
 	r        *replicator // nil while another process replicates
@@ -379,41 +380,81 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if twice {
 		return nil, fmt.Errorf("replica: %s is replicated already, through another sql.DB: call replica.Start once for each database file", name)
 	}
-	n := &node{db: db, name: name, file: file, store: store, opt: o, waited: make(chan struct{})}
+	n := &node{db: db, name: name, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{})}
 	n.stop, n.cancel = context.WithCancel(context.Background())
-	lk, err := capture.TryLockStaging(name)
-	switch {
-	case err == nil:
-		if n.r, err = n.lead(ctx, lk); err != nil {
-			return nil, err
+	// From here on db.Close ends Start, and what Start began: n.close waits
+	// for the setup to end, and undoes it.
+	unbind, ok := onClose(n.close)
+	if !ok {
+		return nil, fmt.Errorf("replica: %s: %w", name, errDBClosed)
+	}
+	n.mu.Lock()
+	n.unbind = unbind
+	n.mu.Unlock()
+	if err := n.begin(ctx); err != nil {
+		unbind()
+		close(n.waited)
+		close(n.setup)
+		if n.stop.Err() != nil {
+			return nil, fmt.Errorf("replica: %s: %w (%w)", name, errDBClosed, err)
 		}
-	case errors.Is(err, capture.ErrStagedElsewhere):
-		if err := n.follow(ctx); err != nil {
-			return nil, err
-		}
-		if n.r == nil {
-			// sqlite.Stats reports Status while the file is followed.
-			if err := replhook.SetStats(name, n.stats); err != nil {
-				n.unfollow()
-				return nil, err
-			}
-		}
-	default:
 		return nil, err
 	}
+	r := n.r
 	running.Lock()
 	if running.dbs == nil {
 		running.dbs = map[*sql.DB]*node{}
 	}
 	running.dbs[db] = n
 	running.Unlock()
-	n.unbind = onClose(n.close)
-	if n.r == nil {
+	if r == nil {
 		go n.wait()
 	} else {
 		close(n.waited)
 	}
-	return n.r, nil
+	close(n.setup)
+	if n.stop.Err() != nil {
+		// n.close undoes it.
+		return nil, fmt.Errorf("replica: %s: %w", name, errDBClosed)
+	}
+	return r, nil
+}
+
+// errDBClosed is the error of Start when db.Close came before it ended.
+var errDBClosed = errors.New("db.Close came before replica.Start ended")
+
+// begin replicates the database of n from this process, or follows the
+// process that does, until db.Close (n.stop) or ctx ends.
+func (n *node) begin(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(n.stop, cancel)()
+	lk, err := capture.TryLockStaging(n.name)
+	switch {
+	case err == nil:
+		r, err := n.lead(ctx, lk)
+		if err != nil {
+			return err
+		}
+		n.mu.Lock()
+		n.r = r
+		n.mu.Unlock()
+	case errors.Is(err, capture.ErrStagedElsewhere):
+		if err := n.follow(ctx); err != nil {
+			return err
+		}
+		if n.holder() == nil {
+			// sqlite.Stats reports Status while the file is followed.
+			if err := replhook.SetStats(n.name, n.stats); err != nil {
+				n.unfollow()
+				n.unfollow = nil
+				return err
+			}
+		}
+	default:
+		return err
+	}
+	return nil
 }
 
 // errWrittenBefore is the error of Start when the program wrote to the
@@ -549,9 +590,15 @@ func (n *node) follow(ctx context.Context) error {
 		if err == nil {
 			// Following until the file is attached: no checkpoint of this
 			// process comes in between.
-			n.r, err = n.lead(ctx, lk)
+			r, err := n.lead(ctx, lk)
 			unfollow()
-			return err
+			if err != nil {
+				return err
+			}
+			n.mu.Lock()
+			n.r = r
+			n.mu.Unlock()
+			return nil
 		} else if !errors.Is(err, capture.ErrStagedElsewhere) {
 			unfollow()
 			return err
@@ -700,13 +747,17 @@ func (r *replicator) verify(ctx context.Context) error {
 // replication (replicator.close). It runs once.
 func (n *node) close() error {
 	n.closeOnce.Do(func() {
+		n.cancel()
+		<-n.setup
 		running.Lock()
 		if running.dbs[n.db] == n {
 			delete(running.dbs, n.db)
 		}
 		running.Unlock()
-		n.unbind()
-		n.cancel()
+		n.mu.Lock()
+		unbind := n.unbind
+		n.mu.Unlock()
+		unbind()
 		<-n.waited
 		n.mu.Lock()
 		r, unfollow := n.r, n.unfollow
@@ -723,7 +774,7 @@ func (n *node) close() error {
 }
 
 // bind is the database file of db, and onClose of replhook.Bind.
-func bind(ctx context.Context, db *sql.DB) (name string, onClose func(func() error) func(), err error) {
+func bind(ctx context.Context, db *sql.DB) (name string, onClose func(func() error) (func(), bool), err error) {
 	c, err := db.Conn(ctx)
 	if err != nil {
 		return "", nil, err
