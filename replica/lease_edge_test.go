@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,14 +236,21 @@ func TestLeaseFollowerOptionsMatch(t *testing.T) {
 	}
 }
 
-// The cleanups of Start end with its context: a probe object whose delete
-// the store holds is left to the next sweep.
+// The cleanups of Start end with its context: a release of the lease that
+// the store holds, after Start failed, ends with it.
 func TestLeaseStartCleanupBounded(t *testing.T) {
 	cfg, cnt := countingStore(t, leaseConfig(t))
 	release := make(chan struct{})
 	defer close(release)
+	var failed atomic.Bool
 	hold := func(w http.ResponseWriter, req *http.Request) bool {
-		if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "-ifmatch") {
+		switch {
+		case req.Method == http.MethodGet && strings.Contains(req.URL.RawQuery, "fence"):
+			// The markers cannot be read: Start fails, and lets the lease go.
+			failed.Store(true)
+			http.Error(w, "denied", http.StatusForbidden)
+			return true
+		case req.Method == http.MethodPut && strings.HasSuffix(req.URL.Path, "/"+leaseName) && failed.Load():
 			<-release
 			return true
 		}
@@ -253,7 +261,12 @@ func TestLeaseStartCleanupBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	began := time.Now()
-	start(ctx, db, cfg.store(), cfg.options())
+	if _, err := start(ctx, db, cfg.store(), cfg.options()); err == nil {
+		t.Fatal("Start with the markers unreadable: no error")
+	}
+	if !failed.Load() {
+		t.Fatal("the markers were not read")
+	}
 	if took := time.Since(began); took > 5*time.Second {
 		t.Fatalf("Start took %v, its context 2s", took)
 	}
