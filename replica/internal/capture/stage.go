@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/superfly/ltx"
@@ -333,31 +334,86 @@ func Replicated(path string) bool {
 }
 
 // A StagingLock is the lock of the staging of a database, which one
-// process holds while it stages (replhook.LockFile).
-type StagingLock struct{ unlock func() }
+// process holds while it stages (replhook.LockFile), and the lock of its
+// start (StartFile), which it holds from before it takes the first until
+// Ready.
+type StagingLock struct {
+	unlock func()
+	ready  func() // nil once Ready ran
+}
 
-// Unlock lets the lock go.
-func (l *StagingLock) Unlock() { l.unlock() }
+// Ready lets go of the lock of the start: the process that holds the lock
+// of the staging is ready, and its state file says so.
+func (l *StagingLock) Ready() {
+	if l.ready != nil {
+		l.ready()
+		l.ready = nil
+	}
+}
 
-// TryLockStaging takes the lock of the staging of the database path,
-// without waiting: the error is under ErrStagedElsewhere when another
-// process holds it. Options.Locked gives it to Open.
+// Unlock lets both locks go.
+func (l *StagingLock) Unlock() {
+	l.Ready()
+	l.unlock()
+}
+
+// StartFile is the lock of the start of the replication of the database
+// path, <path>-replica/start. A process takes it before the lock of the
+// staging and holds it until it is ready (StagingLock.Ready): while another
+// process holds it shared, no process starts to replicate the database.
+// So a process that holds it shared and finds the lock of the staging held
+// knows the holder is ready, or closing, and its state file says which.
+func StartFile(path string) string { return filepath.Join(path+"-replica", "start") }
+
+// TryLockStaging takes the lock of the start and the lock of the staging
+// of the database path, without waiting: the error is under
+// ErrStagedElsewhere when another process holds either. Options.Locked
+// gives it to Open.
 func TryLockStaging(path string) (*StagingLock, error) {
-	unlock, err := lockStaging(path)
+	unlock, ready, err := lockStaging(path)
 	if err != nil {
 		return nil, err
 	}
-	return &StagingLock{unlock}, nil
+	return &StagingLock{unlock: unlock, ready: ready}, nil
 }
 
-// lockStaging takes the lock of the staging of the database path, which
-// one process holds while it stages: <path>-replica/lock. The lock goes
-// with the process.
-func lockStaging(path string) (unlock func(), err error) {
+// lockStaging takes the lock of the start, then the lock of the staging of
+// the database path, which one process holds while it stages:
+// <path>-replica/lock. ready lets go of the first, unlock of the second.
+// The locks go with the process.
+func lockStaging(path string) (unlock, ready func(), err error) {
 	if err := os.MkdirAll(path+"-replica", 0o755); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	f, err := os.OpenFile(replhook.LockFile(path), os.O_RDWR|os.O_CREATE, 0o600)
+	s, err := takeLock(StartFile(path), path)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, err := takeLock(replhook.LockFile(path), path)
+	if err != nil {
+		s.Close()
+		return nil, nil, err
+	}
+	// The checkpoints of this process go through (replhook.CheckpointGuard).
+	letGo, err := replhook.HoldStaging(f)
+	if err != nil {
+		f.Close()
+		s.Close()
+		return nil, nil, err
+	}
+	var once sync.Once
+	ready = func() { once.Do(func() { s.Close() }) }
+	return func() {
+		ready()
+		letGo()
+		f.Close()
+	}, ready, nil
+}
+
+// takeLock opens the lock file name of the database path and takes its
+// lock, without waiting.
+func takeLock(name, path string) (*os.File, error) {
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -368,16 +424,7 @@ func lockStaging(path string) (unlock func(), err error) {
 		}
 		return nil, err
 	}
-	// The checkpoints of this process go through (replhook.CheckpointGuard).
-	letGo, err := replhook.HoldStaging(f)
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	return func() {
-		letGo()
-		f.Close()
-	}, nil
+	return f, nil
 }
 
 // CompactDir is the folder the replicator compacts in. Open removes it.

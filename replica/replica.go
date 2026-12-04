@@ -557,6 +557,8 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 	if err := r.writeState(phaseReady); err != nil {
 		return fail(err)
 	}
+	// The processes that follow may go on.
+	lk.Ready()
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	go r.run(r.stop)
 	return r, nil
@@ -574,17 +576,14 @@ func (n *node) follow(ctx context.Context) error {
 		return err
 	}
 	for {
-		st, ok, err := readStateFile(n.name)
-		live := err == nil && ok && st.live()
-		if live {
+		st, ready, _ := readyState(n.name)
+		if ready {
 			if !sameReplica(st.URL, n.store.URL) {
 				unfollow()
 				return &OtherReplicaError{Path: n.name, PID: st.PID, HolderURL: st.URL, URL: n.store.URL}
 			}
-			if st.Phase == phaseReady {
-				n.unfollow = unfollow
-				return nil
-			}
+			n.unfollow = unfollow
+			return nil
 		}
 		lk, err := capture.TryLockStaging(n.name)
 		if err == nil {
@@ -606,9 +605,6 @@ func (n *node) follow(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			unfollow()
-			if live {
-				return fmt.Errorf("replica: waiting for pid %d, which replicates %s, to be ready: %w", st.PID, n.name, ctx.Err())
-			}
 			return fmt.Errorf("replica: waiting for the process that replicates %s to be ready: %w", n.name, ctx.Err())
 		case <-time.After(readyPoll):
 		}
@@ -695,6 +691,7 @@ func (r *replicator) resume(ctx context.Context, lk *capture.StagingLock) error 
 		return err
 	}
 	r.writeState(phaseReady)
+	lk.Ready()
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	go r.run(r.stop)
 	return nil
@@ -857,13 +854,13 @@ func (n *node) status() State {
 	if r := n.holder(); r != nil {
 		return r.Status()
 	}
-	st, ok, err := readStateFile(n.name)
+	st, ready, err := readyState(n.name)
 	var s State
 	s.Phase = PhaseFollowing
 	switch {
 	case err != nil:
 		s.Err = err
-	case ok && st.live() && replhook.Held(n.name):
+	case ready:
 		s.Replicator = st.PID
 		s.Latest = Point{TXID: st.Latest, Time: st.LatestTime}
 		s.Pending = st.Pending
@@ -872,9 +869,6 @@ func (n *node) status() State {
 		}
 		s.Err = st.err()
 	default:
-		if ok {
-			s.Latest = Point{TXID: st.Latest, Time: st.LatestTime}
-		}
 		s.Err = fmt.Errorf("replica: no process replicates %s now", n.name)
 	}
 	return s
@@ -1112,6 +1106,9 @@ func (r *replicator) closeNow() error {
 		return err
 	}
 	r.closed = true
+	// A process that starts now waits for the lock (readyState), not for
+	// this one.
+	r.writeState(phaseClosed)
 	uerr, resumed := r.uploadHeld(ctx)
 	if uerr != nil {
 		err = errors.Join(err, &CloseError{Path: r.name, Pending: r.c.Pending(), Dir: r.c.Dir(), Err: uerr})

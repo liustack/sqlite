@@ -852,3 +852,31 @@ func TestCloseWhileStartWaits(t *testing.T) {
 		t.Fatal("a process replicates the closed database")
 	}
 }
+
+// A state file that says ready, of a process that still runs but no longer
+// holds the lock (one killed and not reaped yet, or one whose last write of
+// the state file failed), does not end the wait of Start while the process
+// that holds the lock now starts.
+func TestStartIgnoresReadyOfAnother(t *testing.T) {
+	cfg := multiConfig(t)
+	history0(t, cfg)
+	name := filepath.Join(t.TempDir(), "app.db")
+	a := startProc(t, cfg)
+	a.must("open " + name)
+	if out := a.must("start-hang " + cfg.URL); out != "restoring" {
+		t.Fatalf("start-hang: %q", out)
+	}
+	real, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStateFile(real, stateFile{PID: os.Getppid(), ID: "old", Phase: phaseReady, URL: cfg.URL}); err != nil {
+		t.Fatal(err)
+	}
+	db := openApp(t, name)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := Start(ctx, db, cfg.store(), cfg.options()...); err == nil {
+		t.Fatal("Start returned while the process that holds the lock restores")
+	}
+}

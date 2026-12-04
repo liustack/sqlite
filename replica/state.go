@@ -15,6 +15,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/liustack/sqlite/internal/replhook"
+	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
 // The state file, <db>-replica/state, is what the process that holds the
@@ -128,11 +131,32 @@ func readStateFile(name string) (s stateFile, ok bool, err error) {
 	return s, true, nil
 }
 
-// live says s was written by a process that runs now and holds the lock,
-// as far as can be told: its pid is alive and it did not let the lock go.
-// A pid that a new process took in between is not told apart.
-func (s stateFile) live() bool {
-	return s.PID > 0 && s.PID != os.Getpid() && s.Phase != phaseClosed && alive(s.PID)
+// readyState is the state file of the process that holds the lock of the
+// staging of the database name, when that process is ready. It holds the
+// lock of the start (capture.StartFile) shared as it looks: no process
+// starts meanwhile, so when the lock of the staging is held, the process
+// that holds it got ready (or is closing) and wrote its state file before
+// it let the lock of the start go. A state file alone may be one of a
+// process that no longer holds the lock, whose pid may still run.
+func readyState(name string) (s stateFile, ready bool, err error) {
+	f, err := os.Open(capture.StartFile(name))
+	if err != nil {
+		if replhook.NoLock(err) {
+			return stateFile{}, false, nil
+		}
+		return stateFile{}, false, err
+	}
+	defer f.Close()
+	unlock, ok := replhook.LockShared(f)
+	if !ok {
+		return stateFile{}, false, nil // a process starts
+	}
+	defer unlock()
+	if !replhook.Held(name) {
+		return stateFile{}, false, nil
+	}
+	s, ok, err = readStateFile(name)
+	return s, err == nil && ok && s.Phase == phaseReady, err
 }
 
 // newID is a random id for a state file.

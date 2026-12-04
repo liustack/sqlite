@@ -363,7 +363,7 @@ func (c *Capturer) open(ctx context.Context) error {
 	var err error
 	if c.opt.Locked != nil {
 		c.unlock = c.opt.Locked.Unlock
-	} else if c.unlock, err = lockStaging(c.path); err != nil {
+	} else if c.unlock, _, err = lockStaging(c.path); err != nil {
 		return err
 	}
 	// The capturer never waits for a lock: what is busy is tried again at

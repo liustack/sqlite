@@ -210,3 +210,12 @@ func CheckpointGuard(db string) (done func(), ok bool) {
 		f.Close()
 	}, true
 }
+
+// LockShared takes the lock of the open lock file f shared, without
+// waiting, until unlock: ok is false when another process holds it.
+func LockShared(f *os.File) (unlock func(), ok bool) {
+	if !lockShared(f) {
+		return nil, false
+	}
+	return func() { unlockShared(f) }, true
+}

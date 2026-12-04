@@ -22,7 +22,7 @@ import (
 func TestFollowsHeldLock(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	runOutside(t, name, "CREATE TABLE t(x)")
-	unlock, err := lockStaging(name)
+	unlock, _, err := lockStaging(name)
 	if err != nil {
 		t.Fatal(err)
 	}
