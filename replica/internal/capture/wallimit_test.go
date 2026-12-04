@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/superfly/ltx"
 )
@@ -432,6 +433,65 @@ func TestWALLimitRestartStagesCommit(t *testing.T) {
 	step(t, c)
 	if n := c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies: the RESTART copied a commit not staged", n)
+	}
+	sameAs(t, c, name)
+}
+
+// As TestWALLimitRestartStagesCommit, but another process holds the write
+// lock of the WAL longer than the RESTART waits for it (BEGIN IMMEDIATE,
+// nothing written), so that SQLite checkpoints PASSIVE in its place,
+// without the write lock: that checkpoint copies only frames staged too.
+func TestWALLimitRestartFallsBack(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.CheckpointFrames = 1 << 20 // the limit alone
+	c := open(t, name, opt)
+	db, err := sql.Open("sqlite", "file:"+name+"?_wal_limit=262144")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	run(t, db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB)")
+	step(t, c)
+	other := 0
+	released := make(chan struct{})
+	beforeRestart = func() {
+		if other != 0 {
+			return
+		}
+		other++
+		runOutside(t, name, "INSERT INTO t VALUES (1000, 'other')")
+		raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Exec("BEGIN IMMEDIATE"); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Exec("SELECT count(*) FROM t"); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(4 * replhook.WALWait)
+			raw.Exec("COMMIT")
+			raw.Close()
+			close(released)
+		}()
+	}
+	defer func() { beforeRestart = nil }()
+	for k := 0; other == 0 && k < 100; k++ {
+		run(t, db, fmt.Sprintf("INSERT OR REPLACE INTO t VALUES (%d, randomblob(50000))", k%8))
+	}
+	beforeRestart = nil
+	if other == 0 {
+		t.Fatal("no RESTART past the limit")
+	}
+	<-released
+	// Another process starts the WAL over before the next step.
+	runOutside(t, name, "INSERT INTO t VALUES (1001, 'other')")
+	step(t, c)
+	if n := c.FullCopies(); n != 0 {
+		t.Fatalf("%d full copies: the checkpoint in place of the RESTART copied a commit not staged", n)
 	}
 	sameAs(t, c, name)
 }

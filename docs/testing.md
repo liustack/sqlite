@@ -252,7 +252,7 @@ Checkpoints on commit:
 - `TestWALLimitUnderCheckpointFrames`: sets a limit smaller than `CheckpointFrames`. The WAL must start over at the limit.
 - `TestDueShorterWAL`: checks the rule itself: a WAL shorter than at the last checkpoint has started over, and a writer that commits before `Open` has read the page size is not asked to checkpoint.
 - `TestCheckpointAtCommitOldReader`: keeps an old snapshot open across those checkpoints.
-- `TestWALLimitRestartStagesCommit`: commits from outside the driver between the pinned checkpoint and the RESTART past the limit, then starts the WAL over. The RESTART must have copied only frames staged: no full copy.
+- `TestWALLimitRestartStagesCommit`, `TestWALLimitRestartFallsBack`: commit from outside the driver between the pinned checkpoint and the RESTART past the limit, then start the WAL over, the second while another connection keeps the write lock of the WAL longer than the RESTART waits for it, so that SQLite checkpoints PASSIVE in its place. Either must have copied only frames staged: no full copy.
 - `TestCloseLeavesCommitInWAL`: commits from outside the driver as `Close` ends, before the capturer's connections close. They must leave it in the WAL, and the next capturer must stage it with no full copy.
 
 Closing, errors, locks and verification:
