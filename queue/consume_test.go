@@ -1595,21 +1595,28 @@ func TestConsumeStuck(t *testing.T) {
 // with the take not counted, and those of the handlers that do not return
 // stay held until their holds end. Consume returns once the results are
 // written, after commits (trials).
-func TestShutdown(t *testing.T) { trials(t, shutdownTrial(0)) }
+func TestShutdown(t *testing.T) { trials(t, shutdownTrial(0, 0)) }
 
-// A sync of the WAL of 2.5s in a write of a result as Consume stops makes
-// the trial of TestShutdown fail, and the slow sync explains it.
+// A sync of the WAL of 2.5s in a write as Consume stops makes the trial of
+// TestShutdown fail, and the slow sync explains it: when it is a write of
+// a result, and when it is a renewal that began 700ms before, so that the
+// holds end before Consume could write the results or the shutdown
+// cancelled the handlers.
 func TestShutdownSlowSync(t *testing.T) {
-	tr := runTrial(t, shutdownTrial(2500*time.Millisecond))
-	if !tr.failed() || !tr.explained() {
-		t.Fatalf("with a sync of 2.5s as Consume stops:\n%s\nwant Consume late while the disk held the database", tr)
+	for _, ahead := range []time.Duration{0, 700 * time.Millisecond} {
+		t.Run(ahead.String(), func(t *testing.T) {
+			tr := runTrial(t, shutdownTrial(2500*time.Millisecond, ahead))
+			if !tr.failed() || !tr.explained() {
+				t.Fatalf("with a sync of 2.5s from %v before Consume stops:\n%s\nwant Consume late while the disk held the database", ahead, tr)
+			}
+			t.Logf("%s", tr)
+		})
 	}
-	t.Logf("%s", tr)
 }
 
-// shutdownTrial gives a trial of TestShutdown, with the first sync of the
-// WAL once Consume stops sync long, when it is not zero.
-func shutdownTrial(slow time.Duration) func(t *testing.T, tr *trial) {
+// shutdownTrial gives a trial of TestShutdown. When slow is not zero, the
+// first sync of the WAL from ahead before Consume stops takes slow.
+func shutdownTrial(slow, ahead time.Duration) func(t *testing.T, tr *trial) {
 	return func(t *testing.T, tr *trial) {
 		db := openDB(t)
 		tr.watch(t, db)
@@ -1628,10 +1635,10 @@ func shutdownTrial(slow time.Duration) func(t *testing.T, tr *trial) {
 		free := sync.OnceFunc(func() { close(release) })
 		t.Cleanup(free)
 		var started atomic.Int32
-		const lease = time.Second
+		const lease, renew = time.Second, 100 * time.Millisecond
 		opts := []ConsumeOption{Workers(4), timed(func(t *timing) {
 			t.shutdown, t.cancelled = 300*time.Millisecond, 200*time.Millisecond
-			t.lease, t.renew = lease, 100*time.Millisecond
+			t.lease, t.renew = lease, renew
 			t.backoff = func(int) time.Duration { return time.Hour }
 		})}
 		a := consume(t, q, func(ctx context.Context, m *Message) error {
@@ -1655,6 +1662,7 @@ func shutdownTrial(slow time.Duration) func(t *testing.T, tr *trial) {
 		}, opts...)
 		eventually(t, 5*time.Second, "four handlers run", func() bool { return started.Load() == 4 })
 		stopping.Store(true)
+		time.Sleep(ahead)
 		stop := time.Now()
 		a.cancel()
 		close(stopped)
@@ -1665,19 +1673,37 @@ func shutdownTrial(slow time.Duration) func(t *testing.T, tr *trial) {
 		}
 		returned := time.Now()
 		tr.late("Consume returned after its context ended (300ms for the handlers, 200ms for those cancelled)", stop, returned, 500*time.Millisecond, time.Second)
+		// wrong fails the test with msg, unless the hold of a message ended
+		// as Consume stopped: its result is then not written, or watchHold
+		// cancelled its handler before the shutdown did. That takes renewals
+		// held back for all of a lease but two renewals, from a lease before
+		// the context ended, when the holds were last set, to the return.
+		wrong := func(msg string) {
+			t.Helper()
+			from := stop.Add(-lease)
+			lost, seen := tr.held(from, returned)
+			if lost < lease-2*renew {
+				t.Fatal(msg)
+			}
+			tr.add(trialFail{fmt.Sprintf("%s, as a hold could not be renewed: in the %v from a lease before the context of Consume ended to its return, the disk held the database or the process could not run for %v: %s", msg, returned.Sub(from), lost.Round(time.Millisecond), seen), true})
+		}
 		if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, ids["done"]); n != 0 {
-			t.Fatal("the message handled at shutdown is still there")
+			wrong("the message handled at shutdown is still there")
+			return
 		}
 		if r := rowOf(t, db, ids["fails"]); r.state != stateWaiting || r.attempt != 1 || r.err.String != "failed" {
-			t.Fatalf("the message that failed at shutdown: %+v", r)
+			wrong(fmt.Sprintf("the message that failed at shutdown: %+v", r))
+			return
 		}
 		if r := rowOf(t, db, ids["obeys"]); r.state != stateWaiting || r.attempt != 0 || time.UnixMilli(r.runAt).After(returned) {
-			t.Fatalf("the message given back: %+v, want it waiting now with no attempt", r)
+			wrong(fmt.Sprintf("the message given back: %+v, want it waiting now with no attempt", r))
+			return
 		}
 		ignored := rowOf(t, db, ids["ignores"])
 		holdEnds := time.UnixMilli(ignored.runAt)
 		if ignored.state != stateTaken || ignored.attempt != 1 {
-			t.Fatalf("the message of the handler that does not return: %+v, want it held", ignored)
+			wrong(fmt.Sprintf("the message of the handler that does not return: %+v, want it held", ignored))
+			return
 		}
 		// Held for most of a second after Consume returned: the last renewal
 		// set the hold a lease from when it ran.
