@@ -20,7 +20,8 @@ import (
 //     a handler was not written.
 //   - *DatabaseError: a statement of the database failed, Consume tries
 //     again. Of each kind of statement (Op), f gets at most one each 5
-//     seconds, and the next one it gets says how many it did not.
+//     seconds, counted from when it got the last, and the next one it
+//     gets says how many failed in between and it did not get.
 //   - *StuckError: a handler ran past MaxRun and has not returned 30
 //     seconds after its context was cancelled, and later returned.
 //
@@ -39,9 +40,9 @@ import (
 // at a time and in the order Consume met them, so that the renewals of the
 // holds never wait for f. While f does not return, those that wait are
 // kept few, at most one of each kind of statement and 2 for each worker:
-// an error of a kind that still waits counts in the Skipped of the next of
-// that kind, and a handler stuck that returned before f heard of it is
-// not told.
+// an error of a kind that still waits is not given to f, and counts in the
+// Skipped of the next of that kind, and a handler stuck that returned
+// before f heard of it is not told.
 //
 // f may cancel the context of Consume, which then stops as when the
 // context ends, but f must not wait for Consume to return. As it returns,
@@ -152,10 +153,10 @@ type DatabaseError struct {
 	Op string
 	// Err is the error of the database.
 	Err error
-	// Skipped is how many statements of the same Op failed since the last
-	// *DatabaseError of that Op that OnError got or that waited for it,
-	// and were not given to OnError: at most one of each Op is, each 5
-	// seconds.
+	// Skipped is how many statements of the same Op failed after the
+	// *DatabaseError of that Op that OnError got before this one, and
+	// before this one, and were not given to OnError: it gets at most one
+	// of each Op each 5 seconds, counted from when it got the last.
 	Skipped int
 	// kind is Op, for the notifier.
 	kind stmtKind
@@ -164,7 +165,7 @@ type DatabaseError struct {
 func (e *DatabaseError) Error() string {
 	s := fmt.Sprintf("queue %q sub %q: %s failed, Consume tries again: %v", e.Queue, e.Sub, e.Op, e.Err)
 	if e.Skipped > 0 {
-		s += fmt.Sprintf(" (%d more %s errors since the last one told)", e.Skipped, e.Op)
+		s += fmt.Sprintf(" (%d more %s errors before it, not told)", e.Skipped, e.Op)
 	}
 	return s
 }
@@ -219,12 +220,14 @@ type notifier struct {
 	// most: errorEvery, shorter in tests.
 	every time.Duration
 	mu    sync.Mutex
+	// now is the clock, time.Now but in tests. Read with mu held.
+	now func() time.Time
 	// list is the errors that wait, in the order they came, each a
 	// *DatabaseError or a *StuckError.
 	list []error
-	// kinds is what each kind of statement told: when its last
-	// *DatabaseError was added to list, whether it still waits there, and
-	// how many were skipped since.
+	// kinds is what each kind of statement told: when f was given its last
+	// *DatabaseError, whether one waits in list, and how many were skipped
+	// since the last one was added to list.
 	kinds [numKinds]struct {
 		last    time.Time
 		waits   bool
@@ -239,7 +242,7 @@ type notifier struct {
 // newNotifier gives the notifier of f, and starts its goroutine unless f is
 // nil.
 func newNotifier(f func(error), every time.Duration) *notifier {
-	n := &notifier{f: f, every: every, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	n := &notifier{f: f, every: every, now: time.Now, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	if f != nil {
 		go n.run()
 	}
@@ -261,10 +264,10 @@ func (n *notifier) add(err *StuckError) {
 	n.poke()
 }
 
-// database has run give e to f, unless one of its kind was added less
-// than every before now, or still waits: then it counts in the Skipped of
-// the next of its kind that f gets.
-func (n *notifier) database(e *DatabaseError, now time.Time) {
+// database has run give e to f, unless one of its kind still waits, or f
+// was given one less than every ago: then it counts in the Skipped of the
+// next of its kind that f gets.
+func (n *notifier) database(e *DatabaseError) {
 	if n.f == nil {
 		return
 	}
@@ -274,13 +277,13 @@ func (n *notifier) database(e *DatabaseError, now time.Time) {
 		return
 	}
 	k := &n.kinds[e.kind]
-	if k.waits || !k.last.IsZero() && now.Sub(k.last) < n.every {
+	if k.waits || !k.last.IsZero() && n.now().Sub(k.last) < n.every {
 		k.skipped++
 		n.mu.Unlock()
 		return
 	}
 	e.Skipped, k.skipped = k.skipped, 0
-	k.last, k.waits = now, true
+	k.waits = true
 	n.list = append(n.list, e)
 	n.mu.Unlock()
 	n.poke()
@@ -330,7 +333,9 @@ func (n *notifier) run() {
 			err := n.list[0]
 			n.list = slices.Delete(n.list, 0, 1)
 			if d, ok := err.(*DatabaseError); ok {
-				n.kinds[d.kind].waits = false
+				// The next of its kind counts from now, as f gets it.
+				k := &n.kinds[d.kind]
+				k.last, k.waits = n.now(), false
 			}
 			n.mu.Unlock()
 			n.f(err)

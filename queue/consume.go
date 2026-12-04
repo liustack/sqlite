@@ -737,7 +737,7 @@ func (c *consumer) failed(err error, k stmtKind) {
 	now := time.Now()
 	c.lastErr, c.lastErrAt = err, now
 	c.errs++
-	c.notes.database(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Op: k.String(), Err: err, kind: k}, now)
+	c.notes.database(&DatabaseError{Queue: c.q.name, Sub: c.cfg.sub, Op: k.String(), Err: err, kind: k})
 }
 
 // findStuck marks the handlers that became stuck since it last looked, and

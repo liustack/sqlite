@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 09911b0693ca
+translatedFrom: 759f612636b9
 ---
 
 # 放在数据库里的队列
@@ -250,11 +250,11 @@ err = q.Consume(ctx, h, queue.OnError(func(err error) { slog.Error("queue", "err
 | 类型 | 什么时候来 | 带着什么 |
 | --- | --- | --- |
 | `*queue.MessageError` | 处理函数返回了错误或者 panic 了，一条消息成了死信，取走了还没跑的消息还不回去，或者结果没写进去：消息不再为处理函数占着，或者数据库还没收下结果，`Consume` 就停了。 | 消息的 `ID` 和 `Attempt`。`Err`，也就是处理函数返回的错误，panic 时是一个带着 panic 的值和调用栈的 `*queue.PanicError`，没有处理函数跑过就成了死信时是它的死因。消息现在是死信时 `Dead` 为真，结果没写进去时 `NotWritten` 为真，取走了还没跑的消息还不回去时 `NotGivenBack` 为真：它要是还占着，占用到期后会再来，这次取走算数，但它也可能已经不在了，比如这期间被 `Delete` 删了。`RetryAt` 是失败后消息再来的时间。`NotGivenBack` 为真时，`ID` 为 0 代表读不出 ID 的消息：它排在别的消息后面来，就说明前面那些不是全部。 |
-| `*queue.DatabaseError` | 数据库的一条语句失败了，`Consume` 会自己重试。每类语句每 5 秒最多来一个。 | `Op`，失败的是哪类语句：`read`（找消息或者找订阅）、`take`（取消息）、`renew`（续占用）、`result`（写处理函数的结果）或 `cleanup`（一轮清理）。`Err`，这次的错误。`Skipped`，从 `f` 收到上一个同类错误以来，同一个 `Op` 又失败了几次、没交给它。 |
+| `*queue.DatabaseError` | 数据库的一条语句失败了，`Consume` 会自己重试。每类语句每 5 秒最多来一个，从 `f` 收到上一个时算起。 | `Op`，失败的是哪类语句：`read`（找消息或者找订阅）、`take`（取消息）、`renew`（续占用）、`result`（写处理函数的结果）或 `cleanup`（一轮清理）。`Err`，这次的错误。`Skipped`，在 `f` 收到的上一个同类错误和这一个之间，同一个 `Op` 又失败了几次、没交给 `f`。 |
 | `*queue.StuckError` | 一个处理函数超过了 `MaxRun`，context 被取消 30 秒后还没返回：这时来一次，它返回了再来一次。 | 消息的 `ID` 和 `Attempt`，`Started`，处理函数开始的时间，两次来时一样，同一条消息 `Attempt` 相同的两次运行（比如 `Requeue` 以后）靠它分开，第二次来时 `Returned` 为真。 |
 
 - **不给 `OnError`，就什么都不报，也不打日志。** 表里照样留着每条消息最近一次的错误，`sqlite.Stats` 照样能看到每个 `Consume` 最近一次的数据库错误、一共出了几次错，以及卡住的名额（见 [Stats](#stats)）。
-- **数据库的错误报得不多，`Consume` 也不报它什么时候好了。** 每类语句的第一个错误马上交给 `f`，之后每 5 秒最多一个，`f` 收到的下一个用 `Skipped` 说明中间有几个没给它。数据库一直出错的话，不管 `Consume` 重试得多勤，每类失败的语句大约每 5 秒给 `f` 一个错误。数据库好了，`f` 什么都听不到：这时 [`sqlite.Stats`](#stats) 的 `Errors` 不再涨。
+- **数据库的错误报得不多，`Consume` 也不报它什么时候好了。** 每类语句的第一个错误马上交给 `f`，之后每 5 秒最多一个，从它收到上一个时算起，`f` 收到的下一个用 `Skipped` 说明中间又失败了几次、没给它。数据库一直出错的话，不管 `Consume` 重试得多勤，每类失败的语句大约每 5 秒给 `f` 一个错误。数据库好了，`f` 什么都听不到：这时 [`sqlite.Stats`](#stats) 的 `Errors` 不再涨。
 - **`f` 不会拖住 `Consume` 自己的活儿。** 调 `f` 时不持有 `Consume` 的任何锁，`f` 可能同时在好几个 goroutine 里跑。`*MessageError` 在名额自己的 goroutine 里来，时间是这条消息的结果写进去以后、这个名额取下一条消息之前，取消息时发现成了死信的消息，则在 `Consume` 的 goroutine 里、这次取到的消息的处理函数都开始以后来。`f` 慢，处理消息就慢，但它不会让任何消息的占用到期。`*DatabaseError` 和 `*StuckError` 在一个单独的 goroutine 里来，一次一个，按 `Consume` 碰到它们的顺序，所以续占用从来不用等 `f`。
 - **`f` 不返回的时候，等着交给它的错误也很少：** 每类语句最多 1 个，每个名额最多 2 个，所以 `f` 拖多久内存都不涨。同一类还有一个在等着时，新来的就不交给 `f`，记进这一类下一个错误的 `Skipped` 里。`f` 还没听说时就卡住又返回了的处理函数，干脆不告诉它。
 - **`f` 里可以取消 `Consume` 的 ctx**，`Consume` 就像 ctx 结束时那样停下。但 `f` 不能等 `Consume` 返回。`Consume` 返回时，会等正在跑的那次 `f` 返回，不再从它自己的 goroutine 调新的：还在等着的 `*DatabaseError` 和 `*StuckError` 就丢掉了，`f` 永远收不到。`Consume` 返回时放弃写入的每个结果，各有一个 `NotWritten` 为真的 `*queue.MessageError`。`f` 永远不返回，`Consume` 就停不下来。

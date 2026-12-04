@@ -12,9 +12,26 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// testClock is the clock of a notifier in a test, set by the test.
+type testClock struct{ ns atomic.Int64 }
+
+func (c *testClock) now() time.Time  { return time.Unix(0, c.ns.Load()) }
+func (c *testClock) set(t time.Time) { c.ns.Store(t.UnixNano()) }
+
+// clockOf gives n a clock that the test sets, at t.
+func clockOf(n *notifier, t time.Time) *testClock {
+	c := &testClock{}
+	c.set(t)
+	n.mu.Lock()
+	n.now = c.now
+	n.mu.Unlock()
+	return c
+}
 
 // dbErr is a *DatabaseError of kind k with the error msg.
 func dbErr(k stmtKind, msg string) *DatabaseError {
@@ -30,25 +47,34 @@ func TestDatabaseErrorsLimited(t *testing.T) {
 	n := newNotifier(func(err error) { out <- err }, errorEvery)
 	defer n.end()
 	t0 := time.Now()
+	clk := clockOf(n, t0)
 	var got []string
 	told := func() {
 		t.Helper()
 		e := recv(t, out, "OnError gets the error").(*DatabaseError)
 		got = append(got, fmt.Sprintf("%s %v skipped %d", e.Op, e.Err, e.Skipped))
 	}
-	n.database(dbErr(takeStmt, "t0"), t0)
+	clk.set(t0)
+	n.database(dbErr(takeStmt, "t0"))
 	told()
-	n.database(dbErr(takeStmt, "t1"), t0.Add(time.Second))
-	n.database(dbErr(renewStmt, "r1"), t0.Add(time.Second))
+	clk.set(t0.Add(time.Second))
+	n.database(dbErr(takeStmt, "t1"))
+	clk.set(t0.Add(time.Second))
+	n.database(dbErr(renewStmt, "r1"))
 	told()
-	n.database(dbErr(takeStmt, "t2"), t0.Add(2*time.Second))
-	n.database(dbErr(takeStmt, "t3"), t0.Add(errorEvery-time.Millisecond))
-	n.database(dbErr(takeStmt, "t4"), t0.Add(errorEvery))
+	clk.set(t0.Add(2 * time.Second))
+	n.database(dbErr(takeStmt, "t2"))
+	clk.set(t0.Add(errorEvery - time.Millisecond))
+	n.database(dbErr(takeStmt, "t3"))
+	clk.set(t0.Add(errorEvery))
+	n.database(dbErr(takeStmt, "t4"))
 	told()
 	// Quiet for a minute: the next comes at once, with none skipped.
-	n.database(dbErr(takeStmt, "t5"), t0.Add(time.Minute))
+	clk.set(t0.Add(time.Minute))
+	n.database(dbErr(takeStmt, "t5"))
 	told()
-	n.database(dbErr(renewStmt, "r2"), t0.Add(time.Minute))
+	clk.set(t0.Add(time.Minute))
+	n.database(dbErr(renewStmt, "r2"))
 	told()
 	if len(out) != 0 {
 		t.Fatalf("OnError got %v more", <-out)
@@ -59,8 +85,55 @@ func TestDatabaseErrorsLimited(t *testing.T) {
 	}
 	e := dbErr(takeStmt, "disk is full")
 	e.Skipped = 3
-	if s := e.Error(); !strings.Contains(s, "take failed") || !strings.Contains(s, "disk is full") || !strings.Contains(s, "3 more take errors") {
+	if s := e.Error(); !strings.Contains(s, "take failed") || !strings.Contains(s, "disk is full") || !strings.Contains(s, "3 more take errors before it") {
 		t.Fatalf("the text %q does not say what failed, and how many more", s)
+	}
+}
+
+// The limit counts from when OnError got the last *DatabaseError of a kind,
+// not from when it was queued: while OnError is busy, one that waits
+// reaches it late, and the next of its kind comes only errorEvery after.
+// Skipped counts those that failed after the one before and before this
+// one.
+func TestDatabaseErrorsLimitedFromDelivery(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	out := make(chan error, 8)
+	first := true
+	n := newNotifier(func(err error) {
+		if first {
+			first = false
+			close(started)
+			<-release
+			return
+		}
+		out <- err
+	}, errorEvery)
+	defer n.end()
+	t0 := time.Now()
+	clk := clockOf(n, t0)
+	// OnError is busy with a handler stuck.
+	n.add(&StuckError{Queue: "jobs", ID: 1, Started: t0, run: holdKey{1, 1}})
+	recv(t, started, "OnError gets the handler stuck")
+	n.database(dbErr(takeStmt, "e1"))
+	clk.set(t0.Add(time.Second))
+	n.database(dbErr(takeStmt, "e2"))
+	// OnError gets e1 10 seconds after it was queued.
+	clk.set(t0.Add(10 * time.Second))
+	close(release)
+	if e := recv(t, out, "OnError gets e1").(*DatabaseError); e.Err.Error() != "e1" || e.Skipped != 0 {
+		t.Fatalf("OnError got %v, skipped %d, want e1, none skipped", e, e.Skipped)
+	}
+	clk.set(t0.Add(10*time.Second + 12*time.Millisecond))
+	n.database(dbErr(takeStmt, "e3"))
+	select {
+	case e := <-out:
+		t.Fatalf("OnError got %v 12ms after the one before", e)
+	case <-time.After(100 * time.Millisecond):
+	}
+	clk.set(t0.Add(10*time.Second + errorEvery))
+	n.database(dbErr(takeStmt, "e4"))
+	if e := recv(t, out, "OnError gets e4").(*DatabaseError); e.Err.Error() != "e4" || e.Skipped != 2 {
+		t.Fatalf("OnError got %v, skipped %d, want e4 with e2 and e3 skipped", e, e.Skipped)
 	}
 }
 
@@ -87,21 +160,23 @@ func TestOnErrorWaitingBounded(t *testing.T) {
 		}
 	}
 	n := newNotifier(f, errorEvery)
+	clk := clockOf(n, time.Now())
 	var once sync.Once
 	free := func() { once.Do(func() { close(release) }) }
 	// Freed first, so that end does not wait for ever on f.
 	defer n.end()
 	defer free()
 	t0 := time.Now()
-	n.database(dbErr(takeStmt, "0"), t0)
+	clk.set(t0)
+	n.database(dbErr(takeStmt, "0"))
 	recv(t, first, "OnError gets the first failure")
 	added := map[stmtKind]int{takeStmt: 1}
 	most := 0
 	stuck := map[int64]bool{}
 	for i := 1; i <= 1000; i++ {
-		at := t0.Add(time.Duration(i) * errorEvery)
+		clk.set(t0.Add(time.Duration(i) * errorEvery))
 		for k := range numKinds {
-			n.database(dbErr(k, strconv.Itoa(i)), at)
+			n.database(dbErr(k, strconv.Itoa(i)))
 			added[k]++
 		}
 		// Up to workers handlers stuck at once, each returning later.
@@ -120,8 +195,9 @@ func TestOnErrorWaitingBounded(t *testing.T) {
 	free()
 	eventually(t, 5*time.Second, "OnError gets what waits", func() bool { return n.waiting() == 0 })
 	// One more of each kind, long after, carries what was skipped since.
+	clk.set(t0.Add(24 * time.Hour))
 	for k := range numKinds {
-		n.database(dbErr(k, "last"), t0.Add(time.Hour*24))
+		n.database(dbErr(k, "last"))
 		added[k]++
 	}
 	eventually(t, 5*time.Second, "OnError gets the last of each kind", func() bool {
@@ -239,12 +315,12 @@ func TestOnErrorInOrder(t *testing.T) {
 	}, errorEvery)
 	defer n.end()
 	t0 := time.Now()
-	n.database(dbErr(takeStmt, "a"), t0)
+	n.database(dbErr(takeStmt, "a"))
 	recv(t, started, "f gets the first")
 	n.add(&StuckError{Queue: "jobs", ID: 7, Started: t0, run: holdKey{7, 1}})
-	n.database(dbErr(renewStmt, "b"), t0)
+	n.database(dbErr(renewStmt, "b"))
 	n.add(&StuckError{Queue: "jobs", ID: 8, Started: t0, run: holdKey{8, 1}})
-	n.database(dbErr(resultStmt, "c"), t0)
+	n.database(dbErr(resultStmt, "c"))
 	close(release)
 	var got []string
 	for range 5 {
