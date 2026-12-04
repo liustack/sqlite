@@ -6,10 +6,12 @@
 package replica
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/superfly/ltx"
 
@@ -54,6 +56,13 @@ func (r *replicator) takeLease(ctx context.Context, n *node, client *s3.Client, 
 		return err
 	}
 	r.lease = l
+	fences, err := listFences(ctx, client, path)
+	if err != nil {
+		l.end(ctx, ctx.Err() == nil)
+		r.lease = nil
+		return err
+	}
+	r.fences = fences
 	return nil
 }
 
@@ -149,6 +158,9 @@ func (r *replicator) fence(ctx context.Context) error {
 	}
 	defer func() { <-r.busy }()
 	first := r.uploaded() + 1
+	if err := r.markFence(ctx, first); err != nil {
+		return err
+	}
 	for txid := first; txid <= r.c.Durable(); txid++ {
 		key, err := r.putLTX(ctx, 0, filepath.Join(r.c.Dir(), ltx.FormatFilename(txid, txid)))
 		switch {
@@ -197,4 +209,54 @@ func leaseMismatch(name string, pid int, holderLeases bool) error {
 		return fmt.Errorf("replica: %s is replicated by pid %d with Lease: call replica.Start with replica.Lease() in every process of the database", name, pid)
 	}
 	return fmt.Errorf("replica: %s is replicated by pid %d without Lease: call replica.Start with the same options in every process of the database", name, pid)
+}
+
+// The level 0 file that takes the next TXID at a takeover fences the old
+// holder off only while it is there: an upload of the old holder held up
+// in the network or in a frozen process, of that TXID, would be taken once
+// it was deleted. The old holder uploads in TXID order and stops at its
+// first refused upload, so that file is the one it can meet. So it is never
+// deleted: before it is uploaded, a marker <path>/fence/<TXID> says so, and
+// every holder under a lease reads the markers as it starts and keeps the
+// level 0 files they name (remove). It costs one small object for each
+// takeover, and no clock of any machine or of the store.
+
+// fenceName is the marker of the fence at txid in the replica at path.
+func fenceName(path string, txid ltx.TXID) string { return path + "/fence/" + txid.String() }
+
+// markFence writes the marker of the fence at txid, before its file is
+// uploaded.
+func (r *replicator) markFence(ctx context.Context, txid ltx.TXID) error {
+	if r.fences[txid] {
+		return nil
+	}
+	if err := r.client.Put(ctx, fenceName(r.path, txid), bytes.NewReader(nil), 0, s3.PutOptions{}); err != nil {
+		return err
+	}
+	if r.fences == nil {
+		r.fences = map[ltx.TXID]bool{}
+	}
+	r.fences[txid] = true
+	return nil
+}
+
+// listFences reads the markers of the fences of the replica at path.
+func listFences(ctx context.Context, c *s3.Client, path string) (map[ltx.TXID]bool, error) {
+	fences := map[ltx.TXID]bool{}
+	for o, err := range c.List(ctx, path+"/fence/", "") {
+		if err != nil {
+			return nil, err
+		}
+		txid, err := ltx.ParseTXID(strings.TrimPrefix(o.Key, path+"/fence/"))
+		if err != nil {
+			continue
+		}
+		fences[txid] = true
+	}
+	return fences, nil
+}
+
+// fenced says f is the level 0 file of a fence, which stays (markFence).
+func (r *replicator) fenced(f remoteFile) bool {
+	return f.level == 0 && f.min == f.max && r.fences[f.max]
 }

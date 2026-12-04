@@ -239,6 +239,9 @@ type replicator struct {
 	// (capture.Fence), or the page 1 or the full copy a restore staged. 0
 	// for none.
 	fenceTXID ltx.TXID
+	// fences are the TXIDs of the level 0 files that took the next TXID
+	// at a takeover under a lease, which are never deleted (markFence).
+	fences map[ltx.TXID]bool
 	// over is the checksum of the database a start that found the next
 	// TXID of the replica taken copies the replica's end over (Plan.Over),
 	// 0 else.

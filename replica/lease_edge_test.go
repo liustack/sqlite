@@ -281,3 +281,38 @@ func TestLeaseStartCleanupBounded(t *testing.T) {
 		t.Fatalf("Start took %v, its context 2s", took)
 	}
 }
+
+// The level 0 file that took the next TXID at a takeover is never deleted:
+// an upload of the old holder held up until after a compaction, at that
+// TXID, still meets it and is refused.
+func TestLeaseFenceKeyKept(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.manual, cfg.lease = true, true
+	a := openApp(t, onMachine(t))
+	freeze, _ := frozen()
+	ra := startOn(t, a, cfg, freeze)
+	run(t, a, "INSERT INTO t VALUES (111)")
+	if err := ra.c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b := openApp(t, filepath.Join(t.TempDir(), "app.db"))
+	rb := startAfterSilence(t, b, cfg)
+	fence := rb.uploaded()
+	run(t, b, "INSERT INTO t VALUES (222)")
+	syncNow(t, &testReplica{rb, b})
+	if did, err := rb.compact(ctx, 0, 1); err != nil || !did {
+		t.Fatal(did, err)
+	}
+	if _, err := rb.dropLevel0(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	key := levelKey(ra.path, 0, fence, fence)
+	if _, err := ra.client.Head(ctx, key); err != nil {
+		t.Fatalf("the level 0 file of the takeover: %v", err)
+	}
+	// The old holder's upload of that TXID, held up until now.
+	if err := ra.upload(ctx); !errors.Is(err, ErrConflict) {
+		t.Fatalf("the old holder's upload: %v, want ErrConflict", err)
+	}
+}

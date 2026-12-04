@@ -139,7 +139,7 @@ func (r *replicator) remove(ctx context.Context, drop func(remoteFile) bool) err
 	var err error
 	// r.files is in key order: by level, then by TXID.
 	for i := len(r.files) - 1; i >= 0 && err == nil; i-- {
-		if f := r.files[i]; drop(f) {
+		if f := r.files[i]; drop(f) && !r.fenced(f) {
 			if r.lease != nil && !r.lease.live() {
 				// A machine that may have lost the lease deletes nothing.
 				err = errNotLeased
