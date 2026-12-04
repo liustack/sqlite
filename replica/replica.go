@@ -899,6 +899,9 @@ func (r *replicator) report(err error) {
 		}
 		r.mu.Unlock()
 		if send {
+			// The processes that follow read it there: nothing else may
+			// write the state file while staging fails.
+			r.saveState()
 			r.emit(Event{Kind: EventUploadFailed, Time: now, Err: err})
 		}
 	}
@@ -978,6 +981,10 @@ func (r *replicator) Status() State {
 	}
 	if stopped := r.c.Stopped(); stopped != nil && !errors.Is(s.Err, ErrConflict) {
 		s.Err = fromCapture(stopped)
+	}
+	if s.Err == nil {
+		// Nothing new to upload while staging fails.
+		s.Err = r.c.Failing()
 	}
 	return s
 }

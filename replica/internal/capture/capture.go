@@ -273,6 +273,9 @@ type Capturer struct {
 	// else, read without mu (Stopped).
 	full    bool
 	stopped atomic.Pointer[error]
+	// failing is the error of the last step in the background, nil once one
+	// went through (Failing).
+	failing atomic.Pointer[error]
 
 	snapMu lock          // one snapshot at a time
 	snap   *csqlite.Conn // the connection snapshots read with, under mu
@@ -701,6 +704,12 @@ func (c *Capturer) run() {
 		later := c.later
 		c.later = nil
 		c.mu.Unlock()
+		switch {
+		case err == nil:
+			c.failing.Store(nil)
+		case c.ctx.Err() == nil:
+			c.failing.Store(&err)
+		}
 		for _, e := range later {
 			c.report(e)
 		}
@@ -931,6 +940,16 @@ func (c *Capturer) stop() error {
 	err := c.lost
 	c.stopped.Store(&err)
 	return err
+}
+
+// Failing is the error of the last step in the background, such as a
+// staging folder that cannot be written, nil once a step went through. It
+// takes no lock a writer holds.
+func (c *Capturer) Failing() error {
+	if p := c.failing.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // Stopped is the error of the stop of staging at the limit, nil while
