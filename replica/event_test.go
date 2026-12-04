@@ -233,3 +233,57 @@ func checkpointOutside(t *testing.T, name, q string) {
 		}
 	}
 }
+
+// OnEvent runs with no lock of the replica held: a callback that calls
+// Sync on EventUploadsResumed gets its answer, and db.Close ends.
+func TestEventCallbackSyncs(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	cfg.OnError = nil
+	cfg.SyncInterval = 10 * time.Millisecond
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	db := openApp(t, name)
+	synced := make(chan error, 1)
+	failed := make(chan struct{}, 1)
+	startOn(t, db, cfg, OnEvent(func(e Event) {
+		if e.Kind == EventUploadFailed {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+		}
+		if e.Kind != EventUploadsResumed {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := Sync(ctx, db)
+		synced <- err
+	}))
+	cnt.down.Store(1)
+	run(t, db, "INSERT INTO t VALUES (1)")
+	select {
+	case <-failed:
+	case <-time.After(20 * time.Second):
+		t.Fatal("no EventUploadFailed")
+	}
+	cnt.down.Store(0)
+	select {
+	case err := <-synced:
+		if err != nil {
+			t.Fatalf("Sync in the callback: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("no EventUploadsResumed")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- db.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("db.Close hangs")
+	}
+}

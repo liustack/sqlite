@@ -902,15 +902,14 @@ func (r *replicator) report(err error) {
 	}
 }
 
-// succeeded notes that an upload went through, after failures.
-func (r *replicator) succeeded() {
+// succeeded notes that an upload went through, and says whether it came
+// after failures: then EventUploadsResumed goes, with busy let go.
+func (r *replicator) succeeded() bool {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	was := r.failing
 	r.failing = false
-	r.mu.Unlock()
-	if was {
-		r.emit(Event{Kind: EventUploadsResumed})
-	}
+	return was
 }
 
 // fullCopy counts a full copy staged as p, for why.
@@ -1031,13 +1030,22 @@ func (r *replicator) closeNow() error {
 	err := fromCapture(r.c.CloseBy(ctx))
 	// The Syncs let go of busy soon, their requests ended. Another process
 	// may stage the database once this one uploads no more.
+	// Once busy is let go, as the deferred calls run backwards: OnEvent
+	// may call Sync, which fails at once now.
+	var resumed bool
+	defer func() {
+		if resumed {
+			r.emit(Event{Kind: EventUploadsResumed})
+		}
+	}()
 	r.busy <- struct{}{}
 	defer func() { <-r.busy }()
 	if r.closed {
 		return err
 	}
 	r.closed = true
-	if uerr := r.uploadHeld(ctx); uerr != nil {
+	uerr, resumed := r.uploadHeld(ctx)
+	if uerr != nil {
 		err = errors.Join(err, &CloseError{Path: r.name, Pending: r.c.Pending(), Dir: r.c.Dir(), Err: uerr})
 	}
 	r.setStatus(func(s *State) { s.Phase = PhaseClosed })
