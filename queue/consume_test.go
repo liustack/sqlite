@@ -2522,6 +2522,48 @@ func TestFailureOverWhenNothingToTake(t *testing.T) {
 	}
 }
 
+// A take that fails is over only once a take works, or once no message is
+// left to take: a renewal of the holds that works says nothing of takes,
+// as on a full disk a renewal, which changes rows in place, may work while
+// a take does not. OnError hears once that the database fails, and Stats
+// shows it, while the renewals work.
+func TestTakeFailureNotOverByRenewal(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "a")
+	started := make(chan struct{})
+	rs := &reports{}
+	renewals, counting := countSteps("renew")
+	r := consume(t, q, func(ctx context.Context, _ *Message) error {
+		close(started)
+		<-ctx.Done()
+		return nil
+	}, Workers(2), rs.option(), counting, timed(func(t *timing) {
+		t.renew, t.poll = 20*time.Millisecond, 10*time.Millisecond
+		t.retryWait = [2]time.Duration{40 * time.Millisecond, 60 * time.Millisecond}
+		t.shutdown = 20 * time.Millisecond
+	}))
+	recv(t, started, "the handler of a starts")
+	if _, err := db.Exec(`CREATE TRIGGER no_take BEFORE UPDATE OF attempt ON ` + defaultTable + `
+		WHEN NEW.attempt > OLD.attempt BEGIN SELECT RAISE(ABORT, 'no take'); END`); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "b")
+	eventually(t, 5*time.Second, "the take of b fails", func() bool { return len(rs.errors()) > 0 })
+	before := renewals.Load()
+	eventually(t, 5*time.Second, "the hold of a is renewed", func() bool { return renewals.Load() >= before+5 })
+	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Recovered {
+		t.Fatalf("OnError got %v, want the failure as it began, and not its end", errs)
+	}
+	if c := consumesOf(q); len(c) != 1 || c[0].FailingSince.IsZero() {
+		t.Fatalf("Stats shows %+v, want the Consume failing", c)
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 0`); n != 1 {
+		t.Fatalf("%d messages wait untaken, want b", n)
+	}
+	r.stop(t, 5*time.Second)
+}
+
 // notGivenBackOf gives the IDs of the messages OnError heard were not given
 // back with an error that has want, and fails the test on any error of
 // another type.

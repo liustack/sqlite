@@ -719,20 +719,19 @@ func (c *consumer) lookCtx(ctx context.Context) (context.Context, context.Cancel
 }
 
 // The kinds of statements of Consume, for what must work again before a
-// failure of the database is over (failed).
+// failure of the database is over (failed). A kind that failed is over
+// only once a statement of that kind works: one kind that works says
+// nothing of another, as on a full disk reads work while writes fail, and
+// a renewal, which changes rows in place, may work while a take does not.
+// The result of a handler is apart (job.failedResult): it is over only
+// once that result is written.
 type stmtKind int
 
 const (
 	readStmt  stmtKind = 1 << iota // next, or the subscriptions as Consume starts
 	takeStmt                       // a take
 	renewStmt                      // a renewal of the holds
-	// cleanStmt is a round of cleanup, which only another round that works
-	// ends: it writes rows that no other statement of Consume writes.
-	cleanStmt
-	// writeStmts are the writes that any write that works ends: they are
-	// statements alike on the same table. The result of a handler is apart
-	// (job.failedResult): it is over only once that result is written.
-	writeStmts = takeStmt | renewStmt
+	cleanStmt                      // a round of cleanup
 )
 
 // failed notes that a statement of kind k failed with err. When the
@@ -770,15 +769,11 @@ func (c *consumer) fail(err error) {
 	c.tries++
 }
 
-// worked notes that a statement of kind k worked. A read ends the reads
-// that failed, and a write the writes but the results: a read that works
-// says nothing of writes, as on a full disk reads still work.
+// worked notes that statements of the kinds k worked: it ends the
+// failures of those kinds only.
 func (c *consumer) worked(k stmtKind) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if k&writeStmts != 0 {
-		k |= writeStmts | readStmt
-	}
 	c.clear(k)
 }
 
@@ -791,14 +786,13 @@ func (c *consumer) nothingDue() {
 	c.clear(takeStmt | readStmt)
 }
 
-// wroteResult notes that the result of j is written, a write that worked,
-// and dropResult that it will not be, as Consume returns or as the database
+// wroteResult notes that the result of j is written, and dropResult that it will not be, as Consume returns or as the database
 // was closed: a result that failed then keeps the failure on (gaveUp).
 func (c *consumer) wroteResult(j *job) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.unresult(j)
-	c.clear(writeStmts | readStmt)
+	c.clear(0)
 }
 
 func (c *consumer) dropResult(j *job) {
@@ -1004,7 +998,7 @@ func (c *consumer) run(ctx context.Context) error {
 		wait = c.cfg.t.retryWait[0]
 		switch {
 		case took:
-			c.worked(takeStmt)
+			c.worked(readStmt | takeStmt)
 		case !look && !until.IsZero():
 			c.nothingDue()
 		default:
@@ -1956,9 +1950,6 @@ func (c *consumer) renew() (err error) {
 		}
 	}
 	c.mu.Unlock()
-	// With each worker busy, a renewal is what says that writes work
-	// again. A result that cannot be written still keeps the failure on
-	// until it is written (failedResult).
 	c.worked(renewStmt)
 	return nil
 }
