@@ -412,3 +412,41 @@ func TestCreateBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A PUT with IfMatch writes only over the object of that ETag, and the
+// ETag it gives is the one a read gives.
+func TestPutIfMatch(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	key := prefix + "lock.json"
+	if _, _, err := c.ReadSmall(ctx, key, 1<<10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ReadSmall of no object: %v, want ErrNotFound", err)
+	}
+	etag, err := c.PutETag(ctx, key, bytes.NewReader([]byte("one")), 3, PutOptions{IfNoneMatch: true})
+	if err != nil || etag == "" {
+		t.Fatalf("PutETag: %q, %v", etag, err)
+	}
+	body, info, err := c.ReadSmall(ctx, key, 1<<10)
+	if err != nil || string(body) != "one" || info.ETag != etag {
+		t.Fatalf("ReadSmall: %q, %q, %v, want one, %q", body, info.ETag, err, etag)
+	}
+	if _, err := c.PutETag(ctx, key, bytes.NewReader([]byte("two")), 3, PutOptions{IfMatch: `"0123456789abcdef0123456789abcdef"`}); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("PUT with another ETag: %v, want ErrPreconditionFailed", err)
+	}
+	next, err := c.PutETag(ctx, key, bytes.NewReader([]byte("three")), 5, PutOptions{IfMatch: etag})
+	if err != nil || next == "" || next == etag {
+		t.Fatalf("PUT with the ETag: %q, %v", next, err)
+	}
+	if _, err := c.PutETag(ctx, key, bytes.NewReader([]byte("four")), 4, PutOptions{IfMatch: etag}); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("PUT with the old ETag: %v, want ErrPreconditionFailed", err)
+	}
+	if body, info, err := c.ReadSmall(ctx, key, 1<<10); err != nil || string(body) != "three" || info.ETag != next {
+		t.Fatalf("ReadSmall: %q, %q, %v, want three, %q", body, info.ETag, err, next)
+	}
+	if info, err := c.Head(ctx, key); err != nil || info.ETag != next {
+		t.Fatalf("Head: %q, %v, want %q", info.ETag, err, next)
+	}
+	if _, _, err := c.ReadSmall(ctx, key, 2); err == nil {
+		t.Fatal("ReadSmall of an object past its limit: no error")
+	}
+}

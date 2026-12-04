@@ -26,6 +26,11 @@ type PutOptions struct {
 	// IfNoneMatch writes the object only if the key has none: Put fails
 	// with ErrPreconditionFailed when it has.
 	IfNoneMatch bool
+	// IfMatch, when not "", writes the object only over the object whose
+	// ETag it is: Put fails with ErrPreconditionFailed when the key has
+	// another, and with ErrPreconditionFailed or ErrNotFound, as the store
+	// answers, when it has none.
+	IfMatch string
 	// Multipart sends the object as a multipart upload even when it fits
 	// one PUT, as one part: a probe of whether the store makes the
 	// completion of an upload conditional too.
@@ -58,46 +63,66 @@ func (o PutOptions) header() (http.Header, error) {
 // to abort: a lifecycle rule of the bucket (AbortIncompleteMultipartUpload)
 // removes its parts. body must not change during the call.
 func (c *Client) Put(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions) error {
+	_, err := c.PutETag(ctx, key, body, size, opt)
+	return err
+}
+
+// PutETag is Put, and gives the ETag of the object written.
+func (c *Client) PutETag(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions) (etag string, err error) {
 	if err := checkKey(key); err != nil {
-		return err
+		return "", err
 	}
 	if size < 0 {
-		return fmt.Errorf("s3: PUT %s: a size of %d", key, size)
+		return "", fmt.Errorf("s3: PUT %s: a size of %d", key, size)
+	}
+	if opt.IfNoneMatch && opt.IfMatch != "" {
+		return "", fmt.Errorf("s3: PUT %s: IfNoneMatch and IfMatch both", key)
 	}
 	h, err := opt.header()
 	if err != nil {
-		return err
+		return "", err
+	}
+	// The conditions of the write, which a multipart upload puts on its
+	// completion.
+	cond := http.Header{}
+	if opt.IfNoneMatch {
+		cond.Set("If-None-Match", "*")
+	}
+	if opt.IfMatch != "" {
+		cond.Set("If-Match", opt.IfMatch)
 	}
 	if size > c.partSize || opt.Multipart && size > 0 {
-		return c.putParts(ctx, key, body, size, opt.IfNoneMatch, h)
+		return c.putParts(ctx, key, body, size, cond, h)
 	}
 	hash, err := hashOf(body, 0, size)
 	if err != nil {
-		return fmt.Errorf("s3: PUT %s: reading the body: %w", key, err)
+		return "", fmt.Errorf("s3: PUT %s: reading the body: %w", key, err)
 	}
-	if opt.IfNoneMatch {
-		h.Set("If-None-Match", "*")
+	for name, v := range cond {
+		h[name] = v
 	}
 	resp, err := c.do(ctx, request{op: "PUT", method: http.MethodPut, key: key, header: h, body: body, size: size, hash: hash})
 	if err != nil {
-		return err
+		return "", err
 	}
+	etag = resp.Header.Get("ETag")
 	done(resp)
-	return nil
+	return etag, nil
 }
 
 // putParts writes the object in parts: at most 10000, of partSize or more.
-func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, ifNoneMatch bool, h http.Header) (err error) {
+// cond holds the conditions of the write, which its completion carries.
+func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, cond, h http.Header) (etag string, err error) {
 	partSize := max(c.partSize, (size+9999)/10000)
 	resp, err := c.do(ctx, request{op: "CreateMultipartUpload", method: http.MethodPost, key: key, query: query("uploads", ""), header: h})
 	if err != nil {
-		return err
+		return "", err
 	}
 	var created struct{ UploadId string }
 	err = readXML(resp, 64<<10, &created)
 	done(resp)
 	if err != nil || created.UploadId == "" {
-		return fmt.Errorf("s3: CreateMultipartUpload %s: no upload ID in the answer (%v)", key, err)
+		return "", fmt.Errorf("s3: CreateMultipartUpload %s: no upload ID in the answer (%v)", key, err)
 	}
 	id := created.UploadId
 	shown := scrub(resp.Request, id) // in an error
@@ -126,19 +151,19 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		num := len(parts) + 1
 		hash, err := hashOf(body, off, n)
 		if err != nil {
-			return fmt.Errorf("s3: UploadPart %s: reading the body: %w", key, err)
+			return "", fmt.Errorf("s3: UploadPart %s: reading the body: %w", key, err)
 		}
 		resp, err := c.do(ctx, request{op: "UploadPart", method: http.MethodPut, key: key,
 			query: query("partNumber", strconv.Itoa(num), "uploadId", id), body: body, off: off, size: n, hash: hash})
 		if err != nil {
-			return err
+			return "", err
 		}
-		etag := resp.Header.Get("ETag")
+		tag := resp.Header.Get("ETag")
 		done(resp)
-		if etag == "" {
-			return fmt.Errorf("s3: UploadPart %s: no ETag in the answer of part %d", key, num)
+		if tag == "" {
+			return "", fmt.Errorf("s3: UploadPart %s: no ETag in the answer of part %d", key, num)
 		}
-		parts = append(parts, part{num, etag})
+		parts = append(parts, part{num, tag})
 	}
 
 	doc, err := xml.Marshal(struct {
@@ -146,29 +171,54 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		Parts   []part   `xml:"Part"`
 	}{Parts: parts})
 	if err != nil {
-		return err
-	}
-	ch := http.Header{}
-	if ifNoneMatch {
-		ch.Set("If-None-Match", "*")
+		return "", err
 	}
 	sum := sha256.Sum256(doc)
 	resp, err = c.do(ctx, request{op: "CompleteMultipartUpload", method: http.MethodPost, key: key, query: query("uploadId", id),
-		header: ch, body: bytes.NewReader(doc), size: int64(len(doc)), hash: hex.EncodeToString(sum[:])})
+		header: cond, body: bytes.NewReader(doc), size: int64(len(doc)), hash: hex.EncodeToString(sum[:])})
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer done(resp)
 	// The store can answer 200 and still fail: the error is then the body.
 	answer, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return fmt.Errorf("s3: CompleteMultipartUpload %s: %w: %w", key, ErrNoAnswer, err)
+		return "", fmt.Errorf("s3: CompleteMultipartUpload %s: %w: %w", key, ErrNoAnswer, err)
 	}
-	var root struct{ XMLName xml.Name }
+	var root struct {
+		XMLName xml.Name
+		ETag    string
+	}
 	if xml.Unmarshal(answer, &root) != nil || root.XMLName.Local != "CompleteMultipartUploadResult" {
-		return c.errorOf(resp, "CompleteMultipartUpload", key, answer)
+		return "", c.errorOf(resp, "CompleteMultipartUpload", key, answer)
 	}
-	return nil
+	return root.ETag, nil
+}
+
+// ReadSmall reads the whole object at key, which holds at most limit
+// bytes, and its ETag: it fails for a larger one. A key with no object
+// fails with ErrNotFound.
+func (c *Client) ReadSmall(ctx context.Context, key string, limit int64) ([]byte, Info, error) {
+	if err := checkKey(key); err != nil {
+		return nil, Info{}, err
+	}
+	resp, err := c.do(ctx, request{op: "GET", method: http.MethodGet, key: key})
+	if err != nil {
+		return nil, Info{}, err
+	}
+	defer done(resp)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, Info{}, fmt.Errorf("s3: GET %s: %w: %w", key, ErrNoAnswer, err)
+	}
+	if int64(len(body)) > limit {
+		return nil, Info{}, fmt.Errorf("s3: GET %s: more than %d bytes", key, limit)
+	}
+	info := Info{Size: int64(len(body)), ETag: resp.Header.Get("ETag")}
+	if t, err := http.ParseTime(resp.Header.Get("Last-Modified")); err == nil {
+		info.LastModified = t
+	}
+	return body, info, nil
 }
 
 // Get reads the object at key: n bytes from byte off, or all from off when
