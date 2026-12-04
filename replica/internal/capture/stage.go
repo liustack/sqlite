@@ -368,7 +368,16 @@ func lockStaging(path string) (unlock func(), err error) {
 		}
 		return nil, err
 	}
-	return func() { f.Close() }, nil
+	// The checkpoints of this process go through (replhook.CheckpointGuard).
+	letGo, err := replhook.HoldStaging(f)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		letGo()
+		f.Close()
+	}, nil
 }
 
 // CompactDir is the folder the replicator compacts in. Open removes it.

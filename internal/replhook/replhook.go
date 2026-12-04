@@ -14,6 +14,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -150,4 +152,67 @@ var LastCommit func(path string) (frames, salt uint32, ok bool)
 // process replicates the database. Any other error does not tell.
 func NoLock(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// The lock files of the staging this process holds (HoldStaging).
+var holding struct {
+	sync.Mutex
+	files []os.FileInfo
+}
+
+// HoldStaging notes that this process holds the lock of the staging whose
+// open lock file is f, until letGo: CheckpointGuard lets its checkpoints
+// through.
+func HoldStaging(f *os.File) (letGo func(), err error) {
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	holding.Lock()
+	holding.files = append(holding.files, st)
+	holding.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			holding.Lock()
+			defer holding.Unlock()
+			if i := slices.Index(holding.files, st); i >= 0 {
+				holding.files = slices.Delete(holding.files, i, i+1)
+			}
+		})
+	}, nil
+}
+
+// heldHere says this process holds the lock of the lock file st.
+func heldHere(st os.FileInfo) bool {
+	holding.Lock()
+	defer holding.Unlock()
+	return slices.ContainsFunc(holding.files, func(h os.FileInfo) bool { return os.SameFile(h, st) })
+}
+
+// CheckpointGuard is vfs.CheckpointGuard: a checkpoint of the database db
+// goes only while no other process replicates it, so that no frame that
+// process has not staged is copied into the database and dropped from the
+// WAL. When no other process holds the lock of the staging, it takes that
+// lock shared until done: a process that tries to take it meanwhile fails,
+// and tries again later (it follows until then). The process that holds the
+// lock checkpoints as it chooses. A lock file this process cannot open
+// counts as held (Held).
+func CheckpointGuard(db string) (done func(), ok bool) {
+	f, err := os.Open(LockFile(db))
+	if err != nil {
+		return nil, NoLock(err)
+	}
+	if st, err := f.Stat(); err == nil && heldHere(st) {
+		f.Close()
+		return nil, true
+	}
+	if !lockShared(f) {
+		f.Close()
+		return nil, false
+	}
+	return func() {
+		unlockShared(f)
+		f.Close()
+	}, true
 }

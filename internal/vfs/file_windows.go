@@ -39,6 +39,9 @@ type File struct {
 	roShm    bool   // readonly_shm=1
 	chunk    int64  // SQLITE_FCNTL_CHUNK_SIZE
 	shm      *shm
+	// ckptDone lets go of what CheckpointGuard took for the checkpoint
+	// lock this File holds, nil for none.
+	ckptDone func()
 
 	// Space for the arguments of the calls made for every page and every
 	// lock, so that they do not allocate.

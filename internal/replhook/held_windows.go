@@ -37,3 +37,17 @@ func LockExclusive(f *os.File) (ok bool, err error) {
 	}
 	return err == nil, err
 }
+
+// lockShared takes the lock of the open lock file f shared, without
+// waiting: false when another holds it.
+func lockShared(f *os.File) bool {
+	var ol windows.Overlapped
+	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ol) == nil
+}
+
+// unlockShared lets go of lockShared: Windows drops the lock of a closed
+// handle only when it gets to it.
+func unlockShared(f *os.File) {
+	var ol windows.Overlapped
+	windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ol)
+}

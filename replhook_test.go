@@ -342,3 +342,64 @@ func TestSQLAttachedFirst(t *testing.T) {
 	}
 	detach()
 }
+
+// holdStaging takes the lock of the staging of the database name as
+// another process would hold it, until the test ends: through a file of its
+// own, which this process does not know as its own lock.
+func holdStaging(t *testing.T, name string) {
+	t.Helper()
+	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(replhook.LockFile(name), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
+		t.Fatalf("lock: %v %v", ok, err)
+	}
+}
+
+// No connection of the process checkpoints a file another process
+// replicates: not one opened before that process took the lock, which the
+// driver has not set up for it yet, nor through PRAGMA wal_checkpoint, nor
+// through the C API.
+func TestNoCheckpointWhileReplicatedElsewhere(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	db, err := sql.Open("sqlite", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, "CREATE TABLE t(x)"); err != nil {
+		t.Fatal(err)
+	}
+	path := realName(t, name)
+	holdStaging(t, path)
+	var busy, log, done int
+	err = c.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &log, &done)
+	if err == nil && busy == 0 {
+		t.Errorf("PRAGMA wal_checkpoint(TRUNCATE) ran: %d %d %d", busy, log, done)
+	}
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := raw.Exec("SELECT 1 FROM sqlite_schema"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := raw.Checkpoint(csqlite.CheckpointPassive); err == nil {
+		t.Error("a checkpoint through the C API ran")
+	}
+	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() == 0 {
+		t.Fatalf("the WAL was checkpointed and cut: %v", err)
+	}
+}

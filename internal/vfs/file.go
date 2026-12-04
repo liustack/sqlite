@@ -67,6 +67,9 @@ type File struct {
 	dirty    int64  // a rollback journal: the first byte written since its last good sync
 	stopped  bool   // a rollback journal whose sync failed: see journal_unix.go
 	shm      *shm
+	// ckptDone lets go of what CheckpointGuard took for the checkpoint
+	// lock this File holds, nil for none.
+	ckptDone func()
 
 	// Space for the argument of fstat, so that the calls made for every
 	// page do not allocate.

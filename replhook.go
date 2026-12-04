@@ -20,9 +20,11 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/replhook"
+	"github.com/liustack/sqlite/internal/vfs"
 )
 
 func init() {
+	vfs.CheckpointGuard = replhook.CheckpointGuard
 	replhook.AttachOpen = attachOpen
 	replhook.Bind = bind
 	replhook.Lock = lockFile

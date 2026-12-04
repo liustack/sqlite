@@ -37,3 +37,12 @@ func LockExclusive(f *os.File) (ok bool, err error) {
 	}
 	return err == nil, err
 }
+
+// lockShared takes the lock of the open lock file f shared, without
+// waiting: false when another holds it.
+func lockShared(f *os.File) bool {
+	return unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB) == nil
+}
+
+// unlockShared lets go of lockShared.
+func unlockShared(f *os.File) { unix.Flock(int(f.Fd()), unix.LOCK_UN) }
