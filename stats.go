@@ -546,3 +546,20 @@ func setReplicaStats(path string, stats func() replhook.Stats) error {
 	l.n.replica.Store(&stats)
 	return nil
 }
+
+// setStartStats is replhook.SetStartStats.
+func setStartStats(path string, stats func() replhook.Stats) (clear func(), err error) {
+	file, err := fileOf(path)
+	if err != nil {
+		return nil, err
+	}
+	writeLocks.Lock()
+	defer writeLocks.Unlock()
+	l := findWriteLock(file)
+	if l == nil {
+		return nil, errors.New("sqlite: " + path + " is not open")
+	}
+	p := &stats
+	l.n.replica.Store(p)
+	return func() { l.n.replica.CompareAndSwap(p, nil) }, nil
+}

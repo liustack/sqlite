@@ -316,3 +316,26 @@ func TestLeaseFenceKeyKept(t *testing.T) {
 		t.Fatalf("the old holder's upload: %v, want ErrConflict", err)
 	}
 }
+
+// sqlite.Stats says Start waits for the lease, and who holds it, as Status
+// does.
+func TestLeaseWaitInStats(t *testing.T) {
+	cfg := leaseConfig(t)
+	a := openApp(t, onMachine(t))
+	ra := startOn(t, a, cfg)
+	name := onMachine(t)
+	b := openApp(t, name)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errc := startAsync(ctx, b, cfg)
+	waitPhase(t, b, PhaseWaitingLease)
+	f := reported(t, name)
+	if f == nil || f.Replica == nil || f.Replica.Phase != "waiting-lease" || f.Replica.LeaseHolder != ra.lease.owner {
+		t.Fatalf("sqlite.Stats of the database that waits: %+v", f)
+	}
+	cancel()
+	<-errc
+	if f := reported(t, name); f != nil && f.Replica != nil {
+		t.Fatalf("sqlite.Stats after Start failed: %+v", f.Replica)
+	}
+}

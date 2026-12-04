@@ -28,6 +28,7 @@ const constraintCommitHook = 531
 
 func init() {
 	replhook.SetLease = setLease
+	replhook.SetStartStats = setStartStats
 }
 
 // setLease is replhook.SetLease.

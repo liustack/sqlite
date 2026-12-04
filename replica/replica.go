@@ -460,7 +460,13 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	n.mu.Lock()
 	n.unbind = unbind
 	n.mu.Unlock()
+	// sqlite.Stats tells how Start goes, as Status does, until the file is
+	// attached or followed.
+	clearStats, _ := replhook.SetStartStats(name, n.stats)
 	if err := n.begin(ctx); err != nil {
+		if clearStats != nil {
+			clearStats()
+		}
 		n.forget()
 		unbind()
 		close(n.waited)

@@ -103,6 +103,11 @@ type Stats struct {
 	LastFullCopy  time.Time
 }
 
+// SetStartStats is SetStats while replica.Start runs, for a file that is
+// open: neither attached nor followed yet. clear takes it back, unless
+// SetStats or another SetStartStats came since.
+var SetStartStats func(path string, stats func() Stats) (clear func(), err error)
+
 // SetStats gives the driver the function it calls for the Stats of the
 // file path, attached or followed, from any goroutine, until the file is
 // neither. The function must return soon and take no lock a write holds.
