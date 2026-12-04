@@ -459,37 +459,39 @@ func TestNoRenewalAfterStop(t *testing.T) {
 // ends as Consume stops, and a try that waits for the write lock waits no
 // longer than busy_timeout. These guard the time Consume takes to stop, and
 // pass with tries only at each renewal too. Consume returns once the
-// message is given back, after a commit (trials, for refused).
+// message is given back, after a commit (trials).
 func TestStopWhileRenewalsFail(t *testing.T) {
 	t.Run("refused", func(t *testing.T) { trials(t, stopWhileRefused(0)) })
-	t.Run("locked", func(t *testing.T) {
-		const busy, cancelled = 300 * time.Millisecond, 500 * time.Millisecond
-		db := openDB(t, "_pragma=busy_timeout(300)")
-		q := newQueue(t, db, "jobs")
-		rw := watchRenewals(t, db, 3*time.Second, nil)
-		publish(t, q, "m")
-		u := newUntilDone(1)
-		r := consume(t, q, u.h, Workers(1), rw.option(), timed(func(t *timing) {
-			t.lease, t.renew, t.shutdown, t.cancelled = 3*time.Second, time.Second, 0, cancelled
-		}))
-		recv(t, u.started, "the handler runs")
-		tx, err := db.Begin() // holds the write lock until Consume returned
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback()
-		// The first try fails after busy_timeout, and the next waits for the
-		// lock.
-		eventually(t, 5*time.Second, "a try fails", func() bool { return len(rw.failed()) > 0 })
-		stopped := time.Now()
-		if err := r.stop(t, 5*time.Second); err != nil {
-			t.Fatal(err)
-		}
-		// The handler is cancelled, and its result waits for the lock too.
-		if d := time.Since(stopped); d > cancelled+busy+time.Second {
-			t.Fatalf("Consume returned %v after its context ended", d)
-		}
-	})
+	t.Run("locked", func(t *testing.T) { trials(t, stopWhileLocked) })
+}
+
+// stopWhileLocked is the trial of TestStopWhileRenewalsFail/locked.
+func stopWhileLocked(t *testing.T, tr *trial) {
+	const busy, cancelled = 300 * time.Millisecond, 500 * time.Millisecond
+	db := openDB(t, "_pragma=busy_timeout(300)")
+	tr.watch(t, db)
+	q := newQueue(t, db, "jobs")
+	rw := watchRenewals(t, db, 3*time.Second, nil)
+	publish(t, q, "m")
+	u := newUntilDone(1)
+	r := consume(t, q, u.h, Workers(1), rw.option(), timed(func(t *timing) {
+		t.lease, t.renew, t.shutdown, t.cancelled = 3*time.Second, time.Second, 0, cancelled
+	}))
+	recv(t, u.started, "the handler runs")
+	tx, err := db.Begin() // holds the write lock until Consume returned
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// The first try fails after busy_timeout, and the next waits for the
+	// lock.
+	eventually(t, 5*time.Second, "a try fails", func() bool { return len(rw.failed()) > 0 })
+	stopped := time.Now()
+	if err := r.stop(t, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// The handler is cancelled, and its result waits for the lock too.
+	tr.late("Consume returned after its context ended", stopped, time.Now(), 0, cancelled+busy+time.Second)
 }
 
 // A sync of the WAL of 2.5s in the write that gives the message back as
