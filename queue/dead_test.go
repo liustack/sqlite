@@ -109,38 +109,40 @@ func TestDeadSub(t *testing.T) {
 // Requeue gives a dead message back to its subscription with its attempts
 // from 0, and wakes a Consume that waits. What is not a dead message of the
 // queue is left alone.
+// A time past its bound is explained by the disk or a stall (trials).
 func TestRequeue(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	now := time.Now()
-	a := insertDead(t, db, "jobs", "", now, "a", "")
-	b := insertDead(t, db, "jobs", "", now, "b", "")
-	other := insertDead(t, db, "other", "", now, "of another queue", "")
-	got := make(chan Message, 1)
-	consume(t, q, func(ctx context.Context, m *Message) error {
-		got <- *m
-		return nil
-	}, timed(func(t *timing) { t.poll = time.Hour }))
-	time.Sleep(50 * time.Millisecond) // Consume waits
-	start := time.Now()
-	if n, err := q.Requeue(t.Context(), a, other, 1<<40); err != nil || n != 1 {
-		t.Fatalf("changed %d, want 1: %v", n, err)
-	}
-	m := recv(t, got, "the message requeued is handled")
-	if m.ID != a || m.Attempt != 1 || string(m.Body) != "a" {
-		t.Fatalf("handled %+v, want message %d on attempt 1", m, a)
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("handled %v after Requeue", took)
-	}
-	for id, state := range map[int64]int{b: stateDead, other: stateDead} {
-		if r := rowOf(t, db, id); r.state != state {
-			t.Errorf("message %d in state %d, want %d", id, r.state, state)
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		now := time.Now()
+		a := insertDead(t, db, "jobs", "", now, "a", "")
+		b := insertDead(t, db, "jobs", "", now, "b", "")
+		other := insertDead(t, db, "other", "", now, "of another queue", "")
+		got := make(chan Message, 1)
+		consume(t, q, func(ctx context.Context, m *Message) error {
+			got <- *m
+			return nil
+		}, timed(func(t *timing) { t.poll = time.Hour }))
+		time.Sleep(50 * time.Millisecond) // Consume waits
+		start := time.Now()
+		if n, err := q.Requeue(t.Context(), a, other, 1<<40); err != nil || n != 1 {
+			t.Fatalf("changed %d, want 1: %v", n, err)
 		}
-	}
-	if n, err := q.Requeue(t.Context()); err != nil || n != 0 {
-		t.Fatalf("changed %d, want 0: %v", n, err)
-	}
+		m := recv(t, got, "the message requeued is handled")
+		if m.ID != a || m.Attempt != 1 || string(m.Body) != "a" {
+			t.Fatalf("handled %+v, want message %d on attempt 1", m, a)
+		}
+		tr.late("handled after Requeue", start, time.Now(), 0, time.Second)
+		for id, state := range map[int64]int{b: stateDead, other: stateDead} {
+			if r := rowOf(t, db, id); r.state != state {
+				t.Errorf("message %d in state %d, want %d", id, r.state, state)
+			}
+		}
+		if n, err := q.Requeue(t.Context()); err != nil || n != 0 {
+			t.Fatalf("changed %d, want 0: %v", n, err)
+		}
+	})
 }
 
 // Requeue leaves out a dead message that a handler of dead messages holds,

@@ -82,73 +82,75 @@ func expiredMany(t *testing.T, db *sql.DB, n int) {
 // once the process used the queue for every, so that a program that runs
 // for less never has one that writes after it closed the database. A
 // Consume that runs starts one each every too, the first as it starts.
+// A time past its bound is explained by the disk or a stall (trials).
 func TestCleanStarts(t *testing.T) {
-	db := openDB(t)
-	hour := limited(func(l *limits) { l.every = time.Hour })
-	newQueue(t, db, "other") // the tables
-	a := expired(t, db, "a")
-	q := newQueue(t, db, "jobs", hour)
-	if q2 := newQueue(t, db, "jobs", hour); q2.cl != q.cl {
-		t.Fatal("two Queues of one queue clean up on their own")
-	}
-	deleted := func(what string, id int64) {
-		t.Helper()
-		eventually(t, 5*time.Second, what, func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id) == 0
-		})
-	}
+	trials(t, func(t *testing.T, tr *trial) {
+		db := openDB(t)
+		tr.watch(t, db)
+		hour := limited(func(l *limits) { l.every = time.Hour })
+		newQueue(t, db, "other") // the tables
+		a := expired(t, db, "a")
+		q := newQueue(t, db, "jobs", hour)
+		if q2 := newQueue(t, db, "jobs", hour); q2.cl != q.cl {
+			t.Fatal("two Queues of one queue clean up on their own")
+		}
+		deleted := func(what string, id int64) {
+			t.Helper()
+			eventually(t, 5*time.Second, what, func() bool {
+				return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id) == 0
+			})
+		}
 
-	publish(t, q, "within every of the first use: no round")
-	tx, err := db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if err := q.PublishTx(t.Context(), tx, []byte("nor here")); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if q.cl.running() {
-		t.Fatal("a round runs within every of the first use")
-	}
-	in(t, db, stateDone, a)
-	q.cl.due()
-	publish(t, q, "x")
-	deleted("Publish starts a round", a)
+		publish(t, q, "within every of the first use: no round")
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := q.PublishTx(t.Context(), tx, []byte("nor here")); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if q.cl.running() {
+			t.Fatal("a round runs within every of the first use")
+		}
+		in(t, db, stateDone, a)
+		q.cl.due()
+		publish(t, q, "x")
+		deleted("Publish starts a round", a)
 
-	b := expired(t, db, "b")
-	q.cl.wait()
-	q.cl.due()
-	tx, err = db.Begin() // holds the write lock, which the round waits for
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	start := time.Now()
-	if err := q.PublishTx(t.Context(), tx, []byte("y")); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("PublishTx took %v: it waited for the round", took)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	deleted("PublishTx starts a round", b)
+		b := expired(t, db, "b")
+		q.cl.wait()
+		q.cl.due()
+		tx, err = db.Begin() // holds the write lock, which the round waits for
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		start := time.Now()
+		if err := q.PublishTx(t.Context(), tx, []byte("y")); err != nil {
+			t.Fatal(err)
+		}
+		tr.late("PublishTx returned (it must not wait for the round)", start, time.Now(), 0, time.Second)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		deleted("PublishTx starts a round", b)
 
-	q.cl.wait()
-	q.cl.due()
-	often := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 50 * time.Millisecond }))
-	q.cl.wait()
-	r := consume(t, often, func(context.Context, *Message) error { return nil })
-	for i := range 3 {
-		deleted("a Consume that runs starts rounds", expired(t, db, fmt.Sprint("c", i)))
-	}
-	if err := r.stop(t, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+		q.cl.wait()
+		q.cl.due()
+		often := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 50 * time.Millisecond }))
+		q.cl.wait()
+		r := consume(t, often, func(context.Context, *Message) error { return nil })
+		for i := range 3 {
+			deleted("a Consume that runs starts rounds", expired(t, db, fmt.Sprint("c", i)))
+		}
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // Queues of one table clean up as one, also when they name it in other
