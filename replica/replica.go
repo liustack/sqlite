@@ -655,7 +655,9 @@ func (r *replicator) verify(ctx context.Context) error {
 		return nil
 	}
 	if err := r.conflict(); err != nil {
-		return err
+		// What was staged since can no longer go to the replica either,
+		// as after a conflict an upload found (uploadFiles).
+		return errors.Join(err, r.c.Done(r.c.Durable()))
 	}
 	if !r.opt.singleWriter {
 		if err := probe(ctx, r.client, r.path); err != nil {

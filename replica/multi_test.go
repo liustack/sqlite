@@ -566,6 +566,15 @@ func TestTakeoverDiverged(t *testing.T) {
 	if !capture.Replicated(name) {
 		t.Fatal("the lock was let go")
 	}
+	// What is staged after the conflict is dropped too, as after one an
+	// upload found: staging never stops at its limit for it.
+	for range 5 {
+		run(t, db, "INSERT INTO b VALUES (randomblob(3000))")
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := r.c.Pending(); n != 0 {
+		t.Fatalf("%d bytes staged and pending after the conflict", n)
+	}
 }
 
 // Start waits while the holder restores the replica into the new
