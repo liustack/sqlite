@@ -255,7 +255,7 @@ A replica must have one process writing to it.
 - **What it can miss.** Some races can slip past these checks, such as an old machine that still runs while a new one takes over, and whose files the new one merged and deleted at the wrong moment. Two histories can then end up in the replica. Because a restore checks every checksum, it never builds a mix of the two, but it may fail or bring back the old machine's history.
 - **When moving a database to another machine:** stop the old program before the new one starts ([above](#moving-to-another-machine)).
 
-`Start` checks that the store refuses a second write to the same key (`If-None-Match`). If the store does not, `Start` fails with `replica.ErrNoConditionalWrites` unless the option `replica.SingleWriter()` says your program makes sure only one process replicates.
+`Start` checks that the store refuses a second write to the same key (`If-None-Match`). If the store does not, `Start` fails with `replica.ErrNoConditionalWrites` unless the option `replica.SingleWriter()` says your program makes sure only one process replicates. The check writes two small objects under `path/probe/`. The replicator deletes them after an hour but always keeps the newest, so that on MinIO, where deleting the last object under a prefix removes its folder, the checks of two processes that start at the same moment do not fail each other.
 
 ### Restoring to a time
 
