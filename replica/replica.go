@@ -375,6 +375,9 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if err != nil {
 		return nil, err
 	}
+	if _, err := os.Stat(intentName(name)); err == nil {
+		return nil, fmt.Errorf("replica: a RemoveLocal of %s did not end (%s is there): run it again", name, intentName(name))
+	}
 	// SQLite keeps a WAL for each name of the file, and the lock of the
 	// staging is by name: a process that opened another name would
 	// replicate the file too, from a WAL of its own.

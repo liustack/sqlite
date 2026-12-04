@@ -537,6 +537,20 @@ func DropFill(path string) error {
 	return syncDir(filepath.Dir(fillName(path)))
 }
 
+// Staged are the staged files of the database path, in TXID order (their
+// headers and trailers, not checked), none when it has no staging folder.
+func Staged(path string) ([]StagedFile, error) {
+	files, err := stagedFiles(StageDir(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return files, err
+}
+
+// SyncDir syncs the folder dir, so that what was made, renamed or removed
+// in it stays after a crash.
+func SyncDir(dir string) error { return syncDir(dir) }
+
 // StagedFiles are the staged files of the capturer, in TXID order (their
 // headers and trailers, not checked).
 func (c *Capturer) StagedFiles() ([]StagedFile, error) { return stagedFiles(c.dir) }
