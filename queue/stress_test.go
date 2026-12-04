@@ -129,7 +129,15 @@ func (d timings) at(p float64) time.Duration {
 // each took. Message i is body with i written over its first bytes.
 func timePublish(t *testing.T, q *Queue, n int, body []byte, opts ...PublishOption) timings {
 	t.Helper()
+	d, _ := timePublishAt(t, q, n, body, opts...)
+	return d
+}
+
+// timePublishAt is timePublish, and also gives when each Publish started.
+func timePublishAt(t *testing.T, q *Queue, n int, body []byte, opts ...PublishOption) (timings, []time.Time) {
+	t.Helper()
 	d := make(timings, 0, n)
+	at := make([]time.Time, 0, n)
 	for i := range n {
 		b := slices.Clone(body)
 		copy(b, strconv.Itoa(i))
@@ -138,13 +146,15 @@ func timePublish(t *testing.T, q *Queue, n int, body []byte, opts ...PublishOpti
 			t.Fatal(err)
 		}
 		d = append(d, time.Since(start))
+		at = append(at, start)
 	}
-	return d
+	return d, at
 }
 
 // timeTakes runs a Consume of one worker and gives how long it takes for
-// each message, over n messages after a few that warm it up.
-func timeTakes(t *testing.T, q *Queue, n int) time.Duration {
+// each message, over n messages after a few that warm it up, and when
+// those n began and ended.
+func timeTakes(t *testing.T, q *Queue, n int) (took time.Duration, from, to time.Time) {
 	t.Helper()
 	handled := make(chan struct{}, n+50)
 	r := consume(t, q, func(context.Context, *Message) error {
@@ -154,41 +164,60 @@ func timeTakes(t *testing.T, q *Queue, n int) time.Duration {
 	for range 50 {
 		recv(t, handled, "a message is handled")
 	}
-	start := time.Now()
+	from = time.Now()
 	for range n {
 		recv(t, handled, "a message is handled")
 	}
-	took := time.Since(start) / time.Duration(n)
+	to = time.Now()
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	return took
+	return to.Sub(from) / time.Duration(n), from, to
 }
 
 // A backlog makes neither Publish nor a take slower, and takes no memory
 // of the process: both go by the index, and Consume holds only what its
-// workers handle. 100,000 messages wait, a million with QUEUE_STRESS.
+// workers handle. 100,000 messages wait, a million with QUEUE_STRESS. A
+// time past its bound is explained by the disk or a stall (trials): the
+// takes when, without the time the disk held the database or the process
+// could not run, they are within it, and Publish when the median of those
+// the disk and the CPU did not hold is, or they held most.
 func TestBacklog(t *testing.T) {
-	n := sized(100_000, 1_000_000)
-	db := openDB(t)
-	q := newQueue(t, db, "jobs")
-	body := make([]byte, 100)
-	emptyPub := timePublish(t, q, 300, body).at(0.5)
-	emptyTake := timeTakes(t, q, 200)
-	heap0 := liveHeap()
+	trials(t, func(t *testing.T, tr *trial) {
+		n := sized(100_000, 1_000_000)
+		db := openDB(t)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		body := make([]byte, 100)
+		emptyPub := timePublish(t, q, 300, body).at(0.5)
+		emptyTake, _, _ := timeTakes(t, q, 200)
+		heap0 := liveHeap()
 
-	backlog(t, db, "jobs", "", n, 100)
-	fullPub := timePublish(t, q, 300, body).at(0.5)
-	fullTake := timeTakes(t, q, 200)
-	heap1 := liveHeap()
-	t.Logf("empty: Publish %v, a take and its result %v. %d waiting: %v, %v. Go heap %+d KiB",
-		emptyPub, emptyTake, n, fullPub, fullTake, (heap1-heap0)>>10)
-	if fullPub > 3*emptyPub+2*time.Millisecond || fullTake > 3*emptyTake+2*time.Millisecond {
-		t.Errorf("with %d messages waiting Publish takes %v and a take %v, want about the %v and %v of an empty queue", n, fullPub, fullTake, emptyPub, emptyTake)
-	}
-	if heap1-heap0 > 8<<20 {
-		t.Errorf("the Go heap grew by %d KiB with %d messages waiting", (heap1-heap0)>>10, n)
-	}
+		backlog(t, db, "jobs", "", n, 100)
+		full, starts := timePublishAt(t, q, 300, body)
+		fullPub := full.at(0.5)
+		fullTake, from, to := timeTakes(t, q, 200)
+		heap1 := liveHeap()
+		t.Logf("empty: Publish %v, a take and its result %v. %d waiting: %v, %v. Go heap %+d KiB",
+			emptyPub, emptyTake, n, fullPub, fullTake, (heap1-heap0)>>10)
+		if most := 3*emptyPub + 2*time.Millisecond; fullPub > most {
+			var free timings
+			for i, d := range full {
+				if lost, _ := tr.held(starts[i], starts[i].Add(d)); lost == 0 {
+					free = append(free, d)
+				}
+			}
+			msg := fmt.Sprintf("with %d messages waiting Publish takes %v, want about the %v of an empty queue, %v at most. %d of 300 were not held by the disk or a stall", n, fullPub, emptyPub, most, len(free))
+			tr.add(trialFail{msg, len(free) < len(full)/3 || free.at(0.5) <= most})
+		}
+		if most := 3*emptyTake + 2*time.Millisecond; fullTake > most {
+			lost, seen := tr.held(from, to)
+			tr.add(trialFail{fmt.Sprintf("with %d messages waiting a take takes %v, want about the %v of an empty queue, %v at most: of the %v of 200, the disk held the database or the process could not run for %v: %s", n, fullTake, emptyTake, most, to.Sub(from), lost.Round(time.Millisecond), seen), (to.Sub(from)-lost)/200 <= most})
+		}
+		if heap1-heap0 > 8<<20 {
+			t.Errorf("the Go heap grew by %d KiB with %d messages waiting", (heap1-heap0)>>10, n)
+		}
+	})
 }
 
 // Consume runs at most Workers handlers at once and holds at most Workers
