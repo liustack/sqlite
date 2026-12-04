@@ -630,8 +630,27 @@ func TestCheckpointLost(t *testing.T) {
 	if c.FullCopies() != 1 {
 		t.Fatalf("%d full copies", c.FullCopies())
 	}
-	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() != 0 {
-		t.Fatalf("the WAL was not checkpointed (%v)", err)
+	// Checkpointed: the database file alone holds both rows.
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alone := filepath.Join(t.TempDir(), "alone.db")
+	if err := os.WriteFile(alone, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := csqlite.Open(alone, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	s, _, err := ro.Prepare("SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finalize()
+	if row, err := s.Step(); err != nil || !row || s.ColumnInt64(0) != 2 {
+		t.Fatalf("the WAL was not checkpointed: %v %v", row, err)
 	}
 	sameAs(t, c, name)
 }

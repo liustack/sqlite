@@ -27,7 +27,12 @@
 // and cannot run a checkpoint (replhook.AttachOpen). The capturer checkpoints
 // once the WAL holds CheckpointFrames frames, holding the driver's write
 // lock of the file: it reads the WAL to its end, stages it and checkpoints,
-// so that no frame of this process is checkpointed before it is staged. A
+// so that no frame of this process is checkpointed before it is staged.
+// That lock keeps out the writers of this process only: the read
+// transaction the WAL was read in stays open while the checkpoint runs on
+// another connection, and SQLite copies no frame after a reader's, so a
+// commit of another process in between stays in the WAL, and is staged
+// next. A
 // writer of the driver does it as it gives the lock back (committed), as
 // SQLite's automatic checkpoints run after a commit, so the WAL stays short.
 // While readers keep the WAL from starting over, the writers do it once
@@ -217,11 +222,14 @@ const stepWait = 100 * time.Millisecond
 
 // A Capturer stages the changes of one database file.
 type Capturer struct {
-	opt    Options
-	path   string // the database, as SQLite names it
-	dir    string // the staging folder of its level 0 files
-	mode   os.FileMode
-	conn   *csqlite.Conn
+	opt  Options
+	path string // the database, as SQLite names it
+	dir  string // the staging folder of its level 0 files
+	mode os.FileMode
+	conn *csqlite.Conn
+	// ckpt runs the checkpoints, while conn holds the read transaction the
+	// frames staged were read in (pinned).
+	ckpt   *csqlite.Conn
 	detach func()
 	unlock func()   // of lockStaging
 	wal    *os.File // the WAL, once it exists
@@ -361,6 +369,9 @@ func (c *Capturer) open(ctx context.Context) error {
 		return err
 	}
 	if err := c.conn.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+		return err
+	}
+	if c.ckpt, err = openCkpt(c.path); err != nil {
 		return err
 	}
 	if mode, err := pragma(c.conn, "journal_mode=WAL"); err != nil {
@@ -617,6 +628,9 @@ func (c *Capturer) release(hold bool) {
 		c.wal.Close()
 	}
 	c.conn.Close()
+	if c.ckpt != nil {
+		c.ckpt.Close()
+	}
 	if c.snap != nil {
 		c.snap.Close()
 	}
@@ -793,6 +807,7 @@ func (c *Capturer) close(ctx context.Context) ([]error, error) {
 	if c.full {
 		err = errors.Join(c.lost, err)
 	}
+	c.keepWAL()
 	c.release(c.opt.Hold)
 	later := c.later
 	c.later = nil
@@ -887,6 +902,16 @@ func (c *Capturer) walStopped() error {
 	// be closed all the same, and c.conn is never a closed connection.
 	err = c.conn.Close()
 	c.conn = conn
+	if e := c.ckpt.Close(); e != nil && err == nil {
+		err = e
+	}
+	ckpt, e := openCkpt(c.path)
+	if e != nil {
+		// The next step tries again: c.ckpt is never a closed connection.
+		ckpt, _ = csqlite.Open(":memory:", csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+		err = errors.Join(err, e)
+	}
+	c.ckpt = ckpt
 	return err
 }
 
@@ -1035,20 +1060,75 @@ func (c *Capturer) past(frames uint32, limit int64) bool {
 	return limit > 0 && size > 0 && int64(frames) >= max(limit/size, c.walSkip.Load())
 }
 
-// checkpointHeld stages the WAL to its end and checkpoints it. Call it
-// holding the driver's write lock of the file: no frame comes meanwhile, so
-// SQLite copies them all, unless a reader still uses some, and the next
-// writer starts the WAL over. A WAL found lost is left to the next step,
-// which stages a full copy. limit is as for checkpointAt.
+// checkpointHeld stages the WAL to its end and checkpoints it, pinned
+// (readPinned): what another process commits meanwhile stays in the WAL.
+// Call it holding the driver's write lock of the file: no frame of this
+// process comes meanwhile, so SQLite copies them all, unless a reader still
+// uses some, and the next writer starts the WAL over. A WAL found lost is
+// left to the next step, which stages a full copy. Past limit, a RESTART
+// follows (restartWAL).
 func (c *Capturer) checkpointHeld(limit int64) error {
-	frames, err := c.capture()
-	if err != nil || c.lost != nil {
+	var frames uint32
+	err := c.readPinned(func() error {
+		var err error
+		if frames, err = c.capture(); err != nil || c.lost != nil {
+			return err
+		}
+		if err := c.syncNames(); err != nil {
+			return err
+		}
+		return c.passive(frames)
+	})
+	if err != nil || c.lost != nil || !c.past(frames, limit) {
 		return err
 	}
-	if err := c.syncNames(); err != nil {
+	return c.restartWAL(frames, limit)
+}
+
+// readPinned runs f in a read transaction of c.conn, which the capture in f
+// reads the WAL in: while it is open, no checkpoint of any connection, of any
+// process, copies a frame after the end of the WAL f found (SQLite never
+// copies a frame a reader may still need). So the checkpoint f runs on
+// c.ckpt copies only frames staged, though the write lock of the driver
+// keeps the writers of this process out only, and a commit of another
+// process after the capture stays in the WAL for the next one.
+func (c *Capturer) readPinned(f func() error) error {
+	if c.pinned {
+		return f()
+	}
+	if err := beginRead(c.conn); err != nil {
 		return err
 	}
-	return c.checkpointAt(frames, limit)
+	c.pinned = true
+	defer func() {
+		c.pinned = false
+		c.endRead()
+	}()
+	return f()
+}
+
+// openCkpt opens the connection the capturer checkpoints the database
+// path with: it never waits for a lock, and runs no checkpoint of its own.
+func openCkpt(path string) (*csqlite.Conn, error) {
+	conn, err := csqlite.Open(path, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		return nil, err
+	}
+	err = conn.BusyTimeout(0)
+	if err == nil {
+		err = conn.Exec("PRAGMA wal_autocheckpoint=0")
+	}
+	// A connection checkpoints the WAL only once it has read the database:
+	// before, SQLite does not know it is in WAL mode, and a checkpoint does
+	// nothing.
+	if err == nil {
+		if err = beginRead(conn); err == nil {
+			conn.Exec("ROLLBACK")
+			return conn, nil
+		}
+	}
+	conn.Close()
+	return nil, err
 }
 
 // checkpointAt checkpoints the WAL, which holds frames frames. While
@@ -1065,13 +1145,22 @@ func (c *Capturer) checkpointAt(frames uint32, limit int64) error {
 	if !c.past(frames, limit) {
 		return c.passive(frames)
 	}
+	return c.restartWAL(frames, limit)
+}
+
+// restartWAL is the RESTART of checkpointAt, for a WAL of frames frames
+// past limit. It waits for the readers, so it cannot run pinned: a commit
+// of another process between the pinned checkpoint before it and this one
+// is copied unstaged, which the next step finds (a full copy follows). That
+// takes a WAL past the limit of a writer and a commit in that instant.
+func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 	c.walTries.Add(1)
-	if err := c.conn.BusyTimeout(int(replhook.WALWait / time.Millisecond)); err != nil {
+	if err := c.ckpt.BusyTimeout(int(replhook.WALWait / time.Millisecond)); err != nil {
 		return err
 	}
-	_, _, err := c.conn.Checkpoint(csqlite.CheckpointRestart)
+	_, _, err := c.checkpointMode(csqlite.CheckpointRestart)
 	// The capturer never waits for a lock otherwise.
-	if e := c.conn.BusyTimeout(0); e != nil && err == nil {
+	if e := c.ckpt.BusyTimeout(0); e != nil && err == nil {
 		err = e
 	}
 	switch {
@@ -1103,7 +1192,7 @@ func (c *Capturer) syncNames() error {
 // checkpoint of another process runs, does not count: the next commit tries
 // again.
 func (c *Capturer) passive(frames uint32) error {
-	_, _, err := c.conn.Checkpoint(csqlite.CheckpointPassive)
+	_, _, err := c.checkpointMode(csqlite.CheckpointPassive)
 	switch {
 	case err == nil:
 		c.ckptAt.Store(frames)
@@ -1120,8 +1209,9 @@ func busy(err error) bool {
 }
 
 // checkpoint stages the WAL to its end under the driver's write lock of the
-// file and checkpoints it, waiting for the lock until ctx is done. When the
-// WAL was lost, it stages a full copy instead, after the lock, so that
+// file and checkpoints it PASSIVE, pinned (readPinned), waiting for the
+// lock until ctx is done: a commit of another process after the capture
+// stays in the WAL, for the next capturer. When the WAL was lost, it stages a full copy instead, after the lock, so that
 // writers do not wait for it, and leaves the checkpoint to a later one. With
 // staging stopped at the limit, it only checkpoints. Call it without mu: it
 // takes mu after the write lock.
@@ -1136,27 +1226,30 @@ func (c *Capturer) checkpoint(ctx context.Context) error {
 		defer unlock()
 		return c.truncate()
 	}
-	if _, err := c.capture(); err != nil || c.lost != nil {
-		unlock()
-		if err != nil {
+	err = c.readPinned(func() error {
+		frames, err := c.capture()
+		if err != nil || c.lost != nil {
 			return err
 		}
-		return c.copyLost()
-	}
-	defer unlock()
-	// The names of the staged files are kept before the frames go.
-	if err := syncDir(c.dir); err != nil {
+		// The names of the staged files are kept before the frames go.
+		if err := syncDir(c.dir); err != nil {
+			return err
+		}
+		c.setDurable(c.txid)
+		return c.passive(frames)
+	})
+	unlock()
+	if err != nil || c.lost == nil {
 		return err
 	}
-	c.setDurable(c.txid)
-	return c.truncate()
+	return c.copyLost()
 }
 
 // truncate checkpoints the WAL. TRUNCATE starts it over, empty. With
 // readers it cannot: the frames are still copied, and the next writer starts
 // the WAL over. Call it holding the driver's write lock.
 func (c *Capturer) truncate() error {
-	if _, _, err := c.conn.Checkpoint(csqlite.CheckpointTruncate); err != nil && !busy(err) {
+	if _, _, err := c.checkpointMode(csqlite.CheckpointTruncate); err != nil && !busy(err) {
 		return err
 	}
 	return nil
@@ -1869,4 +1962,45 @@ func (c *Capturer) Unlock() {
 		c.unlock()
 		c.unlock = nil
 	}
+}
+
+// keepWAL makes the connections of the capturer leave the WAL as it is
+// when they close, if it holds a commit not staged, such as one of another
+// process after the last capture: SQLite checkpoints the WAL as the last
+// connection of the database closes, and the next capturer would then
+// stage a full copy, where it stages that commit from the WAL. A WAL that
+// holds what is staged and nothing more goes as SQLite chooses. c.mu is
+// held, and Close is under way.
+func (c *Capturer) keepWAL() {
+	if c.lost != nil || c.full {
+		return // a full copy follows all the same
+	}
+	if beginRead(c.conn) == nil {
+		h, err := c.conn.WALHeader()
+		c.conn.Exec("ROLLBACK")
+		if err == nil && h.Salt == c.gen && h.MaxFrame == c.pos && h.Change == c.change {
+			return
+		}
+	}
+	for _, conn := range []*csqlite.Conn{c.conn, c.ckpt, c.snap} {
+		if conn != nil {
+			conn.NoCheckpointOnClose()
+		}
+	}
+}
+
+// checkpointMode checkpoints the database on c.ckpt in mode. A connection
+// that has not read the database since the WAL was made does not know the
+// database is in WAL mode, and its checkpoint does nothing (log -1): it
+// reads the database once, and checkpoints again.
+func (c *Capturer) checkpointMode(mode int) (log, ckpt int, err error) {
+	log, ckpt, err = c.ckpt.Checkpoint(mode)
+	if err != nil || log >= 0 {
+		return log, ckpt, err
+	}
+	if err := beginRead(c.ckpt); err != nil {
+		return log, ckpt, err
+	}
+	c.ckpt.Exec("ROLLBACK")
+	return c.ckpt.Checkpoint(mode)
 }

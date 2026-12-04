@@ -246,3 +246,22 @@ func (c *Conn) pageCount() (int64, error) {
 	}
 	return s.ColumnInt64(0), nil
 }
+
+// NoCheckpointOnClose makes c leave the WAL as it is when it closes as the
+// last connection of the database, where SQLite would checkpoint it and
+// delete it (SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE).
+func (c *Conn) NoCheckpointOnClose() error {
+	if err := c.brokenErr(); err != nil {
+		return err
+	}
+	a := c.args()
+	// The variable arguments, as the engine takes them: an int, 1, and a
+	// null int*, each in a slot of 8 bytes.
+	p := a.space(16)
+	*(*uintptr)(at(p)) = 1
+	*(*uintptr)(at(p + 8)) = 0
+	return c.err(int(int32(sqlite3_db_config(a.top, c.db, dbconfigNoCkptOnClose, p))))
+}
+
+// dbconfigNoCkptOnClose is SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE.
+const dbconfigNoCkptOnClose = 1006
