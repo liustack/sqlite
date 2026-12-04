@@ -1982,3 +1982,27 @@ func TestCloseStagingStopped(t *testing.T) {
 		})
 	}
 }
+
+// A commit of another process that comes as Close ends, after its last
+// capture and before its connections close, stays in the WAL: the last
+// connection of the capturer does not checkpoint it as it closes, and the
+// next capturer stages it from there.
+func TestCloseLeavesCommitInWAL(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	runOutside(t, name, "CREATE TABLE t(x)")
+	opt := testOptions(t)
+	c := open(t, name, opt)
+	step(t, c)
+	closeWindow = func() { runOutside(t, name, "INSERT INTO t VALUES (1)") }
+	err := c.Close()
+	closeWindow = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = open(t, name, opt)
+	step(t, c)
+	if n := c.FullCopies(); n != 0 {
+		t.Fatalf("%d full copies: the commit was checkpointed unstaged as the capturer closed", n)
+	}
+	sameAs(t, c, name)
+}

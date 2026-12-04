@@ -326,7 +326,7 @@ func Open(ctx context.Context, name string, opt Options) (*Capturer, error) {
 	if opt.CheckpointFrames == 0 {
 		opt.CheckpointFrames = 4000
 	}
-	conn, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenURI|csqlite.OpenNoMutex, "")
+	conn, err := openConn(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenURI|csqlite.OpenNoMutex)
 	if err != nil {
 		if opt.Locked != nil {
 			opt.Locked.Unlock()
@@ -490,7 +490,7 @@ func (c *Capturer) unpin() {
 // emptyAt says the database path holds nothing (State.Empty), read on a
 // connection of its own.
 func emptyAt(path string) (bool, error) {
-	conn, err := csqlite.Open(path, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+	conn, err := openConn(path, csqlite.OpenReadOnly|csqlite.OpenNoMutex)
 	if err != nil {
 		return false, err
 	}
@@ -612,6 +612,10 @@ func (c *Capturer) fill(p Plan) error {
 	}
 	return nil
 }
+
+// closeWindow, when set by a test, runs as Close ends, before the
+// connections of the capturer close.
+var closeWindow func()
 
 // afterFill, when set by a test, runs once fill copied, as a crash there.
 var afterFill func() error
@@ -825,7 +829,9 @@ func (c *Capturer) close(ctx context.Context) ([]error, error) {
 	if c.full {
 		err = errors.Join(c.lost, err)
 	}
-	c.keepWAL()
+	if closeWindow != nil {
+		closeWindow()
+	}
 	c.release(c.opt.Hold)
 	later := c.later
 	c.later = nil
@@ -917,7 +923,7 @@ func (c *Capturer) walStopped() error {
 		c.snapMu.Unlock()
 	}
 	// A new connection does not open the WAL before it reads.
-	conn, err := csqlite.Open(c.path, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	conn, err := openConn(c.path, csqlite.OpenReadWrite|csqlite.OpenNoMutex)
 	if err != nil {
 		return err
 	}
@@ -1147,7 +1153,7 @@ func (c *Capturer) readPinned(f func() error) error {
 // openCkpt opens the connection the capturer checkpoints the database
 // path with: it never waits for a lock, and runs no checkpoint of its own.
 func openCkpt(path string) (*csqlite.Conn, error) {
-	conn, err := csqlite.Open(path, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	conn, err := openConn(path, csqlite.OpenReadWrite|csqlite.OpenNoMutex)
 	if err != nil {
 		return nil, err
 	}
@@ -2001,29 +2007,26 @@ func (c *Capturer) Unlock() {
 	}
 }
 
-// keepWAL makes the connections of the capturer leave the WAL as it is
-// when they close, if it holds a commit not staged, such as one of another
-// process after the last capture: SQLite checkpoints the WAL as the last
-// connection of the database closes, and the next capturer would then
-// stage a full copy, where it stages that commit from the WAL. A WAL that
-// holds what is staged and nothing more goes as SQLite chooses. c.mu is
-// held, and Close is under way.
-func (c *Capturer) keepWAL() {
-	if c.lost != nil || c.full {
-		return // a full copy follows all the same
+// openConn opens a connection of the capturer to the database path. It
+// leaves the WAL as it is when it closes as the last connection of the
+// database, where SQLite would checkpoint it with no lock that keeps
+// another process's commit out: a commit not staged would go into the
+// database, and the next capturer would stage a full copy where it stages
+// that commit from the WAL. The capturer checkpoints with checkpoints of
+// its own, pinned (readPinned). The VFS refuses such a checkpoint to any
+// connection while a process replicates the file
+// (replhook.ExclusiveGuard): this holds also once the lock of the staging
+// is let go.
+func openConn(path string, flags int) (*csqlite.Conn, error) {
+	conn, err := csqlite.Open(path, flags, "")
+	if err != nil {
+		return nil, err
 	}
-	if beginRead(c.conn) == nil {
-		h, err := c.conn.WALHeader()
-		c.conn.Exec("ROLLBACK")
-		if err == nil && h.Salt == c.gen && h.MaxFrame == c.pos && h.Change == c.change {
-			return
-		}
+	if err := conn.NoCheckpointOnClose(); err != nil {
+		conn.Close()
+		return nil, err
 	}
-	for _, conn := range []*csqlite.Conn{c.conn, c.ckpt, c.snap} {
-		if conn != nil {
-			conn.NoCheckpointOnClose()
-		}
-	}
+	return conn, nil
 }
 
 // checkpointMode checkpoints the database on c.ckpt in mode. A connection

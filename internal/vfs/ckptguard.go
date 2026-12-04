@@ -60,3 +60,47 @@ func (f *File) ckptLetGo() {
 		done()
 	}
 }
+
+// ExclusiveGuard, when set, is asked before a connection takes the
+// EXCLUSIVE lock of the database name while it has the WAL's shared memory
+// open. SQLite does so as the last connection of the database closes, to
+// checkpoint the WAL and delete it with no lock of the shared memory taken
+// (CheckpointGuard is not asked then), and as a connection leaves WAL mode.
+// With ok false the lock is refused with SQLITE_BUSY: a closing connection
+// then leaves the WAL as it is. done, when not nil, runs once the File no
+// longer holds the lock. Package sqlite sets it before any file opens.
+var ExclusiveGuard func(name string) (done func(), ok bool)
+
+// Lock raises the lock to level, as the xLock of os_unix and os_win, and
+// asks ExclusiveGuard first for EXCLUSIVE in WAL mode.
+func (f *File) Lock(level int) int {
+	if level != LockExclusive || f.lock >= level || f.noLock || f.shm == nil || ExclusiveGuard == nil {
+		return f.lockTo(level)
+	}
+	done, ok := ExclusiveGuard(f.path)
+	if !ok {
+		return Busy
+	}
+	rc := f.lockTo(level)
+	if rc != OK || f.lock < LockExclusive {
+		if done != nil {
+			done()
+		}
+		return rc
+	}
+	f.exclDone = done
+	return rc
+}
+
+// Unlock lowers the lock to level, as the xUnlock of os_unix and os_win,
+// and runs what ExclusiveGuard gave for the EXCLUSIVE lock.
+func (f *File) Unlock(level int) int {
+	rc := f.unlockTo(level)
+	if f.lock < LockExclusive {
+		if done := f.exclDone; done != nil {
+			f.exclDone = nil
+			done()
+		}
+	}
+	return rc
+}

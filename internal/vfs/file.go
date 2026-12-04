@@ -70,6 +70,9 @@ type File struct {
 	// ckptDone lets go of what CheckpointGuard took for the checkpoint
 	// lock this File holds, nil for none.
 	ckptDone func()
+	// exclDone lets go of what ExclusiveGuard took for the EXCLUSIVE lock
+	// this File holds, nil for none.
+	exclDone func()
 
 	// Space for the argument of fstat, so that the calls made for every
 	// page do not allocate.

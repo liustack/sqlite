@@ -277,3 +277,26 @@ func OpenGuard(db string) error {
 	}
 	return fmt.Errorf("a replica.RemoveLocal of %s did not end (%s is there): run it again before opening the database", db, RemovingFile(db))
 }
+
+// ExclusiveGuard is vfs.ExclusiveGuard: while a process holds the lock of
+// the staging of the database db, this one too, no connection takes the
+// EXCLUSIVE lock of db in WAL mode, so that the last connection of db that
+// closes, in any process, leaves the WAL as it is: only the replicator
+// checkpoints, with its own checkpoints. Otherwise the lock of the staging
+// is held shared until the EXCLUSIVE lock goes, so that no process starts
+// to replicate db while it checkpoints. A lock file this process cannot
+// open counts as held (Held).
+func ExclusiveGuard(db string) (done func(), ok bool) {
+	f, err := os.Open(LockFile(db))
+	if err != nil {
+		return nil, NoLock(err)
+	}
+	if !lockShared(f) {
+		f.Close()
+		return nil, false
+	}
+	return func() {
+		unlockShared(f)
+		f.Close()
+	}, true
+}

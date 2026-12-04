@@ -447,3 +447,44 @@ func TestOpenWhileRemoving(t *testing.T) {
 	}
 	c.Close()
 }
+
+// The last connection of a database closes with no checkpoint while a
+// process holds the lock of its staging: SQLite checkpoints then with no
+// lock of the shared memory, which CheckpointGuard would see. Once no
+// process does, it checkpoints and deletes the WAL as usual.
+func TestCloseLastWhileReplicated(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	path := realName(t, name)
+	write := func() {
+		t.Helper()
+		db, err := sql.Open("sqlite", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("CREATE TABLE IF NOT EXISTS t(x); INSERT INTO t VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(path+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(replhook.LockFile(path), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
+		t.Fatalf("lock: %v %v", ok, err)
+	}
+	write()
+	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() == 0 {
+		t.Fatalf("the last connection checkpointed and cut the WAL while the file is replicated: %v", err)
+	}
+	f.Close()
+	write()
+	if _, err := os.Stat(name + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the last connection left the WAL with no process replicating the file: %v", err)
+	}
+}

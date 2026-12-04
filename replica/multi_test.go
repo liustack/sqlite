@@ -1112,3 +1112,46 @@ func TestReadyNotOfTheHolder(t *testing.T) {
 		t.Fatalf("a process that holds the lock of the staging and never got ready is taken for ready (%v)", err)
 	}
 }
+
+// A process that follows closes its last connection while the holder ends
+// replication, its capturer closed and its last upload to come: SQLite
+// would checkpoint the WAL as the last connection of the database closes,
+// with no lock of the shared memory, and drop a commit not staged from it.
+// It leaves the WAL, and the next holder stages the commit from there.
+func TestFollowerClosesLast(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	db := openApp(t, name)
+	paused, goOn := make(chan struct{}), make(chan struct{})
+	startOn(t, db, cfg, func(o *options) {
+		o.closeHook = func() {
+			close(paused)
+			<-goOn
+		}
+	})
+	b := startProc(t, cfg)
+	b.must("open " + name)
+	b.must("start " + cfg.URL)
+	closed := make(chan error, 1)
+	go func() { closed <- db.Close() }()
+	<-paused
+	b.must("exec INSERT INTO t VALUES (1)")
+	b.must("close")
+	close(goOn)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	b.exit()
+	db = openApp(t, name)
+	startOn(t, db, cfg)
+	if _, err := Sync(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := Status(db); s.FullCopies != 0 {
+		t.Fatalf("%d full copies: the commit of the process that followed was checkpointed unstaged", s.FullCopies)
+	}
+	if n := count(t, cfg, "t"); n != 1 {
+		t.Fatalf("%d rows in the replica", n)
+	}
+}

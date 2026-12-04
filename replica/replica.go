@@ -118,6 +118,7 @@ type options struct {
 	restoredHook     func()          // set by tests: runs once Start restored the replica beside the database
 	takeoverHook     func() error    // set by tests: runs once a process that waited took the lock, before it opens the staging, and its error fails the takeover
 	verifyHook       func()          // set by tests: runs as a process that took over checks the replica, once it read where the replica ends
+	closeHook        func()          // set by tests: runs as db.Close ends replication, once the capturer closed and before the last upload
 }
 
 // SyncInterval is the most time between a commit and its copy into the
@@ -1194,6 +1195,9 @@ func (r *replicator) closeNow() error {
 	// capturer, when staging is still stopped, and the one of the upload.
 	r.sync(ctx)
 	err := fromCapture(r.c.CloseBy(ctx))
+	if r.opt.closeHook != nil {
+		r.opt.closeHook()
+	}
 	// The Syncs let go of busy soon, their requests ended. Another process
 	// may stage the database once this one uploads no more.
 	r.busy <- struct{}{}
