@@ -230,7 +230,7 @@ In `replica/internal/s3`:
 - `TestListRepeatedKey`: returns the same object twice in a row (as MinIO sometimes does while objects are written) and checks it is returned once.
 - `TestListChecksPages`: checks that a repeated key for another object is an error, and so are pages that return only repeats on new tokens.
 
-`TestSoak` runs for the duration in `REPLICA_SOAK` (such as `10m`) and skips without it. It combines writers, a store that goes down at random, a small staging limit, and compaction, snapshots and retention every few seconds, then checks that every point the replica still has restores. `BenchmarkGroupCommit` runs group commit inserts with replication off and on. For a fair figure, run the store on other cores than the benchmark, as a store on another machine would be. With `LITESTREAM` naming a litestream binary (v0.5.18, `go install github.com/benbjohnson/litestream/cmd/litestream@v0.5.18`), `TestLitestreamRestore` has it restore the replica at every TXID and time and checks that it gives the same bytes as `Restore`. CI sets it.
+`TestSoak` runs for the duration in `REPLICA_SOAK` (such as `10m`) and skips without it. It combines writers, a store that goes down at random, a small staging limit, and compaction, snapshots and retention every few seconds, then checks that every point the replica still has restores. `BenchmarkGroupCommit` runs group commit inserts with replication off and on. For a fair figure, run the store on other cores than the benchmark, as a store on another machine would be.
 
 ## Capture
 
