@@ -53,10 +53,11 @@ const (
 	EventStagingFull                     // staging stopped at StagingLimit
 	EventConflict                        // another replicator wrote to the replica: uploads stopped
 	EventTookOver                        // this process took over from another of this machine
+	EventTakeoverFailed                  // this process could not take over from another of this machine, and tries again: the first failure, then once a minute at most
 )
 
 var eventNames = [...]string{"restored", "full-copy", "upload-failed", "uploads-resumed", "staging-full", "conflict",
-	"took-over"}
+	"took-over", "takeover-failed"}
 
 func (k EventKind) String() string {
 	if k >= 0 && int(k) < len(eventNames) {

@@ -116,7 +116,7 @@ type options struct {
 	manual           bool            // set by tests: nothing runs in the background, only Sync and Close upload
 	onError          func(error)     // set by tests: gets each error of the background as it is reported
 	restoredHook     func()          // set by tests: runs once Start restored the replica beside the database
-	takeoverHook     func()          // set by tests: runs once a process that waited took the lock, before it opens the staging
+	takeoverHook     func() error    // set by tests: runs once a process that waited took the lock, before it opens the staging, and its error fails the takeover
 }
 
 // SyncInterval is the most time between a commit and its copy into the
@@ -293,6 +293,10 @@ type node struct {
 	mu       sync.Mutex
 	r        *replicator // nil while another process replicates
 	unfollow func()      // of replhook.Follow, while this process follows
+	// failed is why the last takeover failed, nil after one that did not,
+	// and failedAt when the last EventTakeoverFailed went.
+	failed   error
+	failedAt time.Time
 
 	closeOnce sync.Once
 	closeErr  error
@@ -641,13 +645,20 @@ func (n *node) wait() {
 			continue
 		}
 		if n.opt.takeoverHook != nil {
-			n.opt.takeoverHook()
+			if err := n.opt.takeoverHook(); err != nil {
+				lk.Unlock()
+				n.tookOver(err)
+				every = min(2*every, time.Minute)
+				continue
+			}
 		}
 		r := n.newReplicator()
 		if err := r.resume(n.stop, lk); err != nil {
+			n.tookOver(err)
 			every = min(2*every, time.Minute)
 			continue
 		}
+		n.tookOver(nil)
 		n.mu.Lock()
 		n.r = r
 		unfollow := n.unfollow
@@ -656,6 +667,25 @@ func (n *node) wait() {
 		unfollow()
 		r.emit(Event{Kind: EventTookOver})
 		return
+	}
+}
+
+// tookOver notes how a try to take over went: a failure goes to Status
+// while no process replicates, and to OnEvent, the first and then once a
+// minute at most.
+func (n *node) tookOver(err error) {
+	if err != nil {
+		err = fmt.Errorf("replica: this process could not take over the replication of %s: %w", n.name, err)
+	}
+	n.mu.Lock()
+	n.failed = err
+	send := err != nil && time.Since(n.failedAt) >= time.Minute
+	if send {
+		n.failedAt = time.Now()
+	}
+	n.mu.Unlock()
+	if send && n.opt.onEvent != nil {
+		n.opt.onEvent(Event{Kind: EventTakeoverFailed, Path: n.name, Time: time.Now(), Err: err})
 	}
 }
 
@@ -905,6 +935,11 @@ func (n *node) status() State {
 		s.Err = st.err()
 	default:
 		s.Err = fmt.Errorf("replica: no process replicates %s now", n.name)
+		n.mu.Lock()
+		if n.failed != nil {
+			s.Err = n.failed
+		}
+		n.mu.Unlock()
 	}
 	return s
 }
@@ -1182,8 +1217,16 @@ func (s Store) check() error {
 	if s.URL == "" {
 		return errors.New("replica: Store.URL is empty: leave out replica.Start to run without replication")
 	}
-	_, _, err := parseURL(s.URL)
-	return err
+	scfg, _, err := parseURL(s.URL)
+	if err != nil {
+		return err
+	}
+	if u, err := url.Parse(scfg.Endpoint); err == nil && u.Scheme == "http" {
+		if host := u.Hostname(); host != "localhost" && !net.ParseIP(host).IsLoopback() && !s.AllowHTTP {
+			return fmt.Errorf("replica: the endpoint %s is plain http: set Store.AllowHTTP to take it, as for a MinIO on another host", u.Redacted())
+		}
+	}
+	return nil
 }
 
 // client is the client of the store and the path of the replica in the
@@ -1201,10 +1244,9 @@ func (s Store) client() (*s3.Client, string, error) {
 		scfg.Credentials = s3.EnvCredentials{}
 	}
 	if u, err := url.Parse(scfg.Endpoint); err == nil && u.Scheme == "http" {
+		// Another host takes AllowHTTP, which check checked.
 		if host := u.Hostname(); host == "localhost" || net.ParseIP(host).IsLoopback() {
 			scfg.AllowHTTP = true
-		} else if !scfg.AllowHTTP {
-			return nil, "", fmt.Errorf("replica: the endpoint %s is plain http: set Store.AllowHTTP to take it, as for a MinIO on another host", u.Redacted())
 		}
 	}
 	client, err := s3.New(scfg)

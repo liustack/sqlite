@@ -527,7 +527,7 @@ func TestTakeoverDiverged(t *testing.T) {
 	took := make(chan struct{})
 	var got events
 	if err := Start(context.Background(), db, cfg.store(), append(cfg.options(), OnEvent(got.add), func(o *options) {
-		o.takeoverHook = func() { <-took }
+		o.takeoverHook = func() error { <-took; return nil }
 	})...); err != nil {
 		t.Fatal(err)
 	}
@@ -949,5 +949,52 @@ func TestStateWrittenAgain(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the state file says TXID %d, the replica is at %d", st.Latest, p.TXID)
 		}
+	}
+}
+
+// A process that follows checks in Start what it would need to take over:
+// an http:// endpoint on another host without AllowHTTP fails there, and
+// not on each try to take over.
+func TestFollowerChecksStore(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	a := startProc(t, cfg)
+	a.must("open " + name)
+	a.must("start " + cfg.URL)
+	db := openApp(t, name)
+	store := cfg.store()
+	store.URL = withEndpoint(t, cfg.URL, "http://192.0.2.1:9000")
+	store.AllowHTTP = false
+	if err := Start(context.Background(), db, store, cfg.options()...); err == nil {
+		t.Fatal("Start of a process that follows, with an http endpoint it would refuse to use")
+	}
+}
+
+// A takeover that fails shows in Status, and goes to OnEvent, while it is
+// tried again.
+func TestTakeoverFails(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	a := startProc(t, cfg)
+	a.must("open " + name)
+	a.must("start " + cfg.URL)
+	db := openApp(t, name)
+	var got events
+	fail := errors.New("no takeover for the test")
+	if err := Start(context.Background(), db, cfg.store(), append(cfg.options(), OnEvent(got.add), func(o *options) {
+		o.takeoverHook = func() error { return fail }
+	})...); err != nil {
+		t.Fatal(err)
+	}
+	a.must("close")
+	a.exit()
+	e := got.wait(t, EventTakeoverFailed)
+	if !errors.Is(e.Err, fail) {
+		t.Fatalf("the event: %+v", e)
+	}
+	if s, _ := Status(db); !errors.Is(s.Err, fail) {
+		t.Fatalf("Status: %+v", s)
 	}
 }
