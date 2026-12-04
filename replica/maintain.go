@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/superfly/ltx"
+
+	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
 // The work on the replica besides uploads, and when it runs. Tests change
@@ -334,14 +336,24 @@ func chainEnd(files []remoteFile, from ltx.TXID) (ltx.TXID, bool) {
 	return end, true
 }
 
-// dropProbes deletes the objects of probes older than keepProbe.
+// dropProbes deletes the objects of probes older than keepProbe, but the
+// newest, so that a probe of another process that starts never writes as
+// the folder of the probes goes (see probe).
 func (r *replicator) dropProbes(ctx context.Context, now time.Time) error {
-	var errs []error
+	var objs []s3.Object
 	for o, err := range r.client.List(ctx, r.path+"/probe/", "") {
 		if err != nil {
 			return err
 		}
-		if now.Sub(o.LastModified) > r.sched.keepProbe {
+		objs = append(objs, o)
+	}
+	if len(objs) == 0 {
+		return nil
+	}
+	newest := slices.MaxFunc(objs, func(a, b s3.Object) int { return a.LastModified.Compare(b.LastModified) })
+	var errs []error
+	for _, o := range objs {
+		if o.Key != newest.Key && now.Sub(o.LastModified) > r.sched.keepProbe {
 			errs = append(errs, r.client.Delete(ctx, o.Key))
 		}
 	}

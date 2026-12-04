@@ -122,6 +122,13 @@ var ErrNoConditionalWrites = errors.New("replica: the store does not refuse a se
 
 // probe checks that the store refuses a second conditional write of a key,
 // with one PUT and with a multipart upload.
+//
+// It deletes none of the objects it writes: dropProbes does, but the
+// newest. A store that keeps objects as files, as MinIO does, removes the
+// folder of a prefix with the last object deleted under it, and a write
+// under that prefix at the same moment, such as the probe of another
+// process that starts, fails with 400 IncompleteBody, 403 or 404. With an
+// object always left, the folder of the probes stays.
 func probe(ctx context.Context, c *s3.Client, path string) error {
 	var id [8]byte
 	rand.Read(id[:])
@@ -135,7 +142,6 @@ func probe(ctx context.Context, c *s3.Client, path string) error {
 			return err
 		}
 		err := c.Put(ctx, key, bytes.NewReader(body), int64(len(body)), opt)
-		derr := c.Delete(ctx, key)
 		switch {
 		case err == nil:
 			kind := "PUT"
@@ -145,8 +151,6 @@ func probe(ctx context.Context, c *s3.Client, path string) error {
 			return fmt.Errorf("%w: a %s", ErrNoConditionalWrites, kind)
 		case !errors.Is(err, s3.ErrPreconditionFailed):
 			return err
-		case derr != nil:
-			return derr
 		}
 	}
 	return nil

@@ -186,6 +186,7 @@ The tests in `replica` rebuild the database from the files in the store and chec
 - `TestStaleReplicator`: cuts the second replicator off from the store while the first uploads, compacts and deletes the level 0 files the second would write. Once back, the second must stop with `ErrConflict` and upload nothing.
 - `TestRecheckLostAnswer`: drops the answer to an upload the store took, then moves the clock past that check window. The replicator must see the file is its own and continue.
 - `TestProbeLostAnswer`: drops the answer to the first PUT of `Start`'s store check. Sent again, it gets 412, and `Start` must continue.
+- `TestProbeConcurrent`: runs the store check of 4 processes at once on one replica, 100 times. Each must pass, and the check must delete none of its objects: on MinIO a delete that empties a folder removes it, and a write into it at the same moment fails.
 - `TestCloseHoldsStaging`: starts a second replicator while `Close` uploads what it staged. It must fail until that upload finishes.
 - `TestCloseEndsSync`: closes while a Sync upload hangs. When Close returns, the Sync must have ended, and a Sync after Close must fail.
 - `TestDiverged`: checks that a replica written from another database is refused with an error that names the replica's end, the database and `replica.RemoveLocal`.
