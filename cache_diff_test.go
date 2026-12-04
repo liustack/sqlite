@@ -13,7 +13,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -59,7 +58,7 @@ func newDiffSide(t testing.TB, fresh bool) *diffSide {
 		t.Fatal(err)
 	}
 	state := new(int)
-	cn, err := sqlite.NewConnector((&url.URL{Scheme: "file", Path: filepath.Join(dir, "main.db")}).String(), sqlite.WithModule("plan", func([]string) (sqlite.VTable, error) { return planTable{state}, nil }))
+	cn, err := sqlite.NewConnector("file:"+filepath.Join(dir, "main.db"), sqlite.WithModule("plan", func([]string) (sqlite.VTable, error) { return planTable{state}, nil }))
 	if err != nil {
 		t.Fatal(err)
 	}
