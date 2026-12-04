@@ -641,6 +641,24 @@ void go_collate_failed(sqlite3 *db) { sqlite3OomFault(db); }
    to SQLite, as sqlite3OomFault is. */
 int go_vtabs_in_tx(sqlite3 *db) { return db->nVTrans > 0; }
 
+/* go_stmt_kept says SQLite keeps what the statement p wrote before it
+   failed, as sqlite3VdbeHalt decides it: run alone in autocommit, its
+   transaction commits only when it failed of ON CONFLICT FAIL
+   (errorAction) and not of out of memory, IO, an interrupt or a full disk.
+   Read right after the step that failed: sqlite3_reset sets errorAction
+   back (sqlite3VdbeRewind). Vdbe is internal to SQLite, as Parse is. */
+int go_stmt_kept(sqlite3_stmt *s) {
+  Vdbe *p = (Vdbe *)s;
+  int rc = p->rc & 0xff;
+  return p->errorAction == OE_Fail && rc != SQLITE_NOMEM && rc != SQLITE_IOERR &&
+         rc != SQLITE_INTERRUPT && rc != SQLITE_FULL;
+}
+
+/* go_corrupt_tx says a statement found the database corrupt (exactly
+   SQLITE_CORRUPT) in the open transaction of db: SQLite then refuses every
+   write of the transaction and its COMMIT, until it rolls back. */
+int go_corrupt_tx(sqlite3 *db) { return (db->flags & SQLITE_CorruptRdOnly) != 0; }
+
 /* ---- replication ---- */
 
 /* The replicator reads a database as the read transaction open on its

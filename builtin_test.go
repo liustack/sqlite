@@ -10,6 +10,7 @@ package sqlite
 import (
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -462,5 +463,123 @@ func TestMergeFTS5FlushFails(t *testing.T) {
 	}
 	if got := fRow(t, db, `SELECT group_concat(c0) FROM ft_content`); got != "seed words here" {
 		t.Errorf("ft_content holds %s, want only the seed", got)
+	}
+}
+
+// noTokenizer makes a database whose FTS5 table ft names a tokenizer no
+// connection of the driver has, as one another program made with a
+// tokenizer of its own would: SQLite connects the table and reads its rows,
+// and an INSERT fails as it tokenizes, after it wrote the row to
+// ft_content. hasTokenizer gives the table a tokenizer the driver has
+// again, so that its index can be checked.
+func noTokenizer(t *testing.T) string {
+	t.Helper()
+	p := mPath(t)
+	db := mOpen(t, "file:"+p+asSQLite)
+	mExec(t, db, schemaH+`; CREATE TABLE plain(x); CREATE VIRTUAL TABLE ft USING fts5(b, tokenize = 'ascii');
+		INSERT INTO ft VALUES ('seed words here')`)
+	setTokenizer(t, db, "ascii", "nosuch")
+	db.Close()
+	return p
+}
+
+func setTokenizer(t *testing.T, db *sql.DB, from, to string) {
+	t.Helper()
+	c, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	mExec(t, c, `PRAGMA writable_schema = ON`)
+	mExec(t, c, `UPDATE sqlite_schema SET sql = replace(sql, ?, ?) WHERE name = 'ft'`, from, to)
+	mExec(t, c, `PRAGMA writable_schema = OFF`)
+	// The connection set something: the pool must not give it out again.
+	c.Raw(func(any) error { return driver.ErrBadConn })
+}
+
+// checkFTS5Whole says the FTS5 table of noTokenizer holds the rows of
+// content and nothing of a row whose insert failed, with its index whole.
+func checkFTS5Whole(t *testing.T, p, content string) {
+	t.Helper()
+	db := mOpen(t, "file:"+p+asSQLite)
+	if got := fRow(t, db, `SELECT group_concat(c0, '|') FROM ft_content`); got != content {
+		t.Errorf("ft_content holds %s, want %s", got, content)
+	}
+	if got, want := fRow(t, db, `SELECT count(*) FROM ft_docsize`), fmt.Sprint(strings.Count(content, "|")+1); got != want {
+		t.Errorf("ft_docsize holds %s rows, want %s", got, want)
+	}
+	setTokenizer(t, db, "nosuch", "ascii")
+	db.Close()
+	db = mOpen(t, "file:"+p+asSQLite)
+	if _, err := db.Exec(`INSERT INTO ft(ft) VALUES ('integrity-check')`); err != nil {
+		t.Errorf("integrity-check: %v", err)
+	}
+}
+
+// TestFTS5NoTokenizerAlone: an FTS5 insert that fails as it tokenizes,
+// after it wrote its row to the content table, leaves nothing when it runs
+// alone: SQLite rolls its autocommit transaction back.
+func TestFTS5NoTokenizerAlone(t *testing.T) {
+	p := noTokenizer(t)
+	db := mOpen(t, "file:"+p+asSQLite)
+	if _, err := db.Exec(`INSERT INTO ft VALUES ('new words')`); err == nil || !strings.Contains(err.Error(), "no such tokenizer") {
+		t.Fatalf("insert with no tokenizer: %v, want no such tokenizer", err)
+	}
+	db.Close()
+	checkFTS5Whole(t, p, "seed words here")
+}
+
+// TestMergeFTS5NoTokenizer: merged, the same insert leaves nothing either,
+// and the write after it in the batch commits. SQLite keeps no statement
+// journal for a write of one row, so it does not undo the row the insert
+// wrote to the content table: the driver rolls the statement back to its
+// SAVEPOINT, as its own autocommit transaction would have been.
+func TestMergeFTS5NoTokenizer(t *testing.T) {
+	for _, q := range []string{
+		`INSERT INTO ft VALUES ('new words')`,
+		`UPDATE ft SET b = 'new words'`,
+		`DELETE FROM ft`,
+	} {
+		t.Run(strings.Fields(q)[0], func(t *testing.T) {
+			p := noTokenizer(t)
+			db := mOpen(t, "file:"+p+asSQLite)
+			db.SetMaxOpenConns(8)
+			const plainInsert = `INSERT INTO plain VALUES (1)`
+			errs := map[string]chan error{q: make(chan error, 1), plainInsert: make(chan error, 1)}
+			other := mOpen(t, "file:"+p+asSQLite)
+			tx, err := other.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			mExec(t, tx, `INSERT INTO h VALUES (1)`)
+			for i, q := range []string{q, plainInsert} {
+				go func() {
+					_, err := db.Exec(q)
+					errs[q] <- err
+				}()
+				deadline := time.Now().Add(5 * time.Second)
+				for waiting() <= i {
+					if time.Now().After(deadline) {
+						t.Fatalf("%s never waited", q)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-errs[q]; err == nil || !strings.Contains(err.Error(), "no such tokenizer") {
+				t.Errorf("merged, %s: %v, want no such tokenizer", q, err)
+			}
+			if err := <-errs[plainInsert]; err != nil {
+				t.Errorf("merged after it, %s: %v", plainInsert, err)
+			}
+			if got := fRow(t, db, `SELECT count(*) FROM plain`); got != "1" {
+				t.Errorf("%s rows in plain, want 1", got)
+			}
+			db.Close()
+			other.Close()
+			checkFTS5Whole(t, p, "seed words here")
+		})
 	}
 }
