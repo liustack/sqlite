@@ -1,4 +1,4 @@
-<!-- translatedFrom: cb59b0453e57 -->
+<!-- translatedFrom: ae35692d6766 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -296,53 +296,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 
 ### 给一条连接跑的 SQL 定规则
 
-SQLite 自己管 SQL 能做什么的几个开关也是 option，设在数据库的每条连接上：
-
-```go
-agent, err := sqlite.Open("app.db",
-	sqlite.WithInit(attachAux),                // 你自己的设置，在规则之前跑
-	sqlite.WithAuthorizer(rules),              // sqlite3_set_authorizer
-	sqlite.WithLimit(sqlite.LimitAttached, 0), // sqlite3_limit
-	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
-
-func attachAux(ctx context.Context, c sqlite.InitConn) error {
-	_, err := c.ExecContext(ctx, "ATTACH ? AS aux", "aux.db")
-	return err
-}
-
-func rules(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite.AuthResult, error) {
-	switch {
-	case action == sqlite.ActionSelect, action == sqlite.ActionRead, action == sqlite.ActionFunction,
-		sqlite.NeededByDriver(action, arg3, arg4):
-		return sqlite.AuthAllow, nil
-	}
-	return sqlite.AuthDeny, nil
-}
-```
-
-- `WithInit`：每条新连接上跑一次 `attachAux`，时间在驱动设好连接之后、下面三项生效之前，所以它跑的东西既不问规则，也不受上限管。这里它挂上第二个文件，之后上限不许 SQL 再挂别的。它返回错误、panic 或者留下没结束的事务，这条连接就打不开。它不是一个事务：出错之前已经写入并提交的东西会留下。它拿到的 `InitConn` 只能在它里面用，它返回以后再调用都会失败。
-- `WithAuthorizer`：SQLite 准备每条语句时调用 `rules`，语句用到的每张表、每一列、每个函数、每个 PRAGMA 之类都问一次，`rules` 逐个放行、拒绝或忽略。这里的连接只能读。每个数据库只能有一个。
-- `WithLimit`：SQLite 的一项[运行时上限](https://sqlite.org/limits.html)，这里是完全不许 `ATTACH`。
-- `WithDefensive`：SQL 不能再故意弄坏数据库，比如 `PRAGMA writable_schema=ON`。
-
-带这些 option 打开的数据库只给它们要管的 SQL 用，程序自己的事用同一个文件的另一个 `*sql.DB`：`replica.Start` 和 `queue.New` 要的是没有 authorizer 的那个，给它带 authorizer 的会被拒绝。`sqlite.Register` 不收这几个 option。
-
-#### 用之前要知道的
-
-驱动不借这些 option 承诺任何安全。它们是 SQLite 自己的接口，不是沙箱：规则是你程序自己的，规则放过了什么也是。写规则之前，先读 SQLite 对不可信 SQL 的建议：[sqlite.org/security.html](https://sqlite.org/security.html)。下面几处是 SQLite 自己留的口子，任何规则都堵不上：
-
-- `mode=ro` 挡不住 `ATTACH`。只读的连接照样能打开别的文件，所以要拒绝 `ActionAttach`，或者把 `LimitAttached` 设成 0。只设上限、不设 authorizer，这个数据库的写还能合并（见下文）。
-- `USING` 或 `NATURAL JOIN` 里比较的列不会报给 authorizer。被你的规则拒绝、或者读成 NULL 的列，join 照样能拿来比较。
-- 生成列里的函数调用，只在建这张表的 `CREATE TABLE` 跑的时候问。表已经存在时 SQLite 读它的 schema 不问，语句读这一列不问，`ALTER TABLE ... ADD COLUMN` 加一列生成列也不问。所以规则之前建的表，或者别的程序建的表，不管你的规则怎么说都会调用它的函数。规则放行了 `ActionAlterTable`，用它加出来的列也一样。`PRAGMA trusted_schema=OFF`（名字里写 `_pragma=trusted_schema(0)`）照样会拒绝 schema 里没标 `Innocuous` 的函数，但拒绝的是整个数据库：SQLite 读不了 schema，用到这个库任何一张表的语句都会报 `malformed database schema`。
-
-下面几条来自 SQLite 和驱动问规则的方式：
-
-- SQLite 在一条语句底下准备的东西也都要问：写触发的触发器、视图读的表、FTS5 和 R*Tree 在自己的表里读写的东西。FTS5 计算 `MATCH` 时自己会跑 `PRAGMA data_version`，所以拒绝所有 PRAGMA 的规则会让每个 `MATCH` 都失败。
-- `BeginTx`、`Commit` 和 `Rollback` 也要问，动作是 `ActionTransaction`，`arg3` 是 `BEGIN`、`COMMIT` 或 `ROLLBACK`。拒绝它们，事务就用不了。`sqlite.NeededByDriver` 说该放行什么：事务，还有读 `data_version`。放行事务，SQL 自己也能开始和结束事务：它跑的 `BEGIN` 在事务写之前不拿写锁，它开的写事务会一直拿着这个文件的写锁，让所有连接的写都排队等，直到事务结束，或者它的连接回到连接池。
-- 事务没结束的时候，驱动用一个不问 authorizer 的 `ROLLBACK` 结束它：带着事务回到连接池的连接、失败的 `Commit`、被规则拒绝的 `Rollback`（这次调用照样拿到拒绝的错误）。只有这一条语句不问，所以任何规则都没法让事务或者写锁活过一次调用。规则忽略的 `COMMIT` 什么都不做，`Commit` 会失败并回滚。SQL 自己跑的 `COMMIT` 或 `RELEASE` 被规则忽略，就什么都不做，和直接用 SQLite 一样。
-- 一条语句可能不止问一次：schema 变了以后 SQLite 会重新准备语句，驱动也会把有些语句准备两次。驱动留着的语句（[docs/query-cache.zh-CN.md](docs/query-cache.zh-CN.md)）再跑的时候不再问。所以同样的参数要一直给同样的回答。
-- 有 authorizer 的数据库，它的连接从不合并写（[合并提交](docs/group-commit.zh-CN.md)）：每个写照样排队等写锁，然后各自提交，很多写同时来的时候会慢一些。上限和 defensive 模式不影响合并，`LimitVDBEOp` 除外。
-- SQLite 读每个 schema 时用的是它自己拼的 SQL，这些 SQL 也受上限管。读任何 schema 都要解析一条 71 字节的 `CREATE TABLE`，所以 `WithLimit` 不收低于 71 的 `LimitSQLLength`。读挂上的数据库时，这条 SQL 是 42 字节加上数据库的名字：超过 `LimitSQLLength` 就读失败，超过 `LimitLength` SQLite 干脆什么 schema 都不读，也不报错，它的表就找不到了，`CREATE TABLE` 还会在文件里再建一张同名的表。设了这两个上限之一，驱动就拒绝名字长到超出上限的挂载：在 `WithInit` 里，这条连接打不开，在你的 SQL 里，`ATTACH` 会失败，数据库会被重新卸下。名字不超过 27 字节就一定够短。
+程序没写过的 SQL（LLM、agent 或用户写的），就把文件再打开一次，带上 SQLite 自己的几个开关，它们都是 option：`sqlite.WithLimit`（比如不许 `ATTACH`）、`sqlite.WithAuthorizer`、`sqlite.WithDefensive`，还有在它们生效之前跑你自己设置的 `sqlite.WithInit`。它们是 SQLite 的接口，驱动不借它们承诺任何安全。[不是你写的 SQL](docs/untrusted-sql.zh-CN.md) 讲怎么设、每个 option 做什么、代价是什么、SQLite 留着哪些口子，以及外面还要加什么。
 
 ## 对你有什么不同
 
@@ -386,6 +340,7 @@ func rules(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite
 | [队列和 RabbitMQ、BullMQ、honker 对比](docs/queue-compared.zh-CN.md) | 想知道不上 RabbitMQ、不上 Redis，只用数据库里一张表够不够 |
 | [Laravel for Go](docs/laravel-go.zh-CN.md) | 用 SQLite 做 Laravel for Go 应用，想在里面用这个驱动和它的队列 |
 | [所有核都忙的时候](docs/busy-cores.zh-CN.md) | 读或写偶尔要等几十毫秒以上，或者只在一两个核上跑 |
+| [不是你写的 SQL](docs/untrusted-sql.zh-CN.md) | 程序要跑 LLM、agent 或用户写的 SQL，或者要打开用户上传的文件 |
 | [驱动的运行数据](docs/stats.zh-CN.md) | 想在状态页或监控里看数据库过得怎么样：提交、等待、错误、WAL、内存、队列和副本 |
 | [上游](docs/upstream.zh-CN.md) | 想知道用的是哪个 SQLite，或者怎么升级到新版 |
 | [更新记录](CHANGELOG.md)（英文） | 升级前想知道这一版改了什么 |
