@@ -110,7 +110,7 @@ func reads(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite
 
 To narrow it further, look at the arguments. For `ActionRead`, `arg3` is the table and `arg4` the column, and `schema` is `main`, `temp` or the name of an attached database. Allow the read of the tables you mean, and deny the rest. Answer `AuthIgnore` to an `ActionRead` and the column reads as NULL. For `ActionFunction`, `arg4` is the name of the function. The functions you add with `sqlite.Register` are on this database too, so deny by name those with side effects. The comment of each `Action` constant says what its arguments hold.
 
-When the authorizer returns an error or panics, the statement fails with an error of code `AUTH` that wraps it, and the connection stays good.
+When the authorizer returns an error or panics, the statement fails with an error of code `AUTH` that wraps it, and the connection stays good. When SQLite finds another error in the statement after that, the statement fails with that one, as in plain SQLite.
 
 ## SQL that changes data
 

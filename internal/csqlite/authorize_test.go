@@ -98,9 +98,10 @@ func TestAuthorizerAnswers(t *testing.T) {
 	}
 }
 
-// Setting an authorizer expires the statements of the connection: one
-// prepared before is prepared again under it as it next steps.
-func TestSetAuthorizerExpires(t *testing.T) {
+// An authorizer is not set while a statement of Prepare is open: the step
+// of one prepared before would not drop the error of a denial SQLite went
+// past (asks). Once it is finalized, the authorizer is set.
+func TestSetAuthorizerStatementOpen(t *testing.T) {
 	c := open(t, ":memory:")
 	if err := c.Exec("CREATE TABLE t(a); INSERT INTO t VALUES (1)"); err != nil {
 		t.Fatal(err)
@@ -109,17 +110,26 @@ func TestSetAuthorizerExpires(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Finalize()
-	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+	deny := func(op int, a, b, db, trigger string) (int, error) {
 		if op == actRead {
 			return authDeny, nil
 		}
 		return authOK, nil
-	}); err != nil {
+	}
+	if err := c.SetAuthorizer(deny); err == nil {
+		t.Error("an authorizer was set while a statement is open")
+	}
+	if row, err := s.Step(); !row || err != nil {
+		t.Errorf("the statement prepared before: %v %v", row, err)
+	}
+	if err := s.Finalize(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Step(); err == nil {
-		t.Fatal("a statement prepared before the authorizer ran")
+	if err := c.SetAuthorizer(deny); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Prepare("SELECT a FROM t"); err == nil {
+		t.Error("a read the authorizer denies was prepared")
 	}
 }
 
@@ -158,9 +168,13 @@ func TestAuthorizerThenGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	var seen []string
+	var denyRead bool
 	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
 		if op == actPragma {
 			seen = append(seen, a)
+		}
+		if denyRead && op == actRead {
+			return authDeny, nil
 		}
 		return authOK, nil
 	}); err != nil {
@@ -192,12 +206,8 @@ func TestAuthorizerThenGuard(t *testing.T) {
 	}
 	defer read.Finalize()
 	c.SetGuard(true)
-	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
-		if op == actRead {
-			return authDeny, nil
-		}
-		return authOK, nil
-	}); err != nil {
+	denyRead = true
+	if err := c.Expire(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := guarded.Step(); !errors.Is(err, ErrGuarded) {
@@ -440,4 +450,109 @@ func TestGuardWinsOverIgnore(t *testing.T) {
 	if !errors.Is(err, ErrGuarded) {
 		t.Errorf("PRAGMA wal_autocheckpoint=100 ignored by the program: %v", err)
 	}
+}
+
+// An error of the authorizer is the error of the call it was made in, and
+// only of the error its denial makes. R*Tree prepares a DELETE of r_node as
+// it connects a table with an auxiliary column and goes on when that fails
+// (rtreeSqlInit): the call succeeds, and the authorizer's error must not
+// be the error of a later call, nor of an error of another cause in the
+// same call. So for Exec, Prepare and a Step that prepares again.
+func TestAuthErrStaysInItsCall(t *testing.T) {
+	const actDelete = 9
+	p := filepath.Join(t.TempDir(), "x.db")
+	c0 := open(t, p)
+	if err := c0.Exec(`CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, +aux);
+		INSERT INTO r VALUES (1, 0, 1, 7); CREATE TABLE t(x, y)`); err != nil {
+		t.Fatal(err)
+	}
+	boom, boom2 := errors.New("no deletes of r_node"), errors.New("rule engine down")
+	var denyT bool
+	rules := func(op int, a, b, db, trigger string) (int, error) {
+		switch {
+		case op == actDelete && a == "r_node":
+			return authDeny, boom
+		case denyT && op == actRead && a == "t" && b == "x":
+			return authDeny, boom2
+		case denyT && op == actRead && a == "t" && b == "y":
+			return authDeny, nil
+		}
+		return authOK, nil
+	}
+	conn := func() *Conn {
+		c := open(t, p)
+		if err := c.SetAuthorizer(rules); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	notBoom := func(what string, err error, want error) {
+		t.Helper()
+		if err == nil {
+			t.Errorf("%s: no error", what)
+		} else if errors.Is(err, boom) || want == nil && errors.Is(err, boom2) || want != nil && !errors.Is(err, want) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+
+	// A later call, by Exec and by Prepare.
+	c := conn()
+	if err := c.Exec("SELECT count(*) FROM r"); err != nil {
+		t.Fatalf("R*Tree read: %v", err)
+	}
+	notBoom("Exec, then Exec of a missing table", c.Exec("SELECT * FROM no_such_table"), nil)
+	c = conn()
+	if err := c.Exec("SELECT count(*) FROM r"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := c.Prepare("SELECT * FROM no_such_table")
+	notBoom("Exec, then Prepare of a missing table", err, nil)
+
+	// A later call's own error of the authorizer.
+	c = conn()
+	if err := c.Exec("SELECT count(*) FROM r"); err != nil {
+		t.Fatal(err)
+	}
+	denyT = true
+	_, _, err = c.Prepare("SELECT x FROM t")
+	notBoom("Exec, then Prepare its rules fail", err, boom2)
+	denyT = false
+
+	// An error of another cause in the same call.
+	c = conn()
+	_, _, err = c.Prepare("SELECT nope FROM r")
+	notBoom("Prepare of a missing column of r", err, nil)
+
+	// A Step: the first statement connects r once more as it is prepared
+	// again, and the second is then refused, with SQLITE_AUTH, by no denial
+	// of the program: by group commit, as a trigger made it private.
+	if err := c0.Exec("CREATE TABLE u(v); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES (new.x); END"); err != nil {
+		t.Fatal(err)
+	}
+	c = conn()
+	s1, _, err := c.Prepare("SELECT count(*) FROM r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Finalize()
+	s2, _, err := c.Prepare("INSERT INTO t VALUES (1, 1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Finalize()
+	if err := c0.Exec("DROP TRIGGER tr; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES (changes()); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ResetSchema(); err != nil {
+		t.Fatal(err)
+	}
+	c.SetMerging(true)
+	if _, err := s1.Step(); err != nil {
+		t.Fatalf("Step of the R*Tree read: %v", err)
+	}
+	_, err = s2.Step()
+	if !c.SetMerging(false) {
+		t.Fatalf("the INSERT was not refused: %v", err)
+	}
+	notBoom("Step, then a Step group commit refused", err, nil)
 }

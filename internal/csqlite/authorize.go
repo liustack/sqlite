@@ -34,6 +34,10 @@ const (
 	authIgnore = 2
 )
 
+// actFunction is SQLITE_FUNCTION, the action of a call of a function: its
+// denial fails the statement with SQLITE_ERROR, not SQLITE_AUTH.
+const actFunction = 31
+
 // SetAuthorizer makes f the authorizer of the connection, nil for none.
 // goClassify asks it about everything SQLite asks goClassify about, once it
 // sorted the statement: every statement the connection prepares, and every
@@ -41,10 +45,16 @@ const (
 // R*Tree prepare). It is not asked about the driver's own read of a Go
 // virtual table (goVtabBestIndex), which plain SQLite does not make, nor
 // about the ROLLBACK of RollbackUnasked. Like sqlite3_set_authorizer, it
-// expires every statement of the connection (Expire).
+// expires every statement of the connection (Expire): those SQLite and its
+// extensions keep. It is refused while a statement of Prepare is open: Step
+// drops the error of a denial SQLite went past only for a statement prepared
+// under an authorizer (Stmt.asks), and so costs nothing on a connection with none.
 func (c *Conn) SetAuthorizer(f Authorizer) error {
 	if err := c.brokenErr(); err != nil {
 		return err
+	}
+	if c.stmts != 0 {
+		return errors.New("csqlite: an authorizer is set while a statement is open")
 	}
 	c.st.auth = f
 	c.st.authErr = nil
@@ -89,11 +99,11 @@ func host_authorize(sp, op, a, b, db, trigger uintptr) (ret uintptr) {
 	if err == nil && r != authOK && r != authDeny && r != authIgnore {
 		err = fmt.Errorf("the authorizer answered %d", r)
 	}
-	if err != nil {
-		// The first of the call, for its error (errOf).
-		if s.authErr == nil {
-			s.authErr = err
-		}
+	if err != nil || r == authDeny {
+		// SQLite reports the last denial of a statement: each one replaces
+		// the message of the one before (sqlite3ErrorMsg). A denial that
+		// SQLite went past, beneath the statement, is replaced as well.
+		s.authErr, s.authFunc = err, int32(op) == actFunction
 		return authDeny
 	}
 	return uintptr(r)

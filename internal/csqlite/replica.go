@@ -47,13 +47,19 @@ func (c *Conn) SetGuard(on bool) {
 	}
 }
 
-// takeRefusal takes, for the error of the call (errOf), the error of the
+// takeRefusal takes, for the error r of the call (errOf), the error of the
 // authorizer of the program and the refusal of goClassify of a PRAGMA a
 // replicated database must not run, so that neither is left for a later
 // call: Exec and Prepare clear the word of goClassify, a Step does not, and
 // SQLite may go on past a refused statement it prepared beneath another.
-func (c *Conn) takeRefusal() (authErr error, guardedNow bool) {
+// authErr is nil unless its denial made r: SQLITE_AUTH, or SQLITE_ERROR for a
+// function ("not authorized to use function"). An error of another cause in
+// the same call, past a denial SQLite went on from, is not the authorizer's.
+func (c *Conn) takeRefusal(r int) (authErr error, guardedNow bool) {
 	authErr, c.st.authErr = c.st.authErr, nil
+	if !(r&0xff == sqliteAuth || r&0xff == sqliteError && c.st.authFunc) {
+		authErr = nil
+	}
 	if c.st.base == 0 {
 		return authErr, false
 	}

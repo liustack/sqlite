@@ -6,7 +6,7 @@ read_when:
   - 要用 WithAuthorizer、WithLimit、WithDefensive 或 WithInit
   - 被问到经过这个驱动的 SQL 能不能读别的文件、改数据或者一直跑下去
 audience: users
-translatedFrom: 50ee388b5588
+translatedFrom: 2364ebb6e63c
 ---
 
 # 不是你写的 SQL
@@ -111,7 +111,7 @@ func reads(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite
 
 想再收窄，就看参数。`ActionRead` 的 `arg3` 是表，`arg4` 是列，`schema` 是 `main`、`temp` 或挂上的数据库的名字。只放行你想让它读的表，其余拒绝。对 `ActionRead` 回答 `AuthIgnore`，这一列就读成 NULL。`ActionFunction` 的 `arg4` 是函数名。用 `sqlite.Register` 加的函数在这个数据库上也有，所以有副作用的，按名字拒绝。每个 `Action` 常量的注释写着它的参数是什么。
 
-authorizer 返回错误或者 panic 时，这条语句失败，报一个 `AUTH` 码的错误，里面包着原来的错误，连接照样能用。
+authorizer 返回错误或者 panic 时，这条语句失败，报一个 `AUTH` 码的错误，里面包着原来的错误，连接照样能用。SQLite 要是在这之后又在这条语句里找到别的错误，语句就报那个错误，和原版 SQLite 一样。
 
 ## 会改数据的 SQL
 

@@ -125,6 +125,9 @@ type Conn struct {
 	// spent says a call on the connection failed with SQLITE_NOMEM,
 	// SQLITE_IOERR or SQLITE_FULL (Spent).
 	spent bool
+	// stmts counts the statements of Prepare not yet finalized
+	// (SetAuthorizer).
+	stmts int
 }
 
 // args builds the strings and out-parameters of one call on the shadow
@@ -302,7 +305,7 @@ func (c *Conn) errOf(r int) error {
 	var authErr error
 	var guarded bool
 	if r != OK && r != Row && r != Done {
-		authErr, guarded = c.takeRefusal()
+		authErr, guarded = c.takeRefusal(r)
 	}
 	if msg := c.st.collatePanic; msg != "" {
 		// go_collate_failed made SQLite stop with SQLITE_NOMEM and roll
@@ -323,10 +326,9 @@ func (c *Conn) errOf(r int) error {
 		// wins over the authorizer's answer.
 		return &Error{code: r, msg: guardedMsg, err: ErrGuarded}
 	}
-	if authErr != nil && (r&0xff == sqliteAuth || r&0xff == sqliteError) {
-		// The authorizer failed or panicked, and what it was asked about
-		// was denied. SQLite fails the call with SQLITE_AUTH, or with
-		// SQLITE_ERROR for a function ("not authorized to use function").
+	if authErr != nil {
+		// The authorizer failed or panicked, and its denial failed the
+		// call (takeRefusal).
 		return &Error{code: sqliteAuth, msg: "not authorized: " + authErr.Error(), err: authErr}
 	}
 	if refused := c.st.refused; refused != nil {
@@ -393,7 +395,13 @@ func (c *Conn) Exec(sql string) error {
 	return c.execResult(int32(sqlite3_exec(a.top, c.db, z, 0, 0, 0)))
 }
 
-func (c *Conn) execResult(r int32) error { return c.err(int(r)) }
+// execResult is the error of an Exec that gave r. The error of a denial
+// SQLite went past is dropped with the call: errOf took any other.
+func (c *Conn) execResult(r int32) error {
+	err := c.err(int(r))
+	c.st.authErr = nil
+	return err
+}
 
 // Prepare compiles the first statement of sql. tail is the rest of sql. A
 // nil statement with no error is sql with no statement in it.
@@ -441,6 +449,7 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 			sqlite3_finalize(a.top, p)
 		}
 		*w = 0
+		c.st.authErr = nil
 		r = int32(sqlite3_prepare_v2(a.top, c.db, z, uintptr(len(sql)), pStmt, pTail))
 		kind = *w
 		go_wal_take(a.top, c.db)
@@ -452,6 +461,8 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 	if r != OK {
 		return nil, "", c.err(int(r))
 	}
+	// The error of a denial SQLite went past stays with this call.
+	c.st.authErr = nil
 	if t := *(*uintptr)(at(pTail)); t != 0 {
 		tail = sql[t-z:]
 	}
@@ -459,6 +470,7 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 	if p == 0 {
 		return nil, tail, nil
 	}
+	c.stmts++
 	writes := int32(sqlite3_stmt_readonly(a.top, p)) == 0 || kind&mayWrite != 0
 	if int32(sqlite3_stmt_isexplain(a.top, p)) != 0 {
 		// EXPLAIN lists the program of the statement and runs none of it.
@@ -468,7 +480,8 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 		kind &^= writesMain
 		writes = false
 	}
-	return &Stmt{c: c, p: p, kind: kind, writes: writes}, tail, nil
+	asks := c.st.auth != nil
+	return &Stmt{c: c, p: p, kind: kind, writes: writes, asks: asks, slow: asks || kind&readsWALAuto != 0}, tail, nil
 }
 
 // NoStatement says that SQLite would prepare no statement from sql, and
@@ -715,6 +728,12 @@ type Stmt struct {
 	// kept: what the statement wrote before its last step failed stays
 	// (Kept).
 	kept bool
+	// asks says the statement was prepared under an authorizer of the
+	// program, so its Step drops the error of a denial SQLite went past.
+	// slow says its Step does more than step: it asks, or it reads PRAGMA
+	// wal_autocheckpoint (stepBefore).
+	asks bool
+	slow bool
 }
 
 // lost says whether a statement that writes lost its transaction while it
@@ -754,6 +773,7 @@ func (s *Stmt) Sort() error {
 	}
 	kind, err := s.classify()
 	s.kind = kind
+	s.slow = s.asks || kind&readsWALAuto != 0
 	if err == nil {
 		s.sorted = p
 	}
@@ -830,6 +850,9 @@ func (s *Stmt) err(r uintptr) error { return s.c.err(int(int32(r))) }
 
 // Finalize frees the statement.
 func (s *Stmt) Finalize() error {
+	if s.p != 0 {
+		s.c.stmts--
+	}
 	if err := s.c.brokenErr(); err != nil {
 		s.p = 0
 		return err
@@ -874,18 +897,21 @@ func (s *Stmt) Step() (bool, error) {
 		sqlite3_reset(s.c.sp, s.p)
 		return false, ErrRolledBack
 	}
-	// A statement that reads PRAGMA wal_autocheckpoint is prepared again by
-	// SQLite each time it runs, so it runs with SQLite's own automatic
-	// checkpoints in place, as it was prepared (Prepare).
-	given := s.kind&readsWALAuto != 0 && int32(go_wal_give(s.c.sp, s.c.db)) != 0
+	// A statement that does not read PRAGMA wal_autocheckpoint and was
+	// prepared with no authorizer costs a test here and one after the
+	// step, as before there were authorizers.
+	var slow uint8
+	if s.slow {
+		slow = s.stepBefore()
+	}
 	r := int32(sqlite3_step(s.c.sp, s.p))
 	// A callback that panicked during the step leaves no trace in r: the
 	// row it gave, or its end, may be wrong.
 	if err := s.c.brokenErr(); err != nil {
 		return false, err
 	}
-	if given {
-		go_wal_take(s.c.sp, s.c.db)
+	if slow != 0 {
+		s.stepAfter(slow, r)
 	}
 	switch r {
 	case Row:
@@ -899,6 +925,38 @@ func (s *Stmt) Step() (bool, error) {
 		// Read before the reset, which sets it back.
 		s.kept = int32(go_stmt_kept(s.c.sp, s.p)) != 0
 		return false, s.c.err(int(r))
+	}
+}
+
+// What stepBefore did, for stepAfter.
+const (
+	stepSlow  = 1
+	stepGiven = 2 // the automatic checkpoints were given back
+)
+
+// stepBefore is the part of Step before sqlite3_step for a statement that
+// reads PRAGMA wal_autocheckpoint or was prepared under an authorizer. The
+// first is prepared again by SQLite each time it runs, so it runs with
+// SQLite's own automatic checkpoints in place, as it was prepared
+// (Prepare).
+func (s *Stmt) stepBefore() uint8 {
+	if s.kind&readsWALAuto != 0 && int32(go_wal_give(s.c.sp, s.c.db)) != 0 {
+		return stepSlow | stepGiven
+	}
+	return stepSlow
+}
+
+// stepAfter is the part of Step after sqlite3_step that gave r, for a
+// statement stepBefore ran for. A step that prepares the statement again,
+// or runs one an extension prepares (FTS5, R*Tree), asks the authorizer: the
+// error of a denial SQLite went past stays with this step, and the error
+// of one that failed it is taken by errOf.
+func (s *Stmt) stepAfter(slow uint8, r int32) {
+	if slow&stepGiven != 0 {
+		go_wal_take(s.c.sp, s.c.db)
+	}
+	if r == Row || r == Done {
+		s.c.st.authErr = nil
 	}
 }
 

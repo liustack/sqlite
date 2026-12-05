@@ -916,3 +916,30 @@ func TestLimitLengthAttachedSchema(t *testing.T) {
 		}
 	}
 }
+
+// R*Tree goes on past a refused DELETE of r_node as it connects a
+// table with an auxiliary column (rtreeSqlInit). The rules' error of that
+// refusal is not the error of a later unrelated call.
+func TestStaleAuthErr(t *testing.T) {
+	p := mPath(t)
+	plain := mOpen(t, "file:"+p)
+	mExec(t, plain, `CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, +aux); INSERT INTO r VALUES (1, 0, 1, 7)`)
+	plain.Close()
+	boom := errors.New("rules: no deletes of r_node")
+	db := ruledDB(t, "file:"+p, WithAuthorizer(func(a AuthAction, arg3, arg4, _, _ string) (AuthResult, error) {
+		if a == ActionDelete && arg3 == "r_node" {
+			return AuthDeny, boom
+		}
+		return AuthAllow, nil
+	}))
+	db.SetMaxOpenConns(1)
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM r`).Scan(&n); err != nil {
+		t.Fatalf("R*Tree read: %v", err)
+	}
+	_, err := db.Exec(`SELECT * FROM no_such_table`)
+	var e *Error
+	if !errors.As(err, &e) || errors.Is(err, boom) || e.Code() == AUTH {
+		t.Errorf("a later 'no such table' is reported as the rules' error: %v", err)
+	}
+}
