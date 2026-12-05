@@ -125,6 +125,34 @@ type Conn struct {
 	// spent says a call on the connection failed with SQLITE_NOMEM,
 	// SQLITE_IOERR or SQLITE_FULL (Spent).
 	spent bool
+	// stmts is the first of the statements of the connection not finalized,
+	// linked by Stmt.next and Stmt.prev, for SetAuthorizer.
+	stmts *Stmt
+}
+
+// link adds s to the statements of c.
+func (c *Conn) link(s *Stmt) {
+	s.next = c.stmts
+	if c.stmts != nil {
+		c.stmts.prev = s
+	}
+	c.stmts = s
+}
+
+// unlink takes s out of the statements of c, when it is still in.
+func (c *Conn) unlink(s *Stmt) {
+	switch {
+	case s.prev != nil:
+		s.prev.next = s.next
+	case c.stmts == s:
+		c.stmts = s.next
+	default:
+		return
+	}
+	if s.next != nil {
+		s.next.prev = s.prev
+	}
+	s.prev, s.next = nil, nil
 }
 
 // args builds the strings and out-parameters of one call on the shadow
@@ -249,6 +277,10 @@ func (c *Conn) SetMerging(on bool) (wasRefused bool) {
 	if on {
 		*w = merging
 		*(*int32)(at(c.st.base + effectsOffset)) = 0
+		// A refusal of the guard left from the call before is not the
+		// merged step's (guardErr): Step clears it only on a connection
+		// with an authorizer (stepBegin).
+		*(*int32)(at(c.classifyWord())) = 0
 	}
 	return wasRefused
 }
@@ -503,7 +535,9 @@ func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 		kind &^= writesMain
 		writes = false
 	}
-	return &Stmt{c: c, p: p, kind: kind, writes: writes, own: own}, tail, nil
+	s = &Stmt{c: c, p: p, kind: kind, writes: writes, own: own, asks: c.st.auth != nil}
+	c.link(s)
+	return s, tail, nil
 }
 
 // NoStatement says that SQLite would prepare no statement from sql, and
@@ -752,6 +786,12 @@ type Stmt struct {
 	kept bool
 	// own says the statement is the host's own (PrepareOwn).
 	own bool
+	// asks says the connection has an authorizer now: Prepare sets it,
+	// and SetAuthorizer on every statement of the connection, so that a
+	// step reads it without going to the connection (Step).
+	asks bool
+	// prev and next link the statements of the connection (Conn.stmts).
+	prev, next *Stmt
 }
 
 // lost says whether a statement that writes lost its transaction while it
@@ -867,6 +907,7 @@ func (s *Stmt) err(r uintptr) error { return s.c.err(int(int32(r))) }
 
 // Finalize frees the statement.
 func (s *Stmt) Finalize() error {
+	s.c.unlink(s)
 	if err := s.c.brokenErr(); err != nil {
 		s.p = 0
 		return err
@@ -911,32 +952,12 @@ func (s *Stmt) Step() (bool, error) {
 		sqlite3_reset(s.c.sp, s.p)
 		return false, ErrRolledBack
 	}
-	// A statement that reads PRAGMA wal_autocheckpoint is prepared again by
-	// SQLite each time it runs, so it runs with SQLite's own automatic
-	// checkpoints in place, as it was prepared (Prepare). One of the host's
-	// own on a connection with an authorizer runs marked (setOwn), so that
-	// the authorizer is not asked about it when SQLite prepares it again,
-	// and is asked about what SQLite prepares as it runs (a pragma table
-	// runs its PRAGMA, FTS5 writes its tables). That is whether the
-	// connection has an authorizer now: one prepared before it was set is
-	// prepared again under it (SetAuthorizer expires it), and stays the
-	// host's own.
-	//
-	// What goClassify and the authorizer left from the call before is not
-	// this step's: a refusal of a replicated database (guardErr), or an
-	// error of the authorizer in a statement SQLite prepared for another
-	// and went on without (PRAGMA table_list, R*Tree with an auxiliary
-	// column).
-	*(*int32)(at(s.c.classifyWord())) = 0
-	s.c.st.authErr = nil
-	ownStep := s.own && s.c.st.auth != nil
-	slow := s.kind&readsWALAuto != 0 || ownStep
-	given := false
-	if slow {
-		given = s.kind&readsWALAuto != 0 && int32(go_wal_give(s.c.sp, s.c.db)) != 0
-		if ownStep {
-			s.c.setOwn(true)
-		}
+	// A step that reads PRAGMA wal_autocheckpoint, or runs on a connection
+	// with an authorizer, has more to do (stepBegin). Any other needs
+	// nothing more, and this is its only test: Step runs for every row.
+	var undo uint8
+	if s.kind&readsWALAuto != 0 || s.asks {
+		undo = s.stepBegin()
 	}
 	r := int32(sqlite3_step(s.c.sp, s.p))
 	// A callback that panicked during the step leaves no trace in r: the
@@ -944,13 +965,8 @@ func (s *Stmt) Step() (bool, error) {
 	if err := s.c.brokenErr(); err != nil {
 		return false, err
 	}
-	if slow {
-		if given {
-			go_wal_take(s.c.sp, s.c.db)
-		}
-		if ownStep {
-			s.c.setOwn(false)
-		}
+	if undo != 0 {
+		s.stepEnd(undo)
 	}
 	switch r {
 	case Row:
@@ -970,6 +986,64 @@ func (s *Stmt) Step() (bool, error) {
 		// Read before the reset, which sets it back.
 		s.kept = int32(go_stmt_kept(s.c.sp, s.p)) != 0
 		return false, s.c.err(int(r))
+	}
+}
+
+// What stepBegin did that stepEnd undoes after the step.
+const (
+	stepGiven = 1 // go_wal_give gave SQLite its own automatic checkpoints
+	stepOwn   = 2 // setOwn(true)
+)
+
+// stepBegin readies the connection for a step of s that reads PRAGMA
+// wal_autocheckpoint, or runs on a connection with an authorizer (asks).
+// It says what stepEnd undoes.
+//
+// A statement that reads PRAGMA wal_autocheckpoint is prepared again by
+// SQLite each time it runs, so it runs with SQLite's own automatic
+// checkpoints in place, as it was prepared (Prepare).
+//
+// On a connection with an authorizer, what goClassify and the authorizer
+// left from the call before is not this step's: a refusal of a replicated
+// database (guardErr), or an error of the authorizer in a statement SQLite
+// prepared for another and went on without (PRAGMA table_list, R*Tree with
+// an auxiliary column). With no authorizer neither can mislead a step:
+// only an authorizer sets authErr (SetAuthorizer clears it as it takes one
+// away), and the step reads the refusal of the guard only when SQLite
+// denied it (SQLITE_AUTH), which with no authorizer only goClassify does,
+// in this step: for the guard, which sets the refusal then, or for a
+// merged statement that SQLite prepares again at the start of its run, the
+// first step after SetMerging cleared the refusal.
+//
+// One of the host's own on a connection with an authorizer runs marked
+// (setOwn), so that the authorizer is not asked about it when SQLite
+// prepares it again, and is asked about what SQLite prepares as it runs (a
+// pragma table runs its PRAGMA, FTS5 writes its tables). That is whether
+// the connection has an authorizer now: one prepared before it was set is
+// prepared again under it (SetAuthorizer expires it, and sets asks), and
+// stays the host's own.
+func (s *Stmt) stepBegin() (undo uint8) {
+	if s.asks {
+		*(*int32)(at(s.c.classifyWord())) = 0
+		s.c.st.authErr = nil
+	}
+	if s.kind&readsWALAuto != 0 && int32(go_wal_give(s.c.sp, s.c.db)) != 0 {
+		undo |= stepGiven
+	}
+	if s.own && s.asks {
+		s.c.setOwn(true)
+		undo |= stepOwn
+	}
+	return undo
+}
+
+// stepEnd undoes what stepBegin did, once the step returned.
+func (s *Stmt) stepEnd(undo uint8) {
+	if undo&stepGiven != 0 {
+		go_wal_take(s.c.sp, s.c.db)
+	}
+	if undo&stepOwn != 0 {
+		s.c.setOwn(false)
 	}
 }
 

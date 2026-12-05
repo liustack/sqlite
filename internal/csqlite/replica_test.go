@@ -276,3 +276,36 @@ func TestBackupEmptySource(t *testing.T) {
 		t.Fatalf("%d rows, want 20", n)
 	}
 }
+
+// A PRAGMA refused on a replicated database is not the error of a later
+// step that SQLite refuses for another reason: a statement prepared again
+// while the connection merges and no longer mergeable (SetMerging).
+func TestGuardNotOfMergedStep(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "x.db"))
+	exec(t, c, "PRAGMA journal_mode=WAL; CREATE TABLE t(x); CREATE TABLE u(x)")
+	c.SetGuard(true)
+	s, _, err := c.Prepare("INSERT INTO t VALUES(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finalize()
+	if !s.Mergeable() {
+		t.Fatal("INSERT INTO t is not mergeable")
+	}
+	// A trigger makes it a write of a trigger once SQLite prepares it again.
+	exec(t, c, "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO u VALUES(1); END")
+	if err := c.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, ErrGuarded) {
+		t.Fatalf("PRAGMA wal_checkpoint: %v, want ErrGuarded", err)
+	}
+	c.SetMerging(true)
+	_, err = s.Step()
+	refused := c.SetMerging(false)
+	if !refused {
+		t.Fatalf("the merged step was not refused: %v", err)
+	}
+	var e *Error
+	if !errors.As(err, &e) || e.Code() != sqliteAuth || errors.Is(err, ErrGuarded) {
+		t.Errorf("the refused merged step: %v, want SQLITE_AUTH that is not ErrGuarded", err)
+	}
+	s.Reset()
+}

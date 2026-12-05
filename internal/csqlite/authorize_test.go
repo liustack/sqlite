@@ -219,3 +219,93 @@ func TestSetAuthorizerExpires(t *testing.T) {
 		t.Error("a statement prepared before a limit ran past it")
 	}
 }
+
+// A connection whose authorizer is taken away (SetAuthorizer(nil)) runs as
+// one that never had one: an own statement prepared under the authorizer
+// does not leave it asked about, and an error of the authorizer that no
+// call took (SQLite went on without what it denied) is not the error of a
+// later step.
+func TestAuthorizerRemoved(t *testing.T) {
+	c := open(t, ":memory:")
+	exec(t, c, "CREATE TABLE hidden(x); CREATE VIEW v AS SELECT x FROM hidden")
+	errView := errors.New("from the view")
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if op == 20 && a == "hidden" { // SQLITE_READ
+			return 1, errView // SQLITE_DENY
+		}
+		return 0, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	own, _, err := c.PrepareOwn("SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer own.Finalize()
+	overflow, _, err := c.Prepare("SELECT abs(-9223372036854775808)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer overflow.Finalize()
+	// SQLite prepares the view for PRAGMA table_list, is denied, and goes
+	// on without its columns.
+	list, _, err := c.Prepare("PRAGMA table_list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list.Finalize()
+	if err := c.SetAuthorizer(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := own.Step(); err != nil {
+		t.Errorf("an own statement prepared under the authorizer: %v", err)
+	}
+	if _, err := overflow.Step(); err == nil || errors.Is(err, errView) {
+		t.Errorf("a step that fails without an authorizer: %v, want SQLite's own error", err)
+	}
+	s, _, err := c.Prepare("SELECT x FROM v")
+	if err != nil {
+		t.Fatalf("a read of the view with no authorizer: %v", err)
+	}
+	defer s.Finalize()
+	if _, err := s.Step(); err != nil {
+		t.Errorf("a read of the view with no authorizer: %v", err)
+	}
+}
+
+// A statement prepared before the connection had an authorizer steps as one
+// prepared under it (SetAuthorizer): an error of the authorizer that no call
+// took (SQLite went on without what it denied) is not the error of its step.
+func TestAuthorizerSetAfterPrepare(t *testing.T) {
+	c := open(t, ":memory:")
+	exec(t, c, "CREATE TABLE t(x); CREATE TABLE hidden(x); CREATE VIEW v AS SELECT x FROM hidden")
+	s, _, err := c.Prepare("SELECT x FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finalize()
+	errView := errors.New("from the view")
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		switch {
+		case op == 20 && a == "hidden": // SQLITE_READ
+			return 1, errView // SQLITE_DENY
+		case op == 20 && a == "t":
+			return 1, nil
+		}
+		return 0, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// SQLite prepares the view for PRAGMA table_list, is denied, and goes
+	// on without its columns.
+	list, _, err := c.Prepare("PRAGMA table_list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list.Finalize()
+	_, err = s.Step()
+	var e *Error
+	if !errors.As(err, &e) || e.Code() != sqliteAuth || errors.Is(err, errView) {
+		t.Errorf("the step of a statement prepared before the authorizer: %v, want SQLITE_AUTH of its own", err)
+	}
+}

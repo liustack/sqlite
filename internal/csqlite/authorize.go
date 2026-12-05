@@ -42,6 +42,13 @@ func (c *Conn) SetAuthorizer(f Authorizer) error {
 		return err
 	}
 	c.st.auth = f
+	// An error of the authorizer before is not one of a call to come
+	// (errOf): a step clears it only while the connection has one
+	// (stepBegin).
+	c.st.authErr = nil
+	for s := c.stmts; s != nil; s = s.next {
+		s.asks = f != nil
+	}
 	var v int32
 	if f != nil {
 		v = askOn
