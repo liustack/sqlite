@@ -446,6 +446,11 @@ int host_collate(long h, int n1, const void *p1, int n2, const void *p2) {
   return 0;
 }
 void host_collate_destroy(long h) { (void)h; }
+int host_authorize(int op, const char *a, const char *b, const char *db, const char *trigger) {
+  (void)op, (void)a, (void)b, (void)db, (void)trigger;
+  unused("host_authorize");
+  return SQLITE_DENY;
+}
 int host_vtab_connect(struct host_vtab_connect_args *a) {
   (void)a;
   unused("host_vtab_connect");

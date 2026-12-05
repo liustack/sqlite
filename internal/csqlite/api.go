@@ -310,6 +310,17 @@ func (c *Conn) errOf(r int) error {
 	if r == OK || r == Row || r == Done {
 		return nil
 	}
+	if e := c.st.authErr; e != nil {
+		// The authorizer failed or panicked, and what it was asked about
+		// was denied. SQLite fails the call with SQLITE_AUTH, or with
+		// SQLITE_ERROR for a function ("not authorized to use function").
+		// Taken by the first error after it, so that it is never the
+		// error of a later call.
+		c.st.authErr = nil
+		if r&0xff == sqliteAuth || r&0xff == sqliteError {
+			return &Error{code: sqliteAuth, msg: "not authorized: " + e.Error(), err: e}
+		}
+	}
 	if refused := c.st.refused; refused != nil {
 		// An open of a main database, as the connection opened or for an
 		// ATTACH, that vfs.OpenGuard refused: its reason says more than

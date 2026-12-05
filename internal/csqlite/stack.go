@@ -30,10 +30,11 @@ const (
 	// classifyOffset is the struct goClassifyWord of the header (engine/os.c):
 	// the int goClassify writes the kind of a statement to as it is
 	// prepared, the int that says the connection merges (SetMerging), then
-	// the connection, then the int that says it refuses the PRAGMAs
-	// a replicated database must not run (SetGuard).
+	// the connection, the int that says it refuses the PRAGMAs a
+	// replicated database must not run (SetGuard), then the ints of the
+	// authorizer of the program (authorize.go).
 	classifyOffset = 64
-	classifySize   = 24
+	classifySize   = 32
 	// rollbackOffset is the word go_count_rollbacks (engine/os.c) counts
 	// the rolled back transactions of the connection in.
 	rollbackOffset = 128
@@ -103,6 +104,12 @@ type stack struct {
 	// of the connection, until the error of that open is made (errOf). Only
 	// the goroutine that runs the C touches it.
 	refused error
+	// auth is the authorizer of the program (Conn.SetAuthorizer), and
+	// authErr the first error or panic of it since an error was last made
+	// (errOf), which denied what it was asked about. Only the goroutine
+	// that runs the C touches them.
+	auth    Authorizer
+	authErr error
 	// interrupted gets a token from Conn.Interrupt, which ends the sleep
 	// of a wait for a lock. A token may be left from an interrupt with no
 	// wait: it ends one sleep early, and the lock is tried once more.

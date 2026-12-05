@@ -1,0 +1,360 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+//go:build ((linux || darwin) && (amd64 || arm64)) || (windows && (amd64 || arm64))
+
+package csqlite
+
+import (
+	"errors"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The action codes of sqlite3.h the tests use.
+const (
+	actPragma      = 19
+	actRead        = 20
+	actTransaction = 22
+)
+
+// The authorizer is asked about what a statement does as it is prepared:
+// DENY fails the prepare with SQLITE_AUTH, IGNORE reads a column as NULL,
+// and an error or a panic denies with that error under the one of the call,
+// which the call after it does not get.
+func TestAuthorizerAnswers(t *testing.T) {
+	c := open(t, ":memory:")
+	if err := c.Exec("CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 2)"); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	answer := func(op int, a, b, db, trigger string) (int, error) {
+		if op != actRead || a != "t" {
+			return authOK, nil
+		}
+		switch b {
+		case "a":
+			return authIgnore, nil
+		case "b":
+			return authDeny, nil
+		}
+		return authOK, nil
+	}
+	var calls int
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		calls++
+		if op == actRead && b == "boom" {
+			return authOK, boom
+		}
+		if op == actRead && b == "panic" {
+			panic("in the rules")
+		}
+		return answer(op, a, b, db, trigger)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOne(t, c, "SELECT quote(a) FROM t"); got != "NULL" {
+		t.Errorf("an ignored column reads %s", got)
+	}
+	_, err := one(t, c, "SELECT b FROM t")
+	var e *Error
+	if !errors.As(err, &e) || e.Code() != sqliteAuth {
+		t.Errorf("a denied column: %v", err)
+	}
+	if calls == 0 {
+		t.Fatal("the authorizer was not asked")
+	}
+	if err := c.Exec("ALTER TABLE t ADD COLUMN boom; ALTER TABLE t ADD COLUMN panic"); err != nil {
+		t.Fatal(err)
+	}
+	for _, col := range []string{"boom", "panic"} {
+		_, err := one(t, c, "SELECT "+col+" FROM t")
+		if !errors.As(err, &e) || e.Code() != sqliteAuth || !strings.Contains(err.Error(), map[string]string{"boom": "boom", "panic": "in the rules"}[col]) {
+			t.Errorf("%s: %v", col, err)
+		}
+		if col == "boom" && !errors.Is(err, boom) {
+			t.Errorf("the error of the authorizer is not under the error: %v", err)
+		}
+	}
+	// The error does not stay for a later call.
+	_, err = one(t, c, "SELECT b FROM t")
+	if err == nil || errors.Is(err, boom) || strings.Contains(err.Error(), "in the rules") {
+		t.Errorf("a later denial: %v", err)
+	}
+	if c.Broken() {
+		t.Fatal("a panic of the authorizer broke the connection")
+	}
+	// Removed, it is asked no more.
+	if err := c.SetAuthorizer(nil); err != nil {
+		t.Fatal(err)
+	}
+	calls = 0
+	if got := mustOne(t, c, "SELECT b FROM t"); got != "2" || calls != 0 {
+		t.Errorf("with no authorizer: %s, %d calls", got, calls)
+	}
+}
+
+// Setting an authorizer expires the statements of the connection: one
+// prepared before is prepared again under it as it next steps.
+func TestSetAuthorizerExpires(t *testing.T) {
+	c := open(t, ":memory:")
+	if err := c.Exec("CREATE TABLE t(a); INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.Prepare("SELECT a FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finalize()
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if op == actRead {
+			return authDeny, nil
+		}
+		return authOK, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Step(); err == nil {
+		t.Fatal("a statement prepared before the authorizer ran")
+	}
+}
+
+// The driver's own check of a Go virtual table that goVtabBestIndex makes is
+// not the program's: plain SQLite never asks a read of the whole table
+// when a column of it is read.
+func TestAuthorizerNotAskedForVtabCheck(t *testing.T) {
+	c := open(t, ":memory:")
+	seq := func(args []string) (VTable, error) { return seqTable{}, nil }
+	if err := c.CreateModule("seq", seq, ModEponymousOnly); err != nil {
+		t.Fatal(err)
+	}
+	var whole int
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if op == actRead && a == "seq" && b == "" {
+			whole++
+			return authDeny, nil
+		}
+		return authOK, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOne(t, c, "SELECT group_concat(value) FROM seq(3)"); got != "1,2,3" {
+		t.Errorf("seq(3) = %q", got)
+	}
+	if whole != 0 {
+		t.Errorf("the authorizer was asked %d times about the whole table", whole)
+	}
+}
+
+// On a replicated database the program's authorizer is asked about a
+// guarded PRAGMA first, and the guard's refusal wins over its answer.
+func TestAuthorizerThenGuard(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "x.db"))
+	if err := c.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if op == actPragma {
+			seen = append(seen, a)
+		}
+		return authOK, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.SetGuard(true)
+	defer c.SetGuard(false)
+	if err := c.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, ErrGuarded) {
+		t.Errorf("PRAGMA wal_checkpoint allowed by the program: %v", err)
+	}
+	if len(seen) != 1 || seen[0] != "wal_checkpoint" {
+		t.Errorf("the program saw %v", seen)
+	}
+	// A refusal of the program in a later step is the program's, not the
+	// guard's: the steps of two statements SQLite prepares again, the
+	// first refused by the guard.
+	c.SetGuard(false)
+	if err := c.Exec("CREATE TABLE t(a)"); err != nil {
+		t.Fatal(err)
+	}
+	guarded, _, err := c.Prepare("PRAGMA wal_checkpoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guarded.Finalize()
+	read, _, err := c.Prepare("SELECT a FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Finalize()
+	c.SetGuard(true)
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if op == actRead {
+			return authDeny, nil
+		}
+		return authOK, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guarded.Step(); !errors.Is(err, ErrGuarded) {
+		t.Fatalf("the guarded PRAGMA prepared again: %v", err)
+	}
+	if _, err := read.Step(); err == nil || errors.Is(err, ErrGuarded) {
+		t.Errorf("a read the program refused: %v", err)
+	}
+}
+
+// RollbackUnasked ends a transaction whose ROLLBACK the program refuses,
+// and the program is not asked about it.
+func TestRollbackUnasked(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "x.db"))
+	if err := c.Exec("CREATE TABLE t(a)"); err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if op == actTransaction {
+			asked = append(asked, a)
+			if a == "ROLLBACK" {
+				return authDeny, nil
+			}
+		}
+		return authOK, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Exec("BEGIN; INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Exec("ROLLBACK"); err == nil || c.AutoCommit() {
+		t.Fatalf("a refused ROLLBACK: %v, in a transaction %v", err, !c.AutoCommit())
+	}
+	asked = nil
+	if err := c.RollbackUnasked(); err != nil {
+		t.Fatal(err)
+	}
+	if !c.AutoCommit() || len(asked) != 0 {
+		t.Fatalf("in a transaction %v, asked %v", !c.AutoCommit(), asked)
+	}
+	if got := mustOne(t, c, "SELECT count(*) FROM t"); got != "0" {
+		t.Errorf("%s rows after the rollback", got)
+	}
+	// The program is asked again after it.
+	if err := c.Exec("BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Exec("ROLLBACK"); err == nil || len(asked) != 2 {
+		t.Fatalf("ROLLBACK after: %v, asked %v", err, asked)
+	}
+	if err := c.RollbackUnasked(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// SetLimit sets a limit as sqlite3_limit does, with SQLite's floor for
+// SQLITE_LIMIT_LENGTH.
+func TestSetLimit(t *testing.T) {
+	c := open(t, ":memory:")
+	const length, sqlLength = 0, 1
+	if n, err := c.SetLimit(sqlLength, 20); err != nil || n != 20 || c.Limit(sqlLength) != 20 {
+		t.Fatalf("SQL length %d %v", n, err)
+	}
+	if _, _, err := c.Prepare("SELECT 1 + 2 + 3 + 4 + 5 + 6"); err == nil {
+		t.Error("a statement past the SQL length prepared")
+	}
+	if n, err := c.SetLimit(length, 5); err != nil || n != 30 {
+		t.Errorf("length 5 gives %d %v", n, err)
+	}
+	if _, err := c.SetLimit(length, -1); err == nil {
+		t.Error("a negative limit was taken")
+	}
+}
+
+// SetDefensive turns defensive mode on: PRAGMA writable_schema=ON then
+// does nothing.
+func TestSetDefensive(t *testing.T) {
+	c := open(t, ":memory:")
+	if c.Defensive() {
+		t.Fatal("defensive at first")
+	}
+	if err := c.SetDefensive(); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Defensive() {
+		t.Fatal("not defensive")
+	}
+	if err := c.Exec("PRAGMA writable_schema=ON"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOne(t, c, "PRAGMA writable_schema"); got != "0" {
+		t.Errorf("writable_schema %s", got)
+	}
+}
+
+// PageSize and WALAutoCheckpoint read what the PRAGMAs read, the second
+// also while the driver has the automatic checkpoints, and
+// SetWALAutoCheckpoint sets what the PRAGMA sets.
+func TestSettingsRead(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "x.db"))
+	if err := c.Exec("PRAGMA page_size=8192; PRAGMA journal_mode=WAL; CREATE TABLE t(a)"); err != nil {
+		t.Fatal(err)
+	}
+	if n := c.PageSize(); n != 8192 || mustOne(t, c, "PRAGMA page_size") != "8192" {
+		t.Errorf("page size %d", n)
+	}
+	read := func() string {
+		n, err := c.WALAutoCheckpoint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strconv.Itoa(n)
+	}
+	if got, want := read(), mustOne(t, c, "PRAGMA wal_autocheckpoint"); got != want || got != "1000" {
+		t.Errorf("wal_autocheckpoint %s, the PRAGMA %s", got, want)
+	}
+	if err := c.SetWALAutoCheckpoint(77); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), mustOne(t, c, "PRAGMA wal_autocheckpoint"); got != want || got != "77" {
+		t.Errorf("wal_autocheckpoint %s, the PRAGMA %s", got, want)
+	}
+	if n, ok := c.TakeAutoCheckpoint(); !ok || n != 77 {
+		t.Fatalf("taken %d %v", n, ok)
+	}
+	if got, want := read(), mustOne(t, c, "PRAGMA wal_autocheckpoint"); got != want || got != "77" {
+		t.Errorf("taken: wal_autocheckpoint %s, the PRAGMA %s", got, want)
+	}
+	if err := c.SetWALAutoCheckpoint(0); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := read(), mustOne(t, c, "PRAGMA wal_autocheckpoint"); got != want || got != "0" {
+		t.Errorf("wal_autocheckpoint %s, the PRAGMA %s", got, want)
+	}
+}
+
+// ResetSchema makes the connection read the schema again: a limit on what
+// a schema holds, set after it was read, then holds.
+func TestResetSchema(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "x.db"))
+	if err := c.Exec("CREATE TABLE a(x); CREATE TABLE b(x); CREATE TABLE d(x)"); err != nil {
+		t.Fatal(err)
+	}
+	const schema = 13
+	if _, err := c.SetLimit(schema, 2); err != nil {
+		t.Fatal(err)
+	}
+	// The schema was read before the limit.
+	if got := mustOne(t, c, "SELECT count(*) FROM a"); got != "0" {
+		t.Fatal(got)
+	}
+	if err := c.ResetSchema(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := one(t, c, "SELECT count(*) FROM a"); err == nil {
+		t.Error("a schema past the limit was read")
+	}
+}

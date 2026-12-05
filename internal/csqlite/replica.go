@@ -47,11 +47,19 @@ func (c *Conn) SetGuard(on bool) {
 	}
 }
 
-// guardErr is the error of a statement goClassify refused, or nil.
+// guardErr is the error of a statement goClassify refused, or nil. The
+// refusal is taken as it is read, on the path of an error: Exec and Prepare
+// clear the word, a Step does not, and a refusal it left must not be the
+// error of a later step that the authorizer of the program refused.
 func (c *Conn) guardErr(r int32) error {
-	if r == OK || *(*int32)(at(c.classifyWord()))&guarded == 0 {
+	if r == OK {
 		return nil
 	}
+	w := (*int32)(at(c.classifyWord()))
+	if *w&guarded == 0 {
+		return nil
+	}
+	*w &^= guarded
 	return &Error{code: int(r), msg: guardedMsg, err: ErrGuarded}
 }
 
