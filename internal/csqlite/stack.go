@@ -85,8 +85,10 @@ type stack struct {
 	// auth is the authorizer of the connection, nil for none
 	// (Conn.SetAuthorizer). authErr is the first error or panic of it
 	// during the call of C running now, which denied a statement, until the
-	// error of the call is made (errOf). Only the goroutine that runs the C
-	// touches them.
+	// error of the call is made (errOf). It is nil while auth is: only an
+	// authorizer sets it, and SetAuthorizer clears it, so a call on a
+	// connection with none has nothing to clear. Only the goroutine that
+	// runs the C touches them.
 	auth    Authorizer
 	authErr error
 	// open holds the handles of the files SQLite opened for the connection

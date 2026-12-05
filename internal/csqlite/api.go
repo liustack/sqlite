@@ -401,8 +401,10 @@ func (c *Conn) Exec(sql string) error {
 	if err := c.brokenErr(); err != nil {
 		return err
 	}
-	c.st.authErr = nil
 	if c.st.auth != nil {
+		// An error of the authorizer left from the call before is not this
+		// call's (errOf). With no authorizer there is none (stack.authErr).
+		c.st.authErr = nil
 		c.setOwn(true)
 		defer c.setOwn(false)
 	}
@@ -482,11 +484,16 @@ func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 	}
 	w := (*int32)(at(c.classifyWord()))
 	*w = 0
-	c.st.authErr = nil
-	// The host's own statement is prepared marked, and steps so (Step).
-	marked := own && c.st.auth != nil
-	if marked {
-		c.setOwn(true)
+	marked := false
+	if c.st.auth != nil {
+		// An error of the authorizer left from the call before is not this
+		// prepare's (errOf). With no authorizer there is none
+		// (stack.authErr).
+		c.st.authErr = nil
+		// The host's own statement is prepared marked, and steps so (Step).
+		if marked = own; marked {
+			c.setOwn(true)
+		}
 	}
 	r := int32(sqlite3_prepare_v2(a.top, c.db, z, uintptr(len(sql)), pStmt, pTail))
 	kind := *w
