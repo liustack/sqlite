@@ -1161,6 +1161,15 @@ func (c *conn) cached(sql string) (*stmt, error) {
 	return s, nil
 }
 
+// dropCached lets go of the statements c keeps for the queue (cached).
+// None of them runs: a batch is over.
+func (c *conn) dropCached() {
+	for k, s := range c.cache {
+		s.Close()
+		delete(c.cache, k)
+	}
+}
+
 // controlFault is nil but in tests (fault_test.go), which set it to make a
 // statement of execCached fail as one could: a ROLLBACK the connection could
 // not prepare for want of memory leaves the transaction open.

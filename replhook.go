@@ -326,6 +326,10 @@ func bind(driverConn any) (path string, onClose func(f func() error) (remove fun
 	if !ok {
 		return "", nil, errors.New("sqlite: not a connection of this driver: a database opened with sqlite.Open, or sql.Open(\"sqlite\", ...), can be replicated")
 	}
+	if c.connector.opts.auth != nil {
+		// Its SQL would meet the program's rules.
+		return "", nil, errRuled("replica.Start")
+	}
 	if c.wl == nil {
 		return "", nil, errors.New("sqlite: a database in memory or temporary cannot be replicated")
 	}
@@ -420,10 +424,17 @@ func (c *conn) syncAttached() error {
 	}
 	c.attached = kept
 	for _, schema := range detach {
-		if err := c.c.Exec(`DETACH "` + strings.ReplaceAll(schema, `"`, `""`) + `"`); err != nil {
-			// Right after ATTACH, which only read the schema of the file,
-			// only a failure of SQLite itself (memory, I/O) stops DETACH,
-			// and that retires c.
+		// Right after ATTACH, which only read the schema of the file, a
+		// failure of SQLite itself (memory, I/O), a limit or the authorizer
+		// of the program stops DETACH. An authorizer that ignores it makes
+		// it nothing, with no error, so what tells is the schema. A file
+		// left attached retires c, which runs nothing more and is closed: in
+		// a transaction, that rolls the transaction back (tx.end).
+		err := c.c.Exec(`DETACH "` + strings.ReplaceAll(schema, `"`, `""`) + `"`)
+		if schemas, _ := c.c.Attachments(); err == nil && slices.Contains(schemas, schema) {
+			err = errors.New("sqlite: DETACH " + schema + " left it attached")
+		}
+		if err != nil {
 			c.bad = true
 			errs = append(errs, err)
 		}
