@@ -782,3 +782,19 @@ func TestOwnMarkEndsWithItsCall(t *testing.T) {
 		}
 	}
 }
+
+// The driver prepares a statement that reads PRAGMA wal_autocheckpoint a
+// second time (Conn.prepare), and so asks again. A denial gives the same
+// error as with one prepare.
+func TestAuthorizerWALAutocheckpointDenied(t *testing.T) {
+	errNo := errors.New("no")
+	db := fOpen(t, "file:"+mPath(t), WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		if a == ActionPragma && arg3 == "wal_autocheckpoint" {
+			return AuthDeny, errNo
+		}
+		return AuthAllow, nil
+	}))
+	if _, err := db.Query(`PRAGMA wal_autocheckpoint`); !isAuth(err) || !errors.Is(err, errNo) {
+		t.Errorf("PRAGMA wal_autocheckpoint: %v", err)
+	}
+}

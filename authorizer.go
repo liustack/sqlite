@@ -35,10 +35,11 @@ import (
 // error: the connection stays good.
 //
 // SQLite may prepare a statement again before it runs it, when the schema
-// changed, and asks again then. It also asks about the statements it
-// prepares for one, as it prepares it or as it runs: R*Tree and FTS5 read
-// and write their tables so, and a table such as pragma_table_info runs
-// its PRAGMA.
+// changed, and asks again then. The driver may also prepare a statement
+// twice (one that reads PRAGMA wal_autocheckpoint), which asks twice. It
+// also asks about the statements it prepares for one, as it prepares it or
+// as it runs: R*Tree and FTS5 read and write their tables so, and a table
+// such as pragma_table_info runs its PRAGMA.
 //
 // The only statements it is not asked about are the driver's own, and of
 // those only what the statement itself does: BEGIN, COMMIT and ROLLBACK,

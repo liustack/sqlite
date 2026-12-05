@@ -468,7 +468,10 @@ func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 		// SQLite codes what PRAGMA wal_autocheckpoint reads into the
 		// statement as it prepares it, and reads 0 while the automatic
 		// checkpoints are taken from it (TakeAutoCheckpoint). So the
-		// statement is prepared once more with SQLite's own in place.
+		// statement is prepared once more with SQLite's own in place. The
+		// authorizer is asked again, also when it denied the first: it
+		// gives the same answer, so the error is the same (the first
+		// error of the call is kept, host_authorize).
 		if p := *(*uintptr)(at(pStmt)); r == OK && p != 0 {
 			sqlite3_finalize(a.top, p)
 		}
