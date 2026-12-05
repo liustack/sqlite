@@ -260,14 +260,10 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	conn.waitCtx, conn.settingUp = nil, false
 	if err != nil {
 		err = ctxErr(ctx, err)
-		cc.Close()
-		conn.forgetLocks()
-		if conn.wl != nil {
-			closeWriteLock(conn.wl, conn)
-		}
-		for _, a := range conn.attached {
-			dropAttachment(a.l)
-		}
+		// Ended as any connection is: a PRAGMA of the DSN that failed with a
+		// write transaction open holds the write lock, which goes back once
+		// SQLite holds nothing of the file.
+		conn.Close()
 		return nil, err
 	}
 	return conn, nil
