@@ -411,3 +411,33 @@ func TestAuthErrTakenByGuard(t *testing.T) {
 	}
 	later("Step")
 }
+
+// On a replicated database the guard's refusal wins over every answer of the
+// program, IGNORE included: an IGNORE would skip the PRAGMA with no error,
+// and the program would think the checkpoint ran.
+func TestGuardWinsOverIgnore(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "x.db"))
+	if err := c.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if op == actPragma {
+			return authIgnore, nil
+		}
+		return authOK, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.SetGuard(true)
+	defer c.SetGuard(false)
+	if err := c.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, ErrGuarded) {
+		t.Errorf("PRAGMA wal_checkpoint ignored by the program: %v", err)
+	}
+	s, _, err := c.Prepare("PRAGMA wal_autocheckpoint=100")
+	if s != nil {
+		s.Finalize()
+	}
+	if !errors.Is(err, ErrGuarded) {
+		t.Errorf("PRAGMA wal_autocheckpoint=100 ignored by the program: %v", err)
+	}
+}
