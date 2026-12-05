@@ -179,7 +179,10 @@ func TestConsumeDeadHoldEnded(t *testing.T) {
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		got <- *m
 		return nil
-	}, Dead(), MaxAttempts(3), rs.option())
+	}, Dead(), MaxAttempts(3), OnError(func(err error) {
+		time.Sleep(50 * time.Millisecond) // slow, as an OnError may be
+		rs.add(err)
+	}))
 	if m := recv(t, got, "the message whose hold ended is handled"); m.ID != ended || m.Attempt != 2 || m.Error != "failed" {
 		t.Fatalf("handled %+v, want message %d at attempt 2 with why it died", m, ended)
 	}
@@ -189,6 +192,9 @@ func TestConsumeDeadHoldEnded(t *testing.T) {
 	if r := deadRowOf(t, db, last); r.state != stateDead || r.deadAttempt != 3 || r.runAt != never || r.err != "failed" {
 		t.Fatalf("the message taken for the last time: %+v, want it given up with why it died", r)
 	}
+	// Told in the goroutine of Consume once the handlers of the take started:
+	// the handler, and the write of its result, may be done first.
+	rs.wait(t, 1, "OnError hears of the message given up")
 	want := fmt.Sprintf(`dead queue=jobs sub= id=%d attempt=3 error=%q`, last, deadTakenOut)
 	if l := rs.lines(); len(l) != 1 || l[0] != want {
 		t.Fatalf("records: %q, want %q", l, want)

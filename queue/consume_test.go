@@ -635,6 +635,14 @@ func (r *reports) add(err error) {
 	r.mu.Unlock()
 }
 
+// wait waits up to 5 seconds for OnError to have got n errors, as it gets
+// a *DatabaseError and a *StuckError in a goroutine of its own, and some
+// *MessageError in a goroutine other than the one the test waits for.
+func (r *reports) wait(t *testing.T, n int, what string) {
+	t.Helper()
+	eventually(t, 5*time.Second, what, func() bool { return len(r.errors()) >= n })
+}
+
 // errors gives what OnError got so far.
 func (r *reports) errors() []error {
 	r.mu.Lock()
@@ -2426,6 +2434,7 @@ func TestResultNotWritten(t *testing.T) {
 		}
 		// The result failed for a second, each 50ms at most: OnError got the
 		// first, and none of the others within errorEvery.
+		rs.wait(t, 1, "OnError gets the first result that failed")
 		time.Sleep(200 * time.Millisecond)
 		if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Op != "result" || errs[0].Skipped != 0 {
 			t.Fatalf("OnError got %v, want the first result that failed", errs)
