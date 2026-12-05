@@ -1,4 +1,4 @@
-<!-- translatedFrom: 94c740202b90 -->
+<!-- translatedFrom: 0ac88a7de60e -->
 # 上游
 
 [English](upstream.md) · 简体中文
@@ -13,10 +13,11 @@
 
 1. 从 https://sqlite.org/download.html 复制 amalgamation zip 的 `PRODUCT` 那一行，里面有版本号、路径（带年份）和 SHA3-256。
 2. 把它们填进 `engine/vendor.sh` 开头的 `version`、`year` 和 `zip_sha3`，然后运行它。脚本会下载并校验 zip、复制 `sqlite3.c` 和 `sqlite3.h`，并写出 `engine/SQLITE.sha256`。接着把同一版本源码 zip（`sqlite-src-*.zip`）的 SHA3-256 填进 `scripts/fuzzdata.go` 的 `srcSHA3`，运行它拉取该版本的 fuzz 用例（见 [testing.md](testing.md#sqlites-fuzz-cases)）。最后把 `scripts/slt.sh` 的 `checkin` 更新到 SQL Logic Test 最新的 check-in（https://sqlite.org/sqllogictest/timeline），它会合入 SQLite 的每个版本。
-3. 看发布说明里有没有编译选项变化，并对照检查 `engine/sqlite.c`。检查 `engine/os.c` 用到的三处 SQLite 内部实现：
+3. 看发布说明里有没有编译选项变化，并对照检查 `engine/sqlite.c`。检查 `engine/os.c` 用到的这几处 SQLite 内部实现：
    - `sqlite3OomFault`：确认它仍然设置 `mallocFailed`，且语句仍然因此中止。
    - `db->nVTrans`：确认它仍然统计当前打开事务里的虚表个数。
    - `db->pParse`、`pToplevel` 和 `pOuterParse`（goNested）：确认触发器语句体仍然通过 `pToplevel` 链到所属语句，在准备另一条语句时准备的语句仍然通过 `pOuterParse` 链到外层语句。
+   - `sqlite3ResetAllSchemasOfConnection`（go_reset_schema）：确认下一条语句仍然会重新读连接的每个 schema，读的时候按连接当时的上限检查（`TestResetSchema`）。
 
    `stmt.go` 的 `bind` 会清空 SQLite 重新准备过的语句，用来绕开 3.54.1 的一个 bug，该 bug 已在 SQLite check-in 836eec040f 修复。新版本包含这个 check-in 后，这段清空可以删掉，且 `TestStmtPreparedAgainFollowsArguments` 必须仍然通过。
 4. 重新训练 profile（`engine/pgo/train.sh`，见 [profile](#profile)）。

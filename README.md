@@ -294,6 +294,55 @@ Full-text search ([FTS5](https://sqlite.org/fts5.html)), the spatial index ([R*T
 
 The driver registers as `sqlite`, as modernc.org/sqlite and glebarez/go-sqlite do, so a program that imports one of them as well panics at start.
 
+### Rules for the SQL a connection runs
+
+SQLite's own controls on what SQL may do are options too, set on every connection of the database:
+
+```go
+agent, err := sqlite.Open("app.db",
+	sqlite.WithInit(attachAux),                // your setup, before the rules
+	sqlite.WithAuthorizer(rules),              // sqlite3_set_authorizer
+	sqlite.WithLimit(sqlite.LimitAttached, 0), // sqlite3_limit
+	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
+
+func attachAux(ctx context.Context, c sqlite.InitConn) error {
+	_, err := c.ExecContext(ctx, "ATTACH ? AS aux", "aux.db")
+	return err
+}
+
+func rules(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite.AuthResult, error) {
+	switch {
+	case action == sqlite.ActionSelect, action == sqlite.ActionRead, action == sqlite.ActionFunction,
+		sqlite.NeededByDriver(action, arg3, arg4):
+		return sqlite.AuthAllow, nil
+	}
+	return sqlite.AuthDeny, nil
+}
+```
+
+- `WithInit`: `attachAux` runs once on each new connection, after the driver set it up and before the three below hold, so nothing it runs is asked about or limited. Here it attaches a second file, and the limit then keeps the SQL from attaching any more. An error, a panic or a transaction it leaves open fails the open of the connection. It is not a transaction: what it wrote and committed before an error stays. Use the `InitConn` it gets only inside it: its calls fail once it returns.
+- `WithAuthorizer`: SQLite calls `rules` as it prepares each statement, once for each table, column, function, PRAGMA and the like the statement uses, and `rules` allows, denies or ignores each. Here the connection only reads. One for each database.
+- `WithLimit`: one of SQLite's [run-time limits](https://sqlite.org/limits.html), here no `ATTACH` at all.
+- `WithDefensive`: SQL can no longer corrupt the database on purpose, as with `PRAGMA writable_schema=ON`.
+
+Open the database with these options for the SQL they are for, and keep your program's own `*sql.DB` of the same file for the rest: `replica.Start` and `queue.New` need one without an authorizer, and refuse one with. `sqlite.Register` does not take these options.
+
+#### Things to know
+
+The driver promises nothing about security with these options. They are SQLite's interfaces, not a sandbox: the rules are your program's own, and so is what they let through. Read SQLite's advice for SQL you do not trust, at [sqlite.org/security.html](https://sqlite.org/security.html), before you write them. SQLite itself leaves these gaps, and no rule closes them:
+
+- `mode=ro` does not stop `ATTACH`. A connection that only reads can still open another file, so deny `ActionAttach` or set `LimitAttached` to 0. The limit alone, with no authorizer, keeps the writes of the database merging (below).
+- The columns compared through `USING` or `NATURAL JOIN` are not reported to the authorizer. A join can still compare a column your rules deny, or read as NULL.
+- The function calls of a generated column are asked about only when the `CREATE TABLE` that holds it runs. They are not asked about when SQLite reads the schema of a table that exists, when a statement reads the column, or when `ALTER TABLE ... ADD COLUMN` adds one. So a table made before the rules, or by another program, calls its functions whatever your rules say, and so does a column added by rules that allow `ActionAlterTable`. `PRAGMA trusted_schema=OFF` (`_pragma=trusted_schema(0)` in the name) still refuses a function not marked `Innocuous` in the schema, but it refuses the whole database: SQLite then cannot read the schema, and every statement that uses one of its tables fails with `malformed database schema`.
+
+And these follow from how SQLite and the driver ask:
+
+- Everything SQLite prepares beneath a statement is asked about too: the triggers a write fires, the tables a view reads, what FTS5 and R*Tree read and write in their own tables. FTS5 runs `PRAGMA data_version` itself while it evaluates `MATCH`, so rules that deny every PRAGMA make every `MATCH` fail.
+- `BeginTx`, `Commit` and `Rollback` are asked about as `ActionTransaction`, with `arg3` `BEGIN`, `COMMIT` or `ROLLBACK`. Rules that deny them make transactions fail. `sqlite.NeededByDriver` says what to allow: transactions, and the read of `data_version`. Allowing transactions lets the SQL begin and end them too: a `BEGIN` it runs takes no write lock until the transaction writes, and a write transaction it opened holds the write lock of the file, and keeps the writers of every connection waiting, until it ends or its connection goes back to the pool.
+- When a transaction is left open, the driver ends it with a `ROLLBACK` the authorizer is not asked about: a connection that goes back to the pool in a transaction, a `Commit` that failed, a `Rollback` the rules refused (the call still gets the refusal). That is the only statement it is not asked about, so no rule can keep a transaction, or the write lock, past a call. A `COMMIT` the rules ignore runs as nothing, and `Commit` fails and rolls back. A `COMMIT` or `RELEASE` the SQL runs itself, and the rules ignore, runs as nothing, as in plain SQLite.
+- The authorizer may be asked about one statement more than once: SQLite prepares a statement again after the schema changed, and the driver prepares some twice. A statement the driver kept ([docs/query-cache.md](docs/query-cache.md)) is not asked about again when it runs again. So give the same answer for the same arguments, always.
+- The connections of a database with an authorizer never merge their writes ([group commit](docs/group-commit.md)): each write still waits its turn for the write lock, and commits on its own, which is slower when many write at once. Limits and defensive mode keep them merging, but for `LimitVDBEOp`.
+
 ## What changes for you
 
 - **No C anywhere.** `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build` from a Mac works, and the binary runs in a `scratch` image.

@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: 7bcbb1cdda15
+translatedFrom: 56d9123a8fe9
 ---
 
 # 合并提交的规则
@@ -41,11 +41,13 @@ translatedFrom: 7bcbb1cdda15
 
 ## 二、哪些连接能互相代跑
 
-5. **只有同一个文件、同一个合并 key 的连接才会合批代跑。** key 由规范化后的文件名和 URI 参数、按顺序的 `_pragma` 设置，以及 Go 函数和虚表模块的那一组构成（`sqlite.go` 的 `NewConnector`）。DSN 相同、用同一批 `Register` 建的两个连接器共用一个 key。用 `NewConnector(dsn, opts...)` 自带选项的连接器有自己的 key。注册在建连接器那一刻读取，之后的 `Register` 不改变已有的连接器。代跑的连接必须有调用方连接的一切，语句才能得到同样的结果。
+5. **只有同一个文件、同一个合并 key 的连接才会合批代跑。** key 由规范化后的文件名和 URI 参数、按顺序的 `_pragma` 设置，以及 Go 函数和虚表模块的那一组构成（`sqlite.go` 的 `NewConnector`）。DSN 相同、用同一批 `Register` 建的两个连接器共用一个 key。用 `NewConnector(dsn, opts...)` 自带选项的连接器有自己的 key。注册在建连接器那一刻读取，之后的 `Register` 不改变已有的连接器。代跑的连接必须有调用方连接的一切，语句才能得到同样的结果。连接器的上限和 defensive 模式（`WithLimit`、`WithDefensive`）是它自己的选项，所以合并的语句碰到的和单独跑时一样，它的连接照样合并。
 6. **永久退出合并的连接**（不把语句交进队列，也不替别人跑）：
    - 准备过会改连接的语句：ATTACH、DETACH、建或删临时对象，或者带参数的 PRAGMA。带参数的 PRAGMA 即使只写文件也算，比如 `user_version=1`、`journal_mode=WAL`。例外是只读表或索引的那些（`table_info`、`table_xinfo`、`index_info`、`index_xinfo`、`index_list`、`foreign_key_list`、`foreign_key_check`、`integrity_check`、`quick_check`），`optimize`，以及不带 schema 或带 `main.` 的 `wal_checkpoint` 和 `table_list`。从准备那一刻算，不管它有没有执行、准备有没有成功
    - 以只读方式打开
    - DSN 里打开了 `defer_foreign_keys`（SQLite 每个事务结束会关掉它，同一 DSN 的连接因此不一样）
+   - 连接器带 authorizer（`WithAuthorizer`），它可能拒绝一批里的语句，或者带 `LimitVDBEOp`，超过它 SQLite 会把语句当成内存不足报错，结束别人的那一批
+   - `WithInit` 还在跑、规则还没设好的连接
 7. **暂时不能合并的连接**，状态结束后恢复：在事务中的连接（包括只读事务，以及还没读完的查询持有的读快照）。有语句没跑完的连接（行还没读到底，包括不读表、不持有事务的查询，比如 `SELECT 1`）照样把自己的语句交给队列，但不替别人跑。这些行的 context 一结束就会打断这个连接，而 SQLite 要等连接上没有语句在跑才清掉这个中断，在那之前它会打断别人的语句，哪怕那些调用方自己的 context 没有结束。已关闭、已出错或已失效的连接不替别人跑，返回过 `SQLITE_NOMEM`、`SQLITE_IOERR` 或 `SQLITE_FULL` 的连接也不替别人跑（见 [architecture.zh-CN.md](architecture.zh-CN.md#内存不足io-错误磁盘满之后)）。
 
 ## 三、一批怎么跑
