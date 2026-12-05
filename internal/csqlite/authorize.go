@@ -32,16 +32,33 @@ const (
 // goClassify after it sorted each statement: about every statement of
 // Prepare, and every statement SQLite prepares for one, as it prepares it
 // or as it runs. About those of PrepareOwn and Exec it is not asked, only
-// about what SQLite does beneath them (PrepareOwn). Set it once, while
-// the connection keeps no statement: it does not make SQLite prepare the
-// statements of the connection again.
-func (c *Conn) SetAuthorizer(f Authorizer) {
+// about what SQLite does beneath them (PrepareOwn). Like
+// sqlite3_set_authorizer, it expires every statement of the connection
+// (expire), so that each is prepared again, and asked about, before it
+// next runs: also those SQLite's own virtual tables keep, which the host
+// does not see.
+func (c *Conn) SetAuthorizer(f Authorizer) error {
+	if err := c.brokenErr(); err != nil {
+		return err
+	}
 	c.st.auth = f
 	var v int32
 	if f != nil {
 		v = askOn
 	}
 	*(*int32)(at(c.classifyWord() + askOffset)) = v
+	return c.expire()
+}
+
+// expire expires every statement of the connection, as
+// sqlite3_set_authorizer does (sqlite3ExpirePreparedStatements): SQLite
+// prepares each again in its next sqlite3_step, under the authorizer and
+// the limits the connection has then. The statements R*Tree and FTS5
+// prepared and keep are among them. sqlite3_limit expires nothing, and
+// SQLite has no other call that expires them all, so this installs
+// goClassify again, with the same word.
+func (c *Conn) expire() error {
+	return c.err(int(int32(go_classify(c.sp, c.db, c.classifyWord()))))
 }
 
 // setOwn marks, or no longer marks, what SQLite prepares from now on as
@@ -97,7 +114,12 @@ func authorize(f Authorizer, op int, a, b, db, trigger string) (r int, err error
 }
 
 // SetLimit sets the run-time limit id of the connection to n
-// (sqlite3_limit): SQLite lowers n to the most it was built with.
+// (sqlite3_limit): SQLite lowers n to the most it was built with. It
+// expires every statement of the connection (expire), so that each is
+// prepared again under the limit before it next runs: sqlite3_limit
+// itself leaves them as they are, and the limits on what a statement may
+// be (its length, its program, its columns) are checked as it is
+// prepared.
 func (c *Conn) SetLimit(id, n int) error {
 	if err := c.brokenErr(); err != nil {
 		return err
@@ -108,7 +130,7 @@ func (c *Conn) SetLimit(id, n int) error {
 		return fmt.Errorf("csqlite: limit %d: %d is not from 0 to %d", id, n, math.MaxInt32)
 	}
 	sqlite3_limit(c.sp, c.db, uintptr(id), uintptr(n))
-	return nil
+	return c.expire()
 }
 
 // dbConfigDefensive is SQLITE_DBCONFIG_DEFENSIVE (sqlite3.h).

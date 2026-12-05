@@ -21,10 +21,12 @@ import (
 func TestAuthorizerOwnStatements(t *testing.T) {
 	c := open(t, ":memory:")
 	var seen []int
-	c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
 		seen = append(seen, op)
 		return 0, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.Exec("CREATE TABLE t(x)"); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +104,7 @@ func TestAuthorizerBeneathOwn(t *testing.T) {
 	}
 	c := open(t, path)
 	var asked []string
-	c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
 		asked = append(asked, a+" "+trigger)
 		switch {
 		case a == "secret",
@@ -110,7 +112,9 @@ func TestAuthorizerBeneathOwn(t *testing.T) {
 			return 1, nil // SQLITE_DENY
 		}
 		return 0, nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	isAuth := func(err error) bool {
 		var e *Error
 		return errors.As(err, &e) && e.Code() == sqliteAuth
@@ -164,5 +168,54 @@ func TestAuthorizerBeneathOwn(t *testing.T) {
 		if err := c.Exec("ROLLBACK"); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// SetAuthorizer expires the statements of the connection, as
+// sqlite3_set_authorizer does: one prepared before is prepared again, and
+// asked about, before it next runs, and one of the host's own prepared
+// before stays its own, not asked about. SetLimit expires them too, so
+// that the limit holds for them.
+func TestSetAuthorizerExpires(t *testing.T) {
+	c := open(t, ":memory:")
+	if err := c.Exec("CREATE TABLE t(x)"); err != nil {
+		t.Fatal(err)
+	}
+	user, _, err := c.Prepare("SELECT x FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer user.Finalize()
+	own, _, err := c.PrepareOwn("SELECT x FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer own.Finalize()
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if op == 20 { // SQLITE_READ
+			return 1, nil // SQLITE_DENY
+		}
+		return 0, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := user.Step(); err == nil {
+		t.Error("a statement prepared before the authorizer ran without it")
+	}
+	if _, err := own.Step(); err != nil {
+		t.Errorf("an own statement prepared before the authorizer: %v", err)
+	}
+
+	d := open(t, ":memory:")
+	s, _, err := d.Prepare("SELECT 1 + 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finalize()
+	if err := d.SetLimit(1, 5); err != nil { // SQLITE_LIMIT_SQL_LENGTH
+		t.Fatal(err)
+	}
+	if _, err := s.Step(); err == nil {
+		t.Error("a statement prepared before a limit ran past it")
 	}
 }

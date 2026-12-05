@@ -351,3 +351,102 @@ func TestInitGroupCommit(t *testing.T) {
 		t.Errorf("%d batch commits of %d statements, want 1 of %d", c, m, writers)
 	}
 }
+
+// The statements FTS5 and R*Tree prepare and keep while the init uses their
+// tables are prepared again under the rules and the limits once they hold,
+// as sqlite3_set_authorizer has SQLite do: a connection whose init used the
+// tables is held to the rules as one whose init touched nothing.
+func TestInitKeptStatementsMeetRules(t *testing.T) {
+	p := mPath(t)
+	plain := fOpen(t, "file:"+p)
+	mExec(t, plain, `CREATE VIRTUAL TABLE search USING fts5(body);
+		INSERT INTO search(body) VALUES ('alpha beta'), ('gamma');
+		CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1);
+		INSERT INTO rt VALUES (1, 0, 1)`)
+	used := WithInit(func(ctx context.Context, c driver.ExecerContext) error {
+		for _, q := range []string{
+			`SELECT body FROM search WHERE search MATCH 'alpha'`,
+			`INSERT INTO search(body) VALUES ('delta')`,
+			`SELECT id FROM rt WHERE x0 < 1`,
+			`INSERT INTO rt(x0, x1) VALUES (1, 2)`,
+		} {
+			if _, err := c.ExecContext(ctx, q, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	untouched := WithInit(func(context.Context, driver.ExecerContext) error { return nil })
+
+	// No PRAGMA, and no write of a shadow table: a MATCH runs PRAGMA
+	// data_version, a write of FTS5 or R*Tree writes its shadow tables.
+	rules := func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		switch a {
+		case ActionPragma:
+			return AuthDeny, nil
+		case ActionInsert, ActionUpdate, ActionDelete:
+			if arg3 != "search" && arg3 != "rt" {
+				return AuthDeny, nil
+			}
+		}
+		return AuthAllow, nil
+	}
+	for _, q := range []string{
+		`SELECT body FROM search WHERE search MATCH 'alpha'`,
+		`INSERT INTO search(body) VALUES ('epsilon')`,
+		`INSERT INTO rt(x0, x1) VALUES (2, 3)`,
+	} {
+		for name, init := range map[string]Option{"untouched": untouched, "used": used} {
+			db := fOpen(t, "file:"+p, init, WithAuthorizer(rules))
+			db.SetMaxOpenConns(1)
+			var err error
+			if strings.HasPrefix(q, "SELECT") {
+				var s string
+				err = db.QueryRow(q).Scan(&s)
+			} else {
+				_, err = db.Exec(q)
+			}
+			if !isAuth(err) {
+				t.Errorf("init %s, rules: %s: %v, want SQLITE_AUTH", name, q, err)
+			}
+		}
+	}
+
+	// A limit on the length of SQL that a write of R*Tree passes and the
+	// SQL R*Tree prepares for its shadow tables does not.
+	const write = `INSERT INTO rt(x0, x1) VALUES (5, 6)`
+	for name, init := range map[string]Option{"untouched": untouched, "used": used} {
+		db := fOpen(t, "file:"+p, init, WithLimit(LimitSQLLength, len(write)))
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec(write); err == nil {
+			t.Errorf("init %s, limit: %s ran", name, write)
+		}
+	}
+}
+
+// The driver's own statements that the init made it keep (the BEGIN and
+// COMMIT of a write) stay its own once the rules hold: SQLite prepares
+// them again then, and the rules are not asked about them.
+func TestInitOwnStatementsStayOwn(t *testing.T) {
+	p := mPath(t)
+	plain := fOpen(t, "file:"+p)
+	mExec(t, plain, `CREATE TABLE t(x)`)
+	noTransactions := func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		if a == ActionTransaction || a == ActionSavepoint {
+			return AuthDeny, nil
+		}
+		return AuthAllow, nil
+	}
+	db := fOpen(t, "file:"+p, WithInit(func(ctx context.Context, c driver.ExecerContext) error {
+		_, err := c.ExecContext(ctx, `INSERT INTO t VALUES (1)`, nil)
+		return err
+	}), WithAuthorizer(noTransactions))
+	db.SetMaxOpenConns(1)
+	mExec(t, db, `INSERT INTO t VALUES (2)`)
+	if _, err := db.Exec(`BEGIN`); !isAuth(err) {
+		t.Errorf("BEGIN of the program: %v, want SQLITE_AUTH", err)
+	}
+	if got := fString(t, plain, `SELECT group_concat(x) FROM t`); got != "1,2" {
+		t.Errorf("rows %q", got)
+	}
+}

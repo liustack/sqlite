@@ -269,12 +269,6 @@ const (
 	// mayWrite: the statement may write though sqlite3_stmt_readonly says it
 	// does not (PRAGMA optimize, which runs ANALYZE inside it).
 	mayWrite = 32
-	// ownStep is the host's: the statement is the host's own on a
-	// connection with an authorizer (PrepareOwn). It steps marked so
-	// (setOwn), so that the authorizer is not asked about it when SQLite
-	// prepares it again, and is asked about what SQLite prepares as it runs
-	// (a pragma table runs its PRAGMA, FTS5 writes its tables).
-	ownStep = 1 << 30
 )
 
 // Spent says SQLite ran out of memory, failed to read or write a file or
@@ -415,7 +409,7 @@ func (c *Conn) Prepare(sql string) (s *Stmt, tail string, err error) {
 // PrepareOwn is Prepare for a statement of the host's own (a BEGIN, a
 // PRAGMA it reads, the SQL of the queue): the authorizer is not asked about
 // what the statement does itself, now or when SQLite prepares it again in
-// Step (ownStep). It is asked about everything SQLite does beneath it: the
+// Step, also after the authorizer was set (Step). It is asked about everything SQLite does beneath it: the
 // bodies of triggers, the views it reads, what a virtual table prepares as
 // it connects, and what SQLite prepares as the statement runs (goOwnAction
 // in engine/os.c).
@@ -457,7 +451,7 @@ func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 	w := (*int32)(at(c.classifyWord()))
 	*w = 0
 	c.st.authErr = nil
-	// The host's own statement is prepared marked, and steps so (ownStep).
+	// The host's own statement is prepared marked, and steps so (Step).
 	marked := own && c.st.auth != nil
 	if marked {
 		c.setOwn(true)
@@ -501,9 +495,6 @@ func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 		return nil, tail, nil
 	}
 	writes := int32(sqlite3_stmt_readonly(a.top, p)) == 0 || kind&mayWrite != 0
-	if marked {
-		kind |= ownStep
-	}
 	if int32(sqlite3_stmt_isexplain(a.top, p)) != 0 {
 		// EXPLAIN lists the program of the statement and runs none of it.
 		// goClassify saw the INSERT of an EXPLAIN INSERT, and SQLite counts
@@ -780,7 +771,7 @@ func (s *Stmt) lost() bool {
 // it is sorted again first (Sort).
 func (s *Stmt) Mergeable() bool {
 	s.Sort()
-	return s.kind&^ownStep == writesMain
+	return s.kind == writesMain
 }
 
 // Sort sorts the statement again when SQLite prepared it again since it was
@@ -799,8 +790,7 @@ func (s *Stmt) Sort() error {
 		return nil
 	}
 	kind, err := s.classify()
-	// ownStep is the statement's for its life.
-	s.kind = kind | s.kind&ownStep
+	s.kind = kind
 	if err == nil {
 		s.sorted = p
 	}
@@ -924,7 +914,13 @@ func (s *Stmt) Step() (bool, error) {
 	// A statement that reads PRAGMA wal_autocheckpoint is prepared again by
 	// SQLite each time it runs, so it runs with SQLite's own automatic
 	// checkpoints in place, as it was prepared (Prepare). One of the host's
-	// own on a connection with an authorizer runs marked (ownStep).
+	// own on a connection with an authorizer runs marked (setOwn), so that
+	// the authorizer is not asked about it when SQLite prepares it again,
+	// and is asked about what SQLite prepares as it runs (a pragma table
+	// runs its PRAGMA, FTS5 writes its tables). That is whether the
+	// connection has an authorizer now: one prepared before it was set is
+	// prepared again under it (SetAuthorizer expires it), and stays the
+	// host's own.
 	//
 	// What goClassify and the authorizer left from the call before is not
 	// this step's: a refusal of a replicated database (guardErr), or an
@@ -933,11 +929,12 @@ func (s *Stmt) Step() (bool, error) {
 	// column).
 	*(*int32)(at(s.c.classifyWord())) = 0
 	s.c.st.authErr = nil
-	slow := s.kind&(readsWALAuto|ownStep) != 0
+	ownStep := s.own && s.c.st.auth != nil
+	slow := s.kind&readsWALAuto != 0 || ownStep
 	given := false
 	if slow {
 		given = s.kind&readsWALAuto != 0 && int32(go_wal_give(s.c.sp, s.c.db)) != 0
-		if s.kind&ownStep != 0 {
+		if ownStep {
 			s.c.setOwn(true)
 		}
 	}
@@ -951,7 +948,7 @@ func (s *Stmt) Step() (bool, error) {
 		if given {
 			go_wal_take(s.c.sp, s.c.db)
 		}
-		if s.kind&ownStep != 0 {
+		if ownStep {
 			s.c.setOwn(false)
 		}
 	}

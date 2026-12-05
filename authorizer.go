@@ -195,8 +195,11 @@ func WithDefensive() Option {
 }
 
 // setUpRules gives a new connection the authorizer, limits and defensive
-// mode of the options, once it is set up and its init ran, while it keeps
-// no statement (Connector.start).
+// mode of the options, once it is set up and its init ran
+// (Connector.start). SetLimit and SetAuthorizer expire the statements the
+// connection has then, as sqlite3_set_authorizer does: those SQLite's
+// virtual tables prepared and keep while the init used their tables are
+// prepared again under the rules before they next run.
 func (o *options) setUpRules(c *csqlite.Conn) error {
 	for _, l := range o.limits {
 		if err := c.SetLimit(l[0], l[1]); err != nil {
@@ -209,7 +212,9 @@ func (o *options) setUpRules(c *csqlite.Conn) error {
 		}
 	}
 	if o.auth != nil {
-		c.SetAuthorizer(o.auth)
+		if err := c.SetAuthorizer(o.auth); err != nil {
+			return err
+		}
 	}
 	return nil
 }

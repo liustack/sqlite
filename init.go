@@ -51,8 +51,10 @@ func WithInit(fn func(ctx context.Context, c driver.ExecerContext) error) Option
 }
 
 // initConn is the connection as the init of WithInit gets it: Exec only,
-// so that it keeps no statement, as one prepared before the authorizer
-// would run without it.
+// so that the program keeps no statement of it. What SQLite keeps of
+// what it ran (the statements of FTS5 and R*Tree) is expired as the rules
+// are set (setUpRules), and prepared again under them before it next
+// runs.
 type initConn struct {
 	c *conn
 	// done says the init returned: the rules hold from then, and what c
