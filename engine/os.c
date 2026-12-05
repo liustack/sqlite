@@ -639,11 +639,17 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
     if (top->rc == SQLITE_OK || top->rc == SQLITE_DONE) top->rc = SQLITE_AUTH;
     top->nErr++;
   }
-  w->flags |= f;
   /* The program's rules, after the driver's own: about everything but
-     what the host's own statement does itself. */
-  if (w->ask && !((w->ask & GO_OWN) && goOwnAction(w->db, trigger)))
-    return host_authorize(op, a, b, db, trigger);
+     what the host's own statement does itself. What they deny is not done
+     (SQLite fails the statement, or the one it prepares for it), so it
+     does not change the connection. */
+  if (w->ask && !((w->ask & GO_OWN) && goOwnAction(w->db, trigger))) {
+    int r = host_authorize(op, a, b, db, trigger);
+    if (r == SQLITE_DENY) f &= ~GO_STATE;
+    w->flags |= f;
+    return r;
+  }
+  w->flags |= f;
   return SQLITE_OK;
 }
 

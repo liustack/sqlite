@@ -591,3 +591,38 @@ func TestAuthorizerFTS5Merged(t *testing.T) {
 		t.Errorf("%d rows in f, want 0", got)
 	}
 }
+
+// A PRAGMA, ATTACH or temporary table the rules deny does not run, so the
+// connection has not changed itself: it still merges.
+func TestAuthorizerDeniedKeepsMerging(t *testing.T) {
+	db := fOpen(t, "file:"+mPath(t), WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		if a == ActionAttach || a == ActionPragma || a == ActionCreateTempTable {
+			return AuthDeny, nil
+		}
+		return AuthAllow, nil
+	}))
+	db.SetMaxOpenConns(1)
+	mExec(t, db, `CREATE TABLE t(x)`)
+	private := func() bool {
+		sc, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		var p bool
+		sc.Raw(func(dc any) error { p = dc.(*conn).private(); return nil })
+		return p
+	}
+	if private() {
+		t.Fatal("a new connection does not merge")
+	}
+	other := filepath.Join(t.TempDir(), "other.db")
+	for _, q := range []string{`ATTACH '` + other + `' AS o`, `PRAGMA user_version = 3`, `CREATE TEMP TABLE x(y)`} {
+		if _, err := db.Exec(q); !isAuth(err) {
+			t.Fatalf("%s: %v, want SQLITE_AUTH", q, err)
+		}
+		if private() {
+			t.Errorf("after %s denied the connection no longer merges", q)
+		}
+	}
+}
