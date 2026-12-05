@@ -1,4 +1,4 @@
-<!-- translatedFrom: cf293276aa80 -->
+<!-- translatedFrom: cba2efec9db6 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -324,7 +324,7 @@ func attachAux(ctx context.Context, c driver.ExecerContext) error {
 
 - `mode=ro` 挡不住 `ATTACH`。只读的连接照样能打开别的文件，所以要拒绝 `ActionAttach`，或者把 `LimitAttached` 设成 0。
 - `USING` 或 `NATURAL JOIN` 里比较的列不会报给 authorizer。被你的规则拒绝、或者读成 NULL 的列，join 照样能拿来比较。
-- 生成列里的函数调用只在 SQLite 读 schema 时检查，不是每条语句读这一列时都查。`PRAGMA trusted_schema=OFF`（名字里写 `_pragma=trusted_schema(0)`）有用：这样 schema 里只能跑标了 innocuous 的函数。
+- 生成列里的函数调用，只在建这张表的 `CREATE TABLE` 跑的时候问。表已经存在时 SQLite 读它的 schema 不问，语句读这一列不问，`ALTER TABLE ... ADD COLUMN` 加一列生成列也不问。所以规则之前建的表，或者别的程序建的表，不管你的规则怎么说都会调用它的函数。规则放行了 `ActionAlterTable`，用它加出来的列也一样。`PRAGMA trusted_schema=OFF`（名字里写 `_pragma=trusted_schema(0)`）照样会拒绝 schema 里没标 `Innocuous` 的函数，但拒绝的是整个数据库：SQLite 读不了 schema，用到这个库任何一张表的语句都会报 `malformed database schema`。
 
 下面两条来自 SQLite 问规则的方式：
 

@@ -120,11 +120,14 @@ const (
 // that is not trusted is at https://sqlite.org/security.html. Some things
 // SQLite does not ask an authorizer about: the columns compared by USING or
 // NATURAL JOIN, and the calls of functions in generated columns, which it
-// asks about only as it reads the schema (PRAGMA trusted_schema=OFF keeps
-// functions not marked Innocuous out of the schema). mode=ro does not stop
-// ATTACH. FTS5 runs PRAGMA data_version as it evaluates MATCH, which asks
-// about ActionPragma with arg3 "data_version" and arg4 "": rules that deny
-// every PRAGMA make every MATCH fail.
+// asks about only as the CREATE TABLE that holds them runs: not as it
+// reads the schema of a table that exists, not as a statement reads the
+// column, not as ALTER TABLE ... ADD COLUMN adds one. PRAGMA
+// trusted_schema=OFF refuses a function not marked Innocuous in the
+// schema, by failing every statement that uses a table of the database.
+// mode=ro does not stop ATTACH. FTS5 runs PRAGMA data_version as it
+// evaluates MATCH, which asks about ActionPragma with arg3 "data_version"
+// and arg4 "": rules that deny every PRAGMA make every MATCH fail.
 func WithAuthorizer(fn Authorizer) Option {
 	return Option{func(o *options) error {
 		switch {

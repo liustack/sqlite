@@ -324,7 +324,7 @@ The driver promises nothing about security with these options. They are SQLite's
 
 - `mode=ro` does not stop `ATTACH`. A connection that only reads can still open another file, so deny `ActionAttach` or set `LimitAttached` to 0.
 - The columns compared through `USING` or `NATURAL JOIN` are not reported to the authorizer. A join can still compare a column your rules deny, or read as NULL.
-- The function calls of generated columns are checked only when SQLite reads the schema, not each time a statement reads the column. `PRAGMA trusted_schema=OFF` (`_pragma=trusted_schema(0)` in the name) helps: then only functions marked innocuous can run from the schema.
+- The function calls of a generated column are asked about only when the `CREATE TABLE` that holds it runs. They are not asked about when SQLite reads the schema of a table that exists, when a statement reads the column, or when `ALTER TABLE ... ADD COLUMN` adds one. So a table made before the rules, or by another program, calls its functions whatever your rules say, and so does a column added by rules that allow `ActionAlterTable`. `PRAGMA trusted_schema=OFF` (`_pragma=trusted_schema(0)` in the name) still refuses a function not marked `Innocuous` in the schema, but it refuses the whole database: SQLite then cannot read the schema, and every statement that uses one of its tables fails with `malformed database schema`.
 
 And these follow from how SQLite asks:
 

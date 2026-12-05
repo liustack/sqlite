@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
@@ -796,5 +797,79 @@ func TestAuthorizerWALAutocheckpointDenied(t *testing.T) {
 	}))
 	if _, err := db.Query(`PRAGMA wal_autocheckpoint`); !isAuth(err) || !errors.Is(err, errNo) {
 		t.Errorf("PRAGMA wal_autocheckpoint: %v", err)
+	}
+}
+
+// SQLite asks the authorizer about a function call of a generated column
+// only as the CREATE TABLE that holds it is prepared. It does not ask as it
+// reads the schema of a table that exists (it sets the authorizer aside
+// then), nor as a statement reads the column, nor as ALTER TABLE ... ADD
+// COLUMN adds one. PRAGMA trusted_schema=OFF still refuses a function not
+// marked Innocuous there, whatever the rules: SQLite then fails to read
+// the schema, and every statement that uses a table of the database fails.
+func TestAuthorizerGeneratedColumn(t *testing.T) {
+	double := func(args []driver.Value) (driver.Value, error) { return args[0].(int64) * 2, nil }
+	funcs := []Option{
+		WithFunction("twice", 1, double, Deterministic),
+		WithFunction("safe_twice", 1, double, Deterministic, Innocuous),
+	}
+	var mu sync.Mutex
+	var asked []string
+	noTwice := func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		if a == ActionFunction && (arg4 == "twice" || arg4 == "safe_twice") {
+			mu.Lock()
+			asked = append(asked, arg4)
+			mu.Unlock()
+			return AuthDeny, nil
+		}
+		return AuthAllow, nil
+	}
+	ruled := append(funcs, WithAuthorizer(noTwice))
+
+	p := mPath(t)
+	plain := fOpen(t, "file:"+p, funcs...)
+	mExec(t, plain, `CREATE TABLE g(x INTEGER, y AS (twice(x)));
+		CREATE TABLE k(x INTEGER, z AS (safe_twice(x)));
+		INSERT INTO g(x) VALUES (21); INSERT INTO k(x) VALUES (21)`)
+	db := fOpen(t, "file:"+p, ruled...)
+	for _, q := range []string{`SELECT y FROM g`, `SELECT z FROM k`} {
+		if got := fString(t, db, q); got != "42" {
+			t.Errorf("%s under rules that deny the function: %q", q, got)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO g(x) VALUES (1)`); err != nil {
+		t.Errorf("a write of the table: %v", err)
+	}
+	// ALTER TABLE ... ADD COLUMN is not asked about it either.
+	mExec(t, db, `ALTER TABLE k ADD COLUMN w AS (twice(x))`)
+	if got := fString(t, db, `SELECT w FROM k WHERE x = 21`); got != "42" {
+		t.Errorf("a column added under rules that deny its function: %q", got)
+	}
+	mu.Lock()
+	if len(asked) != 0 {
+		t.Errorf("the function calls of a table that exists asked about %q", asked)
+	}
+	mu.Unlock()
+	for _, q := range []string{
+		`CREATE TABLE h(x INTEGER, y AS (twice(x)))`,
+		`CREATE TABLE h(x INTEGER, y AS (safe_twice(x)))`,
+	} {
+		if _, err := db.Exec(q); err == nil {
+			t.Errorf("%s ran under rules that deny the function", q)
+		}
+	}
+
+	untrusted := fOpen(t, "file:"+p+"?_pragma=trusted_schema(0)", ruled...)
+	for _, q := range []string{`SELECT y FROM g`, `SELECT z FROM k`} {
+		var s string
+		if err := untrusted.QueryRow(q).Scan(&s); err == nil || !strings.Contains(err.Error(), "unsafe use of twice()") {
+			t.Errorf("%s with trusted_schema=OFF and twice() not Innocuous in the schema: %q, %v", q, s, err)
+		}
+	}
+	safe := filepath.Join(t.TempDir(), "safe.db")
+	mExec(t, fOpen(t, "file:"+safe, funcs...), `CREATE TABLE k(x INTEGER, z AS (safe_twice(x)));
+		INSERT INTO k(x) VALUES (21)`)
+	if got := fString(t, fOpen(t, "file:"+safe+"?_pragma=trusted_schema(0)", ruled...), `SELECT z FROM k`); got != "42" {
+		t.Errorf("a function marked Innocuous with trusted_schema=OFF: %q", got)
 	}
 }
