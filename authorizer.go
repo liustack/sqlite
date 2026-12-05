@@ -180,21 +180,24 @@ const (
 )
 
 // The lowest values WithLimit takes for the limits the driver's own
-// statements meet (BEGIN, SAVEPOINT, RELEASE, ROLLBACK TO, COMMIT and
-// ROLLBACK: driverStatements), measured by TestLimitFloors, and SQLite's
-// own floor of LimitLength, to which sqlite3_limit raises a lower value.
+// statements meet (driverStatements), and the reads of the schema SQLite
+// runs for them, measured by TestLimitFloors: to read a schema SQLite
+// parses the CREATE TABLE of its schema table, 71 bytes. And SQLite's own
+// floor of LimitLength, to which sqlite3_limit raises a lower value.
 const (
-	minSQLLength = 17
+	minSQLLength = 71
 	minVDBEOp    = 42
 	minLength    = 30
 )
 
 // driverStatements are the statements the driver runs itself on a
 // connection after its rules are set: those of transactions and of group
-// commit, failure paths included.
+// commit, failure paths included, and the read of the journal mode with
+// which replica.Start binds a database (replhook.Bind).
 var driverStatements = []string{
 	"BEGIN", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "COMMIT", "ROLLBACK",
 	"SAVEPOINT merge", "ROLLBACK TO merge", "RELEASE merge", "SAVEPOINT flush", "RELEASE flush",
+	"PRAGMA main.journal_mode",
 }
 
 // WithLimit sets limit to n on every connection of the connector, with
@@ -204,9 +207,10 @@ var driverStatements = []string{
 //
 // It holds for every statement of the connection, the driver's own too, and
 // those package queue runs on it. So it refuses values that would stop the
-// driver's own statements: below 17 for LimitSQLLength and 42 for
-// LimitVDBEOp (LimitParserDepth stops none of them, even at 0). It also
-// refuses a LimitLength below 30, which SQLite would raise to 30.
+// driver's own statements, or the reads of the schema SQLite runs for them:
+// below 71 for LimitSQLLength and 42 for LimitVDBEOp (LimitParserDepth
+// stops none of them, even at 0). It also refuses a LimitLength below 30,
+// which SQLite would raise to 30.
 //
 // Limits on what a schema holds (LimitSchema, LimitTriggerSteps, and the
 // limits a CREATE statement meets) are checked when SQLite reads the

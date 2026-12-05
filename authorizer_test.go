@@ -449,7 +449,16 @@ func TestLimitFloors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := c.Exec("CREATE TABLE t(x); CREATE TEMP TABLE tt(x)"); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := c.SetLimit(int(f.limit), n); err != nil {
+				t.Fatal(err)
+			}
+			// SQLite reads the schema again under the limit, as the driver
+			// makes it once the limits are set (setRules), and parses the
+			// CREATE TABLE of the schema table itself as it does.
+			if err := c.ResetSchema(); err != nil {
 				t.Fatal(err)
 			}
 			// Each statement, prepared alone, as the driver runs it: in a
@@ -458,6 +467,7 @@ func TestLimitFloors(t *testing.T) {
 			for _, seq := range [][]string{
 				{"BEGIN", "COMMIT"}, {"BEGIN IMMEDIATE", "ROLLBACK"}, {"BEGIN EXCLUSIVE", "COMMIT"},
 				{"BEGIN IMMEDIATE", "SAVEPOINT merge", "ROLLBACK TO merge", "RELEASE merge", "SAVEPOINT flush", "RELEASE flush", "COMMIT"},
+				{"PRAGMA main.journal_mode"}, {"SELECT 1 FROM main.t", "SELECT 1 FROM temp.tt"},
 			} {
 				for _, s := range seq {
 					if err := c.Exec(s); err != nil {
@@ -821,4 +831,21 @@ func TestRulesErrorThenGuard(t *testing.T) {
 			t.Errorf("%s: %v", q, err)
 		}
 	}
+}
+
+// replica.Start binds a connection of the database it is given, and reads
+// its journal mode with a statement: the floors of WithLimit let it run.
+func TestBindUnderLimitFloors(t *testing.T) {
+	db := ruledDB(t, "file:"+mPath(t), WithLimit(LimitSQLLength, minSQLLength), WithLimit(LimitVDBEOp, minVDBEOp))
+	sc, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	sc.Raw(func(dc any) error {
+		if _, _, err := replhook.Bind(dc); err != nil {
+			t.Errorf("Bind: %v", err)
+		}
+		return nil
+	})
 }
