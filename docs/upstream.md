@@ -23,10 +23,11 @@ English · [简体中文](upstream.zh-CN.md)
 
 1. Copy the `PRODUCT` line for the amalgamation zip from https://sqlite.org/download.html. It gives the version, path (with the year) and SHA3-256.
 2. Set `version`, `year` and `zip_sha3` at the top of `engine/vendor.sh` and run it. It downloads and verifies the zip, copies `sqlite3.c` and `sqlite3.h`, and writes `engine/SQLITE.sha256`. Next, put the SHA3-256 of the same release's source zip (`sqlite-src-*.zip`) into `srcSHA3` in `scripts/fuzzdata.go` and run it to fetch that release's fuzz cases ([testing.md](testing.md#sqlites-fuzz-cases)). Finally, update `checkin` in `scripts/slt.sh` to the latest SQL Logic Test check-in (https://sqlite.org/sqllogictest/timeline), which pulls in each SQLite release.
-3. Read the release notes for changed compile options and check `engine/sqlite.c`. Check the three SQLite internals used by `engine/os.c`:
+3. Read the release notes for changed compile options and check `engine/sqlite.c`. Check these SQLite internals used by `engine/os.c`:
    - `sqlite3OomFault`: confirm it still sets `mallocFailed` and that a statement still stops on it.
    - `db->nVTrans`: confirm it still counts the virtual tables in the open transaction.
    - `db->pParse`, `pToplevel` and `pOuterParse` (goNested): confirm a trigger body still links to its statement through `pToplevel`, and a statement prepared during another prepare still links to the outer one through `pOuterParse`.
+   - `sqlite3ResetAllSchemasOfConnection` (go_reset_schema): confirm the next statement still reads every schema of the connection again, under the limits it has then (`TestResetSchema`).
 
    `bind` in `stmt.go` clears a statement SQLite prepared again to work around a 3.54.1 bug fixed in SQLite check-in 836eec040f. Once a release includes that check-in, that clear can be removed, and `TestStmtPreparedAgainFollowsArguments` must still pass.
 4. Retrain the profile (`engine/pgo/train.sh`, see [The profile](#the-profile)).

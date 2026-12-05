@@ -187,11 +187,14 @@ static int goVtabConnect(sqlite3 *db, void *module, int argc, const char *const 
    table a statement reads, also as it prepares the statement again after a
    change of the schema, so the read is told to the authorizer here, in the
    Parse of the statement (HiddenIndexInfo, SQLite's own, follows info). When
-   it refuses, the prepare fails and the plan does not matter. */
+   it refuses, the prepare fails and the plan does not matter. The check is
+   the driver's own, which plain SQLite never makes: goVtabRead keeps it from
+   the program's authorizer. */
+static int goVtabRead(Parse *p, const char *table, const char *schema);
 static int goVtabBestIndex(sqlite3_vtab *v, sqlite3_index_info *info) {
   GoVtab *t = (GoVtab *)v;
   Parse *p = ((HiddenIndexInfo *)&info[1])->pParse;
-  if (sqlite3AuthCheck(p, SQLITE_READ, t->name, "", t->schema) != SQLITE_OK) return SQLITE_OK;
+  if (goVtabRead(p, t->name, t->schema) != SQLITE_OK) return SQLITE_OK;
   return host_vtab_best_index(v, t->h, info);
 }
 
@@ -397,7 +400,13 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    host's: R*Tree prepares writes of its shadow tables when a connection
    first uses one of its tables. What they do is not the statement's, so
    they never add GO_WRITES_MAIN. They may still add GO_PRIVATE and GO_STATE,
-   which only stop merging. */
+   which only stop merging.
+
+   On a connection whose program gave an authorizer of its own
+   (sqlite.WithAuthorizer), goClassify then asks it too (host_authorize),
+   and returns its answer. It sorts the statement whatever the program
+   answers: an IGNORE still runs the statement. Its own refusals win over
+   the program's answer. */
 #define GO_WRITES_MAIN 1
 #define GO_PRIVATE 2
 #define GO_STATE 4
@@ -462,16 +471,28 @@ static int infoPragma(const char *name) {
    with the connection it is installed on. merging is GO_MERGING while the
    connection runs a statement of another connection's caller, and
    goClassify makes it GO_REFUSED when it refuses one (goClassify). guard is
-   not 0 on a connection to a replicated database (goGuarded). */
+   not 0 on a connection to a replicated database (goGuarded). ask is not 0
+   on a connection whose program gave an authorizer (host_authorize). Two
+   words keep a call from it: cleanup is not 0 while the driver rolls back a
+   transaction the program left open, whose ROLLBACK the program is not
+   asked about (SQLITE_TRANSACTION), and vtab is not 0 while goVtabRead makes
+   the driver's own check. */
 struct goClassifyWord {
   int flags;
   int merging;
   sqlite3 *db;
   int guard;
+  int ask;
+  int cleanup;
+  int vtab;
 };
 _Static_assert(__builtin_offsetof(struct goClassifyWord, merging) == 4, "goClassifyWord.merging");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, db) == 8, "goClassifyWord.db");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, guard) == 16, "goClassifyWord.guard");
+_Static_assert(__builtin_offsetof(struct goClassifyWord, ask) == 20, "goClassifyWord.ask");
+_Static_assert(__builtin_offsetof(struct goClassifyWord, cleanup) == 24, "goClassifyWord.cleanup");
+_Static_assert(__builtin_offsetof(struct goClassifyWord, vtab) == 28, "goClassifyWord.vtab");
+_Static_assert(sizeof(struct goClassifyWord) == 32, "goClassifyWord");
 #define GO_MERGING 1
 #define GO_REFUSED 2
 
@@ -503,7 +524,7 @@ static int goReprepare(sqlite3 *db) { return goTop(db)->pReprepare != 0; }
 
 static int goClassify(void *p, int op, const char *a, const char *b, const char *db, const char *trigger) {
   struct goClassifyWord *w = (struct goClassifyWord *)p;
-  int f = 0, *flags = &f;
+  int f = 0, *flags = &f, guarded = 0, r = SQLITE_OK;
   switch (op) {
   case SQLITE_INSERT:
   case SQLITE_UPDATE:
@@ -562,10 +583,7 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
       *flags |= GO_STATE;
     if (!b && sqlite3_stricmp(a, "wal_autocheckpoint") == 0) *flags |= GO_WAL_AUTO;
     if (sqlite3_stricmp(a, "optimize") == 0) *flags |= GO_WRITES;
-    if (w->guard && goGuarded(w->db, a, b, db)) {
-      w->flags |= GO_GUARDED;
-      return SQLITE_DENY;
-    }
+    if (w->guard && goGuarded(w->db, a, b, db)) guarded = 1;
     break;
   case SQLITE_ATTACH:
   case SQLITE_DETACH:
@@ -586,6 +604,13 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
     break;
   default:
     *flags |= GO_PRIVATE;
+  }
+  /* The program's authorizer is asked first, so that it sees what the
+     driver then refuses, and the driver's refusal wins over its answer. */
+  if (w->ask && !w->vtab && !(w->cleanup && op == SQLITE_TRANSACTION)) r = host_authorize(op, a, b, db, trigger);
+  if (guarded) {
+    w->flags |= GO_GUARDED;
+    return SQLITE_DENY;
   }
   if (goNested(w->db)) f &= ~GO_WRITES_MAIN;
   /* A statement the driver sorted as mergeable is prepared again when the
@@ -608,13 +633,42 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
     top->nErr++;
   }
   w->flags |= f;
-  return SQLITE_OK;
+  return r;
 }
 
-/* go_classify installs goClassify on db with the word it writes to. */
+/* goVtabRead is the check of goVtabBestIndex: a read of table of schema,
+   asked of goClassify alone. */
+static int goVtabRead(Parse *p, const char *table, const char *schema) {
+  struct goClassifyWord *w = (struct goClassifyWord *)p->db->pAuthArg;
+  int rc;
+  w->vtab = 1;
+  rc = sqlite3AuthCheck(p, SQLITE_READ, table, "", schema);
+  w->vtab = 0;
+  return rc;
+}
+
+/* go_classify installs goClassify on db with the word it writes to.
+   Installed again, it expires every statement of db, as
+   sqlite3_set_authorizer does: each is prepared again before it next
+   runs. */
 int go_classify(sqlite3 *db, struct goClassifyWord *w) {
   w->db = db;
   return sqlite3_set_authorizer(db, goClassify, w);
+}
+
+/* go_page_size is the page size of the main database of db, as PRAGMA
+   page_size reads it once SQLite has read the schema, 0 for none. */
+int go_page_size(sqlite3 *db) { return db->aDb[0].pBt ? sqlite3BtreeGetPageSize(db->aDb[0].pBt) : 0; }
+
+/* go_reset_schema makes db read the schema of each of its databases again
+   before its next statement, as after a change of the schema by another
+   connection. Limits on what a schema holds are checked as it is read.
+   Nothing of db may be running. sqlite3ResetAllSchemasOfConnection is
+   internal to SQLite, as sqlite3OomFault is. */
+void go_reset_schema(sqlite3 *db) {
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3ResetAllSchemasOfConnection(db);
+  sqlite3_mutex_leave(db->mutex);
 }
 
 /* goRollbackHook counts the transactions SQLite rolls back on db, in the word
@@ -742,6 +796,15 @@ int go_wal_give(sqlite3 *db) {
   if (db->xWalCallback != goWalHook) return 0;
   sqlite3_wal_autocheckpoint(db, SQLITE_PTR_TO_INT(db->pWalArg));
   return 1;
+}
+
+/* go_wal_autocheckpoint is the wal_autocheckpoint of db, as PRAGMA
+   wal_autocheckpoint reads it with SQLite's own automatic checkpoints in
+   place: also while the driver has taken them (go_wal_take), with the value
+   they were taken with. */
+int go_wal_autocheckpoint(sqlite3 *db) {
+  if (db->xWalCallback != sqlite3WalDefaultHook && db->xWalCallback != goWalHook) return 0;
+  return SQLITE_PTR_TO_INT(db->pWalArg);
 }
 
 /* go_attached says db has a database attached: 0 is main and 1 is temp. */

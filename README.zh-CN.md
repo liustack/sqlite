@@ -1,4 +1,4 @@
-<!-- translatedFrom: 81a231dacf50 -->
+<!-- translatedFrom: 968a6fb163e3 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -294,6 +294,10 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 
 驱动注册的名字是 `sqlite`，和 modernc.org/sqlite、glebarez/go-sqlite 一样，所以同时导入其中一个的程序启动时会 panic。
 
+### 给一条连接跑的 SQL 定规则
+
+程序没写过的 SQL（LLM、agent 或用户写的），就把文件再打开一次，带上 SQLite 自己的几个开关，它们都是 option：`sqlite.WithLimit`（比如不许 `ATTACH`）、`sqlite.WithAuthorizer`、`sqlite.WithDefensive`，还有在它们生效之前跑你自己设置的 `sqlite.WithInit`。它们是 SQLite 的接口，驱动不借它们承诺任何安全。[运行 LLM 或用户写的 SQL](docs/untrusted-sql.zh-CN.md) 讲怎么设、每个 option 做什么、代价是什么、SQLite 留着哪些口子，以及外面还要加什么。
+
 ## 对你有什么不同
 
 - **全程没有 C。** 在 Mac 上 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build` 就行，出来的二进制能直接跑在 `scratch` 镜像里。
@@ -336,6 +340,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 | [队列和 RabbitMQ、BullMQ、honker 对比](docs/queue-compared.zh-CN.md) | 想知道不上 RabbitMQ、不上 Redis，只用数据库里一张表够不够 |
 | [Laravel for Go](docs/laravel-go.zh-CN.md) | 用 SQLite 做 Laravel for Go 应用，想在里面用这个驱动和它的队列 |
 | [所有核都忙的时候](docs/busy-cores.zh-CN.md) | 读或写偶尔要等几十毫秒以上，或者只在一两个核上跑 |
+| [运行 LLM 或用户写的 SQL](docs/untrusted-sql.zh-CN.md) | 程序要跑 LLM、agent 或用户写的 SQL，或者要打开用户上传的文件 |
 | [驱动的运行数据](docs/stats.zh-CN.md) | 想在状态页或监控里看数据库过得怎么样：提交、等待、错误、WAL、内存、队列和副本 |
 | [上游](docs/upstream.zh-CN.md) | 想知道用的是哪个 SQLite，或者怎么升级到新版 |
 | [更新记录](CHANGELOG.md)（英文） | 升级前想知道这一版改了什么 |

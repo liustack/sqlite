@@ -83,9 +83,10 @@ func (c *conn) restartWAL(l *writeLock) {
 		return
 	}
 	// The page size changes only outside WAL mode. It is read at each try,
-	// which are few.
-	size, err := pragmaInt(c.c, "page_size")
-	if err != nil || size <= 0 {
+	// which are few, and read as PRAGMA page_size reads it, with no
+	// statement.
+	size := int64(c.c.PageSize())
+	if size <= 0 {
 		return
 	}
 	l.walPage = size
@@ -106,7 +107,7 @@ func (c *conn) restartWAL(l *writeLock) {
 		return
 	}
 	start := time.Now()
-	_, _, err = c.c.Checkpoint(csqlite.CheckpointRestart)
+	_, _, err := c.c.Checkpoint(csqlite.CheckpointRestart)
 	l.n.checkpoints.Add(1)
 	l.n.checkpointTime.Add(int64(time.Since(start)))
 	c.c.BusyTimeout(was)

@@ -316,7 +316,10 @@ func (q *Queue) signal(ctx context.Context) error {
 		q.sig, err = queuehook.Of(driverConn)
 		return err
 	})
-	if err != nil {
+	switch {
+	case errors.Is(err, queuehook.ErrRuled):
+		return fmt.Errorf("queue: %w", err)
+	case err != nil:
 		return fmt.Errorf("queue: %w: a queue needs a database file opened with github.com/liustack/sqlite", err)
 	}
 	return nil

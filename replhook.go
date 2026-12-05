@@ -14,7 +14,6 @@ import (
 	"math"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -268,23 +267,25 @@ func (c *conn) checkReplication() error {
 
 // replicate sets c up for replication of its file, or back as before it.
 // SetGuard expires the statements of c, so that one prepared before is
-// prepared again, and refused if it is guarded.
+// prepared again, and refused if it is guarded. It reads and sets
+// wal_autocheckpoint as the PRAGMA does, without a statement: an
+// authorizer of the program is not asked, and no limit is met.
 func (c *conn) replicate(on bool) error {
 	if on {
-		was, err := pragmaInt(c.c, "wal_autocheckpoint")
+		was, err := c.c.WALAutoCheckpoint()
 		if err != nil {
 			return err
 		}
 		// The replicator runs every checkpoint, after it has read the
 		// frames, also against the PRAGMAs of the connector.
-		if err := c.c.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+		if err := c.c.SetWALAutoCheckpoint(0); err != nil {
 			return err
 		}
-		c.walWas = was
+		c.walWas = int64(was)
 		c.c.SetGuard(true)
 	} else {
 		c.c.SetGuard(false)
-		if err := c.c.Exec("PRAGMA wal_autocheckpoint=" + strconv.FormatInt(c.walWas, 10)); err != nil {
+		if err := c.c.SetWALAutoCheckpoint(int(c.walWas)); err != nil {
 			return err
 		}
 	}
@@ -324,6 +325,10 @@ func bind(driverConn any) (path string, onClose func(f func() error) (remove fun
 	c, ok := driverConn.(*conn)
 	if !ok {
 		return "", nil, errors.New("sqlite: not a connection of this driver: a database opened with sqlite.Open, or sql.Open(\"sqlite\", ...), can be replicated")
+	}
+	if c.connector.opts.auth != nil {
+		// Its SQL would meet the program's rules.
+		return "", nil, errRuled("replica.Start")
 	}
 	if c.wl == nil {
 		return "", nil, errors.New("sqlite: a database in memory or temporary cannot be replicated")
@@ -367,7 +372,24 @@ func (c *conn) syncAttached() error {
 	if c.c.Broken() || len(c.attached) == 0 && !c.c.Attached() {
 		return nil
 	}
+	// A name too long for the limits of c is detached again, and the
+	// statement fails: SQLite read its schema as empty (schemaFits).
+	var errs []error
+	var detach []string
+	for _, name := range c.c.AttachedSchemas() {
+		if err := c.schemaFits(name); err != nil {
+			errs = append(errs, err)
+			detach = append(detach, name)
+		}
+	}
 	schemas, names := c.c.Attachments()
+	for i := 0; i < len(schemas); i++ {
+		if slices.Contains(detach, schemas[i]) {
+			schemas = slices.Delete(schemas, i, i+1)
+			names = slices.Delete(names, i, i+1)
+			i--
+		}
+	}
 	kept := make([]attachment, 0, len(schemas))
 	stays := make([]bool, len(c.attached))
 	var add []int // indexes in schemas
@@ -385,8 +407,6 @@ func (c *conn) syncAttached() error {
 			drop = append(drop, a)
 		}
 	}
-	var errs []error
-	var detach []string
 	for _, i := range add {
 		// ATTACH opened the file a moment ago.
 		file, err := fileOf(names[i])
@@ -419,10 +439,17 @@ func (c *conn) syncAttached() error {
 	}
 	c.attached = kept
 	for _, schema := range detach {
-		if err := c.c.Exec(`DETACH "` + strings.ReplaceAll(schema, `"`, `""`) + `"`); err != nil {
-			// Right after ATTACH, which only read the schema of the file,
-			// only a failure of SQLite itself (memory, I/O) stops DETACH,
-			// and that retires c.
+		// Right after ATTACH, which only read the schema of the file, a
+		// failure of SQLite itself (memory, I/O), a limit or the authorizer
+		// of the program stops DETACH. An authorizer that ignores it makes
+		// it nothing, with no error, so what tells is the schema. A file
+		// left attached retires c, which runs nothing more and is closed: in
+		// a transaction, that rolls the transaction back (tx.end).
+		err := c.c.Exec(`DETACH "` + strings.ReplaceAll(schema, `"`, `""`) + `"`)
+		if err == nil && slices.Contains(c.c.AttachedSchemas(), schema) {
+			err = errors.New("sqlite: DETACH " + schema + " left it attached")
+		}
+		if err != nil {
 			c.bad = true
 			errs = append(errs, err)
 		}

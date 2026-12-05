@@ -194,16 +194,16 @@ __strchrnul
 # Counter Values:
 1870988
 0
-3355117
-1222640
-3354926
-2132477
-461990
-999748
-461990
-1299968
-1901148
-1299968
+3332922
+1197657
+3332763
+2135265
+462178
+1024909
+462178
+1295676
+1921807
+1295676
 
 __tan
 # Func Hash:
@@ -610,6 +610,14 @@ go_collate_failed
 # Counter Values:
 0
 
+go_corrupt_tx
+# Func Hash:
+1568
+# Num Counters:
+1
+# Counter Values:
+0
+
 go_count_rollbacks
 # Func Hash:
 24
@@ -678,6 +686,15 @@ go_page_count
 0
 0
 
+go_page_size
+# Func Hash:
+1549
+# Num Counters:
+2
+# Counter Values:
+0
+0
+
 go_query_only
 # Func Hash:
 530496380353752586
@@ -716,6 +733,30 @@ go_read_page
 0
 0
 
+go_reset_schema
+# Func Hash:
+0
+# Num Counters:
+1
+# Counter Values:
+0
+
+go_stmt_kept
+# Func Hash:
+436348764186347552
+# Num Counters:
+9
+# Counter Values:
+0
+0
+0
+0
+0
+0
+0
+0
+0
+
 go_strdup
 # Func Hash:
 24
@@ -738,6 +779,17 @@ go_vtabs_in_tx
 # Num Counters:
 1
 # Counter Values:
+0
+
+go_wal_autocheckpoint
+# Func Hash:
+44977439212632
+# Num Counters:
+4
+# Counter Values:
+0
+0
+0
 0
 
 go_wal_give
@@ -2391,7 +2443,7 @@ sqlite.c:balance_nonroot
 0
 453089
 0
-243246
+171350
 0
 0
 831401
@@ -14146,10 +14198,17 @@ sqlite.c:goCheckReservedLock
 
 sqlite.c:goClassify
 # Func Hash:
-544313022644348440
+748273803393229181
 # Num Counters:
-70
+77
 # Counter Values:
+0
+0
+0
+0
+0
+0
+0
 0
 0
 0
@@ -14729,6 +14788,14 @@ sqlite.c:goVtabOpen
 # Counter Values:
 0
 0
+0
+
+sqlite.c:goVtabRead
+# Func Hash:
+24
+# Num Counters:
+1
+# Counter Values:
 0
 
 sqlite.c:goVtabRelease
@@ -15675,7 +15742,7 @@ sqlite.c:isLookaside
 3
 # Counter Values:
 137923
-129796
+123363
 67759
 
 sqlite.c:isMain
@@ -19682,7 +19749,7 @@ sqlite.c:pageFreeArray
 214847
 2238799
 2185051
-2190114
+2189700
 2185051
 4057658
 1718688
@@ -19710,7 +19777,7 @@ sqlite.c:pageInsertArray
 1250198
 14129
 0
-55087
+36201
 0
 299105
 84548
@@ -21957,11 +22024,11 @@ sqlite.c:rebuildPage
 15156
 1215517
 1160120
-1175811
+1175080
 1160120
 0
 0
-5599
+4545
 0
 0
 33993
@@ -27664,7 +27731,7 @@ sqlite.c:sqlite3DbFreeNN
 # Counter Values:
 10268395
 10100027
-9801906
+9912965
 8387312
 828340
 0
@@ -27713,7 +27780,7 @@ sqlite.c:sqlite3DbMallocSize
 # Counter Values:
 74671929
 74329442
-74104135
+74142204
 71408007
 834612
 
@@ -27733,7 +27800,7 @@ sqlite.c:sqlite3DbNNFreeNN
 5
 # Counter Values:
 136223229
-135511819
+136100727
 65118078
 64666459
 0
@@ -27756,7 +27823,7 @@ sqlite.c:sqlite3DbRealloc
 # Counter Values:
 3297593
 2392107
-843449
+849882
 757075
 692748
 78247
@@ -41049,8 +41116,8 @@ sqlite.c:sqlite3VdbeExec
 0
 117348
 170042498
-4789
-6251
+4825
+6323
 44022
 0
 0
@@ -53346,10 +53413,10 @@ strlen
 5
 # Counter Values:
 67935268
-256279791
-996857
-189973444
-80352093
+255114805
+778261
+189976042
+81277699
 
 strncmp
 # Func Hash:

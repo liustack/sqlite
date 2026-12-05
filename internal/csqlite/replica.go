@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"strings"
 )
 
 // What the replicator (replica/internal/capture) needs of a connection.
@@ -47,12 +48,32 @@ func (c *Conn) SetGuard(on bool) {
 	}
 }
 
-// guardErr is the error of a statement goClassify refused, or nil.
-func (c *Conn) guardErr(r int32) error {
-	if r == OK || *(*int32)(at(c.classifyWord()))&guarded == 0 {
-		return nil
+// takeRefusal takes, for the error r of the call (errOf), the error of the
+// authorizer of the program and the refusal of goClassify of a PRAGMA a
+// replicated database must not run, so that neither is left for a later
+// call: Exec and Prepare clear the word of goClassify, a Step does not, and
+// SQLite may go on past a refused statement it prepared beneath another.
+// authErr is nil unless its denial made r, the last error SQLite found:
+// SQLITE_AUTH, which a later error of the statement replaces with
+// SQLITE_ERROR (sqlite3ErrorMsg), or for a function SQLITE_ERROR with the
+// message of its denial (funcDenied). An error of another cause in the same
+// call, past a denial SQLite went on from, is not the authorizer's.
+func (c *Conn) takeRefusal(r int) (authErr error, guardedNow bool) {
+	authErr, c.st.authErr = c.st.authErr, nil
+	switch {
+	case r&0xff == sqliteAuth:
+	case r&0xff == sqliteError && c.st.authFunc && c.db != 0 &&
+		strings.HasPrefix(cstring(sqlite3_errmsg(c.sp, c.db)), funcDenied):
+	default:
+		authErr = nil
 	}
-	return &Error{code: int(r), msg: guardedMsg, err: ErrGuarded}
+	if c.st.base == 0 {
+		return authErr, false
+	}
+	w := (*int32)(at(c.classifyWord()))
+	guardedNow = *w&guarded != 0
+	*w &^= guarded
+	return authErr, guardedNow
 }
 
 // WALHeader is the header of the WAL a read transaction reads: struct

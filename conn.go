@@ -83,8 +83,17 @@ type conn struct {
 	// for the write lock, and SQLite refuses it.
 	chosen bool
 	// alone says the connection never merges from the start: SQLite opened it
-	// read-only, or its DSN turns defer_foreign_keys on. See private.
+	// read-only, its DSN turns defer_foreign_keys on, or its connector has an
+	// authorizer or a limit on the size of a program (options.alone). See
+	// private.
 	alone bool
+	// ruled says the connection has the authorizer of its connector
+	// (WithAuthorizer): its BeginTx checks what the authorizer did to BEGIN,
+	// and it runs no write of a queue.
+	ruled bool
+	// limited says the connector sets LimitLength or LimitSQLLength, which
+	// the name of an attached database must fit (schemaFits).
+	limited bool
 	// readOnlyTx says a read-only transaction is open: it takes no write
 	// lock.
 	readOnlyTx bool
@@ -244,8 +253,9 @@ func (c *conn) Close() error {
 		broken := c.c.Broken()
 		if !broken && !c.c.AutoCommit() && (controlFault == nil || controlFault(c, "ROLLBACK") == nil) {
 			// A transaction that would not roll back made c bad. Try once
-			// more before the lock goes on.
-			c.c.Exec("ROLLBACK")
+			// more before the lock goes on, without asking the authorizer:
+			// no rule keeps the lock.
+			c.c.RollbackUnasked()
 		}
 		if !broken && c.c.AutoCommit() {
 			c.wl.release(c)
@@ -289,6 +299,11 @@ func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	if c.retired() {
 		return nil, c.refusal()
 	}
+	if c.ruled && !c.c.AutoCommit() {
+		// A SAVEPOINT of the program opened one, and a BEGIN the
+		// authorizer ignored would leave the program in it.
+		return nil, errTxOpen
+	}
 	t := &tx{c: c, readOnly: opts.ReadOnly}
 	begin := c.begin
 	if opts.ReadOnly {
@@ -321,6 +336,10 @@ func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	c.waitCtx = ctx
 	err := c.c.Exec(begin)
 	c.waitCtx = nil
+	if err == nil && c.ruled && c.c.AutoCommit() {
+		// The authorizer ignored BEGIN, which SQLite then runs as nothing.
+		err = errBeginIgnored
+	}
 	if err != nil {
 		t.restore()
 		c.endWrite()
@@ -333,6 +352,14 @@ func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	return t, nil
 }
 
+// errTxOpen is the error of a BeginTx on a connection with an authorizer
+// that is in a transaction already.
+var errTxOpen = errors.New("sqlite: BeginTx on a connection in a transaction: a SAVEPOINT or BEGIN run with Exec opened it")
+
+// errBeginIgnored is the error of a BeginTx whose BEGIN the authorizer
+// answered with AuthIgnore, which SQLite runs as nothing.
+var errBeginIgnored = errors.New("sqlite: BeginTx: the authorizer ignored BEGIN, and no transaction began")
+
 type tx struct {
 	c        *conn
 	readOnly bool
@@ -341,8 +368,12 @@ type tx struct {
 }
 
 // end ends the transaction with sql. A COMMIT that fails can leave the
-// transaction open (a deferred foreign key, SQLITE_BUSY): it is rolled back
-// then, since database/sql is done with it either way.
+// transaction open (a deferred foreign key, SQLITE_BUSY), and so can one
+// the authorizer ignored, which SQLite runs as nothing: it is rolled back
+// then, since database/sql is done with it either way, and the Commit
+// fails. A ROLLBACK the authorizer refused or ignored is run again without
+// asking it (RollbackUnasked): no rule keeps a transaction, or the write
+// lock, past the call. Rollback still gives the refusal.
 func (t *tx) end(sql string) error {
 	c := t.c
 	c.tx = nil
@@ -371,7 +402,10 @@ func (t *tx) end(sql string) error {
 	err := c.c.Exec(sql)
 	c.runTime = time.Since(start)
 	if !c.c.AutoCommit() {
-		if rerr := c.c.Exec("ROLLBACK"); rerr != nil || !c.c.AutoCommit() {
+		if err == nil && sql == "COMMIT" {
+			err = errCommitIgnored
+		}
+		if rerr := c.c.RollbackUnasked(); rerr != nil || !c.c.AutoCommit() {
 			c.bad = true
 		}
 	}
@@ -381,6 +415,11 @@ func (t *tx) end(sql string) error {
 	c.endWrite()
 	return err
 }
+
+// errCommitIgnored is the error of a Commit after whose COMMIT SQLite was
+// still in the transaction, with no error: the authorizer ignored it. The
+// transaction is rolled back.
+var errCommitIgnored = errors.New("sqlite: Commit: COMMIT did not end the transaction (the authorizer ignored it), and it was rolled back")
 
 // errTxEnded is the error of the statements, and the Commit, of a
 // transaction that SQLite ended before them.
@@ -642,6 +681,11 @@ func (c *conn) unmark() {
 
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
 	if _, ok := v.Value.(queuehook.Wake); ok {
+		if c.ruled {
+			// A write of a queue (PublishTx), whose SQL is not the
+			// program's to rule.
+			return errRuled("a write of package queue")
+		}
 		c.wake = true
 		return driver.ErrRemoveArgument
 	}

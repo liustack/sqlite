@@ -59,6 +59,11 @@ void host_value(sqlite3_context *ctx);
 void host_inverse(sqlite3_context *ctx, int argc, sqlite3_value **argv);
 void host_func_destroy(long h);
 
+/* The authorizer of the program (sqlite.WithAuthorizer), asked by
+   goClassify with its action code and its four strings, each NULL for
+   none: SQLITE_OK, SQLITE_DENY or SQLITE_IGNORE. */
+int host_authorize(int op, const char *a, const char *b, const char *db, const char *trigger);
+
 /* Collations written in Go: host_collate compares with the Go function of
    handle h. */
 int host_collate(long h, int n1, const void *p1, int n2, const void *p2);
