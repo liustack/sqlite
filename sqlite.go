@@ -270,6 +270,9 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 		}
 		return nil, err
 	}
+	if err := c.start(ctx, conn); err != nil {
+		return nil, err
+	}
 	return conn, nil
 }
 

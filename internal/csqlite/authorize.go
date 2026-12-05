@@ -32,9 +32,9 @@ const (
 // goClassify after it sorted each statement: about every statement of
 // Prepare, and every statement SQLite prepares for one, as it prepares it
 // or as it runs. About those of PrepareOwn and Exec it is not asked, only
-// about what SQLite does beneath them (PrepareOwn). Set it once, before
-// any statement: it does not make SQLite prepare the statements of the
-// connection again.
+// about what SQLite does beneath them (PrepareOwn). Set it once, while
+// the connection keeps no statement: it does not make SQLite prepare the
+// statements of the connection again.
 func (c *Conn) SetAuthorizer(f Authorizer) {
 	c.st.auth = f
 	var v int32

@@ -8,6 +8,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -81,6 +82,8 @@ type options struct {
 	auth      csqlite.Authorizer
 	limits    [][2]int
 	defensive bool
+	// init is the function of WithInit.
+	init func(context.Context, driver.ExecerContext) error
 }
 
 type function struct {
@@ -301,8 +304,8 @@ var ownOptions atomic.Uint64
 
 // applyOptions gives the options of a new connector: Register's, then its
 // own. The second result goes into the connector's key, so that group
-// commit merges only between connections of the same functions and rules
-// (WithAuthorizer, WithLimit, WithDefensive). Connectors with options of
+// commit merges only between connections of the same functions, init and
+// rules (WithInit, WithAuthorizer, WithLimit, WithDefensive). Connectors with options of
 // their own never share it, as functions cannot be compared.
 func applyOptions(own []Option) (options, string, error) {
 	registry.Lock()
@@ -326,12 +329,9 @@ func applyOptions(own []Option) (options, string, error) {
 	return o, "", nil
 }
 
-// setUp gives a new connection the rules, functions, collations and modules
-// of the options.
+// setUp gives a new connection the functions, collations and modules of
+// the options. Its rules come once the init ran (Connector.start).
 func (o *options) setUp(c *csqlite.Conn) error {
-	if err := o.setUpRules(c); err != nil {
-		return err
-	}
 	for _, f := range o.funcs {
 		var err error
 		switch {

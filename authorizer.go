@@ -41,8 +41,9 @@ import (
 // as it runs: R*Tree and FTS5 read and write their tables so, and a table
 // such as pragma_table_info runs its PRAGMA.
 //
-// The only statements it is not asked about are the driver's own, and of
-// those only what the statement itself does: BEGIN, COMMIT and ROLLBACK,
+// The only statements it is not asked about are those of WithInit, which
+// run before it is set, and the driver's own. Of the driver's own, only
+// what the statement itself does is left out: BEGIN, COMMIT and ROLLBACK,
 // the SAVEPOINTs of group commit, the PRAGMAs of the DSN and those the
 // driver reads, and the SQL of package queue on its tables. Everything
 // SQLite does beneath them is asked about, as for the program's own: the
@@ -192,7 +193,8 @@ func WithDefensive() Option {
 }
 
 // setUpRules gives a new connection the authorizer, limits and defensive
-// mode of the options, before it runs any statement.
+// mode of the options, once it is set up and its init ran, while it keeps
+// no statement (Connector.start).
 func (o *options) setUpRules(c *csqlite.Conn) error {
 	for _, l := range o.limits {
 		if err := c.SetLimit(l[0], l[1]); err != nil {
