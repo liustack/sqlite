@@ -401,17 +401,23 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 	return nil
 }
 
-// checkColumns checks that table has the columns want.
+// checkColumns checks that table has the columns want. It runs the PRAGMA
+// itself: the table pragma_table_info would run it as a statement SQLite
+// prepares as the queue's runs, which a program's authorizer is asked
+// about (queuehook.Own). table can stand in a statement as it is
+// (validTable).
 func (q *Queue) checkColumns(ctx context.Context, table string, want []string) error {
-	rows, err := q.db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?1, 'main')`, table, queuehook.Own{})
+	rows, err := q.db.QueryContext(ctx, `PRAGMA main.table_info(`+table+`)`, queuehook.Own{})
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	have := map[string]bool{}
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var cid, notNull, pk int64
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
 			return err
 		}
 		have[name] = true

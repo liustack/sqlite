@@ -36,10 +36,17 @@ import (
 // changed, and asks again then. It also asks about the statements it
 // prepares for one, as it prepares it or as it runs: R*Tree and FTS5 read
 // and write their tables so, and a table such as pragma_table_info runs
-// its PRAGMA. The statements the driver runs itself are never asked about,
-// nor what SQLite prepares for them: BEGIN, COMMIT, the SAVEPOINTs of group
-// commit, the PRAGMAs of the DSN and those it reads, and the SQL of package
-// queue.
+// its PRAGMA.
+//
+// The only statements it is not asked about are the driver's own, and of
+// those only what the statement itself does: BEGIN, COMMIT and ROLLBACK,
+// the SAVEPOINTs of group commit, the PRAGMAs of the DSN and those the
+// driver reads, and the SQL of package queue on its tables. Everything
+// SQLite does beneath them is asked about, as for the program's own: the
+// triggers they fire, the views they read, and what SQLite prepares as they
+// run. So a COMMIT or a write of group commit fails when the rules deny
+// what FTS5 writes to its tables as it commits, and a trigger of the
+// program on a table of the queue is held to the rules.
 //
 // It may run on any connection of the connector, from several goroutines at
 // once. It must not use the database, and must give the same answer for the

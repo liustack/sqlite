@@ -25,8 +25,10 @@ import (
 type Wake struct{}
 
 // Own, given as an argument of a statement, is not bound: it tells the
-// driver that the statement is the queue's, which the program's authorizer
-// (sqlite.WithAuthorizer) is not asked about. Every statement of the queue
+// driver that the statement is the queue's. The program's authorizer
+// (sqlite.WithAuthorizer) is not asked about what the statement does
+// itself, only about what SQLite does beneath it (its triggers, the views it
+// reads, what SQLite prepares as it runs). Every statement of the queue
 // carries it.
 type Own struct{}
 

@@ -269,12 +269,12 @@ const (
 	// mayWrite: the statement may write though sqlite3_stmt_readonly says it
 	// does not (PRAGMA optimize, which runs ANALYZE inside it).
 	mayWrite = 32
-	// quietStep is the host's: the statement is the host's own on a
-	// connection with an authorizer (PrepareOwn). It steps with the
-	// authorizer off, so that what SQLite prepares as it runs (a pragma
-	// table runs its PRAGMA, FTS5 reads its tables) is not asked about
-	// either.
-	quietStep = 1 << 30
+	// ownStep is the host's: the statement is the host's own on a
+	// connection with an authorizer (PrepareOwn). It steps marked so
+	// (setOwn), so that the authorizer is not asked about it when SQLite
+	// prepares it again, and is asked about what SQLite prepares as it runs
+	// (a pragma table runs its PRAGMA, FTS5 writes its tables).
+	ownStep = 1 << 30
 )
 
 // Spent says SQLite ran out of memory, failed to read or write a file or
@@ -367,14 +367,15 @@ func (c *Conn) Close() error {
 }
 
 // Exec runs one or more statements that return no rows. They are the
-// host's own: the authorizer (SetAuthorizer) is not asked about them.
+// host's own: the authorizer (SetAuthorizer) is not asked about what they
+// do themselves, only about what SQLite does beneath them (PrepareOwn).
 func (c *Conn) Exec(sql string) error {
 	if err := c.brokenErr(); err != nil {
 		return err
 	}
 	if c.st.auth != nil {
-		c.setAsk(false)
-		defer c.setAsk(true)
+		c.setOwn(true)
+		defer c.setOwn(false)
 	}
 	if len(sql) > big {
 		p := stageAlloc(uintptr(len(sql) + 1))
@@ -410,8 +411,11 @@ func (c *Conn) Prepare(sql string) (s *Stmt, tail string, err error) {
 
 // PrepareOwn is Prepare for a statement of the host's own (a BEGIN, a
 // PRAGMA it reads, the SQL of the queue): the authorizer is not asked about
-// it, now or when SQLite prepares it again, nor about what SQLite prepares
-// as it runs (Step turns it off, quietStep).
+// what the statement does itself, now or when SQLite prepares it again in
+// Step (ownStep). It is asked about everything SQLite does beneath it: the
+// bodies of triggers, the views it reads, what a virtual table prepares as
+// it connects, and what SQLite prepares as the statement runs (goOwnAction
+// in engine/os.c).
 func (c *Conn) PrepareOwn(sql string) (s *Stmt, tail string, err error) {
 	return c.prepareMarked(sql, true)
 }
@@ -450,11 +454,10 @@ func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 	w := (*int32)(at(c.classifyWord()))
 	*w = 0
 	c.st.authErr = nil
-	// The host's own statement is prepared with the authorizer off, and
-	// steps so (quietStep).
-	quiet := own && c.st.auth != nil
-	if quiet {
-		c.setAsk(false)
+	// The host's own statement is prepared marked, and steps so (ownStep).
+	marked := own && c.st.auth != nil
+	if marked {
+		c.setOwn(true)
 	}
 	r := int32(sqlite3_prepare_v2(a.top, c.db, z, uintptr(len(sql)), pStmt, pTail))
 	kind := *w
@@ -471,8 +474,8 @@ func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 		kind = *w
 		go_wal_take(a.top, c.db)
 	}
-	if quiet {
-		c.setAsk(true)
+	if marked {
+		c.setOwn(false)
 	}
 	c.justChanged = kind&changesConn != 0
 	if c.justChanged {
@@ -492,8 +495,8 @@ func (c *Conn) prepare(sql string, own bool) (s *Stmt, tail string, err error) {
 		return nil, tail, nil
 	}
 	writes := int32(sqlite3_stmt_readonly(a.top, p)) == 0 || kind&mayWrite != 0
-	if quiet {
-		kind |= quietStep
+	if marked {
+		kind |= ownStep
 	}
 	if int32(sqlite3_stmt_isexplain(a.top, p)) != 0 {
 		// EXPLAIN lists the program of the statement and runs none of it.
@@ -771,7 +774,7 @@ func (s *Stmt) lost() bool {
 // it is sorted again first (Sort).
 func (s *Stmt) Mergeable() bool {
 	s.Sort()
-	return s.kind&^quietStep == writesMain
+	return s.kind&^ownStep == writesMain
 }
 
 // Sort sorts the statement again when SQLite prepared it again since it was
@@ -790,8 +793,8 @@ func (s *Stmt) Sort() error {
 		return nil
 	}
 	kind, err := s.classify()
-	// quietStep is the statement's for its life.
-	s.kind = kind | s.kind&quietStep
+	// ownStep is the statement's for its life.
+	s.kind = kind | s.kind&ownStep
 	if err == nil {
 		s.sorted = p
 	}
@@ -915,14 +918,13 @@ func (s *Stmt) Step() (bool, error) {
 	// A statement that reads PRAGMA wal_autocheckpoint is prepared again by
 	// SQLite each time it runs, so it runs with SQLite's own automatic
 	// checkpoints in place, as it was prepared (Prepare). One of the host's
-	// own on a connection with an authorizer runs with the authorizer off
-	// (quietStep).
-	slow := s.kind&(readsWALAuto|quietStep) != 0
+	// own on a connection with an authorizer runs marked (ownStep).
+	slow := s.kind&(readsWALAuto|ownStep) != 0
 	given := false
 	if slow {
 		given = s.kind&readsWALAuto != 0 && int32(go_wal_give(s.c.sp, s.c.db)) != 0
-		if s.kind&quietStep != 0 {
-			s.c.setAsk(false)
+		if s.kind&ownStep != 0 {
+			s.c.setOwn(true)
 		}
 	}
 	r := int32(sqlite3_step(s.c.sp, s.p))
@@ -935,8 +937,8 @@ func (s *Stmt) Step() (bool, error) {
 		if given {
 			go_wal_take(s.c.sp, s.c.db)
 		}
-		if s.kind&quietStep != 0 {
-			s.c.setAsk(true)
+		if s.kind&ownStep != 0 {
+			s.c.setOwn(false)
 		}
 	}
 	switch r {

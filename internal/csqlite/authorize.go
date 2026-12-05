@@ -17,27 +17,37 @@ import "fmt"
 type Authorizer func(op int, a, b, db, trigger string) (int, error)
 
 // askOffset is goClassifyWord.ask (engine/os.c), from the start of the
-// word: not 0 while goClassify asks the authorizer of the connection.
-const askOffset = 20
+// word: askOn while goClassify asks the authorizer of the connection, with
+// askOwn while the host prepares or runs a statement of its own.
+const (
+	askOffset = 20
+	askOn     = 1 // GO_ASK
+	askOwn    = 2 // GO_OWN
+)
 
 // SetAuthorizer makes f the authorizer of the connection, asked by
 // goClassify after it sorted each statement: about every statement of
 // Prepare, and every statement SQLite prepares for one, as it prepares it
-// or as it runs. Not about those of PrepareOwn and Exec, nor what SQLite
-// prepares for them. Set it once, before any statement: it does not make
-// SQLite prepare the statements of the connection again, and a statement
-// of PrepareOwn prepared before is asked about as it runs.
+// or as it runs. About those of PrepareOwn and Exec it is not asked, only
+// about what SQLite does beneath them (PrepareOwn). Set it once, before
+// any statement: it does not make SQLite prepare the statements of the
+// connection again.
 func (c *Conn) SetAuthorizer(f Authorizer) {
 	c.st.auth = f
-	c.setAsk(f != nil)
+	var v int32
+	if f != nil {
+		v = askOn
+	}
+	*(*int32)(at(c.classifyWord() + askOffset)) = v
 }
 
-// setAsk turns the asking of the authorizer on or off for what SQLite
-// prepares from now on.
-func (c *Conn) setAsk(on bool) {
-	var v int32
+// setOwn marks, or no longer marks, what SQLite prepares from now on as
+// the host's own statement (goOwnAction). Only on a connection with an
+// authorizer.
+func (c *Conn) setOwn(on bool) {
+	v := int32(askOn)
 	if on {
-		v = 1
+		v |= askOwn
 	}
 	*(*int32)(at(c.classifyWord() + askOffset)) = v
 }

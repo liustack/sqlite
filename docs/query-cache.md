@@ -27,7 +27,7 @@ The driver decides this for its callers too. The rules below keep one promise: *
 
 A caller's own `*sql.Stmt` is not managed by the driver: the caller controls its lifetime, as with any driver.
 
-On a database with an authorizer (`WithAuthorizer`), the statements of package `queue` are the driver's own, which the authorizer is not asked about. The query and write caches do not keep them, as the same SQL from the program must be asked about, and the batch cache keeps them apart from it.
+On a database with an authorizer (`WithAuthorizer`), the statements of package `queue` are the driver's own: the authorizer is not asked about what they do themselves, only about what SQLite does beneath them. The query and write caches do not keep them, as the same SQL from the program must be asked about, and the batch cache keeps them apart from it.
 
 ## 2. What the query cache keeps
 

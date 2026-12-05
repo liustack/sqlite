@@ -8,13 +8,16 @@
 package csqlite
 
 import (
+	"errors"
+	"path/filepath"
 	"slices"
 	"testing"
 )
 
-// The authorizer is asked about what Prepare prepares, not about what
-// PrepareOwn and Exec prepare, also when SQLite prepares a statement again,
-// or prepares one as it runs another (a pragma table runs its PRAGMA).
+// The authorizer is asked about what Prepare prepares, and about what
+// PrepareOwn and Exec prepare only beneath the statement itself: not when
+// SQLite prepares the statement again, but when it prepares one as it runs
+// it (a pragma table runs its PRAGMA).
 func TestAuthorizerOwnStatements(t *testing.T) {
 	c := open(t, ":memory:")
 	var seen []int
@@ -75,8 +78,91 @@ func TestAuthorizerOwnStatements(t *testing.T) {
 		if err != nil || !row {
 			t.Fatalf("%s: %v, %v", info, row, err)
 		}
-		if asked := slices.Contains(seen, 19); asked == own { // SQLITE_PRAGMA
-			t.Errorf("own %v: the PRAGMA the pragma table runs asked %v", own, seen)
+		if !slices.Contains(seen, 19) { // SQLITE_PRAGMA
+			t.Errorf("own %v: the PRAGMA the pragma table runs was not asked about: %v", own, seen)
+		}
+	}
+}
+
+// What a statement of PrepareOwn or Exec does itself is not asked about,
+// its common table expressions included. What SQLite does beneath it is: a
+// view it reads, a trigger it fires, what a virtual table prepares as it
+// connects, and what SQLite prepares as the statement runs (FTS5 writes
+// its index at COMMIT).
+func TestAuthorizerBeneathOwn(t *testing.T) {
+	// The tables are made on another connection: the one that makes a
+	// virtual table has it connected already.
+	path := filepath.Join(t.TempDir(), "t.db")
+	if err := open(t, path).Exec(`CREATE TABLE t(x); CREATE TABLE secret(x); CREATE TABLE log(x);
+		CREATE VIEW v AS SELECT x FROM secret;
+		CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT x FROM secret; END;
+		CREATE VIRTUAL TABLE f USING fts5(body);
+		CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1)`); err != nil {
+		t.Fatal(err)
+	}
+	c := open(t, path)
+	var asked []string
+	c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		asked = append(asked, a+" "+trigger)
+		switch {
+		case a == "secret",
+			(op == 9 || op == 18 || op == 23) && (a == "f_data" || a == "f_idx" || a == "rt_node"): // DELETE, INSERT, UPDATE
+			return 1, nil // SQLITE_DENY
+		}
+		return 0, nil
+	})
+	isAuth := func(err error) bool {
+		var e *Error
+		return errors.As(err, &e) && e.Code() == sqliteAuth
+	}
+
+	asked = nil
+	s, _, err := c.PrepareOwn("WITH c(x) AS MATERIALIZED (SELECT x FROM t) SELECT x FROM c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Finalize()
+	if len(asked) != 0 {
+		t.Errorf("a common table expression of an own statement asked %q", asked)
+	}
+	for _, q := range []string{
+		"SELECT x FROM v",            // the view reads secret
+		"INSERT INTO t VALUES (1)",   // the trigger reads secret
+		"SELECT id FROM rt",          // R*Tree prepares its writes as it connects
+		"INSERT INTO f VALUES ('a')", // FTS5 writes its index as the statement ends
+	} {
+		asked = nil
+		s, _, err := c.PrepareOwn(q)
+		if err == nil {
+			_, err = s.Step()
+			s.Finalize()
+		}
+		if !isAuth(err) {
+			t.Errorf("%s: %v, want SQLITE_AUTH", q, err)
+		}
+		if len(asked) == 0 {
+			t.Errorf("%s asked nothing", q)
+		}
+	}
+
+	// COMMIT, which the host runs with Exec, makes FTS5 write its index.
+	if err := c.Exec("BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err = c.Prepare("INSERT INTO f VALUES ('b')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Step(); err != nil {
+		t.Fatal(err)
+	}
+	s.Finalize()
+	if err := c.Exec("COMMIT"); !isAuth(err) {
+		t.Errorf("COMMIT: %v, want SQLITE_AUTH", err)
+	}
+	if !c.AutoCommit() {
+		if err := c.Exec("ROLLBACK"); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

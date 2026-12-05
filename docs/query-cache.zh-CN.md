@@ -5,7 +5,7 @@ read_when:
   - 改 writer.go 的 cached 或 execCached
   - 改 engine/os.c 的 goClassify，或者新加一种会改连接的语句
   - 被问到 Query 为什么比别的驱动快，或者缓存会不会读到旧的东西
-translatedFrom: 3f0e855d657b
+translatedFrom: a6cd6b3d3c1f
 ---
 
 # 语句缓存的规则
@@ -27,7 +27,7 @@ translatedFrom: 3f0e855d657b
 
 调用方自己的 `*sql.Stmt` 不归驱动管：它留多久由调用方决定，和其他驱动一样。
 
-数据库设了 authorizer（`WithAuthorizer`）时，`queue` 包的语句算驱动自己的，不会问 authorizer。查询缓存和写语句缓存不留它们，因为程序跑同样的 SQL 时必须问。批语句缓存把它们和程序的同样 SQL 分开放。
+数据库设了 authorizer（`WithAuthorizer`）时，`queue` 包的语句算驱动自己的：它们本身做的事不问 authorizer，SQLite 在它们底下做的事照样要问。查询缓存和写语句缓存不留它们，因为程序跑同样的 SQL 时必须问。批语句缓存把它们和程序的同样 SQL 分开放。
 
 ## 二、查询缓存留哪些语句
 

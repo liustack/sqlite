@@ -293,7 +293,7 @@ db, err := sqlite.Open("app.db",
 	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
 ```
 
-- `WithAuthorizer`: SQLite calls `rules` as it prepares each statement of your program, once for each table, column, function, PRAGMA and the like it uses, and `rules` allows, denies or ignores each. The statements the driver runs itself (`BEGIN`, `COMMIT`, the savepoints of group commit, its PRAGMAs, the SQL of the queue) never reach it. One for each database.
+- `WithAuthorizer`: SQLite calls `rules` as it prepares each statement of your program, once for each table, column, function, PRAGMA and the like it uses, and `rules` allows, denies or ignores each. The only statements it is not asked about are the driver's own (`BEGIN`, `COMMIT`, the savepoints of group commit, its PRAGMAs, the SQL of the queue), and only for what each does itself: everything SQLite does beneath them is asked about as for your own statements, such as a trigger they fire or what FTS5 writes as a `COMMIT` runs. One for each database.
 - `WithLimit`: one of SQLite's [run-time limits](https://sqlite.org/limits.html), here no `ATTACH` at all.
 - `WithDefensive`: SQL can no longer corrupt the database on purpose, as with `PRAGMA writable_schema=ON`.
 

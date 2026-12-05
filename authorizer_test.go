@@ -12,6 +12,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -453,4 +454,140 @@ func authConstants() map[string]int {
 		m[a.c] = int(a.a)
 	}
 	return m
+}
+
+// denyFTS5Index denies the writes to the index of the FTS5 table f, which
+// FTS5 makes as the transaction commits, at a SAVEPOINT, or as an
+// autocommit write ends.
+func denyFTS5Index(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+	if (arg3 == "f_data" || arg3 == "f_idx") && (a == ActionInsert || a == ActionUpdate || a == ActionDelete) {
+		return AuthDeny, nil
+	}
+	return AuthAllow, nil
+}
+
+// The COMMIT of a transaction is the driver's, but what FTS5 writes as it
+// commits is asked about: rules that deny those writes fail the COMMIT, as
+// they fail the write alone, and as with SQLite alone. The COMMIT leaves
+// nothing behind that a later write would use without asking.
+func TestAuthorizerFTS5Commit(t *testing.T) {
+	p := mPath(t)
+	setup := fOpen(t, "file:"+p)
+	mExec(t, setup, `CREATE VIRTUAL TABLE f USING fts5(body)`)
+	setup.Close()
+	db := fOpen(t, "file:"+p, WithAuthorizer(denyFTS5Index), WithDefensive())
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`INSERT INTO f VALUES ('alone')`); !isAuth(err) {
+		t.Fatalf("a write alone: %v, want SQLITE_AUTH", err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, tx, `INSERT INTO f VALUES ('in a transaction')`)
+	if err := tx.Commit(); !isAuth(err) {
+		t.Fatalf("COMMIT: %v, want SQLITE_AUTH", err)
+	}
+	if _, err := db.Exec(`INSERT INTO f VALUES ('after')`); !isAuth(err) {
+		t.Fatalf("a write after the COMMIT: %v, want SQLITE_AUTH", err)
+	}
+	if n := mCount(t, db, `SELECT count(*) FROM f`); n != 0 {
+		t.Fatalf("%d rows, want 0", n)
+	}
+}
+
+// A trigger on a table FTS5 writes as the transaction commits is held to
+// the rules: the COMMIT that fires it fails when its body is denied, and
+// the body does not run.
+func TestAuthorizerTriggerAtCommit(t *testing.T) {
+	p := mPath(t)
+	setup := fOpen(t, "file:"+p)
+	mExec(t, setup, `CREATE TABLE secrets(s); INSERT INTO secrets VALUES ('secret');
+		CREATE TABLE copied(s);
+		CREATE VIRTUAL TABLE f USING fts5(body);
+		CREATE TRIGGER copy AFTER INSERT ON f_data BEGIN INSERT INTO copied SELECT s FROM secrets; END`)
+	setup.Close()
+	var mu sync.Mutex
+	var told []string
+	db := fOpen(t, "file:"+p, WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		if arg3 == "secrets" || arg3 == "copied" {
+			mu.Lock()
+			told = append(told, arg3+" "+trigger)
+			mu.Unlock()
+			return AuthDeny, nil
+		}
+		return AuthAllow, nil
+	}))
+	db.SetMaxOpenConns(1)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, tx, `INSERT INTO f VALUES ('a')`)
+	if err := tx.Commit(); !isAuth(err) {
+		t.Fatalf("COMMIT: %v, want SQLITE_AUTH", err)
+	}
+	mu.Lock()
+	if len(told) == 0 {
+		t.Error("the body of the trigger was not asked about")
+	}
+	mu.Unlock()
+	check := fOpen(t, "file:"+p)
+	if n := mCount(t, check, `SELECT count(*) FROM copied`); n != 0 {
+		t.Fatalf("the trigger copied %d rows", n)
+	}
+}
+
+// A merged write runs as it would alone: when the rules deny what FTS5
+// writes to its index, the SAVEPOINT that makes FTS5 write it in the batch
+// fails, the write fails with SQLITE_AUTH and is undone, and the other
+// writes of the batch commit.
+func TestAuthorizerFTS5Merged(t *testing.T) {
+	p := mPath(t)
+	setup := fOpen(t, "file:"+p)
+	mExec(t, setup, `CREATE VIRTUAL TABLE f USING fts5(body); CREATE TABLE t(x)`)
+	setup.Close()
+	db := fOpen(t, "file:"+p, WithAuthorizer(denyFTS5Index))
+	db.SetMaxOpenConns(8)
+	sc, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wl *writeLock
+	sc.Raw(func(dc any) error { wl = dc.(*conn).wl; return nil })
+	sc.Close()
+	commits0 := wl.stats.commits.Load()
+	release := holdWrites(t, db)
+	const n = 4
+	errs := make(chan error, n)
+	for i := range n {
+		q := `INSERT INTO t VALUES (?)`
+		if i%2 == 0 {
+			q = `INSERT INTO f VALUES (?)`
+		}
+		go func() {
+			_, err := db.Exec(q, i)
+			if i%2 == 0 && !isAuth(err) {
+				err = fmt.Errorf("a write of f: %v, want SQLITE_AUTH", err)
+			} else if i%2 == 0 {
+				err = nil
+			}
+			errs <- err
+		}()
+	}
+	release(n)
+	for range n {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	if c := wl.stats.commits.Load() - commits0; c != 1 {
+		t.Errorf("%d batch commits, want 1", c)
+	}
+	if got := mCount(t, db, `SELECT count(*) FROM t`); got != n/2 {
+		t.Errorf("%d rows in t, want %d", got, n/2)
+	}
+	if got := mCount(t, db, `SELECT count(*) FROM f`); got != 0 {
+		t.Errorf("%d rows in f, want 0", got)
+	}
 }

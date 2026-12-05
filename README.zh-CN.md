@@ -1,4 +1,4 @@
-<!-- translatedFrom: 3ed887e2f499 -->
+<!-- translatedFrom: 9eef22b190d7 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -293,7 +293,7 @@ db, err := sqlite.Open("app.db",
 	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
 ```
 
-- `WithAuthorizer`：SQLite 准备你程序的每条语句时调用 `rules`，语句用到的每张表、每一列、每个函数、每个 PRAGMA 之类都问一次，`rules` 逐个放行、拒绝或忽略。驱动自己跑的语句（`BEGIN`、`COMMIT`、合并提交的 savepoint、驱动的 PRAGMA、队列的 SQL）永远不会问到它。每个数据库只能有一个。
+- `WithAuthorizer`：SQLite 准备你程序的每条语句时调用 `rules`，语句用到的每张表、每一列、每个函数、每个 PRAGMA 之类都问一次，`rules` 逐个放行、拒绝或忽略。不问它的只有驱动自己的语句（`BEGIN`、`COMMIT`、合并提交的 savepoint、驱动的 PRAGMA、队列的 SQL），而且只是这些语句本身做的事。SQLite 在它们底下做的一切照样要问，和你自己的语句一样，比如它们触发的触发器，或者 `COMMIT` 时 FTS5 写的东西。每个数据库只能有一个。
 - `WithLimit`：SQLite 的一项[运行时上限](https://sqlite.org/limits.html)，这里是完全不许 `ATTACH`。
 - `WithDefensive`：SQL 不能再故意弄坏数据库，比如 `PRAGMA writable_schema=ON`。
 

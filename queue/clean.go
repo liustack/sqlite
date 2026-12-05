@@ -36,11 +36,15 @@ func (q *Queue) cleanSQL() cleanSQL {
 	return cleanSQL{
 		// The subscriptions with rows in the queue, each found in the index
 		// after the one before it, so that the rows are not read.
-		subs: `WITH RECURSIVE s(sub) AS (
+		// The common table expression is named with _liustack_, as the
+		// tables of the queue are: a program's authorizer is asked about the
+		// views the queue reads (queuehook.Own), and a view of the program
+		// with the same name would be taken for one.
+		subs: `WITH RECURSIVE _liustack_subs(sub) AS (
 				SELECT (SELECT min(sub) FROM ` + t + ` WHERE queue = ?1)
 				UNION ALL
-				SELECT (SELECT min(sub) FROM ` + t + ` WHERE queue = ?1 AND sub > s.sub) FROM s WHERE s.sub IS NOT NULL)
-			SELECT sub FROM s WHERE sub IS NOT NULL`,
+				SELECT (SELECT min(sub) FROM ` + t + ` WHERE queue = ?1 AND sub > s.sub) FROM _liustack_subs AS s WHERE s.sub IS NOT NULL)
+			SELECT sub FROM _liustack_subs WHERE sub IS NOT NULL`,
 		// Makes dead at ?4, with error ?5, the messages in state ?3 (0, or
 		// 1 for a hold that ended) that came due by ?6. Up to ?7.
 		stale: `UPDATE ` + t + ` SET state = 3, run_at = ?4, dead_at = ?4, token = 0, error = ?5

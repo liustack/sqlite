@@ -400,7 +400,8 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    which only stop merging.
 
    When the program gave rules of its own, goClassify asks them last
-   (host_authorize), for every statement but the host's own. */
+   (host_authorize), about everything but what the host's own statement
+   does itself (goOwnAction). */
 #define GO_WRITES_MAIN 1
 #define GO_PRIVATE 2
 #define GO_STATE 4
@@ -465,9 +466,10 @@ static int infoPragma(const char *name) {
    with the connection it is installed on. merging is GO_MERGING while the
    connection runs a statement of another connection's caller, and
    goClassify makes it GO_REFUSED when it refuses one (goClassify). guard is
-   not 0 on a connection to a replicated database (goGuarded). ask is not 0
-   on a connection whose program gave rules of its own (host_authorize),
-   but while the host prepares or runs a statement of its own. */
+   not 0 on a connection to a replicated database (goGuarded). ask has
+   GO_ASK on a connection whose program gave rules of its own
+   (host_authorize), and GO_OWN as well while the host prepares or runs a
+   statement of its own (goOwnAction). */
 struct goClassifyWord {
   int flags;
   int merging;
@@ -481,6 +483,8 @@ _Static_assert(__builtin_offsetof(struct goClassifyWord, guard) == 16, "goClassi
 _Static_assert(__builtin_offsetof(struct goClassifyWord, ask) == 20, "goClassifyWord.ask");
 #define GO_MERGING 1
 #define GO_REFUSED 2
+#define GO_ASK 1
+#define GO_OWN 2
 
 /* goNested says the statement being parsed on db is one SQLite prepares
    while it prepares another. The body of a trigger is coded in a Parse of
@@ -507,6 +511,27 @@ static Parse *goTop(sqlite3 *db) {
    parsed for, is one SQLite prepares again in sqlite3_step after a change
    of the schema (sqlite3Reprepare). */
 static int goReprepare(sqlite3 *db) { return goTop(db)->pReprepare != 0; }
+
+/* goOwnAction says an action SQLite asks about while the host prepares or
+   runs a statement of its own (GO_OWN) is one of that statement itself:
+   one its text names, as SQLite prepares it, or prepares it again in
+   sqlite3_step after a change of the schema. No statement is running then
+   (nVdbeExec), and the Parse is the one at the top: not that of a trigger,
+   which has an outer Parse, nor one a virtual table prepares as it
+   connects. trigger then names a common table expression of the statement,
+   or a view it reads, whose actions are not the statement's own but the
+   view's. Everything else is asked about: what SQLite prepares while the
+   statement runs (FTS5 writes its tables at COMMIT and SAVEPOINT, a pragma
+   table runs its PRAGMA), the bodies of triggers, the work of virtual
+   tables, and views. nVdbeExec and Parse are internal to SQLite, as
+   sqlite3OomFault is. */
+static int goOwnAction(sqlite3 *db, const char *trigger) {
+  Parse *p = db->pParse;
+  if (db->nVdbeExec != 0 || p->pToplevel || p->pOuterParse) return 0;
+  if (!trigger) return 1;
+  Table *t = sqlite3FindTable(db, trigger, 0);
+  return !t || !IsView(t);
+}
 
 static int goClassify(void *p, int op, const char *a, const char *b, const char *db, const char *trigger) {
   struct goClassifyWord *w = (struct goClassifyWord *)p;
@@ -615,10 +640,10 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
     top->nErr++;
   }
   w->flags |= f;
-  /* The program's rules, after the driver's own: about the statements of
-     the program and those SQLite prepares for them, not about the host's
-     own, for which the host turns ask off. */
-  if (w->ask) return host_authorize(op, a, b, db, trigger);
+  /* The program's rules, after the driver's own: about everything but
+     what the host's own statement does itself. */
+  if (w->ask && !((w->ask & GO_OWN) && goOwnAction(w->db, trigger)))
+    return host_authorize(op, a, b, db, trigger);
   return SQLITE_OK;
 }
 

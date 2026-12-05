@@ -35,9 +35,10 @@ type SubStats struct {
 // time it runs, and gives when the first waiting one, and the first held
 // one, came due, and that time. It is one statement, so that it reads the
 // table at one time, and reads the clock once, as it starts.
+// Its common table expression is named with _liustack_, as in cleanSQL.
 func (q *Queue) statsSQL() string {
 	in := ` FROM ` + q.table + ` WHERE queue = ?1 AND sub = s.sub`
-	return `WITH c(now) AS MATERIALIZED (SELECT ` + nowMS + `)
+	return `WITH _liustack_now(now) AS MATERIALIZED (SELECT ` + nowMS + `)
 		SELECT s.sub,
 		(SELECT count(*)` + in + ` AND state = 0 AND run_at <= c.now) + (SELECT count(*)` + in + ` AND state = 1 AND run_at <= c.now),
 		(SELECT count(*)` + in + ` AND state = 0 AND run_at > c.now),
@@ -46,7 +47,7 @@ func (q *Queue) statsSQL() string {
 		(SELECT min(run_at)` + in + ` AND state = 0),
 		(SELECT min(run_at)` + in + ` AND state = 1),
 		c.now
-		FROM (` + q.subsSQL() + `) AS s, c ORDER BY s.sub`
+		FROM (` + q.subsSQL() + `) AS s, _liustack_now AS c ORDER BY s.sub`
 }
 
 // Stats gives how the messages of each subscription of the queue stand, by
