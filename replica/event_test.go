@@ -46,6 +46,20 @@ func (e *events) kinds() []EventKind {
 	return k
 }
 
+// String is the events so far, in order, a line each with its error.
+func (e *events) String() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var b strings.Builder
+	for _, ev := range e.all {
+		b.WriteString("\n\t" + ev.Kind.String())
+		if ev.Err != nil {
+			b.WriteString(": " + ev.Err.Error())
+		}
+	}
+	return b.String()
+}
+
 // wait waits up to 10s for an event of kind k, and returns it.
 func (e *events) wait(t *testing.T, k EventKind) Event {
 	t.Helper()
@@ -148,8 +162,10 @@ func TestNoOutput(t *testing.T) {
 	if err != nil || s.FullCopies < 2 || s.LastFullCopy.IsZero() || s.Phase != PhaseReplicating {
 		t.Fatalf("Status: %+v %v", s, err)
 	}
+	// One UploadFailed: the first failure while the store was down, the
+	// others not within a minute, and none once it was up.
 	if n := slices.Index(got.kinds(), EventUploadFailed); slices.Index(got.kinds()[n+1:], EventUploadFailed) >= 0 {
-		t.Fatalf("UploadFailed twice in a minute: %v", got.kinds())
+		t.Fatalf("UploadFailed again:%s", &got)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
