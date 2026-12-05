@@ -236,3 +236,8 @@ func (c *Conn) SetWALAutoCheckpoint(n int) error {
 	}
 	return c.err(int(int32(sqlite3_wal_autocheckpoint(c.sp, c.db, uintptr(n)))))
 }
+
+// funcDenied starts the message of SQLite for a function its authorizer
+// denied ("not authorized to use function: %#T", in sqlite3ResolveExprNames
+// and authFunctions). A later error of the statement replaces it.
+const funcDenied = "not authorized to use function: "

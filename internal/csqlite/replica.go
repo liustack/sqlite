@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"strings"
 )
 
 // What the replicator (replica/internal/capture) needs of a connection.
@@ -52,12 +53,18 @@ func (c *Conn) SetGuard(on bool) {
 // replicated database must not run, so that neither is left for a later
 // call: Exec and Prepare clear the word of goClassify, a Step does not, and
 // SQLite may go on past a refused statement it prepared beneath another.
-// authErr is nil unless its denial made r: SQLITE_AUTH, or SQLITE_ERROR for a
-// function ("not authorized to use function"). An error of another cause in
-// the same call, past a denial SQLite went on from, is not the authorizer's.
+// authErr is nil unless its denial made r, the last error SQLite found:
+// SQLITE_AUTH, which a later error of the statement replaces with
+// SQLITE_ERROR (sqlite3ErrorMsg), or for a function SQLITE_ERROR with the
+// message of its denial (funcDenied). An error of another cause in the same
+// call, past a denial SQLite went on from, is not the authorizer's.
 func (c *Conn) takeRefusal(r int) (authErr error, guardedNow bool) {
 	authErr, c.st.authErr = c.st.authErr, nil
-	if !(r&0xff == sqliteAuth || r&0xff == sqliteError && c.st.authFunc) {
+	switch {
+	case r&0xff == sqliteAuth:
+	case r&0xff == sqliteError && c.st.authFunc && c.db != 0 &&
+		strings.HasPrefix(cstring(sqlite3_errmsg(c.sp, c.db)), funcDenied):
+	default:
 		authErr = nil
 	}
 	if c.st.base == 0 {

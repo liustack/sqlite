@@ -1015,3 +1015,27 @@ func TestLimitFloorsDocumented(t *testing.T) {
 		}
 	}
 }
+
+// A function the rules deny with an error fails the statement with that
+// error. When SQLite then finds another error in the statement, it reports
+// that one, as with a plain denial or no authorizer at all.
+func TestFuncDenialThenOtherError(t *testing.T) {
+	p := mPath(t)
+	mExec(t, mOpen(t, "file:"+p), `CREATE TABLE t(x)`)
+	boom := errors.New("rules: no abs")
+	db := ruledDB(t, "file:"+p, WithAuthorizer(func(a AuthAction, arg3, arg4, _, _ string) (AuthResult, error) {
+		if a == ActionFunction && arg4 == "abs" {
+			return AuthDeny, boom
+		}
+		return AuthAllow, nil
+	}))
+	_, err := db.Exec(`SELECT ABS(x) FROM t`)
+	var e *Error
+	if !errors.Is(err, boom) || !errors.As(err, &e) || e.Code() != AUTH {
+		t.Errorf("a function denied with an error: %v", err)
+	}
+	_, err = db.Exec(`SELECT abs(x) + nosuchcol FROM t`)
+	if errors.Is(err, boom) || !errors.As(err, &e) || e.Code() != ERROR || !strings.Contains(err.Error(), "no such column") {
+		t.Errorf("a missing column after a denied function: %v", err)
+	}
+}
