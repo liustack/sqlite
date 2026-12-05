@@ -1043,14 +1043,14 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 // does not keep it from reading what it took.
 func (c *consumer) take(ctx context.Context, free, ahead int) (int64, error) {
 	token := rand.Int64N(math.MaxInt64) + 1
-	query, args := c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free, c.cfg.maxAttempts, queuehook.Own{})
+	query, args := c.sql.take, append(c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free, c.cfg.maxAttempts), queuehook.Own{})
 	if c.cfg.prefetch > 0 {
 		// The messages taken ahead hold at most aheadBytes of bodies. Only
 		// this take adds to them, and until it ends they only go.
 		c.mu.Lock()
 		left := c.cfg.aheadBytes - c.aheadBytes
 		c.mu.Unlock()
-		query, args = c.sql.takeAhead, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free+ahead, c.cfg.maxAttempts, free, left, queuehook.Own{})
+		query, args = c.sql.takeAhead, append(c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free+ahead, c.cfg.maxAttempts, free, left), queuehook.Own{})
 	}
 	// The hold counts from when the statement runs, after this. That of a
 	// message taken ahead ends up to ahead milliseconds later (takeAhead):

@@ -24,12 +24,13 @@ import (
 // it on another connection, or its transaction.
 type Wake struct{}
 
-// Own, given as an argument of a statement, is not bound: it tells the
+// Own, given as the last argument of a statement, is not bound: it tells the
 // driver that the statement is the queue's. The program's authorizer
 // (sqlite.WithAuthorizer) is not asked about what the statement does
 // itself, only about what SQLite does beneath it (its triggers, the views it
 // reads, what SQLite prepares as it runs). Every statement of the queue
-// carries it.
+// carries it. Last, so that no argument after it can fail the call before
+// the driver runs it with the mark set.
 type Own struct{}
 
 // Signal tells that a write that carried Wake ended in this process, on one

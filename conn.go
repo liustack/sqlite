@@ -131,6 +131,9 @@ func (c *conn) Prepare(query string) (driver.Stmt, error) {
 }
 
 func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	// database/sql gives no argument with a prepare: a mark is of a call it
+	// failed before it ran it (CheckNamedValue).
+	c.unmark()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -555,6 +558,9 @@ func (c *conn) ResetSession(ctx context.Context) error {
 	if !c.IsValid() {
 		return driver.ErrBadConn
 	}
+	// The marks of a call database/sql failed before it ran it
+	// (CheckNamedValue).
+	c.unmark()
 	return nil
 }
 
@@ -666,5 +672,10 @@ func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
 	}
 	var err error
 	v.Value, err = convert(v.Value)
+	if err != nil {
+		// database/sql fails the call and does not run it: the marks of
+		// the arguments before must not go to the next call.
+		c.unmark()
+	}
 	return err
 }

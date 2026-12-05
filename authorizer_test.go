@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/queuehook"
 	"github.com/liustack/sqlite/internal/replhook"
 )
 
@@ -742,5 +743,42 @@ func TestAuthorizerFunctionError(t *testing.T) {
 	}
 	if _, err := db.Exec(`SELECT hex('A')`); !isAuth(err) || !strings.Contains(err.Error(), "kaboom") {
 		t.Errorf("a panic: %v", err)
+	}
+}
+
+// The mark of queuehook.Own ends with its call, also when database/sql
+// fails the call on a later argument before it runs it: the next statement
+// of the connection, in the pool or in a transaction, is asked about.
+func TestOwnMarkEndsWithItsCall(t *testing.T) {
+	db := fOpen(t, "file:"+mPath(t), WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		if a == ActionRead && arg3 == "secrets" {
+			return AuthDeny, nil
+		}
+		return AuthAllow, nil
+	}))
+	db.SetMaxOpenConns(1)
+	mExec(t, db, `CREATE TABLE secrets(s); INSERT INTO secrets VALUES ('secret')`)
+	if _, err := db.Exec(`SELECT ?1`, queuehook.Own{}, uint64(1<<63)); err == nil {
+		t.Fatal("a uint64 past int64 was taken")
+	}
+	if rows, err := db.Query(`SELECT s FROM secrets`); !isAuth(err) {
+		t.Errorf("the next statement: %v, want SQLITE_AUTH", err)
+		if err == nil {
+			rows.Close()
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT ?1`, queuehook.Own{}, uint64(1<<63)); err == nil {
+		t.Fatal("a uint64 past int64 was taken")
+	}
+	if rows, err := tx.Query(`SELECT s FROM secrets`); !isAuth(err) {
+		t.Errorf("the next statement of the transaction: %v, want SQLITE_AUTH", err)
+		if err == nil {
+			rows.Close()
+		}
 	}
 }
