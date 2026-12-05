@@ -284,21 +284,6 @@ db, err := sqlite.Open("app.db",
 
 `sqlite.Register` gives them to every database opened after it, with `sql.Open` too. An error or a panic in a function or a virtual table fails its statement, not the connection.
 
-SQLite's own controls on what SQL may do are options too, set on every connection of the database:
-
-```go
-db, err := sqlite.Open("app.db",
-	sqlite.WithAuthorizer(rules),              // sqlite3_set_authorizer
-	sqlite.WithLimit(sqlite.LimitAttached, 0), // sqlite3_limit
-	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
-```
-
-- `WithAuthorizer`: SQLite calls `rules` as it prepares each statement of your program, once for each table, column, function, PRAGMA and the like it uses, and `rules` allows, denies or ignores each. The only statements it is not asked about are the driver's own (`BEGIN`, `COMMIT`, the savepoints of group commit, its PRAGMAs, the SQL of the queue), and only for what each does itself: everything SQLite does beneath them is asked about as for your own statements, such as a trigger they fire or what FTS5 writes as a `COMMIT` runs. One for each database.
-- `WithLimit`: one of SQLite's [run-time limits](https://sqlite.org/limits.html), here no `ATTACH` at all.
-- `WithDefensive`: SQL can no longer corrupt the database on purpose, as with `PRAGMA writable_schema=ON`.
-
-These are SQLite's interfaces, and the driver promises nothing about security with them. They are not a sandbox: the rules are your program's own, and so is what they let through. SQLite's advice for SQL you do not trust is at [sqlite.org/security.html](https://sqlite.org/security.html), and SQLite has gaps no rule closes: `mode=ro` does not stop `ATTACH`, the columns compared through `USING` or `NATURAL JOIN` are not reported to the authorizer, and the function calls of generated columns are checked only when the schema is read (`PRAGMA trusted_schema=OFF` helps there). Writes merge only between connections of the same rules.
-
 Common functions come ready in packages under `ext/`: [`regexp`](https://pkg.go.dev/github.com/liustack/sqlite/ext/regexp) (the `REGEXP` operator, `regexp_like`, `regexp_substr`, `regexp_replace`), [`uuid`](https://pkg.go.dev/github.com/liustack/sqlite/ext/uuid), [`hash`](https://pkg.go.dev/github.com/liustack/sqlite/ext/hash) (md5, sha1, sha256, sha512, crc32), [`stats`](https://pkg.go.dev/github.com/liustack/sqlite/ext/stats) (variance and standard deviation), [`unicode`](https://pkg.go.dev/github.com/liustack/sqlite/ext/unicode) (upper and lower case and a case-blind collation for every script), [`csv`](https://pkg.go.dev/github.com/liustack/sqlite/ext/csv) (a CSV file as a table), [`series`](https://pkg.go.dev/github.com/liustack/sqlite/ext/series) (`generate_series`) and [`vec`](https://pkg.go.dev/github.com/liustack/sqlite/ext/vec) (vector distances, to find the rows nearest to an embedding). Each is one option, and `sqlite.Join` hands several over as one:
 
 ```go
@@ -308,6 +293,43 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 Full-text search ([FTS5](https://sqlite.org/fts5.html)), the spatial index ([R*Tree](https://sqlite.org/rtree.html)), the [math functions](https://sqlite.org/lang_mathfunc.html) and `median` and `percentile` ([percentile](https://sqlite.org/percentile.html)) are built in, with nothing to import. The math functions give the same bits on every target.
 
 The driver registers as `sqlite`, as modernc.org/sqlite and glebarez/go-sqlite do, so a program that imports one of them as well panics at start.
+
+### Rules for what SQL may do
+
+SQLite's own controls on what SQL may do are options too, set on every connection of the database:
+
+```go
+db, err := sqlite.Open("app.db",
+	sqlite.WithInit(attachAux),                // your setup, before the rules
+	sqlite.WithAuthorizer(rules),              // sqlite3_set_authorizer
+	sqlite.WithLimit(sqlite.LimitAttached, 0), // sqlite3_limit
+	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
+
+func attachAux(ctx context.Context, c driver.ExecerContext) error {
+	_, err := c.ExecContext(ctx, "ATTACH 'aux.db' AS aux", nil)
+	return err
+}
+```
+
+- `WithInit`: `attachAux` runs once on each new connection, after the driver set it up and before the three below hold, so what it runs is never asked about. Here it attaches a second file, and the limit and `rules` then keep the SQL from attaching any more. An error from it fails the open of the connection. A connection it changed (`ATTACH`, a `PRAGMA` that sets something) writes on its own, without [group commit](docs/group-commit.md).
+- `WithAuthorizer`: SQLite calls `rules` as it prepares each statement of your program, once for each table, column, function, PRAGMA and the like it uses, and `rules` allows, denies or ignores each. The only statements it is not asked about are those of `WithInit` and the driver's own (`BEGIN`, `COMMIT`, the savepoints of group commit, its PRAGMAs, the SQL of the queue), and of the driver's own only what each does itself: everything SQLite does beneath them is asked about as for your own statements, such as a trigger they fire or what FTS5 writes as a `COMMIT` runs. One for each database.
+- `WithLimit`: one of SQLite's [run-time limits](https://sqlite.org/limits.html), here no `ATTACH` at all.
+- `WithDefensive`: SQL can no longer corrupt the database on purpose, as with `PRAGMA writable_schema=ON`.
+
+Writes merge only between connections of the same rules.
+
+#### Things to know
+
+The driver promises nothing about security with these options. They are SQLite's interfaces, not a sandbox: the rules are your program's own, and so is what they let through. Read SQLite's advice for SQL you do not trust, at [sqlite.org/security.html](https://sqlite.org/security.html), before you write them. SQLite itself leaves these gaps, and no rule closes them:
+
+- `mode=ro` does not stop `ATTACH`. A connection that only reads can still open another file, so deny `ActionAttach` or set `LimitAttached` to 0.
+- The columns compared through `USING` or `NATURAL JOIN` are not reported to the authorizer. A join can still compare a column your rules deny, or read as NULL.
+- The function calls of generated columns are checked only when SQLite reads the schema, not each time a statement reads the column. `PRAGMA trusted_schema=OFF` (`_pragma=trusted_schema(0)` in the name) helps: then only functions marked innocuous can run from the schema.
+
+And these follow from how SQLite asks:
+
+- FTS5 runs `PRAGMA data_version` itself while it evaluates `MATCH`, so rules that deny every PRAGMA make every `MATCH` fail. Allow its read form, with no argument: `ActionPragma` with `arg3` `data_version` and `arg4` empty.
+- Everything SQLite does beneath a statement is asked about, also beneath the driver's own: what FTS5 writes to its index at `COMMIT`, the triggers a write fires, the tables a view reads. Rules that deny those writes fail the `COMMIT` that makes them.
 
 ## What changes for you
 

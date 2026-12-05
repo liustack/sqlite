@@ -1,4 +1,4 @@
-<!-- translatedFrom: 9eef22b190d7 -->
+<!-- translatedFrom: cf293276aa80 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -284,21 +284,6 @@ db, err := sqlite.Open("app.db",
 
 `sqlite.Register` 把它们交给之后打开的每个数据库，用 `sql.Open` 打开的也算。函数或虚拟表出错、panic 只让它所在的语句失败，连接不受影响。
 
-SQLite 自己管 SQL 能做什么的几个开关也是 option，设在数据库的每条连接上：
-
-```go
-db, err := sqlite.Open("app.db",
-	sqlite.WithAuthorizer(rules),              // sqlite3_set_authorizer
-	sqlite.WithLimit(sqlite.LimitAttached, 0), // sqlite3_limit
-	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
-```
-
-- `WithAuthorizer`：SQLite 准备你程序的每条语句时调用 `rules`，语句用到的每张表、每一列、每个函数、每个 PRAGMA 之类都问一次，`rules` 逐个放行、拒绝或忽略。不问它的只有驱动自己的语句（`BEGIN`、`COMMIT`、合并提交的 savepoint、驱动的 PRAGMA、队列的 SQL），而且只是这些语句本身做的事。SQLite 在它们底下做的一切照样要问，和你自己的语句一样，比如它们触发的触发器，或者 `COMMIT` 时 FTS5 写的东西。每个数据库只能有一个。
-- `WithLimit`：SQLite 的一项[运行时上限](https://sqlite.org/limits.html)，这里是完全不许 `ATTACH`。
-- `WithDefensive`：SQL 不能再故意弄坏数据库，比如 `PRAGMA writable_schema=ON`。
-
-这些是 SQLite 自己的接口，驱动不借它们承诺任何安全。它们不是沙箱：规则是你程序自己的，规则放过了什么也是。SQLite 对不可信 SQL 的建议在 [sqlite.org/security.html](https://sqlite.org/security.html)。SQLite 还有几处任何规则都堵不上：`mode=ro` 挡不住 `ATTACH`，`USING` 或 `NATURAL JOIN` 里比较的列不会报给 authorizer，生成列里的函数调用只在读 schema 时检查（这里 `PRAGMA trusted_schema=OFF` 有用）。写只在规则相同的连接之间合并。
-
 常用函数在 `ext/` 下的包里现成可用：[`regexp`](https://pkg.go.dev/github.com/liustack/sqlite/ext/regexp)（`REGEXP` 运算符、`regexp_like`、`regexp_substr`、`regexp_replace`）、[`uuid`](https://pkg.go.dev/github.com/liustack/sqlite/ext/uuid)、[`hash`](https://pkg.go.dev/github.com/liustack/sqlite/ext/hash)（md5、sha1、sha256、sha512、crc32）、[`stats`](https://pkg.go.dev/github.com/liustack/sqlite/ext/stats)（方差和标准差）、[`unicode`](https://pkg.go.dev/github.com/liustack/sqlite/ext/unicode)（任何文字的大小写转换，和不分大小写的排序规则）、[`csv`](https://pkg.go.dev/github.com/liustack/sqlite/ext/csv)（把 CSV 文件当表查）、[`series`](https://pkg.go.dev/github.com/liustack/sqlite/ext/series)（`generate_series`）和 [`vec`](https://pkg.go.dev/github.com/liustack/sqlite/ext/vec)（向量距离，找出和一个 embedding 最近的行）。每个包是一个 option，`sqlite.Join` 能把几个合成一个交出去：
 
 ```go
@@ -308,6 +293,43 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 全文检索（[FTS5](https://sqlite.org/fts5.html)）、空间索引（[R*Tree](https://sqlite.org/rtree.html)）、[数学函数](https://sqlite.org/lang_mathfunc.html)，以及 `median` 和 `percentile`（[percentile](https://sqlite.org/percentile.html)）都已编进来，不用导入什么。数学函数在每个平台上算出的位都一样。
 
 驱动注册的名字是 `sqlite`，和 modernc.org/sqlite、glebarez/go-sqlite 一样，所以同时导入其中一个的程序启动时会 panic。
+
+### 管 SQL 能做什么的规则
+
+SQLite 自己管 SQL 能做什么的几个开关也是 option，设在数据库的每条连接上：
+
+```go
+db, err := sqlite.Open("app.db",
+	sqlite.WithInit(attachAux),                // 你自己的设置，在规则之前跑
+	sqlite.WithAuthorizer(rules),              // sqlite3_set_authorizer
+	sqlite.WithLimit(sqlite.LimitAttached, 0), // sqlite3_limit
+	sqlite.WithDefensive())                    // SQLITE_DBCONFIG_DEFENSIVE
+
+func attachAux(ctx context.Context, c driver.ExecerContext) error {
+	_, err := c.ExecContext(ctx, "ATTACH 'aux.db' AS aux", nil)
+	return err
+}
+```
+
+- `WithInit`：每条新连接上跑一次 `attachAux`，时间在驱动设好连接之后、下面三项生效之前，所以它跑的东西从来不问规则。这里它挂上第二个文件，之后上限和 `rules` 不许 SQL 再挂别的。它返回错误，这条连接就打不开。被它改过的连接（`ATTACH`、设置东西的 `PRAGMA`）自己写，不参加[合并提交](docs/group-commit.zh-CN.md)。
+- `WithAuthorizer`：SQLite 准备你程序的每条语句时调用 `rules`，语句用到的每张表、每一列、每个函数、每个 PRAGMA 之类都问一次，`rules` 逐个放行、拒绝或忽略。不问它的只有 `WithInit` 的语句和驱动自己的语句（`BEGIN`、`COMMIT`、合并提交的 savepoint、驱动的 PRAGMA、队列的 SQL），而驱动自己的语句也只是本身做的事不问。SQLite 在它们底下做的一切照样要问，和你自己的语句一样，比如它们触发的触发器，或者 `COMMIT` 时 FTS5 写的东西。每个数据库只能有一个。
+- `WithLimit`：SQLite 的一项[运行时上限](https://sqlite.org/limits.html)，这里是完全不许 `ATTACH`。
+- `WithDefensive`：SQL 不能再故意弄坏数据库，比如 `PRAGMA writable_schema=ON`。
+
+写只在规则相同的连接之间合并。
+
+#### 用之前要知道的
+
+驱动不借这些 option 承诺任何安全。它们是 SQLite 自己的接口，不是沙箱：规则是你程序自己的，规则放过了什么也是。写规则之前，先读 SQLite 对不可信 SQL 的建议：[sqlite.org/security.html](https://sqlite.org/security.html)。下面几处是 SQLite 自己留的口子，任何规则都堵不上：
+
+- `mode=ro` 挡不住 `ATTACH`。只读的连接照样能打开别的文件，所以要拒绝 `ActionAttach`，或者把 `LimitAttached` 设成 0。
+- `USING` 或 `NATURAL JOIN` 里比较的列不会报给 authorizer。被你的规则拒绝、或者读成 NULL 的列，join 照样能拿来比较。
+- 生成列里的函数调用只在 SQLite 读 schema 时检查，不是每条语句读这一列时都查。`PRAGMA trusted_schema=OFF`（名字里写 `_pragma=trusted_schema(0)`）有用：这样 schema 里只能跑标了 innocuous 的函数。
+
+下面两条来自 SQLite 问规则的方式：
+
+- FTS5 计算 `MATCH` 时自己会跑 `PRAGMA data_version`，所以拒绝所有 PRAGMA 的规则会让每个 `MATCH` 都失败。放行它不带参数的读法：`ActionPragma`，`arg3` 是 `data_version`，`arg4` 为空。
+- 语句底下 SQLite 做的一切都要问，驱动自己的语句底下也一样：`COMMIT` 时 FTS5 写进索引的东西、写触发的触发器、视图读的表。拒绝这些写的规则，会让做这些写的 `COMMIT` 失败。
 
 ## 对你有什么不同
 

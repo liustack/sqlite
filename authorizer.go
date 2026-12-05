@@ -122,7 +122,9 @@ const (
 // NATURAL JOIN, and the calls of functions in generated columns, which it
 // asks about only as it reads the schema (PRAGMA trusted_schema=OFF keeps
 // functions not marked Innocuous out of the schema). mode=ro does not stop
-// ATTACH.
+// ATTACH. FTS5 runs PRAGMA data_version as it evaluates MATCH, which asks
+// about ActionPragma with arg3 "data_version" and arg4 "": rules that deny
+// every PRAGMA make every MATCH fail.
 func WithAuthorizer(fn Authorizer) Option {
 	return Option{func(o *options) error {
 		switch {
