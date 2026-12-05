@@ -399,11 +399,12 @@ func (l *writeLock) report(hits, misses int64, queues []*queuehook.Queues) FileS
 // statsPageSize reads the page size of the file of c, which holds the write
 // lock l and has read the WAL of the file, for the length of the WAL that
 // Stats gives. It does not change in WAL mode, and SQLite has it from the
-// file already, so the read does nothing on the file. It is called without
+// file already, so it is read as PRAGMA page_size reads it, with no
+// statement. It is called without
 // l.mu, and leaves walPage, which the WAL limit reads, to restartWAL.
 func (c *conn) statsPageSize(l *writeLock) {
-	size, err := pragmaInt(c.c, "page_size")
-	if err != nil || size <= 0 {
+	size := int64(c.c.PageSize())
+	if size <= 0 {
 		return // the next writer reads it
 	}
 	l.n.pageSize.Store(size)

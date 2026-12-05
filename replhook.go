@@ -14,7 +14,6 @@ import (
 	"math"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -268,23 +267,25 @@ func (c *conn) checkReplication() error {
 
 // replicate sets c up for replication of its file, or back as before it.
 // SetGuard expires the statements of c, so that one prepared before is
-// prepared again, and refused if it is guarded.
+// prepared again, and refused if it is guarded. It reads and sets
+// wal_autocheckpoint as the PRAGMA does, without a statement: an
+// authorizer of the program is not asked, and no limit is met.
 func (c *conn) replicate(on bool) error {
 	if on {
-		was, err := pragmaInt(c.c, "wal_autocheckpoint")
+		was, err := c.c.WALAutoCheckpoint()
 		if err != nil {
 			return err
 		}
 		// The replicator runs every checkpoint, after it has read the
 		// frames, also against the PRAGMAs of the connector.
-		if err := c.c.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+		if err := c.c.SetWALAutoCheckpoint(0); err != nil {
 			return err
 		}
-		c.walWas = was
+		c.walWas = int64(was)
 		c.c.SetGuard(true)
 	} else {
 		c.c.SetGuard(false)
-		if err := c.c.Exec("PRAGMA wal_autocheckpoint=" + strconv.FormatInt(c.walWas, 10)); err != nil {
+		if err := c.c.SetWALAutoCheckpoint(int(c.walWas)); err != nil {
 			return err
 		}
 	}
