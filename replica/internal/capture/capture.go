@@ -1471,6 +1471,10 @@ type version struct {
 // the WAL (true), and as it ends (false).
 var captureHook func(start bool)
 
+// scannedHook, when set by a test, runs once a capture scanned the frames
+// of the WAL, before it stages them.
+var scannedHook func()
+
 // capture stages the frames committed since the last step. It returns the
 // number of frames in the WAL. Once the WAL is lost it does nothing: the
 // frames it would read no longer go on from what is staged.
@@ -1556,6 +1560,9 @@ func (c *Capturer) capture() (uint32, error) {
 	case n != commits:
 		c.lose(fmt.Errorf("%d commits since the last step, %d of them in the WAL", commits, n))
 		return 0, nil
+	}
+	if scannedHook != nil {
+		scannedHook()
 	}
 	if err := c.stageFrames(wal, wh, last, h, from); err != nil {
 		if errors.Is(err, errFrame) {

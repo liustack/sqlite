@@ -1059,6 +1059,55 @@ func TestStagingLimitLarge(t *testing.T) {
 	}
 }
 
+// Another process copied its commit into the database, and a step reads
+// it: SQLite reads it from the database (WAL_READ_LOCK(0)), so the read
+// keeps no frame of the WAL. The other process truncates the WAL as the
+// step stages its frames: the WAL is lost, and the step stages a full copy
+// with no error.
+func TestOtherProcessTruncatesAsStaged(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	runOutside(t, name, "CREATE TABLE t(x)")
+	var reported []error
+	opt := testOptions(t)
+	opt.OnError = func(err error) { reported = append(reported, err) }
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "INSERT INTO t VALUES (1)")
+	step(t, c)
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := raw.Exec("INSERT INTO t VALUES (randomblob(3000)); INSERT INTO t VALUES (randomblob(3000))"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := raw.Checkpoint(csqlite.CheckpointPassive); err != nil {
+		t.Fatal(err)
+	}
+	truncated := false
+	scannedHook = func() {
+		scannedHook = nil
+		n, _, err := raw.Checkpoint(csqlite.CheckpointTruncate)
+		truncated = err == nil && n == 0
+	}
+	defer func() { scannedHook = nil }()
+	if err := c.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if !truncated {
+		t.Fatal("the other process did not truncate the WAL as the step staged")
+	}
+	sameAs(t, c, name)
+	// Close gives OnError what the step noted.
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c.FullCopies() != 1 || len(reported) != 1 || !errors.Is(reported[0], ErrFullCopy) {
+		t.Fatalf("%d full copies, reported %v", c.FullCopies(), reported)
+	}
+}
+
 // Another process checkpoints after each change, so that each step stages a
 // full copy: past the limit staging stops all the same, the copies count.
 func TestStagingLimitLost(t *testing.T) {

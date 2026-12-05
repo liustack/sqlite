@@ -156,9 +156,14 @@ func checkFrame(h walHeader, prev [2]uint32, b []byte) error {
 
 // readFrame reads frame n of the WAL r, whose header is h, into buf (a
 // frame long) and checks it again, prev being the checksum of the frame
-// before it, as scanFrames found. It returns the page.
+// before it, as scanFrames found. It returns the page. A WAL that ends
+// before the frame was cut since the scan: the error is errFrame, as in
+// scanFrames. Another process can truncate the WAL under a read of SQLite
+// that takes its pages from the database (WAL_READ_LOCK(0)).
 func readFrame(r io.ReaderAt, h walHeader, n uint32, prev [2]uint32, buf []byte) ([]byte, error) {
-	if _, err := r.ReadAt(buf, frameOffset(n, h.pageSize)); err != nil {
+	if _, err := r.ReadAt(buf, frameOffset(n, h.pageSize)); errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("the WAL ends before frame %d: %w", n, errFrame)
+	} else if err != nil {
 		return nil, err
 	}
 	if err := checkFrame(h, prev, buf); err != nil {
