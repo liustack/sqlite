@@ -780,17 +780,17 @@ type Stmt struct {
 	// sorted is the count of Reprepares when kind was read, or -1 when the
 	// statement must be sorted again.
 	sorted int
-	// writes says the statement is not read-only. paused says it stopped
-	// at a row, when the connection had rolled back rollbacks
-	// transactions.
-	writes    bool
-	paused    bool
+	// writes says the statement is not read-only.
+	writes bool
+	// left is what the last step left: stmtPaused, stmtKept or neither.
+	// One byte, so that the store with which each step starts clears both
+	// (Step).
+	left uint8
+	// rollbacks is how many transactions the connection had rolled back
+	// when the statement stopped at a row (stmtPaused).
 	rollbacks uint32
 	// again says Reprepares was seen above zero (PreparedAgain).
 	again bool
-	// kept: what the statement wrote before its last step failed stays
-	// (Kept).
-	kept bool
 	// own says the statement is the host's own (PrepareOwn).
 	own bool
 	// asks says the connection has an authorizer now: Prepare sets it,
@@ -801,14 +801,23 @@ type Stmt struct {
 	prev, next *Stmt
 }
 
+// The values of Stmt.left.
+const (
+	// stmtPaused: the statement writes and stopped at a row, when the
+	// connection had rolled back Stmt.rollbacks transactions.
+	stmtPaused = 1
+	// stmtKept: the step failed, and what the statement wrote before stays
+	// (Kept).
+	stmtKept = 2
+)
+
 // lost says whether a statement that writes lost its transaction while it
 // stopped at a row: another statement ended it. A rollback inside its own
 // step is its own error, already in the result, or SQLite running it again
-// after a change of the schema, after which it goes on and commits.
+// after a change of the schema, after which it goes on and commits. The
+// caller clears stmtPaused.
 func (s *Stmt) lost() bool {
-	lost := s.paused && s.c.rollbacks() != s.rollbacks
-	s.paused = false
-	return lost
+	return s.left == stmtPaused && s.c.rollbacks() != s.rollbacks
 }
 
 // Mergeable says the statement changes tables of the main database and
@@ -929,7 +938,12 @@ func (s *Stmt) Reset() error {
 	if err := s.c.brokenErr(); err != nil {
 		return err
 	}
-	lost := s.lost()
+	// stmtKept stays: Kept is read after the reset.
+	lost := false
+	if s.left == stmtPaused {
+		lost = s.c.rollbacks() != s.rollbacks
+		s.left = 0
+	}
 	// A statement stopped before its end finishes its write here.
 	err := s.err(sqlite3_reset(s.c.sp, s.p))
 	if lost && err == nil {
@@ -950,11 +964,17 @@ func (s *Stmt) ClearBindings() error {
 
 // Step runs the statement to its next row: true when there is one.
 func (s *Stmt) Step() (bool, error) {
-	s.kept = false
 	if err := s.c.brokenErr(); err != nil {
+		// Kept is false. stmtPaused no longer matters: a broken connection
+		// stays broken, and lost is not asked again.
+		s.left = 0
 		return false, err
 	}
-	if s.lost() {
+	lost := s.lost()
+	// The step no longer stops at a row, and keeps nothing of a failure
+	// before (Kept): the one store of left each step makes.
+	s.left = 0
+	if lost {
 		// The rows still to come are of a write that is gone.
 		sqlite3_reset(s.c.sp, s.p)
 		return false, ErrRolledBack
@@ -978,7 +998,7 @@ func (s *Stmt) Step() (bool, error) {
 	switch r {
 	case Row:
 		if s.writes {
-			s.paused, s.rollbacks = true, s.c.rollbacks()
+			s.left, s.rollbacks = stmtPaused, s.c.rollbacks()
 		}
 		return true, nil
 	case Done:
@@ -991,7 +1011,9 @@ func (s *Stmt) Step() (bool, error) {
 		fallthrough
 	default:
 		// Read before the reset, which sets it back.
-		s.kept = int32(go_stmt_kept(s.c.sp, s.p)) != 0
+		if int32(go_stmt_kept(s.c.sp, s.p)) != 0 {
+			s.left = stmtKept
+		}
 		return false, s.c.err(int(r))
 	}
 }
@@ -1059,7 +1081,7 @@ func (s *Stmt) stepEnd(undo uint8) {
 // ON CONFLICT FAIL. Otherwise its autocommit transaction rolls back, while
 // in a transaction SQLite undoes the statement only when it opened a
 // statement journal for it (sqlite3VdbeHalt).
-func (s *Stmt) Kept() bool { return s.kept }
+func (s *Stmt) Kept() bool { return s.left == stmtKept }
 
 // ReadOnly says whether the statement writes nothing: SQLite counts it as
 // read-only, or it is an EXPLAIN.
