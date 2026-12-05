@@ -387,6 +387,7 @@ func TestPrefetchBackWhileRenewalsFail(t *testing.T) {
 	if c := consumesOf(q); len(c) != 1 || c[0].LastError == nil || !strings.Contains(c[0].LastError.Error(), "renewal refused") {
 		t.Fatalf("the Consume: %+v, want it failing", c)
 	}
+	rs.wait(t, 1, "OnError gets the first renewal that failed")
 	if errs := databaseErrors(t, rs); len(errs) != 1 || errs[0].Op != "renew" {
 		t.Fatalf("OnError got %v, want the first renewal that failed", errs)
 	}
