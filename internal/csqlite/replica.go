@@ -47,20 +47,20 @@ func (c *Conn) SetGuard(on bool) {
 	}
 }
 
-// guardErr is the error of a statement goClassify refused, or nil. The
-// refusal is taken as it is read, on the path of an error: Exec and Prepare
-// clear the word, a Step does not, and a refusal it left must not be the
-// error of a later step that the authorizer of the program refused.
-func (c *Conn) guardErr(r int32) error {
-	if r == OK {
-		return nil
+// takeRefusal takes, for the error of the call (errOf), the error of the
+// authorizer of the program and the refusal of goClassify of a PRAGMA a
+// replicated database must not run, so that neither is left for a later
+// call: Exec and Prepare clear the word of goClassify, a Step does not, and
+// SQLite may go on past a refused statement it prepared beneath another.
+func (c *Conn) takeRefusal() (authErr error, guardedNow bool) {
+	authErr, c.st.authErr = c.st.authErr, nil
+	if c.st.base == 0 {
+		return authErr, false
 	}
 	w := (*int32)(at(c.classifyWord()))
-	if *w&guarded == 0 {
-		return nil
-	}
+	guardedNow = *w&guarded != 0
 	*w &^= guarded
-	return &Error{code: int(r), msg: guardedMsg, err: ErrGuarded}
+	return authErr, guardedNow
 }
 
 // WALHeader is the header of the WAL a read transaction reads: struct

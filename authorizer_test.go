@@ -776,3 +776,41 @@ func TestInitStatementsMeetRules(t *testing.T) {
 		t.Fatal("R*Tree wrote its node table past the rules")
 	}
 }
+
+// On a replicated file, rules that fail on PRAGMA wal_checkpoint, which the
+// guard refuses too: the program gets the guard's error, and its next
+// errors are their own, not the rules' failure.
+func TestRulesErrorThenGuard(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "x.db")
+	setUpOutsideInternal(t, p, "CREATE TABLE t(x)")
+	boom := errors.New("rule engine down")
+	db := ruledDB(t, "file:"+p, WithAuthorizer(func(a AuthAction, arg3, _, _, _ string) (AuthResult, error) {
+		if a == ActionPragma && arg3 == "wal_checkpoint" {
+			return AuthDeny, boom
+		}
+		return AuthAllow, nil
+	}))
+	db.SetMaxOpenConns(1)
+	ctx := context.Background()
+	sc, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	detach, err := replhook.AttachOpen(ctx, realNameInternal(t, p), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detach()
+	mExec(t, sc, `INSERT INTO t VALUES (1)`)
+	if _, err := sc.ExecContext(ctx, `PRAGMA wal_checkpoint`); !errors.Is(err, csqlite.ErrGuarded) {
+		t.Fatalf("PRAGMA wal_checkpoint: %v", err)
+	}
+	for _, q := range []string{`SELECT nope FROM t`, `SELECT * FROM no_such_table`} {
+		_, err := sc.ExecContext(ctx, q)
+		var e *Error
+		if err == nil || errors.Is(err, boom) || errors.As(err, &e) && e.Code() == AUTH {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}

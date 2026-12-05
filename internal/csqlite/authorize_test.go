@@ -358,3 +358,56 @@ func TestResetSchema(t *testing.T) {
 		t.Error("a schema past the limit was read")
 	}
 }
+
+// An error of the authorizer about a PRAGMA the guard then refuses is taken
+// by the guard's error: a later error of the connection, a syntax error or
+// a missing column, is not reported as it. So for Exec, Prepare and a Step
+// that prepares again.
+func TestAuthErrTakenByGuard(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "x.db"))
+	if err := c.Exec("PRAGMA journal_mode=WAL; CREATE TABLE t(a)"); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("rule engine down")
+	failing := false
+	if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+		if failing && op == actPragma && a == "wal_checkpoint" {
+			return authOK, boom
+		}
+		return authOK, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c.Prepare("PRAGMA wal_checkpoint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Finalize()
+	failing = true
+	c.SetGuard(true)
+	defer c.SetGuard(false)
+	later := func(what string) {
+		t.Helper()
+		for _, q := range []string{"SELEC 1", "SELECT nope FROM t"} {
+			_, _, err := c.Prepare(q)
+			if err == nil || errors.Is(err, boom) {
+				t.Errorf("%s, then %s: %v", what, q, err)
+			}
+			if err := c.Exec(q); err == nil || errors.Is(err, boom) {
+				t.Errorf("%s, then Exec %s: %v", what, q, err)
+			}
+		}
+	}
+	if err := c.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, ErrGuarded) {
+		t.Fatalf("Exec: %v", err)
+	}
+	later("Exec")
+	if _, _, err := c.Prepare("PRAGMA wal_checkpoint"); !errors.Is(err, ErrGuarded) {
+		t.Fatalf("Prepare: %v", err)
+	}
+	later("Prepare")
+	if _, err := s.Step(); !errors.Is(err, ErrGuarded) {
+		t.Fatalf("Step: %v", err)
+	}
+	later("Step")
+}

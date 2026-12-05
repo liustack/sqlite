@@ -294,8 +294,16 @@ func (c *Conn) err(r int) error {
 	return c.errOf(r)
 }
 
-// errOf is the error of result code r, with the connection's message.
+// errOf is the error of result code r, with the connection's message. It
+// is the one place an error is made, so it takes what goClassify and the
+// authorizer left for the error of the call (takeRefusal), whatever error it
+// makes: neither stays to be the error of a later call.
 func (c *Conn) errOf(r int) error {
+	var authErr error
+	var guarded bool
+	if r != OK && r != Row && r != Done {
+		authErr, guarded = c.takeRefusal()
+	}
 	if msg := c.st.collatePanic; msg != "" {
 		// go_collate_failed made SQLite stop with SQLITE_NOMEM and roll
 		// back what the statement did.
@@ -310,16 +318,16 @@ func (c *Conn) errOf(r int) error {
 	if r == OK || r == Row || r == Done {
 		return nil
 	}
-	if e := c.st.authErr; e != nil {
+	if guarded && r&0xff == sqliteAuth {
+		// goClassify refused a PRAGMA of a replicated database. Its refusal
+		// wins over the authorizer's answer.
+		return &Error{code: r, msg: guardedMsg, err: ErrGuarded}
+	}
+	if authErr != nil && (r&0xff == sqliteAuth || r&0xff == sqliteError) {
 		// The authorizer failed or panicked, and what it was asked about
 		// was denied. SQLite fails the call with SQLITE_AUTH, or with
 		// SQLITE_ERROR for a function ("not authorized to use function").
-		// Taken by the first error after it, so that it is never the
-		// error of a later call.
-		c.st.authErr = nil
-		if r&0xff == sqliteAuth || r&0xff == sqliteError {
-			return &Error{code: sqliteAuth, msg: "not authorized: " + e.Error(), err: e}
-		}
+		return &Error{code: sqliteAuth, msg: "not authorized: " + authErr.Error(), err: authErr}
 	}
 	if refused := c.st.refused; refused != nil {
 		// An open of a main database, as the connection opened or for an
@@ -385,12 +393,7 @@ func (c *Conn) Exec(sql string) error {
 	return c.execResult(int32(sqlite3_exec(a.top, c.db, z, 0, 0, 0)))
 }
 
-func (c *Conn) execResult(r int32) error {
-	if err := c.guardErr(r); err != nil {
-		return err
-	}
-	return c.err(int(r))
-}
+func (c *Conn) execResult(r int32) error { return c.err(int(r)) }
 
 // Prepare compiles the first statement of sql. tail is the rest of sql. A
 // nil statement with no error is sql with no statement in it.
@@ -445,9 +448,6 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 	c.justChanged = kind&changesConn != 0
 	if c.justChanged {
 		c.changed = true
-	}
-	if err := c.guardErr(r); err != nil {
-		return nil, "", err
 	}
 	if r != OK {
 		return nil, "", c.err(int(r))
@@ -895,12 +895,6 @@ func (s *Stmt) Step() (bool, error) {
 		return true, nil
 	case Done:
 		return false, nil
-	case sqliteAuth:
-		// SQLite prepared the statement again, and refused it.
-		if err := s.c.guardErr(r); err != nil {
-			return false, err
-		}
-		fallthrough
 	default:
 		// Read before the reset, which sets it back.
 		s.kept = int32(go_stmt_kept(s.c.sp, s.p)) != 0
