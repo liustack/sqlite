@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -848,4 +849,70 @@ func TestBindUnderLimitFloors(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// SQLite reads the schema of an attached database with SQL it builds under
+// LimitLength, and past it reads the schema as empty, with no error: its
+// tables are then missing, and a CREATE TABLE makes a second table of a
+// name the file has. So an alias whose SQL does not fit is refused: in the
+// init, the open fails, and in the program's SQL, the ATTACH fails and the
+// database is detached. That SQL is 42 bytes and the alias, and up to 69
+// bytes it always fits (a buffer of SQLite's, SQLITE_PRINT_BUF_SIZE).
+func TestLimitLengthAttachedSchema(t *testing.T) {
+	dir := t.TempDir()
+	aux := filepath.Join(dir, "aux.db")
+	mExec(t, mOpen(t, "file:"+aux), `CREATE TABLE u(x); INSERT INTO u VALUES (1)`)
+	tables := func() int {
+		return mCount(t, mOpen(t, "file:"+aux), `SELECT count(*) FROM sqlite_schema WHERE name = 'u'`)
+	}
+	for _, c := range []struct {
+		limit, fits int // the longest alias that fits
+	}{{minLength, 27}, {64, 27}, {100, 57}, {1000, 957}} {
+		for _, k := range []int{c.fits, c.fits + 1} {
+			alias := strings.Repeat("a", k)
+			ok := k == c.fits
+			name := fmt.Sprintf("limit %d alias %d", c.limit, k)
+			db := ruledDB(t, "file:"+filepath.Join(dir, fmt.Sprintf("m%d-%d.db", c.limit, k)), WithLimit(LimitLength, c.limit),
+				WithInit(func(ctx context.Context, ic InitConn) error {
+					_, err := ic.ExecContext(ctx, "CREATE TEMP TABLE tt(x); ATTACH ? AS "+alias, aux)
+					return err
+				}))
+			db.SetMaxOpenConns(1)
+			var n int
+			err := db.QueryRow(`SELECT count(*) FROM ` + alias + `.u`).Scan(&n)
+			if ok && (err != nil || n != 1) {
+				t.Errorf("%s in the init: %d %v", name, n, err)
+			}
+			if !ok && err == nil {
+				t.Errorf("%s in the init: opened, and read %d rows", name, n)
+			}
+			if ok {
+				mCount(t, db, `SELECT count(*) FROM temp.tt`)
+			}
+			db.Exec(`CREATE TABLE ` + alias + `.u(y)`)
+			if n := tables(); n != 1 {
+				t.Fatalf("%s in the init: the file has %d tables u", name, n)
+			}
+			db.Close()
+			// In the program's SQL, with a limit the name of the file fits.
+			if c.limit < 1000 {
+				continue
+			}
+			db = ruledDB(t, "file:"+filepath.Join(dir, fmt.Sprintf("p%d-%d.db", c.limit, k)), WithLimit(LimitLength, c.limit))
+			db.SetMaxOpenConns(1)
+			_, err = db.Exec(`ATTACH ? AS `+alias, aux)
+			if ok != (err == nil) {
+				t.Errorf("%s with ATTACH: %v", name, err)
+			}
+			if !ok {
+				if n := mCount(t, db, `SELECT count(*) FROM pragma_database_list WHERE name = '`+alias+`'`); n != 0 {
+					t.Errorf("%s with ATTACH: still attached", name)
+				}
+			}
+			db.Exec(`CREATE TABLE ` + alias + `.u(y)`)
+			if n := tables(); n != 1 {
+				t.Fatalf("%s: the file has %d tables u", name, n)
+			}
+		}
+	}
 }

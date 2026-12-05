@@ -91,6 +91,9 @@ type conn struct {
 	// (WithAuthorizer): its BeginTx checks what the authorizer did to BEGIN,
 	// and it runs no write of a queue.
 	ruled bool
+	// limited says the connector sets LimitLength or LimitSQLLength, which
+	// the name of an attached database must fit (schemaFits).
+	limited bool
 	// readOnlyTx says a read-only transaction is open: it takes no write
 	// lock.
 	readOnlyTx bool

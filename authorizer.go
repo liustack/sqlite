@@ -212,6 +212,16 @@ var driverStatements = []string{
 // stops none of them, even at 0). It also refuses a LimitLength below 30,
 // which SQLite would raise to 30.
 //
+// SQLite reads the schema of an attached database with SQL of 42 bytes and
+// the name of the database. Past LimitSQLLength the read fails, and past
+// LimitLength SQLite reads no schema at all, with no error: the tables of
+// the database are missing, and a CREATE TABLE makes a second table of a
+// name the file has. So with either limit, a database attached under a name
+// whose SQL would not fit is refused: in WithInit or the DSN, the open of
+// the connection fails, and in the program's SQL, the ATTACH fails and the
+// database is detached again. A name of up to 27 bytes always fits a
+// LimitLength, and one of up to 29 bytes the lowest LimitSQLLength.
+//
 // Limits on what a schema holds (LimitSchema, LimitTriggerSteps, and the
 // limits a CREATE statement meets) are checked when SQLite reads the
 // schema: a database past them fails every statement of the connector.
@@ -285,10 +295,45 @@ func (o *options) setRules(conn *conn) error {
 	if err := c.SetAuthorizer(o.auth); err != nil {
 		return err
 	}
+	for _, l := range o.limits {
+		conn.limited = conn.limited || Limit(l[0]) == LimitLength || Limit(l[0]) == LimitSQLLength
+	}
+	// An init or the DSN may have attached a database whose schema SQLite
+	// would read under the limits as empty, or not at all.
+	for _, name := range c.AttachedSchemas() {
+		if err := conn.schemaFits(name); err != nil {
+			return err
+		}
+	}
 	if err := c.ResetSchema(); err != nil {
 		return err
 	}
 	conn.ruled = o.auth != nil
+	return nil
+}
+
+// printBuf is SQLITE_PRINT_BUF_SIZE: SQLite builds a string of up to one
+// byte less with no check of LimitLength.
+const printBuf = 70
+
+// schemaFits says SQLite reads the schema of the database attached to c as
+// name whole under the limits of c. It reads it with SQL it builds (a
+// SELECT of 42 bytes and the name between double quotes, and with
+// sqlite_stat1 one of 40 bytes and the name between single quotes),
+// which LimitSQLLength stops with an error, and which past LimitLength
+// SQLite builds as nothing and reads as no schema at all: the tables of the
+// database are missing, with no error, and a CREATE TABLE makes another
+// table of a name the file has.
+func (c *conn) schemaFits(name string) error {
+	if !c.limited {
+		return nil
+	}
+	sqlLen, length := c.c.Limit(int(LimitSQLLength)), c.c.Limit(int(LimitLength))
+	for _, n := range []int{42 + len(name) + strings.Count(name, `"`), 40 + len(name) + strings.Count(name, "'")} {
+		if n > sqlLen || n >= printBuf && n >= length {
+			return fmt.Errorf("sqlite: the database attached as %q has a name too long for the limits (LimitLength %d, LimitSQLLength %d): SQLite would not read its schema", name, length, sqlLen)
+		}
+	}
 	return nil
 }
 

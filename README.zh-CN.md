@@ -1,4 +1,4 @@
-<!-- translatedFrom: efc3c248b84d -->
+<!-- translatedFrom: cb59b0453e57 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -342,6 +342,7 @@ func rules(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite
 - 事务没结束的时候，驱动用一个不问 authorizer 的 `ROLLBACK` 结束它：带着事务回到连接池的连接、失败的 `Commit`、被规则拒绝的 `Rollback`（这次调用照样拿到拒绝的错误）。只有这一条语句不问，所以任何规则都没法让事务或者写锁活过一次调用。规则忽略的 `COMMIT` 什么都不做，`Commit` 会失败并回滚。SQL 自己跑的 `COMMIT` 或 `RELEASE` 被规则忽略，就什么都不做，和直接用 SQLite 一样。
 - 一条语句可能不止问一次：schema 变了以后 SQLite 会重新准备语句，驱动也会把有些语句准备两次。驱动留着的语句（[docs/query-cache.zh-CN.md](docs/query-cache.zh-CN.md)）再跑的时候不再问。所以同样的参数要一直给同样的回答。
 - 有 authorizer 的数据库，它的连接从不合并写（[合并提交](docs/group-commit.zh-CN.md)）：每个写照样排队等写锁，然后各自提交，很多写同时来的时候会慢一些。上限和 defensive 模式不影响合并，`LimitVDBEOp` 除外。
+- SQLite 读每个 schema 时用的是它自己拼的 SQL，这些 SQL 也受上限管。读任何 schema 都要解析一条 71 字节的 `CREATE TABLE`，所以 `WithLimit` 不收低于 71 的 `LimitSQLLength`。读挂上的数据库时，这条 SQL 是 42 字节加上数据库的名字：超过 `LimitSQLLength` 就读失败，超过 `LimitLength` SQLite 干脆什么 schema 都不读，也不报错，它的表就找不到了，`CREATE TABLE` 还会在文件里再建一张同名的表。设了这两个上限之一，驱动就拒绝名字长到超出上限的挂载：在 `WithInit` 里，这条连接打不开，在你的 SQL 里，`ATTACH` 会失败，数据库会被重新卸下。名字不超过 27 字节就一定够短。
 
 ## 对你有什么不同
 

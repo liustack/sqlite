@@ -372,7 +372,24 @@ func (c *conn) syncAttached() error {
 	if c.c.Broken() || len(c.attached) == 0 && !c.c.Attached() {
 		return nil
 	}
+	// A name too long for the limits of c is detached again, and the
+	// statement fails: SQLite read its schema as empty (schemaFits).
+	var errs []error
+	var detach []string
+	for _, name := range c.c.AttachedSchemas() {
+		if err := c.schemaFits(name); err != nil {
+			errs = append(errs, err)
+			detach = append(detach, name)
+		}
+	}
 	schemas, names := c.c.Attachments()
+	for i := 0; i < len(schemas); i++ {
+		if slices.Contains(detach, schemas[i]) {
+			schemas = slices.Delete(schemas, i, i+1)
+			names = slices.Delete(names, i, i+1)
+			i--
+		}
+	}
 	kept := make([]attachment, 0, len(schemas))
 	stays := make([]bool, len(c.attached))
 	var add []int // indexes in schemas
@@ -390,8 +407,6 @@ func (c *conn) syncAttached() error {
 			drop = append(drop, a)
 		}
 	}
-	var errs []error
-	var detach []string
 	for _, i := range add {
 		// ATTACH opened the file a moment ago.
 		file, err := fileOf(names[i])
@@ -431,7 +446,7 @@ func (c *conn) syncAttached() error {
 		// left attached retires c, which runs nothing more and is closed: in
 		// a transaction, that rolls the transaction back (tx.end).
 		err := c.c.Exec(`DETACH "` + strings.ReplaceAll(schema, `"`, `""`) + `"`)
-		if schemas, _ := c.c.Attachments(); err == nil && slices.Contains(schemas, schema) {
+		if err == nil && slices.Contains(c.c.AttachedSchemas(), schema) {
 			err = errors.New("sqlite: DETACH " + schema + " left it attached")
 		}
 		if err != nil {

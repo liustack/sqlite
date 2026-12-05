@@ -1160,3 +1160,20 @@ func (c *Conn) Filename(schema string) string {
 	z := a.str(schema)
 	return cstring(sqlite3_db_filename(a.top, c.db, z))
 }
+
+// AttachedSchemas are the schema names of the databases attached to the
+// connection (ATTACH), files or not.
+func (c *Conn) AttachedSchemas() []string {
+	if c.brokenErr() != nil {
+		return nil
+	}
+	var names []string
+	// 0 is main and 1 is temp.
+	for i := 2; ; i++ {
+		z := sqlite3_db_name(c.sp, c.db, uintptr(i))
+		if z == 0 {
+			return names
+		}
+		names = append(names, cstring(z))
+	}
+}
