@@ -10,6 +10,7 @@ package sqlite
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/liustack/sqlite/internal/csqlite"
 )
@@ -160,17 +161,18 @@ const (
 )
 
 // WithLimit sets limit to n on every connection of the connector, with
-// sqlite3_limit (https://sqlite.org/limits.html). SQLite lowers n to the
-// most it was built with. A later WithLimit of the same limit wins. The
-// limit holds for every statement of the connection, also the driver's own
-// and those of package queue: a limit too low for them fails them.
+// sqlite3_limit (https://sqlite.org/limits.html), n from 0 to math.MaxInt32
+// (a C int). SQLite lowers n to the most it was built with. A later
+// WithLimit of the same limit wins. The limit holds for every statement of
+// the connection, also the driver's own and those of package queue: a limit
+// too low for them fails them.
 func WithLimit(limit Limit, n int) Option {
 	return Option{func(o *options) error {
 		switch {
 		case limit < LimitLength || limit > LimitTriggerSteps:
 			return fmt.Errorf("sqlite: unknown limit %d", int(limit))
-		case n < 0:
-			return fmt.Errorf("sqlite: limit %d: %d, want 0 or more", int(limit), n)
+		case n < 0 || n > math.MaxInt32:
+			return fmt.Errorf("sqlite: limit %d: %d, want 0 to %d", int(limit), n, math.MaxInt32)
 		}
 		o.limits = append(o.limits, [2]int{int(limit), n})
 		return nil

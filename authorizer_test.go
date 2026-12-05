@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -270,10 +271,14 @@ func TestLimitRefused(t *testing.T) {
 		"negative limit": WithLimit(Limit(-1), 1),
 		"unknown limit":  WithLimit(Limit(15), 1),
 		"negative value": WithLimit(LimitLength, -1),
+		"past a C int":   WithLimit(LimitLength, math.MaxInt32+1),
 	} {
 		if _, err := NewConnector(":memory:", opt); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	if _, err := fOpen(t, ":memory:", WithLimit(LimitLength, math.MaxInt32)).Exec(`SELECT zeroblob(200)`); err != nil {
+		t.Errorf("the largest limit, which SQLite lowers: %v", err)
 	}
 	db := fOpen(t, ":memory:", WithLimit(LimitLength, 100), WithLimit(LimitLength, 50))
 	if _, err := db.Exec(`SELECT zeroblob(60)`); err == nil || !strings.Contains(err.Error(), "too big") {

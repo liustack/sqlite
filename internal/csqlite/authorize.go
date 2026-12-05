@@ -7,7 +7,10 @@
 
 package csqlite
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Authorizer is the program's rules for the statements of a connection,
 // as sqlite3_set_authorizer takes them: op is SQLite's action code, and a,
@@ -98,6 +101,11 @@ func authorize(f Authorizer, op int, a, b, db, trigger string) (r int, err error
 func (c *Conn) SetLimit(id, n int) error {
 	if err := c.brokenErr(); err != nil {
 		return err
+	}
+	if n < 0 || n > math.MaxInt32 {
+		// sqlite3_limit takes a C int, and reads a negative one as a
+		// question.
+		return fmt.Errorf("csqlite: limit %d: %d is not from 0 to %d", id, n, math.MaxInt32)
 	}
 	sqlite3_limit(c.sp, c.db, uintptr(id), uintptr(n))
 	return nil
