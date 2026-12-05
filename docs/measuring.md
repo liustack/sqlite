@@ -106,6 +106,7 @@ How many rounds a verdict at 1% needs on such a machine follows from the run SD,
 
 - **linux/amd64 only**, and a result holds for the machine it was measured on.
 - **Functions keep their order and their distance within a section.** A real change can move two hot functions of one section apart, which no layout does.
+- **The Go code before the engine never moves.** The layouts move the engine and what follows it, not the runtime or the Go functions of `internal/csqlite` and the driver. A change that grows that code shifts all 16 layouts the same way, and their mean does not cancel it. On the EPYC 7B13, padding `internal/csqlite` by up to 256 bytes moved the mean of `Scan` by up to 0.5%, and the same code moved by a few KB, as one branch moved it, made `Scan` 1.2% slower. When a change grows Go code before the engine and one benchmark moves by about 1%, build a control: the old code at the new position (padding that never runs in place of the change). If the control moves as much as the change, the difference is the position.
 - **The data never moves within its page.** The layouts move code. The engine's read-only data moves by whole pages, when the text before it grows past a page.
 - **The 16 layouts are a fixed set, not a random sample.** The interval of the mean of the layouts treats them as a sample of the places a change can land, which nothing has shown.
 - **Other cores share the L3 cache.** The disturbance check reads only the timing core (and its sibling). Time with the machine otherwise idle.
