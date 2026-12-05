@@ -28,10 +28,13 @@ import (
 //	})
 //
 // c runs statements as a connection of database/sql does, the arguments
-// numbered from 1, and only until fn returns. An error of fn fails the
-// open of the connection with that error, as does a transaction fn leaves
-// open. A connector has one init: a second one, from WithInit or Register,
-// fails the connector.
+// numbered from 1. Use it only in fn, on the goroutine that runs fn: not
+// after fn returns, and not from a goroutine fn starts. An error of fn
+// fails the open of the connection with that error, as does a transaction
+// fn leaves open. fn is not a transaction: what it wrote and committed
+// before the error stays in the database, and only a transaction it left
+// open is rolled back. A connector has one init: a second one, from
+// WithInit or Register, fails the connector.
 //
 // A connection whose init changed it, with an ATTACH or a PRAGMA that sets
 // something, no longer has its writes merged with those of other

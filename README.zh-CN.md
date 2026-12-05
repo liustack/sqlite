@@ -1,4 +1,4 @@
-<!-- translatedFrom: cba2efec9db6 -->
+<!-- translatedFrom: b984f9164608 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -311,7 +311,7 @@ func attachAux(ctx context.Context, c driver.ExecerContext) error {
 }
 ```
 
-- `WithInit`：每条新连接上跑一次 `attachAux`，时间在驱动设好连接之后、下面三项生效之前，所以它跑的东西从来不问规则。这里它挂上第二个文件，之后上限和 `rules` 不许 SQL 再挂别的。它返回错误，这条连接就打不开。被它改过的连接（`ATTACH`、设置东西的 `PRAGMA`）自己写，不参加[合并提交](docs/group-commit.zh-CN.md)。
+- `WithInit`：每条新连接上跑一次 `attachAux`，时间在驱动设好连接之后、下面三项生效之前，所以它跑的东西从来不问规则。这里它挂上第二个文件，之后上限和 `rules` 不许 SQL 再挂别的。它返回错误，这条连接就打不开。它不是一个事务：出错之前已经写入并提交的东西会留下，只有它没结束的事务会回滚。它拿到的连接只能在它里面、在跑它的 goroutine 上用：它返回以后不能再用，它另开的 goroutine 也不能用。被它改过的连接（`ATTACH`、设置东西的 `PRAGMA`）自己写，不参加[合并提交](docs/group-commit.zh-CN.md)。
 - `WithAuthorizer`：SQLite 准备你程序的每条语句时调用 `rules`，语句用到的每张表、每一列、每个函数、每个 PRAGMA 之类都问一次，`rules` 逐个放行、拒绝或忽略。不问它的只有 `WithInit` 的语句和驱动自己的语句（`BEGIN`、`COMMIT`、合并提交的 savepoint、驱动的 PRAGMA、队列的 SQL），而驱动自己的语句也只是本身做的事不问。SQLite 在它们底下做的一切照样要问，和你自己的语句一样，比如它们触发的触发器，或者 `COMMIT` 时 FTS5 写的东西。每个数据库只能有一个。
 - `WithLimit`：SQLite 的一项[运行时上限](https://sqlite.org/limits.html)，这里是完全不许 `ATTACH`。
 - `WithDefensive`：SQL 不能再故意弄坏数据库，比如 `PRAGMA writable_schema=ON`。
