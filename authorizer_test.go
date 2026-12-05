@@ -20,6 +20,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // isAuth says err is SQLite's SQLITE_AUTH.
@@ -624,5 +627,93 @@ func TestAuthorizerDeniedKeepsMerging(t *testing.T) {
 		if private() {
 			t.Errorf("after %s denied the connection no longer merges", q)
 		}
+	}
+}
+
+// The error of the authorizer in one call is not that of the next: SQLite
+// may prepare a statement for another, be denied, and go on without it
+// (PRAGMA table_list for a view, R*Tree with an auxiliary column as it
+// connects). The next statement denied gets its own error.
+func TestAuthorizerErrorOfOneCall(t *testing.T) {
+	p := mPath(t)
+	setup := fOpen(t, "file:"+p)
+	mExec(t, setup, `CREATE TABLE t(x); CREATE TABLE hidden(x); CREATE VIEW v AS SELECT x FROM hidden;
+		CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1, +aux)`)
+	setup.Close()
+	errView := errors.New("from the view")
+	errRtree := errors.New("from R*Tree")
+	db := fOpen(t, "file:"+p, WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		switch {
+		case a == ActionRead && arg3 == "hidden":
+			return AuthDeny, errView
+		case a == ActionDelete && arg3 == "rt_node":
+			return AuthDeny, errRtree
+		case a == ActionPragma && arg3 == "table_info":
+			return AuthDeny, nil
+		}
+		return AuthAllow, nil
+	}))
+	db.SetMaxOpenConns(1)
+	st, err := db.Prepare(`SELECT name FROM pragma_table_info('t')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, q := range []string{`PRAGMA table_list`, `SELECT id FROM rt`} {
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		for rows.Next() {
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = st.Query()
+		if !isAuth(err) || errors.Is(err, errView) || errors.Is(err, errRtree) {
+			t.Errorf("after %s: %v, want SQLITE_AUTH of its own", q, err)
+		}
+	}
+}
+
+// On a replicated database, a PRAGMA the driver refuses does not make the
+// next statement denied look refused too: it gets the authorizer's error.
+func TestAuthorizerGuardOfOneCall(t *testing.T) {
+	db := fOpen(t, "file:"+mPath(t), WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		if a == ActionPragma && arg3 == "table_info" {
+			panic("kaboom")
+		}
+		return AuthAllow, nil
+	}))
+	db.SetMaxOpenConns(1)
+	sc, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var path string
+	if err := sc.Raw(func(dc any) error {
+		var err error
+		path, _, err = replhook.Bind(dc)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sc.Close()
+	detach, err := replhook.AttachOpen(t.Context(), path, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detach()
+	mExec(t, db, `CREATE TABLE t(x)`)
+	st, err := db.Prepare(`SELECT name FROM pragma_table_info('t')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := db.Exec(`PRAGMA wal_checkpoint`); !errors.Is(err, csqlite.ErrGuarded) {
+		t.Fatalf("PRAGMA wal_checkpoint: %v, want ErrGuarded", err)
+	}
+	if _, err := st.Query(); !isAuth(err) || errors.Is(err, csqlite.ErrGuarded) || !strings.Contains(err.Error(), "kaboom") {
+		t.Errorf("the statement after: %v, want the panic of the authorizer", err)
 	}
 }

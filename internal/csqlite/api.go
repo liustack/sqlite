@@ -373,6 +373,7 @@ func (c *Conn) Exec(sql string) error {
 	if err := c.brokenErr(); err != nil {
 		return err
 	}
+	c.st.authErr = nil
 	if c.st.auth != nil {
 		c.setOwn(true)
 		defer c.setOwn(false)
@@ -919,6 +920,14 @@ func (s *Stmt) Step() (bool, error) {
 	// SQLite each time it runs, so it runs with SQLite's own automatic
 	// checkpoints in place, as it was prepared (Prepare). One of the host's
 	// own on a connection with an authorizer runs marked (ownStep).
+	//
+	// What goClassify and the authorizer left from the call before is not
+	// this step's: a refusal of a replicated database (guardErr), or an
+	// error of the authorizer in a statement SQLite prepared for another
+	// and went on without (PRAGMA table_list, R*Tree with an auxiliary
+	// column).
+	*(*int32)(at(s.c.classifyWord())) = 0
+	s.c.st.authErr = nil
 	slow := s.kind&(readsWALAuto|ownStep) != 0
 	given := false
 	if slow {
