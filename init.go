@@ -28,11 +28,12 @@ import (
 //	})
 //
 // An error of fn, a panic of it, or a transaction it leaves open fails the
-// open of the connection, which is closed. fn is not a transaction: what it
-// wrote and committed before the error stays in the database, and only a
-// transaction it left open is rolled back. A write of fn waits its turn for
-// the write lock of the file as any write does. A connector has one init: a
-// second one fails the connector. Register does not take it.
+// open of the connection with an error, and the connection is closed. fn
+// is not a transaction: what it wrote and committed before the error stays
+// in the database, and only a transaction it left open is rolled back. A
+// write of fn waits its turn for the write lock of the file as any write
+// does. A connector has one init: a second one fails the connector.
+// Register does not take it.
 //
 // A connection whose init changed it, with an ATTACH or a PRAGMA that sets
 // something, no longer merges its writes with those of other connections,
@@ -112,8 +113,18 @@ func (c *Connector) activate(ctx context.Context, conn *conn) error {
 	o := &c.opts
 	if o.init != nil {
 		h := &initHandle{c: conn}
-		err := func() error {
+		err := func() (err error) {
 			defer h.end() // also when fn panics
+			// A panic is the error of the open, as one of a Go function is
+			// the error of its statement. Let through, it would pass
+			// database/sql, which counts the connection as open before
+			// Connect and gives that back only on an error: the pool would
+			// lose a place for good. Connect then ends conn.
+			defer func() {
+				if e := recover(); e != nil {
+					err = fmt.Errorf("panic: %v", e)
+				}
+			}()
 			return o.init(ctx, InitConn{h})
 		}()
 		if err != nil {

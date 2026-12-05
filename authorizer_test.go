@@ -673,29 +673,37 @@ func TestInit(t *testing.T) {
 		}
 	})
 	t.Run("panic", func(t *testing.T) {
+		// A panic of the init is the error of the open, as one of a Go
+		// function is the error of its statement: database/sql counts the
+		// connection as open before Connect and gives that back only on an
+		// error, so a panic through it would keep a place of the pool for
+		// good.
 		p := mPath(t)
 		mExec(t, mOpen(t, "file:"+p), `CREATE TABLE t(x)`)
-		cn, err := NewConnector("file:"+p, WithInit(func(ctx context.Context, c InitConn) error {
+		first := true
+		db := ruledDB(t, "file:"+p, WithInit(func(ctx context.Context, c InitConn) error {
+			if !first {
+				return nil
+			}
+			first = false
 			if _, err := c.ExecContext(ctx, `BEGIN IMMEDIATE; INSERT INTO t VALUES (1)`); err != nil {
 				return err
 			}
 			panic("in the init")
 		}))
-		if err != nil {
-			t.Fatal(err)
+		db.SetMaxOpenConns(1)
+		if err := db.Ping(); err == nil || !strings.Contains(err.Error(), "in the init") {
+			t.Fatalf("Ping: %v", err)
 		}
-		if err := cn.Close(); err != nil {
-			t.Fatal(err)
-		}
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Error("the panic of the init did not go on")
-				}
-			}()
-			cn.Connect(ctx)
-		}()
 		writesNow(t, p)
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := db.ExecContext(ctx, `INSERT INTO t VALUES (2)`); err != nil {
+			t.Fatalf("the pool after a panic of the init: %v", err)
+		}
+		if n := mCount(t, db, `SELECT count(*) FROM t`); n != 1 {
+			t.Errorf("%d rows", n)
+		}
 	})
 	t.Run("kept handle", func(t *testing.T) {
 		var kept InitConn
