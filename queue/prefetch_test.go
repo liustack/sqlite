@@ -549,6 +549,8 @@ func TestPrefetchHoldLength(t *testing.T) {
 	}, Workers(2), Prefetch(100), timed(func(t *timing) { t.lease, t.renew = lease, 100*time.Millisecond }), consumeFunc(func(c *consumeConfig) {
 		c.trace = func(step string, start time.Time, _ time.Duration) {
 			if step == "take" {
+				// Slow, as a hook may be: it runs once the take committed.
+				time.Sleep(20 * time.Millisecond)
 				mu.Lock()
 				takes = append(takes, start)
 				mu.Unlock()
@@ -558,6 +560,13 @@ func TestPrefetchHoldLength(t *testing.T) {
 	defer close(release)
 	eventually(t, 5*time.Second, "102 messages held", func() bool { return len(heldBodies(t, q)) == 102 })
 	ends := column(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = ? ORDER BY id`, stateTaken)
+	// The take tells the trace once its statement returned, after the commit
+	// that the test may see first.
+	eventually(t, 5*time.Second, "the take is traced", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(takes) > 0
+	})
 	mu.Lock()
 	defer mu.Unlock()
 	if len(takes) != 1 {
