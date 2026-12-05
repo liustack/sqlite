@@ -229,10 +229,14 @@ var driverStatements = []string{
 // database is detached again. A name of up to 27 bytes always fits a
 // LimitLength, and one of up to 29 bytes the lowest LimitSQLLength.
 //
-// A transaction that writes two attached databases or more not in WAL
-// mode makes SQLite name a file after the full path of the main database,
-// 20 bytes longer: past LimitLength its COMMIT fails with out of memory,
-// and nothing of it is written.
+// For a database in a file, LimitLength must also reach the length of the
+// full path of the database and 21. To commit a transaction that holds two
+// databases or more not in WAL mode, the main one included, SQLite names a
+// file after that path, 20 bytes longer, and past LimitLength the COMMIT
+// fails with out of memory. BEGIN IMMEDIATE holds every attached database.
+// Whether a transaction will hold two such databases depends on the SQL, so
+// a lower LimitLength fails the open of every connection of a database in a
+// file, whatever it attaches.
 //
 // Limits on what a schema holds (LimitSchema, LimitTriggerSteps, and the
 // limits a CREATE statement meets) are checked when SQLite reads the
@@ -313,6 +317,9 @@ func (o *options) setRules(conn *conn) error {
 	for _, l := range o.limits {
 		conn.limited = conn.limited || Limit(l[0]) == LimitLength || Limit(l[0]) == LimitSQLLength
 	}
+	if err := conn.superJournalFits(); err != nil {
+		return err
+	}
 	// An init or the DSN may have attached a database whose schema SQLite
 	// would read under the limits as empty, or not at all.
 	for _, name := range c.AttachedSchemas() {
@@ -330,6 +337,23 @@ func (o *options) setRules(conn *conn) error {
 // printBuf is SQLITE_PRINT_BUF_SIZE: SQLite builds a string of up to one
 // byte less with no check of LimitLength.
 const printBuf = 70
+
+// superJournalFits says whether SQLite can name the super-journal of the
+// connection under its LimitLength. To commit a transaction that holds two
+// databases or more not in WAL mode, the main database included, it names
+// one after the full path of the main database, 20 bytes longer, with
+// "%.4c%s%.16c" (vdbeCommit). Past LimitLength the name is NULL, and the
+// COMMIT fails with SQLITE_NOMEM. Whether a transaction will hold two such
+// databases depends on what the SQL attaches and on journal modes it may
+// change, so the floor holds for every connection with a file.
+func (c *conn) superJournalFits() error {
+	path := c.c.Filename("main")
+	n := len(path) + 20
+	if path == "" || n < printBuf || n < c.c.Limit(int(LimitLength)) {
+		return nil
+	}
+	return fmt.Errorf("sqlite: LimitLength %d is under %d, the length of the path of the database (%d bytes) and 21: SQLite would fail the COMMIT of a transaction across databases", c.c.Limit(int(LimitLength)), n+1, len(path))
+}
 
 // schemaFits says SQLite reads the schema of the database attached to c as
 // name whole under the limits of c. It reads it with SQL it builds (a

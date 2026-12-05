@@ -524,6 +524,74 @@ func TestLimitFloors(t *testing.T) {
 			t.Errorf("limit %d of %d: %v", f.limit, f.n, err)
 		}
 	}
+	// LimitLength: 30, the floor of SQLite, with the main database at a
+	// short path. At a long one, a COMMIT of a transaction that holds two
+	// databases or more not in WAL mode needs the name SQLite makes for its
+	// super-journal, the path and 20 bytes: at 30 it fails, at the floor of
+	// that path everything runs, and below that floor the open is refused.
+	for _, long := range []bool{false, true} {
+		for _, mode := range []string{"WAL", "DELETE"} {
+			dir := t.TempDir()
+			if long {
+				dir = filepath.Join(dir, strings.Repeat("d", 60))
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := filepath.Join(dir, "x.db")
+			c, err := csqlite.Open(p, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			full := c.Filename("main")
+			if !long && len(full)+20 >= 70 {
+				c.Close()
+				t.Logf("LimitLength at 30 not run: the temporary directory is long (%s)", full)
+				continue
+			}
+			if err := c.Exec("PRAGMA journal_mode=" + mode + "; ATTACH '" + filepath.Join(dir, "a.db") + "' AS a; ATTACH '" + filepath.Join(dir, "b.db") + "' AS b; CREATE TABLE t(x); CREATE TABLE a.u(x); CREATE TABLE b.v(x)"); err != nil {
+				t.Fatal(err)
+			}
+			run := func(n int) (failed []string) {
+				if _, err := c.SetLimit(int(LimitLength), n); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.ResetSchema(); err != nil {
+					t.Fatal(err)
+				}
+				for _, seq := range append([][]string{{"SELECT 1 FROM main.t", "SELECT 1 FROM a.u", "SELECT 1 FROM b.v"}}, driverSeqs...) {
+					for _, s := range seq {
+						if err := c.Exec(s); err != nil {
+							failed = append(failed, s)
+						}
+					}
+					if !c.AutoCommit() {
+						c.Exec("ROLLBACK")
+					}
+				}
+				return failed
+			}
+			floor := max(minLength, len(full)+21)
+			if failed := run(floor); len(failed) > 0 {
+				t.Errorf("LimitLength at %d, %s, path of %d bytes: %v fail", floor, mode, len(full), failed)
+			}
+			if failed := run(minLength); long && !slices.Contains(failed, "COMMIT") {
+				t.Errorf("LimitLength at 30, %s, path of %d bytes: COMMIT runs", mode, len(full))
+			} else if !long && len(failed) > 0 {
+				t.Errorf("LimitLength at 30, %s: %v fail", mode, failed)
+			}
+			c.Close()
+			if !long {
+				continue
+			}
+			if err := ruledDB(t, "file:"+p, WithLimit(LimitLength, floor-1)).Ping(); err == nil {
+				t.Errorf("LimitLength at %d, path of %d bytes, was taken", floor-1, len(full))
+			}
+			if err := ruledDB(t, "file:"+p, WithLimit(LimitLength, floor)).Ping(); err != nil {
+				t.Errorf("LimitLength at %d, path of %d bytes: %v", floor, len(full), err)
+			}
+		}
+	}
 	if _, err := NewConnector(":memory:", WithLimit(LimitLength, minLength-1)); err == nil {
 		t.Error("a LimitLength SQLite would raise was taken")
 	}
@@ -902,7 +970,9 @@ func TestLimitLengthAttachedSchema(t *testing.T) {
 			alias := strings.Repeat("a", k)
 			ok := k == c.fits
 			name := fmt.Sprintf("limit %d alias %d", c.limit, k)
-			db := ruledDB(t, "file:"+filepath.Join(dir, fmt.Sprintf("m%d-%d.db", c.limit, k)), WithLimit(LimitLength, c.limit),
+			// The main database is in memory: one at a path takes no
+			// LimitLength under the path and 21 (superJournalFits).
+			db := ruledDB(t, ":memory:", WithLimit(LimitLength, c.limit),
 				WithInit(func(ctx context.Context, ic InitConn) error {
 					_, err := ic.ExecContext(ctx, "CREATE TEMP TABLE tt(x); ATTACH ? AS "+alias, aux)
 					return err
@@ -928,7 +998,7 @@ func TestLimitLengthAttachedSchema(t *testing.T) {
 			if c.limit < 1000 {
 				continue
 			}
-			db = ruledDB(t, "file:"+filepath.Join(dir, fmt.Sprintf("p%d-%d.db", c.limit, k)), WithLimit(LimitLength, c.limit))
+			db = ruledDB(t, ":memory:", WithLimit(LimitLength, c.limit))
 			db.SetMaxOpenConns(1)
 			_, err = db.Exec(`ATTACH ? AS `+alias, aux)
 			if ok != (err == nil) {

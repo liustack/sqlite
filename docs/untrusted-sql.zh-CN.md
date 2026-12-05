@@ -6,7 +6,7 @@ read_when:
   - 要用 WithAuthorizer、WithLimit、WithDefensive 或 WithInit
   - 被问到经过这个驱动的 SQL 能不能读别的文件、改数据或者一直跑下去
 audience: users
-translatedFrom: d2c51493e3d0
+translatedFrom: ad541ef7c00a
 ---
 
 # 运行 LLM 或用户写的 SQL
@@ -149,7 +149,7 @@ func notesOnly(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sq
   | :-- | --: |
   | `LimitSQLLength` | 71 |
   | `LimitVDBEOp` | 42 |
-  | `LimitLength` | 30（更低的值 SQLite 会提到 30） |
+  | `LimitLength` | 30（更低的值 SQLite 会提到 30），文件里的数据库还要到它完整路径的长度加 21（见下） |
   | `LimitColumn` | 5 |
   | `LimitExprDepth` | 1 |
   | `LimitSchema` | 1 |
@@ -157,7 +157,7 @@ func notesOnly(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sq
   别的上限就算设成 0，也挡不住这些语句。
 
 - **`LimitAttached` 设成 0，会拒绝 `VACUUM` 和 `VACUUM INTO`。** `LimitLength` 设得小，`VACUUM INTO` 也会失败，报 `out of memory` 或 `string or blob too big`，因为 SQLite 为它自己跑的语句比这个上限长。报了 `out of memory` 以后，驱动会让这条连接退役。它会明明白白地报错，从不把一份不完整的副本说成做完了。`VACUUM` 和 `VACUUM INTO` 在程序自己的 `*sql.DB` 上跑。
-- **`LimitLength` 设得小，一个事务要是写了两个以上不在 WAL 模式的挂载数据库，它的 `COMMIT` 可能失败。** 这时 SQLite 要按主数据库的完整路径起一个文件名，比路径长 20 字节，超过 `LimitLength`，`COMMIT` 就报 `out of memory`：这个事务什么都没写进去，驱动会让这条连接退役。让 `LimitLength` 大过这个路径的长度加 20，或者让挂载的数据库用 WAL 模式。
+- **文件里的数据库，`LimitLength` 至少要到它完整路径的长度加 21。** 一个事务要是占着两个以上不在 WAL 模式的数据库（主数据库也算），提交时 SQLite 要按这个路径起一个文件名，比路径长 20 字节，超过 `LimitLength`，`COMMIT` 就报 `out of memory`。驱动跑的 `BEGIN IMMEDIATE` 会占着每个挂载的数据库，所以任何事务都可能碰上，什么都没写的也一样。事务会不会占着两个这样的数据库，要看 SQL 怎么写，所以只要数据库在文件里，驱动就不收更低的 `LimitLength`：连接打不开，不管它挂了什么。
 
 ## SQLite 留着的口子
 

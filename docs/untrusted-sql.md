@@ -148,7 +148,7 @@ Give it to `sqlite.Open("app.db", sqlite.WithAuthorizer(notesOnly), sqlite.WithL
   | :-- | --: |
   | `LimitSQLLength` | 71 |
   | `LimitVDBEOp` | 42 |
-  | `LimitLength` | 30 (SQLite raises a lower value to 30) |
+  | `LimitLength` | 30 (SQLite raises a lower value to 30), and for a database in a file the length of its full path and 21 (below) |
   | `LimitColumn` | 5 |
   | `LimitExprDepth` | 1 |
   | `LimitSchema` | 1 |
@@ -156,7 +156,7 @@ Give it to `sqlite.Open("app.db", sqlite.WithAuthorizer(notesOnly), sqlite.WithL
   The other limits stop none of them, even at 0.
 
 - **`LimitAttached` 0 refuses `VACUUM` and `VACUUM INTO`.** A small `LimitLength` also fails `VACUUM INTO`, with `out of memory` or `string or blob too big`, as SQLite's own statements for it are longer than the limit, and after `out of memory` the driver retires the connection. It fails with an error, and never reports a copy that is not whole. Run `VACUUM` and `VACUUM INTO` on your program's own `*sql.DB`.
-- **A small `LimitLength` can fail the `COMMIT` of a transaction that writes two attached databases or more that are not in WAL mode.** SQLite then names a file after the full path of the main database, 20 bytes longer, and past `LimitLength` the `COMMIT` fails with `out of memory`: nothing of the transaction is written, and the driver retires the connection. Keep `LimitLength` above the length of that path and 20, or keep the attached databases in WAL mode.
+- **For a database in a file, `LimitLength` must reach the length of its full path and 21.** To commit a transaction that holds two databases or more not in WAL mode, the main one included, SQLite names a file after that path, 20 bytes longer, and past `LimitLength` the `COMMIT` fails with `out of memory`. `BEGIN IMMEDIATE`, which the driver runs, holds every attached database, so this can be any transaction, one that wrote nothing too. Whether a transaction will hold two such databases depends on the SQL, so the driver refuses the lower `LimitLength` for every database in a file: the open of the connection fails, whatever it attaches.
 
 ## What SQLite leaves open
 
