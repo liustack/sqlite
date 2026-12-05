@@ -1280,8 +1280,14 @@ func TestPrefetchDeleted(t *testing.T) {
 		t.Fatalf("%s handed out once deleted", got)
 	case <-time.After(300 * time.Millisecond):
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 0 {
-		t.Fatalf("%d rows left, want none", n)
+	// a is deleted once its handler returned, which the test does not see.
+	eventually(t, 5*time.Second, "no rows left", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+	})
+	select {
+	case got := <-started:
+		t.Fatalf("%s handed out once deleted", got)
+	default:
 	}
 }
 
