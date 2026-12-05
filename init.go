@@ -100,8 +100,12 @@ func (c *Connector) start(ctx context.Context, conn *conn) (err error) {
 		alone := conn.alone
 		conn.alone = true
 		ic := &initConn{c: conn}
-		err = fn(ctx, ic)
-		ic.done = true
+		err = func() error {
+			// Also when fn panics: the connection is closed then, and the
+			// program may have kept ic.
+			defer func() { ic.done = true }()
+			return fn(ctx, ic)
+		}()
 		conn.alone = alone
 		if err != nil {
 			return fmt.Errorf("sqlite: init: %w", err)

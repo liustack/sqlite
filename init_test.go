@@ -450,3 +450,28 @@ func TestInitOwnStatementsStayOwn(t *testing.T) {
 		t.Errorf("rows %q", got)
 	}
 }
+
+// A panic of the init ends its conn as a return does: the conn the program
+// kept runs nothing on the connection the panic closed.
+func TestInitPanicEndsConn(t *testing.T) {
+	var kept driver.ExecerContext
+	c, err := NewConnector("file:"+mPath(t), WithInit(func(ctx context.Context, c driver.ExecerContext) error {
+		kept = c
+		panic("init panics")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	func() {
+		defer func() {
+			if r := recover(); r != "init panics" {
+				t.Fatalf("recovered %v, want the panic of the init", r)
+			}
+		}()
+		c.Connect(t.Context())
+	}()
+	if _, err := kept.ExecContext(t.Context(), `SELECT 1`, nil); !errors.Is(err, errInitDone) {
+		t.Fatalf("the kept conn of an init that panicked: %v, want %v", err, errInitDone)
+	}
+}
