@@ -662,11 +662,13 @@ func (c *conn) unmark() {
 }
 
 func (c *conn) CheckNamedValue(v *driver.NamedValue) error {
-	switch v.Value.(type) {
-	case queuehook.Wake:
+	// Two assertions, not a type switch: each is one compare of the type,
+	// where a switch reads the hash of every argument's type first.
+	if _, ok := v.Value.(queuehook.Wake); ok {
 		c.wake = true
 		return driver.ErrRemoveArgument
-	case queuehook.Own:
+	}
+	if _, ok := v.Value.(queuehook.Own); ok {
 		c.own = c.ruled
 		return driver.ErrRemoveArgument
 	}
