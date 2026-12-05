@@ -151,8 +151,12 @@ Give it to `sqlite.Open("app.db", sqlite.WithAuthorizer(notesOnly), sqlite.WithL
   | `LimitLength` | 30 (SQLite raises a lower value to 30) |
   | `LimitColumn` | 5 |
   | `LimitExprDepth` | 1 |
+  | `LimitSchema` | 1 |
+
+  The other limits stop none of them, even at 0.
 
 - **`LimitAttached` 0 refuses `VACUUM` and `VACUUM INTO`.** A small `LimitLength` also fails `VACUUM INTO`, with `out of memory` or `string or blob too big`, as SQLite's own statements for it are longer than the limit, and after `out of memory` the driver retires the connection. It fails with an error, and never reports a copy that is not whole. Run `VACUUM` and `VACUUM INTO` on your program's own `*sql.DB`.
+- **A small `LimitLength` can fail the `COMMIT` of a transaction that writes two attached databases or more that are not in WAL mode.** SQLite then names a file after the full path of the main database, 20 bytes longer, and past `LimitLength` the `COMMIT` fails with `out of memory`: nothing of the transaction is written, and the driver retires the connection. Keep `LimitLength` above the length of that path and 20, or keep the attached databases in WAL mode.
 
 ## What SQLite leaves open
 

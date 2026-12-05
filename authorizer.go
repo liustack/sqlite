@@ -181,12 +181,18 @@ const (
 
 // The lowest values WithLimit takes for the limits the driver's own
 // statements meet (driverStatements), and the reads of the schema SQLite
-// runs for them, measured by TestLimitFloors: to read a schema SQLite
-// parses the CREATE TABLE of its schema table, 71 bytes. And SQLite's own
-// floor of LimitLength, to which sqlite3_limit raises a lower value.
+// runs for them, measured by TestLimitFloors. To read a schema SQLite
+// parses the CREATE TABLE of its schema table, 71 bytes and 5 columns,
+// selects from the table with an expression, and counts the table as an
+// object of the schema. And SQLite's own floor of LimitLength, to which
+// sqlite3_limit raises a lower value. Every other limit stops none of them,
+// even at 0.
 const (
 	minSQLLength = 71
+	minColumn    = 5
+	minExprDepth = 1
 	minVDBEOp    = 42
+	minSchema    = 1
 	minLength    = 30
 )
 
@@ -208,9 +214,10 @@ var driverStatements = []string{
 // It holds for every statement of the connection, the driver's own too, and
 // those package queue runs on it. So it refuses values that would stop the
 // driver's own statements, or the reads of the schema SQLite runs for them:
-// below 71 for LimitSQLLength and 42 for LimitVDBEOp (LimitParserDepth
-// stops none of them, even at 0). It also refuses a LimitLength below 30,
-// which SQLite would raise to 30.
+// below 71 for LimitSQLLength, 5 for LimitColumn, 1 for LimitExprDepth,
+// 42 for LimitVDBEOp and 1 for LimitSchema (the other limits stop none of
+// them, even at 0). It also refuses a LimitLength below 30, which SQLite
+// would raise to 30.
 //
 // SQLite reads the schema of an attached database with SQL of 42 bytes and
 // the name of the database. Past LimitSQLLength the read fails, and past
@@ -222,6 +229,11 @@ var driverStatements = []string{
 // database is detached again. A name of up to 27 bytes always fits a
 // LimitLength, and one of up to 29 bytes the lowest LimitSQLLength.
 //
+// A transaction that writes two attached databases or more not in WAL
+// mode makes SQLite name a file after the full path of the main database,
+// 20 bytes longer: past LimitLength its COMMIT fails with out of memory,
+// and nothing of it is written.
+//
 // Limits on what a schema holds (LimitSchema, LimitTriggerSteps, and the
 // limits a CREATE statement meets) are checked when SQLite reads the
 // schema: a database past them fails every statement of the connector.
@@ -232,7 +244,10 @@ var driverStatements = []string{
 // writes of its batch, so its connections never merge.
 func WithLimit(limit Limit, n int) Option {
 	return Option{func(o *options) error {
-		floor := map[Limit]int{LimitSQLLength: minSQLLength, LimitVDBEOp: minVDBEOp, LimitLength: minLength}[limit]
+		floor := map[Limit]int{
+			LimitLength: minLength, LimitSQLLength: minSQLLength, LimitColumn: minColumn,
+			LimitExprDepth: minExprDepth, LimitVDBEOp: minVDBEOp, LimitSchema: minSchema,
+		}[limit]
 		switch {
 		case limit < LimitLength || limit > LimitTriggerSteps:
 			return fmt.Errorf("sqlite: unknown limit %d", int(limit))

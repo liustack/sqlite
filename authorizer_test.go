@@ -10,7 +10,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -434,57 +438,83 @@ func TestRegisterRefusesRules(t *testing.T) {
 }
 
 // WithLimit refuses values that would stop the statements the driver runs
-// itself, and the LimitLength SQLite would raise. At those floors, each of
-// them prepares and runs, and one under fails.
+// itself, the reads of the schema SQLite runs for them, and the LimitLength
+// SQLite would raise. At those floors, in either journal mode, with a
+// database attached, each of them prepares and runs, and one under fails.
+// Every other limit stops none of them at 0.
 func TestLimitFloors(t *testing.T) {
+	// The statements of driverStatements, each in the sequence the driver
+	// runs it in.
+	driverSeqs := [][]string{
+		{"BEGIN", "COMMIT"}, {"BEGIN IMMEDIATE", "ROLLBACK"}, {"BEGIN EXCLUSIVE", "COMMIT"},
+		{"BEGIN IMMEDIATE", "SAVEPOINT merge", "ROLLBACK TO merge", "RELEASE merge", "SAVEPOINT flush", "RELEASE flush", "COMMIT"},
+		{"PRAGMA main.journal_mode"},
+	}
+	for _, s := range driverStatements {
+		if !slices.ContainsFunc(driverSeqs, func(seq []string) bool { return slices.Contains(seq, s) }) {
+			t.Errorf("%s is not tested", s)
+		}
+	}
 	floors := []struct {
 		limit Limit
 		n     int
-	}{{LimitSQLLength, minSQLLength}, {LimitVDBEOp, minVDBEOp}, {LimitParserDepth, 0}}
+	}{
+		{LimitSQLLength, minSQLLength}, {LimitColumn, minColumn}, {LimitExprDepth, minExprDepth}, {LimitCompoundSelect, 0},
+		{LimitVDBEOp, minVDBEOp}, {LimitFunctionArg, 0}, {LimitAttached, 0}, {LimitLikePatternLength, 0},
+		{LimitVariableNumber, 0}, {LimitTriggerDepth, 0}, {LimitWorkerThreads, 0}, {LimitParserDepth, 0},
+		{LimitSchema, minSchema}, {LimitTriggerSteps, 0},
+	}
 	for _, f := range floors {
-		for _, n := range []int{f.n, f.n - 1} {
-			if n < 0 {
-				break
-			}
-			c, err := csqlite.Open(filepath.Join(t.TempDir(), "x.db"), csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := c.Exec("CREATE TABLE t(x); CREATE TEMP TABLE tt(x)"); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := c.SetLimit(int(f.limit), n); err != nil {
-				t.Fatal(err)
-			}
-			// SQLite reads the schema again under the limit, as the driver
-			// makes it once the limits are set (setRules), and parses the
-			// CREATE TABLE of the schema table itself as it does.
-			if err := c.ResetSchema(); err != nil {
-				t.Fatal(err)
-			}
-			// Each statement, prepared alone, as the driver runs it: in a
-			// transaction, with the savepoints the batch needs.
-			var failed []string
-			for _, seq := range [][]string{
-				{"BEGIN", "COMMIT"}, {"BEGIN IMMEDIATE", "ROLLBACK"}, {"BEGIN EXCLUSIVE", "COMMIT"},
-				{"BEGIN IMMEDIATE", "SAVEPOINT merge", "ROLLBACK TO merge", "RELEASE merge", "SAVEPOINT flush", "RELEASE flush", "COMMIT"},
-				{"PRAGMA main.journal_mode"}, {"SELECT 1 FROM main.t", "SELECT 1 FROM temp.tt"},
-			} {
-				for _, s := range seq {
-					if err := c.Exec(s); err != nil {
-						failed = append(failed, s)
+		for _, mode := range []string{"WAL", "DELETE"} {
+			for _, n := range []int{f.n, f.n - 1} {
+				if n < 0 {
+					break
+				}
+				dir := t.TempDir()
+				c, err := csqlite.Open(filepath.Join(dir, "x.db"), csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				setup := "PRAGMA journal_mode=" + mode + "; ATTACH '" + filepath.Join(dir, "a.db") + "' AS a"
+				reads := []string{"SELECT count(*) FROM main.sqlite_master", "SELECT count(*) FROM temp.sqlite_master", "SELECT count(*) FROM a.sqlite_master"}
+				if f.limit != LimitSchema {
+					// LimitSchema counts what the schema holds: its floor is
+					// the one of a database that holds nothing.
+					setup += "; CREATE TABLE t(x); CREATE TEMP TABLE tt(x); CREATE TABLE a.u(x)"
+					reads = append(reads, "SELECT 1 FROM main.t", "SELECT 1 FROM temp.tt", "SELECT 1 FROM a.u")
+				}
+				if err := c.Exec(setup); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.SetLimit(int(f.limit), n); err != nil {
+					t.Fatal(err)
+				}
+				// SQLite reads the schema again under the limit, as the driver
+				// makes it once the limits are set (setRules), and parses the
+				// CREATE TABLE of the schema table itself as it does.
+				if err := c.ResetSchema(); err != nil {
+					t.Fatal(err)
+				}
+				// Each statement, prepared alone, as the driver runs it: in a
+				// transaction, with the savepoints the batch needs.
+				var failed []string
+				for _, seq := range append([][]string{reads}, driverSeqs...) {
+					for _, s := range seq {
+						if err := c.Exec(s); err != nil {
+							failed = append(failed, s)
+						}
+					}
+					if !c.AutoCommit() {
+						c.Exec("ROLLBACK")
 					}
 				}
-				if !c.AutoCommit() {
-					c.Exec("ROLLBACK")
+				c.Close()
+				if n == f.n && len(failed) > 0 {
+					t.Errorf("limit %d at %d, %s: %v fail", f.limit, n, mode, failed)
 				}
-			}
-			c.Close()
-			if n == f.n && len(failed) > 0 {
-				t.Errorf("limit %d at %d: %v fail", f.limit, n, failed)
-			}
-			if n < f.n && len(failed) == 0 {
-				t.Errorf("limit %d at %d: none fails, the floor is lower", f.limit, n)
+				if n < f.n && len(failed) == 0 {
+					t.Errorf("limit %d at %d, %s: none fails, the floor is lower", f.limit, n, mode)
+				}
 			}
 		}
 		if _, err := NewConnector(":memory:", WithLimit(f.limit, f.n-1)); err == nil && f.n > 0 {
@@ -941,5 +971,47 @@ func TestStaleAuthErr(t *testing.T) {
 	var e *Error
 	if !errors.As(err, &e) || errors.Is(err, boom) || e.Code() == AUTH {
 		t.Errorf("a later 'no such table' is reported as the rules' error: %v", err)
+	}
+}
+
+// The table of floors in docs/untrusted-sql.md, in both languages, is what
+// WithLimit refuses: below the value of each limit it names, and below 0
+// for every other limit.
+func TestLimitFloorsDocumented(t *testing.T) {
+	names := []string{"LimitLength", "LimitSQLLength", "LimitColumn", "LimitExprDepth", "LimitCompoundSelect",
+		"LimitVDBEOp", "LimitFunctionArg", "LimitAttached", "LimitLikePatternLength", "LimitVariableNumber",
+		"LimitTriggerDepth", "LimitWorkerThreads", "LimitParserDepth", "LimitSchema", "LimitTriggerSteps"}
+	row := regexp.MustCompile("^ *\\| `(Limit[A-Za-z]+)` \\| ([0-9]+)")
+	for _, doc := range []string{"docs/untrusted-sql.md", "docs/untrusted-sql.zh-CN.md"} {
+		b, err := os.ReadFile(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		floors := map[string]int{}
+		for _, line := range strings.Split(string(b), "\n") {
+			if m := row.FindStringSubmatch(line); m != nil {
+				n, _ := strconv.Atoi(m[2])
+				floors[m[1]] = n
+			}
+		}
+		if len(floors) == 0 {
+			t.Fatalf("%s: no table of floors", doc)
+		}
+		for name := range floors {
+			if !slices.Contains(names, name) {
+				t.Errorf("%s: %s is no limit", doc, name)
+			}
+		}
+		for i, name := range names {
+			floor := floors[name]
+			if floor > 0 {
+				if _, err := NewConnector(":memory:", WithLimit(Limit(i), floor-1)); err == nil {
+					t.Errorf("%s: %s of %d was taken", doc, name, floor-1)
+				}
+			}
+			if _, err := NewConnector(":memory:", WithLimit(Limit(i), floor)); err != nil {
+				t.Errorf("%s: %s of %d: %v", doc, name, floor, err)
+			}
+		}
 	}
 }
