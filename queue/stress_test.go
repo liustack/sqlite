@@ -933,17 +933,25 @@ func TestManySubscriptions(t *testing.T) {
 // subscription is seen waiting, then dead, then gone, in that order.
 func TestStoppedSubscription(t *testing.T) {
 	t.Parallel()
-	stoppedSubscription(t, 0)
+	stoppedSubscription(t, vfs.OpSync, 0)
 }
 
-// A sync of the WAL that takes slowSync, once the run is warm, holds every
+// A sync of the WAL that takes 500ms, once the run is warm, holds every
 // write of the database, cleanup too, while the process has CPU: the
 // window is longer by it, as by a time the process could not run.
 func TestStoppedSubscriptionSlowSync(t *testing.T) {
-	stoppedSubscription(t, 500*time.Millisecond)
+	stoppedSubscription(t, vfs.OpSync, 500*time.Millisecond)
 }
 
-func stoppedSubscription(t *testing.T, slowSync time.Duration) {
+// A write of the WAL that takes 500ms holds them as a slow sync does: the
+// commit that makes it holds the write lock until it returns.
+func TestStoppedSubscriptionSlowWrite(t *testing.T) {
+	stoppedSubscription(t, vfs.OpWrite, 500*time.Millisecond)
+}
+
+// stoppedSubscription runs the test with the first slowOp of the WAL, once
+// the run is warm, taking slow, unless slow is 0.
+func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 	run := time.Duration(sized(1500, 20_000)) * time.Millisecond
 	stale, deadFor, every := 100*time.Millisecond, 300*time.Millisecond, 25*time.Millisecond
 	db := openDB(t)
@@ -1013,15 +1021,15 @@ func stoppedSubscription(t *testing.T, slowSync time.Duration) {
 		}
 	})
 	warmUp := stale + deadFor + 2*every
-	if slowSync > 0 {
+	if slow > 0 {
 		var path string
 		if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
 			t.Fatal(err)
 		}
 		var armed, fired atomic.Bool
 		vfs.SetFault(func(p string, op vfs.Op) int {
-			if op == vfs.OpSync && strings.HasSuffix(p, "-wal") && strings.Contains(p, filepath.Base(filepath.Dir(path))) && armed.Load() && fired.CompareAndSwap(false, true) {
-				time.Sleep(slowSync)
+			if op == slowOp && strings.HasSuffix(p, "-wal") && strings.Contains(p, filepath.Base(filepath.Dir(path))) && armed.Load() && fired.CompareAndSwap(false, true) {
+				time.Sleep(slow)
 			}
 			return vfs.OK
 		})
@@ -1211,7 +1219,10 @@ func TestDeadCapped(t *testing.T) {
 	// such time is measured as it happens, in this run: the window does
 	// not assume a slow machine. A stall while the process used the CPU,
 	// for a busy loop of its own say, on cores it did not wait for, does
-	// not count, and with no stall the window is as above.
+	// not count, and with no stall the window is as above. Nor can cleanup
+	// write while the disk holds the commit or the checkpoint of another
+	// connection: the window is longer by each write, sync or truncate of
+	// the database that took over 10ms, measured as it happens too.
 	starved := rt.starved()
 	var lost time.Duration
 	for _, s := range starved {
@@ -1240,9 +1251,9 @@ type roundTrace struct {
 	cur    *roundRec
 	ticks  []tickRec
 	stalls []stallRec
-	// syncs are the syncs of the files of the database that took over
-	// 10ms, as a stall of the heartbeat does (for TestRenew, the reads,
-	// writes and truncates too).
+	// syncs are the writes, syncs and truncates of the files of the
+	// database that took over 10ms, as a stall of the heartbeat does (for
+	// a trial, the reads too).
 	syncs []stallRec
 }
 
@@ -1263,10 +1274,10 @@ type tickRec struct {
 // time the process used meanwhile (-1 when it could not be read),
 // GOMAXPROCS then, and how long the threads of the process waited for a
 // CPU in waitSpan, a span that ends at to and holds the stall (-1 when the
-// system does not say: processWait). Or, with sync set, a sync of that
-// file of the database (or for TestRenew a read, write or truncate) that
-// took from from to to: the disk held the commit that made it, and every
-// write of the database waited for it.
+// system does not say: processWait). Or, with sync set, a write, sync or
+// truncate of a file of the database (for a trial, a read too), named in
+// sync, that took from from to to: the disk held the commit that made it,
+// and every write of the database waited for it.
 type stallRec struct {
 	from, to time.Time
 	cpu      time.Duration
@@ -1296,7 +1307,8 @@ func (s stallRec) starving() bool {
 }
 
 // starved gives the stalls in which the process could not run (starving),
-// and the syncs that held a commit of the database, in order, none
+// and the operations of the disk that held a commit of the database
+// (syncs), in order, none
 // overlapping: two that overlap are one.
 func (rt *roundTrace) starved() []stallRec {
 	rt.mu.Lock()
@@ -1471,12 +1483,19 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
 		t.Fatal(err)
 	}
+	// A write, sync or truncate of a file of the database is made by the
+	// connection that holds the write lock: a commit, or the checkpoint
+	// the driver runs as it gives the lock back. One the disk holds over
+	// 10ms holds every write of the database. A read is not counted: the
+	// readers make them too, holding no lock.
+	ops := map[vfs.Op]string{vfs.OpWrite: "write", vfs.OpSync: "sync", vfs.OpTruncate: "truncate"}
 	watchIO(t, filepath.Dir(path), func(file string, op vfs.Op, start time.Time, took time.Duration) {
-		if op != vfs.OpSync || took <= 10*time.Millisecond {
+		name, ok := ops[op]
+		if !ok || took <= 10*time.Millisecond {
 			return
 		}
 		rt.mu.Lock()
-		rt.syncs = append(rt.syncs, stallRec{from: start, to: start.Add(took), cpu: -1, sync: filepath.Base(file)})
+		rt.syncs = append(rt.syncs, stallRec{from: start, to: start.Add(took), cpu: -1, sync: filepath.Base(file) + " " + name})
 		rt.mu.Unlock()
 	})
 	// New may have started a round, if every passed within it: it reads
@@ -1555,7 +1574,7 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time, rows s
 		lines = append(lines, line{k.got, text})
 	}
 	for _, s := range rt.syncs {
-		text := fmt.Sprintf("sync of %s took %v (until %s): the disk held a commit of the database, the window is longer for it", s.sync, s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
+		text := fmt.Sprintf("%s took %v (until %s): the disk held a commit of the database, the window is longer for it", s.sync, s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
 		lines = append(lines, line{s.from, text})
 	}
 	for _, s := range rt.stalls {
