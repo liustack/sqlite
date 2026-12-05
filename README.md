@@ -296,7 +296,7 @@ The driver registers as `sqlite`, as modernc.org/sqlite and glebarez/go-sqlite d
 
 ### Rules for the SQL a connection runs
 
-For SQL your program did not write, from an LLM, an agent or a user, open the file a second time with SQLite's own controls as options: `sqlite.WithLimit` (no `ATTACH`, for one), `sqlite.WithAuthorizer`, `sqlite.WithDefensive`, and `sqlite.WithInit` for your setup before they hold. They are SQLite's interfaces, and the driver promises nothing about security with them. [SQL you did not write](docs/untrusted-sql.md) shows the setup, what each option does and costs, what SQLite leaves open, and what to put around it.
+For SQL your program did not write, from an LLM, an agent or a user, open the file a second time with SQLite's own controls as options: `sqlite.WithLimit` (no `ATTACH`, for one), `sqlite.WithAuthorizer`, `sqlite.WithDefensive`, and `sqlite.WithInit` for your setup before they hold. They are SQLite's interfaces, and the driver promises nothing about security with them. [Running SQL from an LLM or a user](docs/untrusted-sql.md) shows the setup, what each option does and costs, what SQLite leaves open, and what to put around it.
 
 ## What changes for you
 
@@ -340,7 +340,7 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 | [The queue beside RabbitMQ, BullMQ and honker](docs/queue-compared.md) | You want to know whether one table in the database is enough, with no RabbitMQ and no Redis |
 | [Laravel for Go](docs/laravel-go.md) | You build a Laravel for Go app on SQLite and want this driver and its queue in it |
 | [When every core is busy](docs/busy-cores.md) | A read or a write waits tens of milliseconds or more now and then, or you run on one core or two |
-| [SQL you did not write](docs/untrusted-sql.md) | Your program runs SQL that an LLM, an agent or a user wrote, or opens a file a user uploaded |
+| [Running SQL from an LLM or a user](docs/untrusted-sql.md) | Your program runs SQL that an LLM, an agent or a user wrote, or opens a file a user uploaded |
 | [The numbers of the driver](docs/stats.md) | You want a status page or metrics that show how the database is doing: commits, waits, errors, the WAL, memory, queues and the replica |
 | [Upstream](docs/upstream.md) | You want to know which SQLite it is, or how it moves to a new one |
 | [Changelog](CHANGELOG.md) | You want to know what a release changed before you upgrade |

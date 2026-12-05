@@ -8,7 +8,7 @@ read_when:
 audience: users
 ---
 
-# SQL you did not write
+# Running SQL from an LLM or a user
 
 English · [简体中文](untrusted-sql.zh-CN.md)
 

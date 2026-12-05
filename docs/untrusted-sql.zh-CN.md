@@ -6,10 +6,10 @@ read_when:
   - 要用 WithAuthorizer、WithLimit、WithDefensive 或 WithInit
   - 被问到经过这个驱动的 SQL 能不能读别的文件、改数据或者一直跑下去
 audience: users
-translatedFrom: 63350f9918a9
+translatedFrom: d2c51493e3d0
 ---
 
-# 不是你写的 SQL
+# 运行 LLM 或用户写的 SQL
 
 [English](untrusted-sql.md) · 简体中文
 
