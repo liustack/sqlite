@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -188,6 +189,14 @@ type counter struct {
 	put atomic.Pointer[func(path string)]
 }
 
+// testLog writes what it gets to the log of a test.
+type testLog struct{ t testing.TB }
+
+func (l testLog) Write(p []byte) (int, error) {
+	l.t.Log(strings.TrimSuffix(string(p), "\n"))
+	return len(p), nil
+}
+
 // takeLose says whether the answer of this PUT is lost, and counts it.
 func (cnt *counter) takeLose() bool {
 	for {
@@ -214,6 +223,11 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 	}
 	cnt := &counter{}
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	// MinIO closes a connection after some answers, such as a 412, and the
+	// next request the proxy sends on it fails: the proxy answers 502, and
+	// the client sends it again. The proxy says so to the test's log, not
+	// to the log package, which TestNoOutput reads.
+	proxy.ErrorLog = log.New(testLog{t}, "proxy: ", 0)
 	// The request is signed for the proxy's host, which the store gets.
 	director := proxy.Director
 	proxy.Director = func(req *http.Request) {
