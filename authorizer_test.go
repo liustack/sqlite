@@ -717,3 +717,25 @@ func TestAuthorizerGuardOfOneCall(t *testing.T) {
 		t.Errorf("the statement after: %v, want the panic of the authorizer", err)
 	}
 }
+
+// An error or a panic of the authorizer on a function fails the statement
+// with SQLITE_AUTH and that error, as on any other action. SQLite gives
+// SQLITE_ERROR for a function it was told to deny.
+func TestAuthorizerFunctionError(t *testing.T) {
+	errNo := errors.New("not unicode")
+	db := fOpen(t, ":memory:", WithAuthorizer(func(a AuthAction, arg3, arg4, schema, trigger string) (AuthResult, error) {
+		switch {
+		case a == ActionFunction && arg4 == "unicode":
+			return AuthDeny, errNo
+		case a == ActionFunction && arg4 == "hex":
+			panic("kaboom")
+		}
+		return AuthAllow, nil
+	}))
+	if _, err := db.Exec(`SELECT unicode('A')`); !isAuth(err) || !errors.Is(err, errNo) {
+		t.Errorf("an error: %v", err)
+	}
+	if _, err := db.Exec(`SELECT hex('A')`); !isAuth(err) || !strings.Contains(err.Error(), "kaboom") {
+		t.Errorf("a panic: %v", err)
+	}
+}

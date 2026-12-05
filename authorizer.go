@@ -27,10 +27,11 @@ import (
 // attached one), and the trigger or view the access comes from.
 //
 // It returns AuthAllow, AuthDeny (the prepare fails with an error of code
-// AUTH) or AuthIgnore (for ActionRead the column reads as NULL, for the
-// other actions SQLite skips them or denies them, as its docs say). An
-// error, or a panic, denies the statement, which fails with an error of code
-// AUTH that unwraps to that error: the connection stays good.
+// AUTH, or ERROR for ActionFunction, as SQLite gives it) or AuthIgnore (for
+// ActionRead the column reads as NULL, for the other actions SQLite skips
+// them or denies them, as its docs say). An error, or a panic, denies the
+// statement, which fails with an error of code AUTH that unwraps to that
+// error: the connection stays good.
 //
 // SQLite may prepare a statement again before it runs it, when the schema
 // changed, and asks again then. It also asks about the statements it
