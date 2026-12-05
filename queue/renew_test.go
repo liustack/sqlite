@@ -333,7 +333,7 @@ func TestRenewTryBeforeCancel(t *testing.T) {
 		if e := recv(t, u.ended, "the handler ends"); !errors.Is(e.cause, errHoldNotRenewed) {
 			t.Fatalf("the context of the handler ended with %v, want %v", e.cause, errHoldNotRenewed)
 		}
-		checkTryBeforeCancel(t, tr, rw.failed(), runAt.Add(-renew))
+		checkTryBeforeCancel(t, tr, rw, runAt.Add(-renew))
 	})
 }
 
@@ -369,7 +369,7 @@ func TestRenewTryBeforeEachCancel(t *testing.T) {
 			}
 		}
 		for _, c := range cancels {
-			checkTryBeforeCancel(t, tr, rw.failed(), c)
+			checkTryBeforeCancel(t, tr, rw, c)
 		}
 	})
 }
@@ -379,10 +379,17 @@ func TestRenewTryBeforeEachCancel(t *testing.T) {
 // Go's clock read the start of the hold before the take ran, so the
 // handler is cancelled a little before. The window is from 400ms before
 // the cancel to 150ms after. A try that came after the window is late, as
-// late says.
-func checkTryBeforeCancel(t *testing.T, tr *trial, tries []time.Time, cancel time.Time) {
+// late says. The trace of a try comes once it ended, in the goroutine of
+// the renewals, and the cancel in another: it first waits up to 5 seconds
+// for a try from the window on.
+func checkTryBeforeCancel(t *testing.T, tr *trial, rw *renewals, cancel time.Time) {
 	t.Helper()
 	from := cancel.Add(-400 * time.Millisecond)
+	eventually(t, 5*time.Second, "a try from 400ms before the cancel is traced", func() bool {
+		f := rw.failed()
+		return len(f) > 0 && !f[len(f)-1].Before(from)
+	})
+	tries := rw.failed()
 	var after []time.Time // in the order they came
 	for _, s := range tries {
 		if !s.Before(from) && s.Before(cancel.Add(150*time.Millisecond)) {
