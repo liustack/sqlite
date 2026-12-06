@@ -125,8 +125,10 @@ type consumeConfig struct {
 	// each look for when the next message is due ("next"), and of each
 	// sleep before the next look ("sleep"), after how long it was to sleep at
 	// most ("deadline"). It also gets each try of a renewal of the holds,
-	// from the time its pace counts from ("renew", or "renew failed"), and
-	// each write that gives back messages taken ahead ("give back").
+	// from the time its pace counts from ("renew", or "renew failed"), the
+	// statement of each, from when it got a connection, its wait for the
+	// write lock counted ("renew statement", before the try), and each
+	// write that gives back messages taken ahead ("give back").
 	trace func(step string, start time.Time, d time.Duration)
 }
 
@@ -1846,7 +1848,11 @@ func (c *consumer) renew() (err error) {
 	renewed := make(map[holdKey]bool, len(held))
 	err = c.q.onConn(c.bg, func(ctx context.Context, conn *sql.Conn) error {
 		// The hold counts from when the statement runs, after this.
-		holdEnds = time.Now().Add(c.cfg.t.lease)
+		began := time.Now()
+		holdEnds = began.Add(c.cfg.t.lease)
+		if c.cfg.trace != nil {
+			defer func() { c.cfg.trace("renew statement", began, time.Since(began)) }()
+		}
 		// Read to the end: the renewal commits as its rows are done. A
 		// query is in no batch of group commit, so no other caller can end
 		// it.
