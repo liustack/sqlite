@@ -842,6 +842,29 @@ func (s *Stmt) PreparedAgain() bool {
 	return s.again
 }
 
+// Work is what SQLite counted for a statement (sqlite3_stmt_status): steps
+// forward through a table in a full scan, sorts, rows put in automatic
+// indexes, and steps of the virtual machine.
+type Work struct {
+	FullScanSteps, Sorts, AutoIndexRows, VMSteps int64
+}
+
+// Work is what the statement did since the last call of Work, or since it
+// was prepared, and starts those four counts over. SQLite keeps them in 32
+// bits, and carries them to the new program when it prepares the statement
+// again. Reprepares is neither read nor started over: the caches read it.
+//
+// Starting VM_STEP over is safe while no progress handler is installed:
+// sqlite3VdbeExec reads it only to decide when the handler runs.
+func (s *Stmt) Work() Work {
+	return Work{
+		FullScanSteps: int64(uint32(sqlite3_stmt_status(s.c.sp, s.p, 1, 1))), // SQLITE_STMTSTATUS_FULLSCAN_STEP
+		Sorts:         int64(uint32(sqlite3_stmt_status(s.c.sp, s.p, 2, 1))), // SQLITE_STMTSTATUS_SORT
+		AutoIndexRows: int64(uint32(sqlite3_stmt_status(s.c.sp, s.p, 3, 1))), // SQLITE_STMTSTATUS_AUTOINDEX
+		VMSteps:       int64(uint32(sqlite3_stmt_status(s.c.sp, s.p, 4, 1))), // SQLITE_STMTSTATUS_VM_STEP
+	}
+}
+
 // MemUsed is about how many bytes the statement holds, the values of its
 // parameters included.
 func (s *Stmt) MemUsed() int { return int(int32(sqlite3_stmt_status(s.c.sp, s.p, 99, 0))) } // SQLITE_STMTSTATUS_MEMUSED
