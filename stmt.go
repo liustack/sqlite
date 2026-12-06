@@ -576,12 +576,10 @@ func (r *rows) Close() error {
 	r.stop()
 	r.s.rows = nil
 	err := r.s.s.Reset()
-	r.s.c.endWrite()
 	if r.t != nil {
-		// Before the statement may be finalized below.
-		r.s.countQuery(r.t, err != nil && !r.done)
-		r.t = nil
+		return r.closeTracked(err)
 	}
+	r.s.c.endWrite()
 	if r.s.once {
 		if ferr := r.s.Close(); err == nil {
 			err = ferr

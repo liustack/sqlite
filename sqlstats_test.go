@@ -708,3 +708,57 @@ func fileStats(t *testing.T, path string) FileStats {
 	t.Fatalf("no file %q in Stats", path)
 	return FileStats{}
 }
+
+// The rows of an INSERT ... RETURNING give the write lock back as they
+// close, and their connection then runs the writes that queued meanwhile as
+// a batch: RowsChanged stays that of the RETURNING, and its Time takes in
+// that batch, as for a write that gives the lock back.
+func TestTrackSQLReturningThenBatch(t *testing.T) {
+	trackOn(t)
+	const n = 4
+	db := mOpen(t, mPath(t))
+	mExec(t, db, "CREATE TABLE t(x)")
+	db.SetMaxIdleConns(n + 2)
+	openAll(t, db, n+2)
+	path := statsOf(t, db).path
+	merged := fileStats(t, path).Writes.Merged
+	ResetSQLStats()
+	const ret = "INSERT INTO t(x) VALUES (1), (2), (3), (4), (5) RETURNING x"
+	rows, err := db.Query(ret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, n)
+	for i := range n {
+		go func() {
+			_, err := db.Exec("INSERT INTO t(x) VALUES (?)", i)
+			errs <- err
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for waiting() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d wait", waiting(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for rows.Next() {
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m := fileStats(t, path).Writes.Merged - merged; m != n {
+		t.Fatalf("%d writes merged, want %d", m, n)
+	}
+	if s := sqlStat(t, path, ret); s.Calls != 1 || s.RowsReturned != 5 || s.RowsChanged != 5 {
+		t.Errorf("returning: %+v", s)
+	}
+	if s := sqlStat(t, path, "INSERT INTO t(x) VALUES (?)"); s.Calls != n || s.RowsChanged != n {
+		t.Errorf("merged: %+v", s)
+	}
+}

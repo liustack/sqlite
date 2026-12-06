@@ -646,7 +646,7 @@ func (s *stmt) queryTracked(ctx context.Context, args []driver.NamedValue) (driv
 }
 
 // queryCounted runs query, and has its rows count the call until they
-// close (countQuery). A query that fails is counted here.
+// close (rows.closeTracked). A query that fails is counted here.
 func (s *stmt) queryCounted(ctx context.Context, start time.Duration, args []driver.NamedValue) (*rows, error) {
 	c := s.c
 	t := s.arm()
@@ -670,17 +670,36 @@ func (s *stmt) queryCounted(ctx context.Context, start time.Duration, args []dri
 	return r, nil
 }
 
-// countQuery counts the query whose rows close, after their reset: the rows
-// the program read, and the rows a write changed (INSERT ... RETURNING),
-// which SQLite counts as the statement ends. failed says the reset failed
-// with rows not done.
-func (s *stmt) countQuery(t *tracker, failed bool) {
+// closeTracked is the rest of rows.Close for the rows of a counted query,
+// after the reset gave err, which counts the call before the statement may
+// be finalized. The rows a write changed (INSERT ... RETURNING), which
+// SQLite counts as the statement ends, are read before the write lock goes
+// back: giving it back may run the writes that queued meanwhile as a batch
+// on this connection. The time ends after, as for a write that gives the
+// lock back. The rest is as in Close.
+func (r *rows) closeTracked(err error) error {
+	s, t := r.s, r.t
+	r.t = nil
 	q := t.q
 	var changed int64
 	// A write that changed no row (CREATE TABLE) leaves the count of the
 	// statement before it in changes().
-	if !s.readOnly && s.s != nil && !s.c.c.Broken() && s.c.c.TotalChanges() != q.changes {
+	if !s.readOnly && !s.c.c.Broken() && s.c.c.TotalChanges() != q.changes {
 		changed = s.c.c.Changes()
 	}
-	s.count(t, q.start, q.waited, 0, q.rows, changed, q.failed || failed)
+	s.c.endWrite()
+	s.count(t, q.start, q.waited, 0, q.rows, changed, q.failed || err != nil && !r.done)
+	if s.once {
+		if ferr := s.Close(); err == nil {
+			err = ferr
+		}
+	} else if s.kept != "" {
+		if kerr := s.c.keepQuery(s, err); err == nil {
+			err = kerr
+		}
+	}
+	if r.done {
+		return nil
+	}
+	return s.c.noteErr(err)
 }
