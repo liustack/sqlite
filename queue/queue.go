@@ -650,20 +650,31 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 	keep := q.lim.keepKey.Milliseconds()
 	for {
 		if err := q.batches(ctx, s.drop, q.name, name, keep, q.lim.batch, at); err != nil {
-			return err
+			return q.unsubscribeError(ctx, err)
 		}
 		if !at.Valid {
 			break
 		}
 		done, err := q.undeclare(ctx, name, keep, at.Int64)
 		if err != nil {
-			return err
+			return q.unsubscribeError(ctx, err)
 		}
 		if done {
 			break
 		}
 	}
-	return q.batches(ctx, s.sweep, q.name, name, time.Now().UnixMilli(), q.lim.batch)
+	return q.unsubscribeError(ctx, q.batches(ctx, s.sweep, q.name, name, time.Now().UnixMilli(), q.lim.batch))
+}
+
+// unsubscribeError is err, the error of a step of Unsubscribe, unless the wait
+// of the queue ran out: a step waits up to q.wait and the caller's context ends
+// it too, so a deadline error while ctx is still live is the wait of the
+// queue, and gets the error of waitedError.
+func (q *Queue) unsubscribeError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		return q.waitedError("Unsubscribe")
+	}
+	return err
 }
 
 // undeclareHook, when set by a test, is called before each transaction of

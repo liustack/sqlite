@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
 )
 
@@ -127,7 +128,7 @@ func (q *Queue) Publish(ctx context.Context, body []byte, opts ...PublishOption)
 		return fmt.Errorf("queue: Publish stopped waiting for a connection and the write lock (%s): %w", whyWait, err)
 	case wctx.Err() != nil && errors.Is(err, wctx.Err()):
 		// The wait of Publish, not the caller's context, ended.
-		return fmt.Errorf("queue: Publish waited %v for a connection and the write lock (%s)", q.wait, whyWait)
+		return q.waitedError("Publish")
 	case errors.As(err, &e) && e.Code() == 5: // SQLITE_BUSY
 		return fmt.Errorf("queue: Publish waited for the write lock (%s): %w", whyWait, err)
 	}
@@ -281,4 +282,17 @@ func (q *Queue) rerun(ctx context.Context, ex execer, query string, args ...any)
 		return nil, err
 	}
 	return res, nil
+}
+
+// busyWait is SQLITE_BUSY, the code the driver gives for a write that
+// waited for the write lock and did not get it.
+const busyWait = 5
+
+// waitedError is the error of a call of the queue that waited q.wait for a
+// connection and the write lock and gave up. It is the same overload as a
+// write the busy timeout of SQLite ended, so it matches the same check, a
+// *sqlite.Error with the code sqlite.BUSY, and keeps its words for people.
+func (q *Queue) waitedError(op string) error {
+	return fmt.Errorf("queue: %s waited %v for a connection and the write lock (%s): %w",
+		op, q.wait, whyWait, csqlite.NewError(busyWait, "database is locked", nil))
 }

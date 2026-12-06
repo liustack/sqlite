@@ -7,11 +7,14 @@ package queue
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite"
 )
 
 // Publish called inside a transaction runs outside it, on another
@@ -91,6 +94,12 @@ func TestPublishInTx(t *testing.T) {
 				if !strings.Contains(err.Error(), "another writer") {
 					t.Fatalf("Publish in a transaction: %v, want an error that names another writer as a cause too", err)
 				}
+				// The check the docs give for overload must match the wait that ended
+				// by the timer of the queue, not one that ended by the caller's context.
+				var se *sqlite.Error
+				if busy := errors.As(err, &se) && se.Code() == sqlite.BUSY; busy != (c.ctx == 0) {
+					t.Fatalf("%v: matches sqlite.BUSY is %v, want %v", err, busy, c.ctx == 0)
+				}
 				if errors.Is(err, context.DeadlineExceeded) != (c.ctx > 0) {
 					t.Fatalf("%v: errors.Is context.DeadlineExceeded is %v, want it only when the caller's context ended", err, !(c.ctx > 0))
 				}
@@ -106,5 +115,69 @@ func TestPublishInTx(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// Requeue and Delete wait for a connection and the write lock as Publish
+// does, and when that wait runs out the error matches the check for
+// sqlite.BUSY that the docs give, as Publish's does.
+func TestDeadWaitIsBusy(t *testing.T) {
+	db := openDB(t, "_pragma=busy_timeout(200)")
+	q := newQueue(t, db, "jobs")
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE users (name TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range map[string]func() (int, error){
+		"Requeue": func() (int, error) { return q.Requeue(t.Context(), 1) },
+		"Delete":  func() (int, error) { return q.Delete(t.Context(), 1) },
+	} {
+		_, err := f()
+		var se *sqlite.Error
+		if err == nil || !errors.As(err, &se) || se.Code() != sqlite.BUSY {
+			t.Fatalf("%s while the write lock is held: %v, want an error that matches sqlite.BUSY", name, err)
+		}
+	}
+}
+
+// Unsubscribe waits for a connection for the transaction that removes the
+// declaration up to the wait of the queue. When that runs out the error
+// matches the check for sqlite.BUSY. When the caller's context ends first,
+// it does not.
+func TestUnsubscribeWaitIsBusy(t *testing.T) {
+	for _, callerFirst := range []bool{false, true} {
+		db := openDB(t, "_pragma=busy_timeout(200)")
+		db.SetMaxOpenConns(1)
+		q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+		var held *sql.Conn
+		undeclareHook = func() {
+			c, err := db.Conn(t.Context())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			held = c
+		}
+		ctx := t.Context()
+		if callerFirst {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+		}
+		err := q.Unsubscribe(ctx, "a")
+		undeclareHook = nil
+		if held != nil {
+			held.Close()
+		}
+		var se *sqlite.Error
+		busy := errors.As(err, &se) && se.Code() == sqlite.BUSY
+		t.Logf("caller's context first %v: %v", callerFirst, err)
+		if err == nil || busy == callerFirst {
+			t.Fatalf("Unsubscribe with no connection free (caller's context first %v): %v, matches sqlite.BUSY is %v", callerFirst, err, busy)
+		}
 	}
 }
