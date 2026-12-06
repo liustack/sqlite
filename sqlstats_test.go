@@ -625,6 +625,9 @@ func TestTrackSQLOther(t *testing.T) {
 		st.Close()
 	}
 	stmts = nil
+	// Closing them started a fold, which holds the reader's mutex: a text
+	// that comes meanwhile counts under otherSQL.
+	waitFold(t)
 	const sel2 = "SELECT 'newer'"
 	if err := db.QueryRow(sel2).Scan(&x); err != nil {
 		t.Fatal(err)
@@ -760,5 +763,17 @@ func TestTrackSQLReturningThenBatch(t *testing.T) {
 	}
 	if s := sqlStat(t, path, "INSERT INTO t(x) VALUES (?)"); s.Calls != n || s.RowsChanged != n {
 		t.Errorf("merged: %+v", s)
+	}
+}
+
+// waitFold waits for the fold that untrack may have started.
+func waitFold(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for sqlReg.Load().folding.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the fold never ended")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

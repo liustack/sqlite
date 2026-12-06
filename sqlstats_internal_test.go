@@ -249,3 +249,88 @@ func TestTrackSQLArmWhileEvicting(t *testing.T) {
 		return nil
 	})
 }
+
+// A connection that holds the write lock (here in a transaction) never lets
+// texts go to make room for its own: the writers that wait would wait for
+// that too. Its new text counts under "(other)".
+func TestTrackSQLNoEvictHoldingLock(t *testing.T) {
+	trackOn(t)
+	db := mOpen(t, mPath(t))
+	mExec(t, db, "CREATE TABLE t(x)")
+	path := statsOf(t, db).path
+	ResetSQLStats()
+	for i := range maxSQLEntries {
+		var x int
+		if err := db.QueryRow(fmt.Sprintf("SELECT %d", i)).Scan(&x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sel = "SELECT 'in the transaction'"
+	var x string
+	if err := tx.QueryRow(sel).Scan(&x); err != nil {
+		t.Fatal(err)
+	}
+	r := SQLStats()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if r.Evicted != 0 {
+		t.Errorf("%d texts let go by a connection holding the write lock", r.Evicted)
+	}
+	if o, ok := findSQL(r, path, otherSQL); !ok || o.Calls != 1 {
+		t.Errorf("other: %+v", o)
+	}
+	// Outside the lock, room is made, once no fold holds the reader's mutex.
+	waitFold(t)
+	if err := db.QueryRow("SELECT 'outside'").Scan(&x); err != nil {
+		t.Fatal(err)
+	}
+	if r := SQLStats(); r.Evicted == 0 {
+		t.Error("no room made outside the lock")
+	}
+}
+
+// Finalized statements are folded off the path of any call: when many wait,
+// a goroutine of its own folds them, also when the statements that finalized
+// them could not (the reader's mutex was held, or they held the write lock).
+func TestTrackSQLFoldLater(t *testing.T) {
+	trackOn(t)
+	db := mOpen(t, mPath(t))
+	mExec(t, db, "CREATE TABLE t(x)")
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := lockSQLReader()
+	for i := range 2 * maxPending {
+		var x int
+		if err := tx.QueryRow(fmt.Sprintf("SELECT %d", i)).Scan(&x); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+	}
+	reg := sqlReg.Load()
+	if n := reg.pending.Load(); n < maxPending {
+		t.Errorf("pending %d", n)
+	}
+	unlock()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// One more statement finalized, by any connection, starts the fold.
+	var x int
+	if err := db.QueryRow("SELECT 'one more'").Scan(&x); err == nil {
+		t.Fatal("scanned text into an int")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for reg.pending.Load() > maxPending {
+		if time.Now().After(deadline) {
+			t.Fatalf("pending %d: nothing folded", reg.pending.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

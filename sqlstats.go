@@ -35,9 +35,11 @@ import (
 // head. As the statement is finalized, its tracker is only marked done. The
 // reader of the counts, under its own mutex, adds the done trackers to
 // their entry and unlinks them (fold), and lets entries go when the bound
-// is reached (evict). A writer never waits for that mutex: it folds or
-// evicts only when TryLock gets it, and never while it runs a batch of
-// group commit. No lock of a write, and no lock a write or a batch holds, is
+// is reached (evict). A statement never waits for that mutex: it evicts
+// only when TryLock gets it, and never while its connection holds the
+// write lock (a transaction, a write, a batch of group commit), since the
+// writers that wait would wait for that too. Folding runs in a goroutine of
+// its own. No lock of a write, and no lock a write or a batch holds, is
 // ever taken here.
 
 // sqlTrack is the switch of TrackSQL: the one load a statement pays while
@@ -64,8 +66,7 @@ const (
 )
 
 // maxPending is how many finalized statements may wait to be added to
-// their texts before the one that finalizes the next adds them, if the
-// reader's mutex is free.
+// their texts before a goroutine of its own adds them (foldLater).
 const maxPending = 4096
 
 // SQLReport is what SQLStats gives: the counts per SQL text.
@@ -250,6 +251,8 @@ type sqlRegistry struct {
 	// pending counts the trackers marked done and not folded yet.
 	pending atomic.Int64
 	evicted atomic.Int64
+	// folding says a goroutine of foldLater runs.
+	folding atomic.Bool
 }
 
 // sqlGen counts the registries made, so that a tracker of an earlier one is
@@ -402,7 +405,7 @@ func (s *stmt) newTracker(reg *sqlRegistry) *tracker {
 	if s.c.wl != nil {
 		path = s.c.wl.path
 	}
-	e := reg.entry(keyOf(path, s.sql), !s.c.leading)
+	e := reg.entry(keyOf(path, s.sql), !s.c.writing && !s.c.leading)
 	t := &tracker{gen: reg.gen}
 	e.push(t)
 	// The reader marks an entry evicting before it looks whether a tracker
@@ -529,8 +532,7 @@ func (r *sqlRegistry) foldAll() {
 }
 
 // untrack marks the tracker of s done, as s is finalized. When many wait to
-// be folded, s folds them if the reader's mutex is free, and it does not run
-// a batch.
+// be folded, a goroutine folds them.
 func (s *stmt) untrack() {
 	t := s.t
 	s.t = nil
@@ -539,10 +541,24 @@ func (s *stmt) untrack() {
 	if reg.gen != t.gen {
 		return // of counts started over since: no one reads them
 	}
-	if reg.pending.Add(1) > maxPending && !s.c.leading && reg.mu.TryLock() {
-		reg.foldAll()
-		reg.mu.Unlock()
+	if reg.pending.Add(1) > maxPending {
+		reg.foldLater()
 	}
+}
+
+// foldLater folds the done trackers in a goroutine of its own, one at a
+// time: the statement that finalized the last of them may hold the write
+// lock, and the reader may hold r.mu as long as it reads.
+func (r *sqlRegistry) foldLater() {
+	if !r.folding.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		r.mu.Lock()
+		r.foldAll()
+		r.mu.Unlock()
+		r.folding.Store(false)
+	}()
 }
 
 // countWork adds what SQLite did for s since t last read it.
