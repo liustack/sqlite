@@ -194,6 +194,9 @@ type request struct {
 	// wake says the statement carried queuehook.Wake: the connection that
 	// runs it fires the signal of the file as it gives the lock back.
 	wake bool
+	// track says its caller counts it for TrackSQL: the connection that runs
+	// it counts what SQLite did for it.
+	track bool
 	// effects says the statement called a Go function that may have side
 	// effects (one not marked Innocuous): its batch commits after it.
 	effects bool
@@ -352,6 +355,12 @@ var errCorrupt = csqlite.NewError(CORRUPT, "database disk image is malformed", n
 
 // acquire takes the lock, waiting up to timeout.
 func (l *writeLock) acquire(ctx context.Context, timeout time.Duration) error {
+	return l.acquireFor(ctx, timeout, nil)
+}
+
+// acquireFor is acquire that adds the time it waited to *waited, when not
+// nil (TrackSQL).
+func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waited *time.Duration) error {
 	l.mu.Lock()
 	if !l.held {
 		l.held = true
@@ -368,7 +377,13 @@ func (l *writeLock) acquire(ctx context.Context, timeout time.Duration) error {
 	l.mu.Unlock()
 	l.n.lockWaits.Add(1)
 	start := time.Now()
-	defer func() { l.n.lockWaitTime.Add(int64(time.Since(start))) }()
+	defer func() {
+		d := time.Since(start)
+		l.n.lockWaitTime.Add(int64(d))
+		if waited != nil {
+			*waited += d
+		}
+	}()
 	t := time.NewTimer(timeout)
 	defer t.Stop()
 	var err error
@@ -605,7 +620,7 @@ func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.
 		return nil, errBusy
 	}
 	l.seq++
-	req := &request{ctx: ctx, key: c.key, sql: s.sql, args: args, done: make(chan struct{}), lastID: c.c.LastInsertRowID(), seq: l.seq, wake: c.wake}
+	req := &request{ctx: ctx, key: c.key, sql: s.sql, args: args, done: make(chan struct{}), lastID: c.c.LastInsertRowID(), seq: l.seq, wake: c.wake, track: c.tracking}
 	c.wake = false // it goes with the request, to the connection that runs it
 	// The wait starts before a batch can take the request.
 	start := clock()
@@ -618,7 +633,7 @@ func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.
 	ended := false // the context
 	select {
 	case <-req.done:
-		l.waited(start, req)
+		c.waited += l.waited(start, req)
 		return c.answered(ctx, s, req)
 	case <-t.C:
 		err = errBusy
@@ -630,7 +645,7 @@ func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.
 		if q == req {
 			l.queue = append(l.queue[:i], l.queue[i+1:]...)
 			l.mu.Unlock()
-			l.waited(start, nil)
+			c.waited += l.waited(start, nil)
 			return nil, err
 		}
 	}
@@ -642,25 +657,26 @@ func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.
 	if !ended {
 		select {
 		case <-req.done:
-			l.waited(start, req)
+			c.waited += l.waited(start, req)
 			return c.answered(ctx, s, req)
 		case <-ctx.Done():
 		}
 	}
 	if req.state.CompareAndSwap(reqWaiting, reqLeft) {
 		// A batch may still set req.taken: the wait ends now.
-		l.waited(start, nil)
+		c.waited += l.waited(start, nil)
 		return nil, ctx.Err()
 	}
 	<-req.done
-	l.waited(start, req)
+	c.waited += l.waited(start, req)
 	return c.answered(ctx, s, req)
 }
 
 // waited adds the wait of a request that came to the queue at start: until
 // a batch took it, when one did, and else until now. req is nil when the
 // caller left, or it is done (req.done is closed).
-func (l *writeLock) waited(start time.Duration, req *request) {
+// It gives the wait, for TrackSQL.
+func (l *writeLock) waited(start time.Duration, req *request) time.Duration {
 	end := clock()
 	if req != nil && !req.handed {
 		// A request answered without the lock was taken by a batch, which
@@ -668,6 +684,7 @@ func (l *writeLock) waited(start time.Duration, req *request) {
 		end = req.taken
 	}
 	l.n.lockWaitTime.Add(int64(end - start))
+	return end - start
 }
 
 // runHeld runs s on c, which has just been given the write lock, and gives
@@ -713,6 +730,8 @@ func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, er
 		}
 		c.writing = true
 		c.endWrite()
+	} else {
+		c.taken = req.taken // a batch of another connection ran it, for TrackSQL
 	}
 	c.c.SetLastInsertRowID(req.lastID)
 	if req.err != nil {
@@ -753,7 +772,7 @@ func (c *conn) beginWrite(ctx context.Context, readOnly bool) error {
 	if c.c.InTx() {
 		timeout = 0
 	}
-	if err := c.wl.acquire(ctx, timeout); err != nil {
+	if err := c.wl.acquireFor(ctx, timeout, &c.waited); err != nil {
 		return err
 	}
 	c.hold()
@@ -995,8 +1014,15 @@ func (c *conn) runOne(r *request) (outcome, error) {
 		return ended, r.err
 	}
 	c.c.SetLastInsertRowID(r.lastID)
+	var t *tracker
+	if r.track {
+		t = s.arm() // SQLite counts for its caller from here
+	}
 	c.c.SetMerging(true)
 	res, stepped, err := s.step(r.ctx)
+	if t != nil {
+		s.countWork(t) // under the text of its caller, on this connection
+	}
 	r.effects = c.c.RanEffects()
 	if c.c.SetMerging(false) {
 		// SQLite prepared the statement again and it is no longer
