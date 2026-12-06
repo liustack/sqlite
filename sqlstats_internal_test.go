@@ -196,3 +196,56 @@ func BenchmarkSQLStats(b *testing.B) {
 		SQLStats()
 	}
 }
+
+// A statement that comes to count its text while the reader evicts the
+// entry of that text (between its mark and its delete, as a reader the
+// scheduler stopped there) does not wait for the reader, counts its calls
+// under "(other)", and leaves pending as what the reader can fold.
+func TestTrackSQLArmWhileEvicting(t *testing.T) {
+	trackOn(t)
+	db := mOpen(t, mPath(t))
+	sc, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	sc.Raw(func(dc any) error {
+		c := dc.(*conn)
+		p, text, err := c.prepareOne(t.Context(), "SELECT 1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newStmt(c, p, text, false)
+		reg := sqlReg.Load()
+		e := reg.entry(keyOf(c.wl.path, text), false)
+		e.state.Store(entryEvicting) // the reader's mark, after it saw no tracker
+		armed := make(chan *tracker, 1)
+		go func() { armed <- s.arm() }()
+		var tr *tracker
+		select {
+		case tr = <-armed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the statement waited for the reader")
+		}
+		// The reader goes on: it lets the entry go.
+		reg.entries.CompareAndDelete(e.key, e)
+		reg.count.Add(-1)
+		reg.bytes.Add(-int64(len(e.key.sql)))
+		e.state.Store(entryEvicted)
+
+		if _, err := s.query(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		s.count(tr, clock(), 0, 0, 1, 0, false)
+		s.rows.Close()
+		s.Close()
+		r := SQLStats()
+		if n := reg.pending.Load(); n != 0 {
+			t.Errorf("pending %d after the reader folded all", n)
+		}
+		if o, ok := findSQL(r, c.wl.path, otherSQL); !ok || o.Calls != 1 {
+			t.Errorf("the call went missing: %+v", r.Statements)
+		}
+		return nil
+	})
+}

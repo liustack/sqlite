@@ -12,7 +12,6 @@ import (
 	"context"
 	"database/sql/driver"
 	"hash/maphash"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -293,7 +292,7 @@ func (e *sqlEntry) push(t *tracker) {
 }
 
 // fold adds the done trackers of e to e.folded and unlinks them, and says
-// how many it folded. The registry's mu is held.
+// how many of those pending counts it folded. The registry's mu is held.
 func (e *sqlEntry) fold() int64 {
 	var n int64
 	var prev *tracker
@@ -306,7 +305,9 @@ func (e *sqlEntry) fold() int64 {
 		var w sqlValues
 		t.values(&w)
 		e.folded.add(&w)
-		n++
+		if !t.orphan {
+			n++
+		}
 		if prev != nil {
 			prev.next = next
 		} else if !e.head.CompareAndSwap(t, next) {
@@ -343,6 +344,9 @@ type tracker struct {
 	// done says its statement was finalized: it counts no more, and the
 	// reader may fold it.
 	done atomic.Bool
+	// orphan says it never counted: its entry was going as it was linked.
+	// It is not in pending. Written before done is set.
+	orphan bool
 	// reprep is the count of Reprepares of the statement as last read. The
 	// counts of SQLite are read and started over (csqlite.Stmt.Work), but
 	// Reprepares is never started over: the caches read it.
@@ -398,24 +402,24 @@ func (s *stmt) newTracker(reg *sqlRegistry) *tracker {
 	if s.c.wl != nil {
 		path = s.c.wl.path
 	}
-	k := keyOf(path, s.sql)
-	for {
-		e := reg.entry(k, !s.c.leading)
-		t := &tracker{gen: reg.gen}
-		e.push(t)
-		// The reader marks an entry evicting before it looks whether a
-		// tracker is linked: it saw t, or t sees the mark.
-		if e.state.Load() == entryLive {
-			s.s.Work()
-			t.reprep = s.s.Reprepares()
-			s.t = t
-			return t
-		}
-		// The entry went, or may go: t stays on it, done and empty.
+	e := reg.entry(keyOf(path, s.sql), !s.c.leading)
+	t := &tracker{gen: reg.gen}
+	e.push(t)
+	// The reader marks an entry evicting before it looks whether a tracker
+	// is linked: it saw t, or t sees the mark.
+	if e.state.Load() != entryLive {
+		// The entry goes, or may: the reader then lets it go, or keeps it
+		// for t. Neither is waited for. t stays on it empty, left out of
+		// pending, and s counts under otherSQL, which never goes.
+		t.orphan = true
 		t.done.Store(true)
-		reg.pending.Add(1)
-		runtime.Gosched()
+		t = &tracker{gen: reg.gen}
+		reg.other(path).push(t)
 	}
+	s.s.Work()
+	t.reprep = s.s.Reprepares()
+	s.t = t
+	return t
 }
 
 // entry is the entry of k, made when there is none. When the bound is
