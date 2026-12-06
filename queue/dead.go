@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -127,7 +128,7 @@ func (q *Queue) Dead(ctx context.Context, n int, opts ...DeadOption) ([]DeadMess
 // back, also when it fails: it works on up to 1,000 IDs at a time.
 func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
-	return q.byIDs(ctx, ids, func(ctx context.Context, list string) (int64, error) {
+	return q.byIDs(ctx, "Requeue", ids, func(ctx context.Context, list string) (int64, error) {
 		return changed(q.exec(ctx, s.requeue, q.name, list, time.Now().UnixMilli(), queuehook.Wake{}))
 	})
 }
@@ -143,7 +144,7 @@ func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 // Requeue leaves such a message out until the hold ends.
 func (q *Queue) Delete(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
-	return q.byIDs(ctx, ids, func(ctx context.Context, list string) (int64, error) {
+	return q.byIDs(ctx, "Delete", ids, func(ctx context.Context, list string) (int64, error) {
 		kept, err := changed(q.exec(ctx, s.keep, q.name, list, q.lim.keepKey.Milliseconds()))
 		if err != nil {
 			return 0, err
@@ -162,9 +163,10 @@ func changed(res sql.Result, err error) (int64, error) {
 }
 
 // byIDs runs f on ids, given as JSON arrays of up to batch IDs, each run
-// waiting for a connection and the write lock as Publish does. It adds up
+// waiting for a connection and the write lock as Publish does (op names the
+// call in the error of a wait that runs out). It adds up
 // the rows that f says each run changed.
-func (q *Queue) byIDs(ctx context.Context, ids []int64, f func(ctx context.Context, list string) (int64, error)) (int, error) {
+func (q *Queue) byIDs(ctx context.Context, op string, ids []int64, f func(ctx context.Context, list string) (int64, error)) (int, error) {
 	var n int64
 	for len(ids) > 0 {
 		chunk := ids[:min(len(ids), q.lim.batch)]
@@ -175,7 +177,11 @@ func (q *Queue) byIDs(ctx context.Context, ids []int64, f func(ctx context.Conte
 		}
 		wctx, cancel := context.WithTimeout(ctx, q.wait)
 		c, err := f(wctx, string(list))
+		timedOut := ctx.Err() == nil && wctx.Err() != nil && errors.Is(err, wctx.Err())
 		cancel()
+		if timedOut {
+			err = q.waitedError(op)
+		}
 		n += c
 		if err != nil {
 			return int(n), err
