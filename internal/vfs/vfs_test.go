@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -803,5 +804,50 @@ func TestIOWatch(t *testing.T) {
 	}
 	if s := got[3]; s.took < slow {
 		t.Errorf("the sync took %v, want at least the %v the fault slept", s.took, slow)
+	}
+}
+
+// SetIOWatch is told of the detach of a File from its wal-index, of the
+// close of a File and of the delete of a file, with the name of the file
+// each was done to.
+func TestIOWatchClose(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "watch.db")
+	f, _, rc := Open(name, mainDB)
+	if rc != OK {
+		t.Fatalf("Open = %d", rc)
+	}
+	if _, rc := f.ShmMap(0, shmRegionSize, true); rc != OK {
+		t.Fatalf("ShmMap = %d", rc)
+	}
+	type seen struct {
+		path string
+		op   Op
+	}
+	var mu sync.Mutex
+	var got []seen
+	SetIOWatch(func(path string, op Op, start time.Time, took time.Duration) {
+		if filepath.Dir(path) != dir {
+			return
+		}
+		mu.Lock()
+		got = append(got, seen{filepath.Base(path), op})
+		mu.Unlock()
+	})
+	t.Cleanup(func() { SetIOWatch(nil) })
+	if rc := f.ShmUnmap(true); rc != OK {
+		t.Fatalf("ShmUnmap = %d", rc)
+	}
+	if rc := f.Close(); rc != OK {
+		t.Fatalf("Close = %d", rc)
+	}
+	if rc := Delete(name, false); rc != OK {
+		t.Fatalf("Delete = %d", rc)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []seen{{"watch.db-shm", OpShmUnmap}, {"watch.db", OpClose}, {"watch.db", OpDelete}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("watched %v, want %v", got, want)
 	}
 }

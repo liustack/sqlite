@@ -907,6 +907,9 @@ func (f *File) ShmUnmap(remove bool) int {
 	if s == nil {
 		return OK
 	}
+	if ioWatch.Load() != nil {
+		defer watchIO(s.node.path, OpShmUnmap, time.Now())
+	}
 	f.shm = nil
 	node := s.node
 	node.mu.Lock()

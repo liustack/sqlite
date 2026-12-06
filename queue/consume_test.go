@@ -41,6 +41,8 @@ type running struct {
 	cancel context.CancelFunc
 	ended  chan struct{}
 	err    error
+	// at is when Consume returned, read once ended is closed.
+	at time.Time
 }
 
 // consume runs q.Consume until the test stops it, or ends.
@@ -50,6 +52,7 @@ func consume(t *testing.T, q *Queue, h func(context.Context, *Message) error, op
 	r := &running{ctx: ctx, cancel: cancel, ended: make(chan struct{})}
 	go func() {
 		r.err = q.Consume(ctx, h, opts...)
+		r.at = time.Now()
 		close(r.ended)
 	}()
 	t.Cleanup(func() {
@@ -2336,7 +2339,8 @@ func TestConsumeClosedBusy(t *testing.T) {
 				release := make(chan struct{})
 				defer close(release)
 				cancelled := make(chan error, 1)
-				opts := []ConsumeOption{Workers(1)}
+				steps := &takeTrace{}
+				opts := []ConsumeOption{Workers(1), steps.option()}
 				if stuck {
 					opts = append(opts, MaxRun(50*time.Millisecond), timed(func(t *timing) { t.stuck = c.counts }))
 				}
@@ -2356,11 +2360,20 @@ func TestConsumeClosedBusy(t *testing.T) {
 				if err := db.Close(); err != nil {
 					t.Fatal(err)
 				}
+				closed := time.Now()
 				err := r.wait(t, 5*time.Second)
 				if err == nil || !strings.Contains(err.Error(), "database is closed") {
 					t.Fatalf("Consume when the database is closed: %v", err)
 				}
-				tr.late("Consume returned after the database was closed (within a poll)", start, time.Now(), 0, 1500*time.Millisecond)
+				// Its own return: DB.Close goes on after it marks the database
+				// closed, with the checkpoint of the last connection, the
+				// delete of the WAL and the close of the -shm, which no timer
+				// of Consume bounds.
+				if tr.late("Consume returned after the database was closed (within a poll)", start, r.at, 0, 1500*time.Millisecond) {
+					// What took the time: a wait of Consume, or the process,
+					// whose stalls the trial lists.
+					t.Logf("DB.Close took %v. The steps of Consume, from the close: %s", closed.Sub(start), steps.since(start))
+				}
 				if !stuck {
 					if cause := recv(t, cancelled, "the handler is cancelled"); !errors.Is(cause, errClosed) {
 						t.Fatalf("the handler was cancelled by %v", cause)

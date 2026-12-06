@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -507,6 +508,9 @@ func (f *File) ShmUnmap(remove bool) int {
 	s := f.shm
 	if s == nil {
 		return OK
+	}
+	if ioWatch.Load() != nil {
+		defer watchIO(s.node.path, OpShmUnmap, time.Now())
 	}
 	f.shm = nil
 	node := s.node

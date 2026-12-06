@@ -329,6 +329,9 @@ func retry(fn func() error) error {
 // The locks the File holds are released, and those of other Files of the
 // database are kept. Closing twice is harmless.
 func (f *File) Close() int {
+	if ioWatch.Load() != nil {
+		defer watchIO(f.path, OpClose, time.Now())
+	}
 	if f.shm != nil {
 		f.ShmUnmap(false)
 	}
@@ -631,6 +634,9 @@ func (f *File) DeviceCharacteristics() int {
 
 // Delete deletes name, and syncs its directory when syncDir is set.
 func Delete(name string, syncDir bool) int {
+	if ioWatch.Load() != nil {
+		defer watchIO(name, OpDelete, time.Now())
+	}
 	err := retry(func() error { return unix.Unlink(name) })
 	if err == unix.ENOENT {
 		return IOErrDeleteNoent

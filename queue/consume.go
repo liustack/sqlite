@@ -128,7 +128,11 @@ type consumeConfig struct {
 	// from the time its pace counts from ("renew", or "renew failed"), the
 	// statement of each, from when it got a connection, its wait for the
 	// write lock counted ("renew statement", before the try), and each
-	// write that gives back messages taken ahead ("give back").
+	// write that gives back messages taken ahead ("give back"). As
+	// Consume ends, it gets each of its waits: the ping that confirms the
+	// database closed ("ping"), stop ("stop"), the end of the loops of
+	// renewal and cleanup ("loops"), and that of OnError and sqlite.Stats
+	// ("end").
 	trace func(step string, start time.Time, d time.Duration)
 }
 
@@ -346,8 +350,12 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 	}
 	// sqlite.Stats shows it from now on, as it reads the subscriptions too.
 	removed := q.reg.Consuming(c.state)
-	defer removed()
-	defer c.notes.end()
+	defer func() {
+		start := time.Now()
+		c.notes.end()
+		removed()
+		c.traceStep("end", start)
+	}()
 	subs, declared, err := c.readSubs(ctx)
 	if err != nil {
 		return err
@@ -370,9 +378,11 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 		c.cleanLoop(cctx)
 	}()
 	err = c.run(ctx)
+	ran := time.Now()
 	endClean()
 	<-cleaned
 	<-renewed
+	c.traceStep("loops", ran)
 	return err
 }
 
@@ -802,6 +812,8 @@ func (c *consumer) closedDB(err error) bool {
 	if !isClosed(err) {
 		return false
 	}
+	start := time.Now()
+	defer c.traceStep("ping", start)
 	ctx, cancel := context.WithTimeout(c.bg, c.q.wait)
 	defer cancel()
 	return isClosed(c.q.db.PingContext(ctx))
@@ -951,6 +963,13 @@ func (c *consumer) sleep(until time.Time, a, b, d <-chan struct{}) {
 	if c.cfg.trace != nil {
 		c.cfg.trace("deadline", slept, most)
 		c.cfg.trace("sleep", slept, time.Since(slept))
+	}
+}
+
+// traceStep tells the trace, when a test set one, of step from start to now.
+func (c *consumer) traceStep(step string, start time.Time) {
+	if c.cfg.trace != nil {
+		c.cfg.trace(step, start, time.Since(start))
 	}
 }
 
@@ -1990,6 +2009,8 @@ func (c *consumer) waitHeld(d time.Duration) {
 // waits for the results being written, and those that come later are not
 // written.
 func (c *consumer) stop(err, cause error) error {
+	start := time.Now()
+	defer c.traceStep("stop", start)
 	c.halt(cause != errClosed)
 	if cause != nil {
 		c.cancel(cause)
