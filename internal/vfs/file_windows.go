@@ -193,6 +193,9 @@ func retryIO(cnt *int, err error) bool {
 // The locks the File holds are released first: Windows drops the locks of
 // a closed handle only when it gets to it. Closing twice is harmless.
 func (f *File) Close() int {
+	if ioWatch.Load() != nil {
+		defer watchIO(f.path, OpClose, time.Now())
+	}
 	if f.shm != nil {
 		f.ShmUnmap(false)
 	}
@@ -537,6 +540,9 @@ func (f *File) LockState() int {
 // program has it open for a moment. syncDir does nothing: Windows has no
 // directory to sync.
 func Delete(name string, syncDir bool) int {
+	if ioWatch.Load() != nil {
+		defer watchIO(name, OpDelete, time.Now())
+	}
 	rc := deleteFile(name)
 	if rc == OK {
 		tell(ChangeDelete, name, 0, nil)
