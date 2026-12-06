@@ -241,8 +241,9 @@ func (c *conn) probeDue(l *writeLock, frames int64, salt uint32) bool {
 }
 
 // checkReplication sets c up for the replication of its file as it is now,
-// when that changed since c last did (writeLock.replGen): before each
-// statement, at the cost of one atomic load when nothing changed. A
+// when that changed since c last did (writeLock.replGen): before each call
+// that runs a statement, and before each prepare (conn.prepare), at the
+// cost of one atomic load when nothing changed. A
 // connection opened before replication started gets no automatic
 // checkpoints and refuses the PRAGMAs that would checkpoint from its next
 // statement on, as one opened after it (setUp), and back after it ended.
