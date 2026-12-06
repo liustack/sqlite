@@ -1,4 +1,4 @@
-<!-- translatedFrom: eacf17bbf0f2 -->
+<!-- translatedFrom: b527be28190c -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -51,17 +51,17 @@
 
 | 场景 | liustack/sqlite | [mattn](https://github.com/mattn/go-sqlite3)（cgo） | [modernc](https://gitlab.com/cznic/sqlite) | [ncruces](https://github.com/ncruces/go-sqlite3) |
 | :-- | --: | --: | --: | --: |
-| 插入一行 | 22.9 µs | 23.3 µs | 26.7 µs | 24.4 µs |
-| 一个事务插入 1000 行 | **1.42 ms** | 1.60 ms | 2.18 ms | 1.84 ms |
-| 按主键读一行 | **3.79 µs** | 7.44 µs | 9.36 µs | 7.12 µs |
-| 读 10 万行 | **34.8 ms** | 86.1 ms | 77.9 ms | 54.7 ms |
-| 连表加分组 | 2.83 ms | 2.85 ms | 4.99 ms | 4.80 ms |
-| 查一个用户和他的 400 条评论 | **489 µs** | 940 µs | 1.15 ms | 841 µs |
-| 读 100 行 200 KB 的文本 | 12.1 ms | **10.5 ms** | 11.5 ms | 12.0 ms |
+| 插入一行 | 22.8 µs | 23.1 µs | 26.7 µs | 24.1 µs |
+| 一个事务插入 1000 行 | **1.41 ms** | 1.59 ms | 2.14 ms | 1.80 ms |
+| 按主键读一行 | **3.76 µs** | 7.39 µs | 9.35 µs | 7.05 µs |
+| 读 10 万行 | **34.7 ms** | 86.0 ms | 77.1 ms | 54.5 ms |
+| 连表加分组 | 2.83 ms | 2.84 ms | 4.95 ms | 4.81 ms |
+| 查一个用户和他的 400 条评论 | **484 µs** | 938 µs | 1.16 ms | 846 µs |
+| 读 100 行 200 KB 的文本 | 11.9 ms | **10.5 ms** | 11.7 ms | 12.1 ms |
 | 按主键读，4 线程 | **1.43 µs** | 2.75 µs | 3.87 µs | 2.68 µs |
 | 8 个 goroutine 同时插入 | **10.3 µs** | 18.7 µs | 25.6 µs | 23.5 µs |
 | 64 个 goroutine 同时插入 | **3.56 µs** | 22.5 µs | 29.6 µs | 28.8 µs |
-| 64 个 goroutine 同时插入，`synchronous=FULL` | **31.4 µs** | 4.26 ms | 7.50 ms | 1.47 ms |
+| 64 个 goroutine 同时插入，`synchronous=FULL` | **30.6 µs** | 3.77 ms | 5.84 ms | 1.43 ms |
 <!-- /bench:readme-linux-amd64 -->
 
 <!-- bench:readme-darwin-arm64 -->

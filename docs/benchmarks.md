@@ -29,49 +29,49 @@ A Google Cloud VM (t2d-standard-4), AMD EPYC 7B13, 4 cores with one thread each.
 `GOMAXPROCS=1`, pinned to one core. The goroutines of the parallel workloads take turns on it.
 
 <!-- bench:linux-amd64-1thread -->
-Commit `c5ba516`, Go 1.27.4, AMD EPYC 7B13, Linux 7.0.0-1018-gcp x86_64, GOMAXPROCS 1 of 1 threads, 2026-12-06. The median of 6 runs, ± is its 95% confidence interval. Load average (1, 5, 15 minutes) before: 0.02 0.14 0.14, after: 1.17 1.17 0.90.
+Commit `c5ba516`, Go 1.27.4, AMD EPYC 7B13, Linux 7.0.0-1018-gcp x86_64, GOMAXPROCS 1 of 1 threads, 2026-12-06. The median of 6 runs, ± is its 95% confidence interval. Load average (1, 5, 15 minutes) before: 0.38 0.68 0.83, after: 1.23 1.22 1.11.
 
 Time per op, lower is better:
 
 | Benchmark | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Insert | 22.9 µs ±1% | 23.3 µs ±2% | 26.7 µs ±2% | 24.4 µs ±2% |
-| InsertTx | **1.42 ms** ±1% | 1.60 ms ±1% | 2.18 ms ±1% | 1.84 ms ±1% |
-| Point | **3.79 µs** ±1% | 7.44 µs ±1% | 9.36 µs ±1% | 7.12 µs ±1% |
-| Scan | **34.8 ms** ±1% | 86.1 ms ±5% | 77.9 ms ±1% | 54.7 ms ±1% |
-| Aggregate | 2.83 ms ±1% | 2.85 ms ±1% | 4.99 ms ±3% | 4.80 ms ±0% |
-| PointParallel | **3.79 µs** ±2% | 7.42 µs ±2% | 9.39 µs ±1% | 7.20 µs ±1% |
-| InsertParallel/g=1 | 22.7 µs ±1% | 23.1 µs ±1% | 26.6 µs ±2% | 24.2 µs ±1% |
-| InsertParallel/g=8 | 23.2 µs ±2% | 20.9 µs ±10% | 26.4 µs ±5% | 24.7 µs ±4% |
-| InsertParallel/g=64 | 21.0 µs ±1% | 21.7 µs ±10% | 29.7 µs ±15% | 29.7 µs ±3% |
-| InsertParallelFull/g=1 | 1.32 ms ±8% | 1.33 ms ±4% | 1.29 ms ±5% | 1.33 ms ±4% |
-| InsertParallelFull/g=8 | **335 µs** ±2% | 2.91 ms ±24% | 2.95 ms ±30% | 1.32 ms ±5% |
-| InsertParallelFull/g=64 | **31.4 µs** ±8% | 4.26 ms ±23% | 7.50 ms ±42% | 1.47 ms ±8% |
-| DirectPoint | **3.60 µs** ±1% | 12.1 µs ±2% | 16.8 µs ±1% | 13.3 µs ±1% |
-| DirectReadTx | **14.2 µs** ±3% | 37.4 µs ±2% | 48.9 µs ±1% | 43.6 µs ±2% |
-| DirectInsert | **22.6 µs** ±2% | 26.4 µs ±1% | 32.2 µs ±2% | 29.6 µs ±2% |
-| Real/insert | **1.56 ms** ±1% | 1.80 ms ±1% | 2.28 ms ±1% | 2.11 ms ±0% |
-| Real/query | **489 µs** ±1% | 940 µs ±2% | 1.15 ms ±2% | 841 µs ±1% |
-| Many/n=10 | **9.07 µs** ±1% | 17.2 µs ±1% | 18.4 µs ±1% | 14.6 µs ±1% |
-| Many/n=100 | **59.7 µs** ±3% | 112 µs ±2% | 111 µs ±1% | 83.6 µs ±1% |
-| Many/n=1000 | **584 µs** ±2% | 1.10 ms ±1% | 1.05 ms ±1% | 796 µs ±1% |
-| Large/size=50k | 3.20 ms ±6% | **2.79 ms** ±3% | 3.17 ms ±5% | 3.12 ms ±2% |
-| Large/size=200k | 12.1 ms ±3% | **10.5 ms** ±2% | 11.5 ms ±2% | 12.0 ms ±2% |
-| Readers/g=2 | **36.2 ms** ±1% | 88.6 ms ±1% | 82.4 ms ±1% | 56.1 ms ±0% |
-| Readers/g=4 | **36.4 ms** ±2% | 87.9 ms ±1% | 82.9 ms ±1% | 56.3 ms ±0% |
-| Readers/g=8 | **36.5 ms** ±2% | 89.1 ms ±1% | 83.4 ms ±1% | 56.9 ms ±1% |
-| ReadWrite | **2.77 µs** ±2% | 4.57 µs ±4% | 6.29 µs ±36% | 8.43 µs ±2% |
-| Like | 9.19 ms ±1% | **8.34 ms** ±1% | 18.9 ms ±2% | 20.7 ms ±1% |
-| NameIndex | **6.04 µs** ±2% | 9.17 µs ±2% | 11.5 µs ±3% | 10.0 µs ±1% |
-| geomean | 223 µs | 419 µs | 505 µs | 404 µs |
+| Insert | 22.8 µs ±1% | 23.1 µs ±1% | 26.7 µs ±3% | 24.1 µs ±2% |
+| InsertTx | **1.41 ms** ±1% | 1.59 ms ±1% | 2.14 ms ±2% | 1.80 ms ±1% |
+| Point | **3.76 µs** ±1% | 7.39 µs ±1% | 9.35 µs ±2% | 7.05 µs ±2% |
+| Scan | **34.7 ms** ±2% | 86.0 ms ±4% | 77.1 ms ±1% | 54.5 ms ±1% |
+| Aggregate | 2.83 ms ±2% | 2.84 ms ±1% | 4.95 ms ±1% | 4.81 ms ±1% |
+| PointParallel | **3.76 µs** ±2% | 7.37 µs ±1% | 9.30 µs ±1% | 7.13 µs ±1% |
+| InsertParallel/g=1 | **22.8 µs** ±1% | 23.2 µs ±1% | 26.5 µs ±2% | 24.0 µs ±2% |
+| InsertParallel/g=8 | 23.2 µs ±3% | 21.9 µs ±11% | 25.1 µs ±10% | 24.6 µs ±3% |
+| InsertParallel/g=64 | 21.0 µs ±5% | 22.3 µs ±9% | 32.0 µs ±10% | 29.2 µs ±4% |
+| InsertParallelFull/g=1 | 1.30 ms ±5% | 1.32 ms ±6% | 1.33 ms ±6% | 1.31 ms ±3% |
+| InsertParallelFull/g=8 | **335 µs** ±5% | 2.99 ms ±28% | 3.01 ms ±12% | 1.33 ms ±5% |
+| InsertParallelFull/g=64 | **30.6 µs** ±8% | 3.77 ms ±41% | 5.84 ms ±117% | 1.43 ms ±6% |
+| DirectPoint | **3.57 µs** ±1% | 12.2 µs ±3% | 16.3 µs ±1% | 13.1 µs ±3% |
+| DirectReadTx | **13.9 µs** ±5% | 37.0 µs ±3% | 47.5 µs ±3% | 42.3 µs ±3% |
+| DirectInsert | **22.8 µs** ±1% | 26.2 µs ±2% | 32.3 µs ±2% | 29.8 µs ±1% |
+| Real/insert | **1.55 ms** ±2% | 1.79 ms ±2% | 2.26 ms ±1% | 2.09 ms ±1% |
+| Real/query | **484 µs** ±1% | 938 µs ±1% | 1.16 ms ±2% | 846 µs ±3% |
+| Many/n=10 | **9.03 µs** ±1% | 17.1 µs ±2% | 18.3 µs ±1% | 14.5 µs ±1% |
+| Many/n=100 | **59.0 µs** ±2% | 112 µs ±2% | 110 µs ±1% | 83.5 µs ±1% |
+| Many/n=1000 | **584 µs** ±2% | 1.10 ms ±1% | 1.05 ms ±1% | 798 µs ±1% |
+| Large/size=50k | 3.31 ms ±8% | **2.83 ms** ±2% | 3.23 ms ±5% | 3.15 ms ±4% |
+| Large/size=200k | 11.9 ms ±4% | **10.5 ms** ±3% | 11.7 ms ±3% | 12.1 ms ±3% |
+| Readers/g=2 | **36.4 ms** ±2% | 88.4 ms ±2% | 82.0 ms ±2% | 56.0 ms ±1% |
+| Readers/g=4 | **36.6 ms** ±1% | 89.4 ms ±1% | 82.0 ms ±1% | 56.4 ms ±1% |
+| Readers/g=8 | **36.8 ms** ±1% | 89.9 ms ±2% | 82.7 ms ±2% | 56.9 ms ±1% |
+| ReadWrite | **2.73 µs** ±4% | 4.43 µs ±6% | 6.19 µs ±26% | 8.32 µs ±2% |
+| Like | 9.15 ms ±22% | **8.36 ms** ±1% | 18.0 ms ±1% | 20.7 ms ±0% |
+| NameIndex | **6.01 µs** ±1% | 9.36 µs ±3% | 11.5 µs ±1% | 9.89 µs ±1% |
+| geomean | 222 µs | 418 µs | 499 µs | 402 µs |
 
 Rates, higher is better:
 
 | Benchmark | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Large/size=50k | 1562 MB/s ±6% | **1791 MB/s** ±3% | 1580 MB/s ±4% | 1604 MB/s ±2% |
-| Large/size=200k | 1649 MB/s ±3% | **1899 MB/s** ±2% | 1740 MB/s ±2% | 1664 MB/s ±2% |
-| ReadWrite | 5939 writes/s ±8% | 4424 writes/s ±40% | 6134 writes/s ±82% | 4757 writes/s ±9% |
+| Large/size=50k | 1510 MB/s ±8% | **1768 MB/s** ±2% | 1547 MB/s ±5% | 1588 MB/s ±4% |
+| Large/size=200k | 1676 MB/s ±4% | **1900 MB/s** ±3% | 1712 MB/s ±3% | 1653 MB/s ±3% |
+| ReadWrite | 5436 writes/s ±21% | 4506 writes/s ±41% | 6088 writes/s ±49% | 4921 writes/s ±12% |
 
 Allocations per op, lower is better:
 
@@ -88,7 +88,7 @@ Allocations per op, lower is better:
 | InsertParallel/g=64 | **6** | **6** | 7 | 7 |
 | InsertParallelFull/g=1 | **5** | **5** | 6 | **5** |
 | InsertParallelFull/g=8 | 10 | **6** | 7 | 16 |
-| InsertParallelFull/g=64 | **11** | 19 | 33 | 109 |
+| InsertParallelFull/g=64 | **11** | 18 | 30 | 107 |
 | DirectPoint | **13** | 34 | 30 | 20 |
 | DirectReadTx | **62** | 131 | 115 | 85 |
 | DirectInsert | **6** | 8 | 7 | 7 |
