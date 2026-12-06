@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.6.1 (2026-12-07)
 
 - **Find the SQL that makes a slow program slow, while it runs.** `sqlite.TrackSQL(true)` turns on counts per SQL text for every database of the process, with no restart, and `sqlite.SQLStats()` lists each text with its calls, errors, rows, time, the part of that time spent waiting for other writers or in a batch of group commit, and what SQLite did for it (steps of full scans, sorts, rows of automatic indexes, steps of its virtual machine, prepares again). Off, it costs each call one atomic load and allocates nothing. It shows the SQL as the program sent it, so keep it behind authentication. See [docs/sql-stats.md](docs/sql-stats.md).
 
