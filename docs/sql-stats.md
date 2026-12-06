@@ -80,14 +80,16 @@ Text longer than 4 KiB is shown as its first 4 KiB followed by a comment with it
 ## The bound
 
 - At most 5000 texts and 4 MiB of SQL text.
-- When it is full, about a tenth of the texts go to make room: those called least that no statement still open counts into. `Evicted` counts them. When none can go, a new text is counted under `"(other)"` for its file until its statement closes, so the totals stay right.
+- When it is full, about a tenth of the texts go to make room: those called least that no statement still open counts into. `Evicted` counts them.
+- When it is full and no room is made, a new text is counted under `"(other)"` for its file until its statement closes, so the totals stay right. That happens when no text can go, when `SQLStats` or the driver is adding up the counts at that moment (a call never waits for them), and when the connection holds the write lock: inside a transaction, or while it writes. Making room there would make the writers that wait for the lock wait for that too.
+- A write merged into a batch counts its steps under its own text, even when the batch is the first to run it on its connection: its caller's call holds the text's entry. Its steps go to `"(other)"` only when its call is counted there too.
 - A program that writes values into its SQL fills the list and then turns it over: memory stays bounded, `Evicted` grows, and the texts that stay are those called most.
 - Memory: about 1 MiB for 5000 entries, at most 4 MiB of text, and about 180 bytes for each prepared statement that runs while it is on. A connection keeps at most 192 prepared statements of its own (see [query-cache.md](query-cache.md)), and each open `*sql.Stmt` is one more.
 
 ## What it costs
 
-- **Off:** each call pays one atomic load and each row one check of a field, and nothing is allocated. Nothing else changes.
-- **On:** each call reads the clock twice and five counts of SQLite. On an Apple M4 a read of one row by its key takes about 65 ns more (6%), and a read of 100,000 rows nothing that can be measured. Writes cost nothing that can be measured beside their I/O. Each row costs one increment. Nothing is allocated per call: a statement allocates once, the first time it runs while counting is on.
+- **Off:** each call pays one atomic load and each row one check of a field, and nothing is allocated. What a call returns, the locks it takes and how long it waits do not change.
+- **On:** each call reads the clock twice and five counts of SQLite. On an Apple M4 a read of one row by its key takes about 65 ns more (6%), and a read of 100,000 rows nothing that can be measured. Writes cost nothing that can be measured beside their I/O. Each row costs one increment. A statement allocates 176 bytes the first time it runs while counting is on, and nothing more after: a `*sql.Stmt` and the statements the driver keeps (see [query-cache.md](query-cache.md)) allocate nothing per call. A statement prepared for every call allocates them on every call: each statement of an `Exec` of several, every write on a connection that changed itself, and the other statements the driver does not keep.
 - Counting never changes a result, takes no lock that a read or a write waits for, and runs no SQL. The calls of many connections share nothing: each connection writes the counts of its own statements.
 - `SQLStats` adds up every text under a lock of its own that no read or write waits for. With 5000 texts it takes about 1.4 ms on an Apple M4. It is made for a person or a debug page, not for a loop.
 
