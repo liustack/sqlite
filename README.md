@@ -64,40 +64,40 @@ Time per operation, lower is better, the median of 6 runs. The best of a row is 
 <!-- /bench:readme-linux-amd64 -->
 
 <!-- bench:readme-darwin-arm64 -->
-**darwin/arm64** (Apple M4, Go 1.27.2, commit `a3d6bc1`):
+**darwin/arm64** (Apple M4, Go 1.27.2, commit `c5ba516`):
 
 | Workload | liustack/sqlite | [mattn](https://github.com/mattn/go-sqlite3) (cgo) | [modernc](https://gitlab.com/cznic/sqlite) | [ncruces](https://github.com/ncruces/go-sqlite3) |
 | :-- | --: | --: | --: | --: |
-| Insert one row | 6.22 µs | 6.07 µs | 7.71 µs | 7.16 µs |
-| Insert 1000 rows in a transaction | 514 µs | 565 µs | 794 µs | 623 µs |
-| Read one row by key | **1.09 µs** | 1.94 µs | 2.83 µs | 2.05 µs |
-| Read 100k rows | **13.8 ms** | 29.4 ms | 30.5 ms | 20.6 ms |
-| Join and group | 1.29 ms | **1.13 ms** | 2.71 ms | 1.88 ms |
-| Find a user with 400 comments | **205 µs** | 375 µs | 560 µs | 344 µs |
-| Read 100 rows of 200 KB text | 3.52 ms | 3.44 ms | 3.76 ms | 3.60 ms |
-| Read by key, 10 threads | **1.17 µs** | 1.51 µs | 1.82 µs | 2.37 µs |
-| Insert, 8 goroutines at once | **3.17 µs** | 6.78 µs | 8.12 µs | 46.6 µs |
-| Insert, 64 goroutines at once | **1.22 µs** | 8.84 µs | 90.1 µs | 88.3 µs |
+| Insert one row | 6.05 µs | 5.97 µs | 7.30 µs | 6.95 µs |
+| Insert 1000 rows in a transaction | **472 µs** | 544 µs | 737 µs | 564 µs |
+| Read one row by key | **1.11 µs** | 1.92 µs | 2.77 µs | 2.03 µs |
+| Read 100k rows | **13.7 ms** | 29.5 ms | 29.8 ms | 20.3 ms |
+| Join and group | 1.26 ms | **1.12 ms** | 2.61 ms | 1.84 ms |
+| Find a user with 400 comments | **202 µs** | 366 µs | 555 µs | 339 µs |
+| Read 100 rows of 200 KB text | 3.50 ms | **3.34 ms** | 3.71 ms | 3.55 ms |
+| Read by key, 10 threads | **1.14 µs** | 1.50 µs | 1.72 µs | 2.31 µs |
+| Insert, 8 goroutines at once | **3.07 µs** | 6.81 µs | 8.11 µs | 38.4 µs |
+| Insert, 64 goroutines at once | **1.17 µs** | 10.3 µs | 10.6 ms | 80.2 µs |
 <!-- /bench:readme-darwin-arm64 -->
 
 Against SQLite in C on the same machine: SQLite(C) is a C program calling SQLite itself, liustack/sqlite(direct) calls the driver without `database/sql`, and the two `database/sql` columns read and write as a program would. Many writers at once go faster because the driver merges their commits into one.
 
 <!-- bench:readme-through-linux-amd64 -->
-**linux/amd64** (AMD EPYC 7B13, Go 1.27.4, commit `d75c3b2`):
+**linux/amd64** (AMD EPYC 7B13, Go 1.27.4, commit `c5ba516`):
 
 **Throughput.** Reads or writes done per second by all threads together, on a file of 100k rows in WAL mode, higher is better:
 
 | Benchmark | SQLite(C) | liustack/sqlite(direct) | liustack/sqlite(database/sql) | mattn(database/sql) |
 | :-- | --: | --: | --: | --: |
-| 1 thread, each reads one row by key | 188k reads/s ±2% | **363k reads/s** ±2% | 277k reads/s ±2% | 101k reads/s ±1% |
-| 8 threads, each reads one row by key | 1154k reads/s ±4% | **1284k reads/s** ±9% | 1001k reads/s ±4% | 431k reads/s ±6% |
-| 64 threads, each reads one row by key | 1123k reads/s ±9% | **1337k reads/s** ±5% | 954k reads/s ±6% | 429k reads/s ±7% |
-| 1 thread, each reads one row by key, whole file in cache | 234k reads/s ±1% | **677k reads/s** ±3% | 455k reads/s ±3% | 115k reads/s ±1% |
-| 8 threads, each reads one row by key, whole file in cache | 1434k reads/s ±9% | **2409k reads/s** ±7% | 1530k reads/s ±4% | 467k reads/s ±4% |
-| 64 threads, each reads one row by key, whole file in cache | 1384k reads/s ±10% | **2098k reads/s** ±6% | 1319k reads/s ±8% | 327k reads/s ±4% |
-| 8 threads read as above while 8 others write | 1066k reads/s ±10% | 1045k reads/s ±9% | 660k reads/s ±5% | 161k reads/s ±3% |
-| 8 threads, each inserts one row, while 8 others read | 1811 writes/s ±63% | 18325 writes/s ±17% | **27410 writes/s** ±7% | 14624 writes/s ±6% |
-| 64 threads, each inserts one row, `synchronous=FULL` | 782 writes/s ±3% | 54145 writes/s ±1% | 54149 writes/s ±4% | 804 writes/s ±11% |
+| 1 thread, each reads one row by key | 192k reads/s ±1% | **364k reads/s** ±2% | 279k reads/s ±2% | 104k reads/s ±1% |
+| 8 threads, each reads one row by key | 1091k reads/s ±4% | **1232k reads/s** ±5% | 932k reads/s ±5% | 427k reads/s ±4% |
+| 64 threads, each reads one row by key | 1066k reads/s ±10% | **1275k reads/s** ±4% | 932k reads/s ±3% | 431k reads/s ±3% |
+| 1 thread, each reads one row by key, whole file in cache | 236k reads/s ±2% | **703k reads/s** ±1% | 459k reads/s ±4% | 116k reads/s ±2% |
+| 8 threads, each reads one row by key, whole file in cache | 1365k reads/s ±7% | **2360k reads/s** ±5% | 1419k reads/s ±11% | 453k reads/s ±6% |
+| 64 threads, each reads one row by key, whole file in cache | 1211k reads/s ±5% | **2046k reads/s** ±8% | 1239k reads/s ±3% | 312k reads/s ±5% |
+| 8 threads read as above while 8 others write | 996k reads/s ±5% | 954k reads/s ±6% | 641k reads/s ±4% | 165k reads/s ±2% |
+| 8 threads, each inserts one row, while 8 others read | 2923 writes/s ±26% | 18185 writes/s ±25% | **25366 writes/s** ±5% | 14546 writes/s ±5% |
+| 64 threads, each inserts one row, `synchronous=FULL` | 737 writes/s ±2% | 43280 writes/s ±3% | 44224 writes/s ±2% | 793 writes/s ±4% |
 
 <!-- /bench:readme-through-linux-amd64 -->
 
