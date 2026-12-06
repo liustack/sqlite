@@ -176,11 +176,19 @@ func (c *conn) prepareOne(ctx context.Context, query string) (*csqlite.Stmt, str
 // statements kept for queries and writes go: they were prepared with the
 // settings of before. The connection keeps no write after that (keepsWrite).
 //
+// For the same reason c is set up for the replication of its file as it is
+// now before each prepare (checkReplication), not only as a call starts: a
+// PRAGMA the guard refuses would change the connection even so, and
+// replication may start during a call, between two statements of an Exec.
+//
 // Preparing reads the schema the first time, and after it changed, and
 // that waits for a lock: a ctx that is done ends the wait (busyWait).
 func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string, error) {
 	if c.closed {
 		return nil, "", driver.ErrBadConn
+	}
+	if err := c.checkReplication(); err != nil {
+		return nil, "", err
 	}
 	c.waitCtx = ctx
 	s, tail, err := c.c.Prepare(query)

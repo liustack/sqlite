@@ -8,6 +8,7 @@ package sqlite_test
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"path/filepath"
 	"sync/atomic"
@@ -508,4 +509,74 @@ func TestAttachOpenNoWriteBesideWAL(t *testing.T) {
 		t.Fatalf("a write lock taken with no write: %v", err)
 	}
 	detach()
+}
+
+// A PRAGMA wal_autocheckpoint=N prepared on a connection open before
+// replication started, and that ran nothing since, is refused, and leaves
+// the setting as it was: SQLite applies it as it prepares it.
+func TestAttachOpenPrepareAutoCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(t.TempDir(), "x.db")
+	db, err := sqlite.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := conns(t, db, 1)[0]
+	if n := autoCheckpoint(t, c); n != 1000 {
+		t.Fatalf("wal_autocheckpoint %d", n)
+	}
+	detach, err := replhook.AttachOpen(ctx, realName(t, name), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.PrepareContext(ctx, "PRAGMA wal_autocheckpoint=50")
+	if err == nil {
+		s.Close()
+	}
+	if !errors.Is(err, csqlite.ErrGuarded) {
+		t.Errorf("PRAGMA wal_autocheckpoint=50 prepared once replicated: %v", err)
+	}
+	if n := autoCheckpoint(t, c); n != 0 {
+		t.Errorf("wal_autocheckpoint %d once replicated", n)
+	}
+	detach()
+	if n := autoCheckpoint(t, c); n != 1000 {
+		t.Errorf("wal_autocheckpoint %d once no longer replicated, 1000 before", n)
+	}
+}
+
+// Each statement of an Exec is checked as it is prepared: one after
+// replication started, while an earlier statement of the same Exec ran, is
+// refused when it would checkpoint.
+func TestAttachOpenExecStartsBetween(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(t.TempDir(), "x.db")
+	var detach func()
+	start := func([]driver.Value) (driver.Value, error) {
+		d, err := replhook.AttachOpen(context.Background(), realName(t, name), nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		detach = d
+		return int64(1), nil
+	}
+	cn, err := sqlite.NewConnector(name, sqlite.WithFunction("start_replication", 0, start))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(cn)
+	defer db.Close()
+	c := conns(t, db, 1)[0]
+	if err := c.PingContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.ExecContext(ctx, "SELECT start_replication(); PRAGMA wal_checkpoint")
+	if detach == nil {
+		t.Fatal("replication did not start")
+	}
+	defer detach()
+	if !errors.Is(err, csqlite.ErrGuarded) {
+		t.Errorf("PRAGMA wal_checkpoint after replication started in the same Exec: %v", err)
+	}
 }
