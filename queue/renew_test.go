@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,13 +33,18 @@ type renewals struct {
 	lease time.Duration
 	mu    sync.Mutex
 	tries []renewTry
+	// stmt is the statement of the try that runs, once it ended.
+	stmt [2]time.Time
 }
 
 // renewTry is a try of a renewal: when it started, from the time its pace
-// counts from, when it ended, and whether it failed.
+// counts from, when it ended, and whether it failed. stmt is when its
+// statement started and ended, its wait for the write lock counted: zero
+// when it ran none.
 type renewTry struct {
 	start, end time.Time
 	failed     bool
+	stmt       [2]time.Time
 }
 
 // watchRenewals records the renewals of the holds of db, whose holds last
@@ -66,14 +72,38 @@ func watchRenewals(t *testing.T, db *sql.DB, lease time.Duration, refuse func() 
 func (r *renewals) option() ConsumeOption {
 	return consumeFunc(func(c *consumeConfig) {
 		c.trace = func(step string, start time.Time, d time.Duration) {
-			if step != "renew" && step != "renew failed" {
-				return
-			}
 			r.mu.Lock()
-			r.tries = append(r.tries, renewTry{start, start.Add(d), step == "renew failed"})
-			r.mu.Unlock()
+			defer r.mu.Unlock()
+			switch step {
+			case "renew statement":
+				r.stmt = [2]time.Time{start, start.Add(d)}
+			case "renew", "renew failed":
+				r.tries = append(r.tries, renewTry{start, start.Add(d), step == "renew failed", r.stmt})
+				r.stmt = [2]time.Time{}
+			}
 		}
 	})
+}
+
+// from gives the tries that ended by their times from zero: when each
+// started, when its statement ran, when it ended, and whether it worked.
+func (r *renewals) from(zero time.Time) string {
+	ms := func(t time.Time) string { return fmt.Sprintf("%+.1fms", float64(t.Sub(zero).Microseconds())/1000) }
+	var out []string
+	for _, s := range r.all() {
+		text := "started " + ms(s.start)
+		if !s.stmt[0].IsZero() {
+			text += ", statement " + ms(s.stmt[0]) + " to " + ms(s.stmt[1])
+		}
+		text += ", ended " + ms(s.end)
+		if s.failed {
+			text += ", failed"
+		} else {
+			text += ", worked"
+		}
+		out = append(out, text)
+	}
+	return "[" + strings.Join(out, "; ") + "]"
 }
 
 // all gives the tries that ended, in order.
@@ -150,9 +180,13 @@ func (u *untilDone) h(ctx context.Context, m *Message) error {
 // transaction longer than the hold still has the handlers cancelled, before
 // the hold ends. Timings scaled: holds of 3s renewed each second, and
 // busy_timeout 300ms.
-// A time past its bound is explained by the disk or a stall (trials).
+// A time past its bound is explained by the disk or a stall (trials): so
+// is a handler cancelled although the transaction was short, when they held
+// the write lock or the renewals from the commit on, and no try failed in
+// the transaction, when they held the try that was due in it until the
+// commit. The times of the transaction and of each try, and its statement,
+// come with each failure.
 func TestLongWriteKeepsHolds(t *testing.T) {
-	const lease, renew = 3 * time.Second, time.Second
 	for _, tc := range []struct {
 		hold      time.Duration
 		cancelled bool
@@ -160,114 +194,179 @@ func TestLongWriteKeepsHolds(t *testing.T) {
 		{1400 * time.Millisecond, false},
 		{3500 * time.Millisecond, true},
 	} {
-		t.Run(tc.hold.String(), func(t *testing.T) {
-			trials(t, func(t *testing.T, tr *trial) {
-				db := openDB(t, "_pragma=busy_timeout(300)")
-				tr.watch(t, db)
-				q := newQueue(t, db, "jobs")
-				if _, err := db.Exec(`CREATE TABLE other (x)`); err != nil {
-					t.Fatal(err)
+		t.Run(tc.hold.String(), func(t *testing.T) { trials(t, longWrite(tc.hold, tc.cancelled, 0)) })
+	}
+}
+
+// A sync of the WAL of 800ms in the commit of the transaction of
+// TestLongWriteKeepsHolds/1.4s holds the write lock past the time watchHold
+// cancels the handlers: the trial fails, and the slow sync explains it.
+func TestLongWriteSlowCommit(t *testing.T) {
+	tr := runTrial(t, longWrite(1400*time.Millisecond, false, 800*time.Millisecond))
+	if !tr.failed() || !tr.explained() {
+		t.Fatalf("with a sync of 800ms in the commit:\n%s\nwant the handlers cancelled while the disk held the database", tr)
+	}
+	t.Logf("%s", tr)
+}
+
+// longWrite gives a trial of TestLongWriteKeepsHolds: a transaction that
+// holds the write lock for hold, after which the handlers are cancelled or
+// not. When sync is not zero, the first sync of the WAL in the commit of the
+// transaction takes sync.
+func longWrite(hold time.Duration, cancelled bool, sync time.Duration) func(t *testing.T, tr *trial) {
+	return func(t *testing.T, tr *trial) {
+		const lease, renew, busy = 3 * time.Second, time.Second, 300 * time.Millisecond
+		db := openDB(t, fmt.Sprintf("_pragma=busy_timeout(%d)", busy.Milliseconds()))
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs")
+		if _, err := db.Exec(`CREATE TABLE other (x)`); err != nil {
+			t.Fatal(err)
+		}
+		var committing atomic.Bool
+		if sync > 0 {
+			var path string
+			if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+				t.Fatal(err)
+			}
+			var once atomic.Bool
+			vfs.SetFault(func(p string, op vfs.Op) int {
+				if op == vfs.OpSync && p == path+"-wal" && committing.Load() && once.CompareAndSwap(false, true) {
+					time.Sleep(sync)
 				}
-				rw := watchRenewals(t, db, lease, nil)
-				for i := range 3 {
-					publish(t, q, fmt.Sprint(i))
-				}
-				type end struct {
-					cause error
-					at    time.Time
-				}
-				started, ends, release := make(chan struct{}, 3), make(chan end, 3), make(chan struct{})
-				r := consume(t, q, func(ctx context.Context, m *Message) error {
-					started <- struct{}{}
-					select {
-					case <-ctx.Done():
-					case <-release:
-					}
-					ends <- end{context.Cause(ctx), time.Now()}
-					return nil
-				}, Workers(3), rw.option(), timed(func(t *timing) { t.lease, t.renew = lease, renew }))
-				for range 3 {
-					recv(t, started, "a handler starts")
-				}
-				// Right after a renewal wrote, so that the next one comes while
-				// the transaction holds the write lock.
-				n := len(rw.wrote(t))
-				eventually(t, 5*time.Second, "a renewal writes", func() bool { return len(rw.wrote(t)) > n })
-				began := time.Now()
-				tx, err := db.Begin() // BEGIN IMMEDIATE: holds the write lock
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := tx.Exec(`INSERT INTO other VALUES (1)`); err != nil {
-					t.Fatal(err)
-				}
-				time.Sleep(time.Until(began.Add(tc.hold)))
-				if err := tx.Commit(); err != nil {
-					t.Fatal(err)
-				}
-				if tc.cancelled {
-					for range 3 {
-						e := recv(t, ends, "a handler is cancelled")
-						if !errors.Is(e.cause, errHoldNotRenewed) {
-							t.Fatalf("the context of a handler ended with %v, want %v", e.cause, errHoldNotRenewed)
-						}
-						// Before the hold the renewal before the transaction gave ended.
-						tr.late("a handler was cancelled after the transaction began", began, e.at, 0, lease-time.Nanosecond)
-					}
-					close(release)
-					return
-				}
-				// Past the end of the hold the renewal before the transaction
-				// gave.
-				select {
-				case e := <-ends:
-					t.Fatalf("the context of a handler ended %v after the transaction began, with %v", e.at.Sub(began), e.cause)
-				case <-time.After(time.Until(began.Add(lease + 200*time.Millisecond))):
-				}
-				close(release)
-				for range 3 {
-					if e := recv(t, ends, "a handler returns"); e.cause != nil {
-						t.Fatalf("the context of a handler ended with %v", e.cause)
-					}
-				}
-				if err := r.stop(t, 5*time.Second); err != nil {
-					t.Fatal(err)
-				}
-				tries, wrote := rw.all(), rw.wrote(t)
-				failed := 0
-				var worked []renewTry
-				for _, s := range tries {
-					switch {
-					case !s.failed:
-						worked = append(worked, s)
-					case s.start.After(began) && s.start.Before(began.Add(tc.hold)):
-						failed++
-					}
-				}
-				if failed == 0 {
-					t.Fatalf("no renewal failed while the transaction held the write lock: %v", tries)
-				}
-				// Each renewal that wrote ran in a try that worked.
-				for _, w := range wrote {
-					found := false
-					for _, s := range worked {
-						if !w.Before(s.start.Add(-clockSlack)) && !w.After(s.end.Add(clockSlack)) {
-							found = true
-							break
-						}
-					}
-					if !found {
-						t.Fatalf("a renewal wrote at %v, in no try that worked: %v", w, tries)
-					}
-				}
-				for i := 1; i < len(worked); i++ {
-					if d := worked[i].start.Sub(worked[i-1].start); d < renew-clockSlack {
-						t.Fatalf("two tries that worked started %v apart, less than a renewal (%v): %v", d, renew, tries)
-					}
-				}
-				t.Logf("transaction of %v: %d tries failed, %d renewals wrote, in %d tries", tc.hold, failed, len(wrote), len(tries))
+				return vfs.OK
 			})
-		})
+			t.Cleanup(func() { vfs.SetFault(nil) })
+		}
+		rw := watchRenewals(t, db, lease, nil)
+		for i := range 3 {
+			publish(t, q, fmt.Sprint(i))
+		}
+		type end struct {
+			cause error
+			at    time.Time
+		}
+		started, ends, release := make(chan struct{}, 3), make(chan end, 3), make(chan struct{})
+		r := consume(t, q, func(ctx context.Context, m *Message) error {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+			case <-release:
+			}
+			ends <- end{context.Cause(ctx), time.Now()}
+			return nil
+		}, Workers(3), rw.option(), timed(func(t *timing) { t.lease, t.renew = lease, renew }))
+		for range 3 {
+			recv(t, started, "a handler starts")
+		}
+		// Right after a renewal wrote, so that the next one comes while the
+		// transaction holds the write lock.
+		n := len(rw.wrote(t))
+		eventually(t, 5*time.Second, "a renewal writes", func() bool { return len(rw.wrote(t)) > n })
+		began := time.Now()
+		tx, err := db.Begin() // BEGIN IMMEDIATE: holds the write lock
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO other VALUES (1)`); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(began.Add(hold)))
+		// The transaction holds the write lock until its commit at least.
+		commit := time.Now()
+		committing.Store(true)
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		committed := time.Now()
+		ms := func(at time.Time) string { return fmt.Sprintf("%+.1fms", float64(at.Sub(began).Microseconds())/1000) }
+		times := func() string {
+			return fmt.Sprintf("the transaction began at 0, its commit began at %s and ended at %s, and the tries of the renewals were %s", ms(commit), ms(committed), rw.from(began))
+		}
+		if cancelled {
+			for range 3 {
+				e := recv(t, ends, "a handler is cancelled")
+				if !errors.Is(e.cause, errHoldNotRenewed) {
+					t.Fatalf("the context of a handler ended with %v, want %v", e.cause, errHoldNotRenewed)
+				}
+				// Before the hold the renewal before the transaction gave ended.
+				tr.late("a handler was cancelled after the transaction began", began, e.at, 0, lease-time.Nanosecond)
+			}
+			close(release)
+			return
+		}
+		// Past the end of the hold the renewal before the transaction gave.
+		select {
+		case e := <-ends:
+			if !errors.Is(e.cause, errHoldNotRenewed) {
+				t.Fatalf("the context of a handler ended at %s with %v: %s", ms(e.at), e.cause, times())
+			}
+			// watchHold cancels the handlers a renewal before the hold the
+			// renewal before the transaction gave ends, when no renewal got
+			// the write lock since. From the commit on, a try waits for the
+			// lock all the time but retryWait[0] at most (renewLoop), and
+			// gets it once it is free.
+			tr.heldSince(fmt.Sprintf("the context of a handler ended at %s with %v: %s", ms(e.at), e.cause, times()), commit, e.at, defaultTiming().retryWait[0])
+			close(release)
+			return
+		case <-time.After(time.Until(began.Add(lease + 200*time.Millisecond))):
+		}
+		close(release)
+		for range 3 {
+			if e := recv(t, ends, "a handler returns"); e.cause != nil {
+				t.Fatalf("the context of a handler ended with %v", e.cause)
+			}
+		}
+		if err := r.stop(t, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		tries, wrote := rw.all(), rw.wrote(t)
+		failed := 0
+		var worked []renewTry
+		var due time.Time // when the first try after the transaction began was
+		for _, s := range tries {
+			switch {
+			case !s.failed:
+				worked = append(worked, s)
+				if s.start.Before(began) {
+					due = s.start.Add(renew)
+				}
+			case s.start.After(began) && s.start.Before(commit):
+				failed++
+			}
+		}
+		if due.IsZero() {
+			t.Fatalf("no renewal worked before the transaction began: %s", times())
+		}
+		if failed == 0 {
+			// The try due after the transaction began would have failed
+			// busy_timeout after, before the commit. It worked, or came
+			// after the commit, only if it started late or waited past
+			// busy_timeout: explained when, of the time from when it was
+			// due to the commit, the disk held the database or the process
+			// could not run for all but busy_timeout at most.
+			had := commit.Sub(due)
+			lost, seen := tr.held(due, commit)
+			tr.add(trialFail{fmt.Sprintf("no renewal failed while the transaction held the write lock: %s. Of the %v from when the first try was due (%s) to the commit, the disk held the database or the process could not run for %v: %s", times(), had, ms(due), lost.Round(time.Millisecond), seen), lost >= had-busy})
+		}
+		// Each renewal that wrote ran in a try that worked.
+		for _, w := range wrote {
+			found := false
+			for _, s := range worked {
+				if !w.Before(s.start.Add(-clockSlack)) && !w.After(s.end.Add(clockSlack)) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("a renewal wrote at %s, in no try that worked: %s", ms(w), times())
+			}
+		}
+		for i := 1; i < len(worked); i++ {
+			if d := worked[i].start.Sub(worked[i-1].start); d < renew-clockSlack {
+				t.Fatalf("two tries that worked started %v apart, less than a renewal (%v): %s", d, renew, times())
+			}
+		}
+		t.Logf("transaction of %v: %d tries failed, %d renewals wrote, %s", hold, failed, len(wrote), times())
 	}
 }
 
