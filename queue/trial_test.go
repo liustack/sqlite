@@ -31,6 +31,9 @@ type trial struct {
 
 	mu    sync.Mutex
 	fails []trialFail
+	// calls are the closes, deletes and detaches from the wal-index of the
+	// files of the database that took over 10ms: told, not counted.
+	calls []stallRec
 }
 
 type trialFail struct {
@@ -64,7 +67,8 @@ func runTrial(t *testing.T, f func(t *testing.T, tr *trial)) *trial {
 }
 
 // watch has tr keep the reads, writes, syncs and truncates of the files of
-// db, a database of the test's own directory, that take over 10ms.
+// db, a database of the test's own directory, that take over 10ms, and
+// the closes, deletes and detaches from the wal-index (calls).
 func (tr *trial) watch(t *testing.T, db *sql.DB) {
 	t.Helper()
 	var path string
@@ -76,14 +80,23 @@ func (tr *trial) watch(t *testing.T, db *sql.DB) {
 		if took <= 10*time.Millisecond {
 			return
 		}
-		tr.rt.mu.Lock()
-		tr.rt.syncs = append(tr.rt.syncs, stallRec{from: start, to: start.Add(took), cpu: -1, sync: filepath.Base(file) + " " + ops[op]})
-		tr.rt.mu.Unlock()
+		if name, ok := ops[op]; ok {
+			tr.rt.mu.Lock()
+			tr.rt.syncs = append(tr.rt.syncs, stallRec{from: start, to: start.Add(took), cpu: -1, sync: filepath.Base(file) + " " + name})
+			tr.rt.mu.Unlock()
+			return
+		}
+		name := map[vfs.Op]string{vfs.OpClose: "close", vfs.OpDelete: "delete", vfs.OpShmUnmap: "unmap"}[op]
+		tr.mu.Lock()
+		tr.calls = append(tr.calls, stallRec{from: start, to: start.Add(took), cpu: -1, sync: filepath.Base(file) + " " + name})
+		tr.mu.Unlock()
 	})
 }
 
 // held gives how long, of the time from from to to, the disk held the
-// database or the process could not run, and what did.
+// database or the process could not run, and what did. It also tells of
+// the stalls of the heartbeat in which the process ran, and of the calls
+// of tr, which it does not count.
 func (tr *trial) held(from, to time.Time) (time.Duration, string) {
 	in := func(s stallRec) time.Duration {
 		a, b := s.from, s.to
@@ -107,10 +120,26 @@ func (tr *trial) held(from, to time.Time) (time.Duration, string) {
 			seen = append(seen, fmt.Sprintf("%s %v at %v", s.sync, s.to.Sub(s.from).Round(time.Millisecond), s.from.Sub(from).Round(time.Millisecond)))
 		}
 	}
-	for _, s := range tr.rt.stalls {
-		if s.starving() && in(s) > 0 {
-			seen = append(seen, fmt.Sprintf("a stall %v at %v", s.to.Sub(s.from).Round(time.Millisecond), s.from.Sub(from).Round(time.Millisecond)))
+	tr.mu.Lock()
+	for _, s := range tr.calls {
+		if in(s) > 0 {
+			seen = append(seen, fmt.Sprintf("%s %v at %v (not counted)", s.sync, s.to.Sub(s.from).Round(time.Millisecond), s.from.Sub(from).Round(time.Millisecond)))
 		}
+	}
+	tr.mu.Unlock()
+	for _, s := range tr.rt.stalls {
+		if in(s) <= 0 {
+			continue
+		}
+		stall := fmt.Sprintf("a stall %v at %v", s.to.Sub(s.from).Round(time.Millisecond), s.from.Sub(from).Round(time.Millisecond))
+		if !s.starving() {
+			// Not counted, but told: the heartbeat did not run while the
+			// process did, as when the whole process stops for the
+			// collector.
+			stall += fmt.Sprintf(" in which the process ran (not counted: %v of CPU on %d procs, %v waiting for a CPU in %v)",
+				s.cpu.Round(time.Millisecond), s.procs, s.wait.Round(time.Millisecond), s.waitSpan.Round(time.Millisecond))
+		}
+		seen = append(seen, stall)
 	}
 	if len(seen) == 0 {
 		return lost, "nothing"
@@ -121,19 +150,21 @@ func (tr *trial) held(from, to time.Time) (time.Duration, string) {
 // late checks that what came from from to to, within lo to hi. Late by more
 // than hi, it is explained when the disk held the database or the process
 // could not run for as long as it was late, or longer, in that time: else
-// what came would have been in time. Early is never explained.
-func (tr *trial) late(what string, from, to time.Time, lo, hi time.Duration) {
+// what came would have been in time. Early is never explained. It says
+// whether what came was out of the bounds.
+func (tr *trial) late(what string, from, to time.Time, lo, hi time.Duration) bool {
 	d := to.Sub(from)
 	if d >= lo && d <= hi {
-		return
+		return false
 	}
 	msg := fmt.Sprintf("%s %v after, want %v to %v", what, d, lo, hi)
 	if d < lo {
 		tr.fail("%s", msg)
-		return
+		return true
 	}
 	lost, seen := tr.held(from, to)
 	tr.add(trialFail{fmt.Sprintf("%s: the disk held the database or the process could not run for %v of it: %s", msg, lost.Round(time.Millisecond), seen), lost >= d-hi})
+	return true
 }
 
 // by checks that what came at at came no later than slack after due, as
