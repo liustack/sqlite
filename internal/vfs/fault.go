@@ -65,9 +65,10 @@ func faultOn(path string, op Op) int {
 var ioWatch atomic.Pointer[func(path string, op Op, start time.Time, took time.Duration)]
 
 // SetIOWatch has every read, write, sync and truncate of a file, and each
-// close, delete and detach from a wal-index, told to f once it returns: the name the file was opened with, the operation, when
-// it began and how long it took, the function SetFault set included, and
-// for a write or truncate of a WAL the wait for a sync of it. It is for
+// close, delete and detach from a wal-index, told to f once it returns:
+// the name the file was opened with, the operation, when it began and how
+// long it took, the function SetFault set included, and for a write or
+// truncate of a WAL the wait for a sync of it. It is for
 // tests that must tell a commit the disk held from one the code held. nil
 // turns it off.
 func SetIOWatch(f func(path string, op Op, start time.Time, took time.Duration)) {
