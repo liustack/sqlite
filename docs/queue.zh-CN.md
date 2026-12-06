@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: b44c9ae92c1d
+translatedFrom: 380c4017137c
 ---
 
 # 放在数据库里的队列
@@ -105,7 +105,7 @@ func signUp(ctx context.Context, db *sql.DB, q *queue.Queue, email string) error
 
 不会有存进去了却没有欢迎邮件的用户，也不会有邮件发给一个根本没存进去的用户。数据库外面的队列给不了这一点：程序可能死在两次写入之间。
 
-**在事务里用 `PublishTx`，不要用 `Publish`。** `Publish` 在另一条连接上写，不在这个事务里，所以它要等这个事务结束，而这个事务又在等它。等到数据库的 busy timeout（DSN 没设 `busy_timeout` 时是 5 秒）它就放弃，返回的错误里写着该用 `PublishTx`。这个错误，以及 `Requeue` 和 `Delete` 等这么久后返回的错误，都能用 [database-is-locked.zh-CN.md](database-is-locked.zh-CN.md) 里检查过载的办法认出来：用 `errors.As` 取出 `*sqlite.Error`，再看 `Code() == sqlite.BUSY`。
+**在事务里用 `PublishTx`，不要用 `Publish`。** `Publish` 在另一条连接上写，不在这个事务里，所以它要等这个事务结束，而这个事务又在等它。等到数据库的 busy timeout（DSN 没设 `busy_timeout` 时是 5 秒）它就放弃，返回的错误里写着该用 `PublishTx`。这个错误，以及 `Requeue`、`Delete` 和 `Unsubscribe` 等这么久后返回的错误，都能用 [database-is-locked.zh-CN.md](database-is-locked.zh-CN.md) 里检查过载的办法认出来：用 `errors.As` 取出 `*sqlite.Error`，再看 `Code() == sqlite.BUSY`。
 
 不在事务里的时候，就用 `Publish`：驱动会把它和别的 goroutine 的写入合在一起提交（[合并提交](group-commit.zh-CN.md)）。它返回 nil 时，消息已经提交了。
 

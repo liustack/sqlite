@@ -104,7 +104,7 @@ func signUp(ctx context.Context, db *sql.DB, q *queue.Queue, email string) error
 
 There is no user without a welcome email, and no email for a user that was never saved. A queue outside the database cannot give this: the program can die between the two writes.
 
-**Inside a transaction, use `PublishTx`, not `Publish`.** `Publish` writes on another connection outside the transaction, so it waits for the transaction to end while the transaction waits for it. It gives up after the database's busy timeout (5 seconds unless the DSN sets `busy_timeout`), with an error telling you to use `PublishTx`. That error, and the one `Requeue` and `Delete` give when they wait that long, match the check for overload in [database-is-locked.md](database-is-locked.md): `errors.As` into a `*sqlite.Error` and `Code() == sqlite.BUSY`.
+**Inside a transaction, use `PublishTx`, not `Publish`.** `Publish` writes on another connection outside the transaction, so it waits for the transaction to end while the transaction waits for it. It gives up after the database's busy timeout (5 seconds unless the DSN sets `busy_timeout`), with an error telling you to use `PublishTx`. That error, and the one `Requeue`, `Delete` and `Unsubscribe` give when they wait that long, match the check for overload in [database-is-locked.md](database-is-locked.md): `errors.As` into a `*sqlite.Error` and `Code() == sqlite.BUSY`.
 
 Outside a transaction, use `Publish`: the driver commits it together with writes from other goroutines ([group commit](group-commit.md)). When it returns nil, the message is committed.
 

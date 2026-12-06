@@ -7,6 +7,7 @@ package queue
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -139,6 +140,44 @@ func TestDeadWaitIsBusy(t *testing.T) {
 		var se *sqlite.Error
 		if err == nil || !errors.As(err, &se) || se.Code() != sqlite.BUSY {
 			t.Fatalf("%s while the write lock is held: %v, want an error that matches sqlite.BUSY", name, err)
+		}
+	}
+}
+
+// Unsubscribe waits for a connection for the transaction that removes the
+// declaration up to the wait of the queue. When that runs out the error
+// matches the check for sqlite.BUSY. When the caller's context ends first,
+// it does not.
+func TestUnsubscribeWaitIsBusy(t *testing.T) {
+	for _, callerFirst := range []bool{false, true} {
+		db := openDB(t, "_pragma=busy_timeout(200)")
+		db.SetMaxOpenConns(1)
+		q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+		var held *sql.Conn
+		undeclareHook = func() {
+			c, err := db.Conn(t.Context())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			held = c
+		}
+		ctx := t.Context()
+		if callerFirst {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
+		}
+		err := q.Unsubscribe(ctx, "a")
+		undeclareHook = nil
+		if held != nil {
+			held.Close()
+		}
+		var se *sqlite.Error
+		busy := errors.As(err, &se) && se.Code() == sqlite.BUSY
+		t.Logf("caller's context first %v: %v", callerFirst, err)
+		if err == nil || busy == callerFirst {
+			t.Fatalf("Unsubscribe with no connection free (caller's context first %v): %v, matches sqlite.BUSY is %v", callerFirst, err, busy)
 		}
 	}
 }
