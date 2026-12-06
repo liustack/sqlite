@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.6.0 (2026-12-07)
 
 - **A `Publish`, `Requeue`, `Delete` or `Unsubscribe` that waits too long for a connection and the write lock now matches the `sqlite.BUSY` check.** Under overload `Publish` gave `database is locked` or, when the wait of the queue ran out first, an error with no code, so a program that checks for `sqlite.BUSY` as documented missed it. Both now match, and the text of the second is as before.
 - **While a database is replicated, every statement is checked as it is prepared, also on a connection that was open before `replica.Start`.** On such a connection, `Prepare("PRAGMA wal_autocheckpoint=N")` returned no error and set N, which SQLite applies as it prepares the statement: the setting came back once replication ended, though the statement failed when it ran. And in an `Exec` of several statements, one prepared after replication started during that call, such as `PRAGMA wal_checkpoint`, ran unchecked and checkpointed the database, which only the replicator may do. Both now fail with the error of the other PRAGMAs replication refuses, and change nothing.
