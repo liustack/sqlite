@@ -342,6 +342,7 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 | [When every core is busy](docs/busy-cores.md) | A read or a write waits tens of milliseconds or more now and then, or you run on one core or two |
 | [Running SQL from an LLM or a user](docs/untrusted-sql.md) | Your program runs SQL that an LLM, an agent or a user wrote, or opens a file a user uploaded |
 | [The numbers of the driver](docs/stats.md) | You want a status page or metrics that show how the database is doing: commits, waits, errors, the WAL, memory, queues and the replica |
+| [Which SQL takes the time](docs/sql-stats.md) | Your program is slow and you want to know which SQL makes it slow, and whether that SQL works or waits |
 | [Upstream](docs/upstream.md) | You want to know which SQLite it is, or how it moves to a new one |
 | [Changelog](CHANGELOG.md) | You want to know what a release changed before you upgrade |
 | [Testing](docs/testing.md), [Commits](docs/commit.md) | You are about to change the code |

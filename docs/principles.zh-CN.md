@@ -4,7 +4,7 @@ read_when:
   - 决定要不要用这个驱动在服务器上跑 SQLite
   - 提一个让驱动更快或更省内存的改动
   - 被问到驱动为什么不做别的驱动做的事（给读让路、等着凑批、让 C 在自己的栈上跑）
-translatedFrom: f63ec970f336
+translatedFrom: 59af4662e6b2
 ---
 
 # 原则
@@ -33,6 +33,7 @@ SQLite 只有一个写入者，这一点不会变。变的是谁在等：同一�
 - **同一个程序的写入者之间不会拿到 `database is locked`**，只要事务一开始就拿写锁（这是默认行为，除非打开时指定了 `_txlock=deferred`）。它们按到达顺序排队。实测次数见 [benchmarks.zh-CN.md](benchmarks.zh-CN.md#很多写者同时写)。
 - **并发写不会让 WAL 一直涨。** 驱动在持有写锁时做检查点，所以没有活跃读者时，不管多少 goroutine 在写，WAL 默认每 1000 页从头开始写，崩溃后数据库也打开得快（见 [architecture.zh-CN.md](architecture.zh-CN.md#自动检查点)）。如果读事务挡着它从头写，且 WAL 达到 64 MiB 及以上，驱动每次最多等 100 ms 让读者结束。一个永远不结束的读仍然会让 WAL 变长，和 SQLite 一样（见 [architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)），很多短的读事务首尾重叠、中间没有空隙时也会。怎么让它保持小，见 [wal-growth.zh-CN.md](wal-growth.zh-CN.md)。
 - **任何地方都不需要 C 编译器。** SQLite 原版的 C 一字不改，编译成入库的 Go 汇编。用 `CGO_ENABLED=0` 就能为 linux、darwin、windows 的 amd64 和 arm64 构建。
+- **看驱动的数字花不了多少，按 SQL 计数关着时几乎不花。** `sqlite.Stats` 读的是驱动本来就在记的数，从不等写入（[stats.zh-CN.md](stats.zh-CN.md)）。按 SQL 文本计数的 `sqlite.TrackSQL` 关着时，每次调用多一次原子读，每读一行多查一次字段，不分配内存。开着时它不改变任何结果，也不拿任何读或写会等的锁（[sql-stats.zh-CN.md](sql-stats.zh-CN.md)）。
 
 ## 它保证不了什么
 
