@@ -278,7 +278,8 @@ func logf(format string, args ...any) {
 }
 
 // buildDriver builds the test binary of driver t into bin and checks the
-// settings every driver must run with (pragma_test.go).
+// settings every driver must run with (pragma_test.go), and that a
+// benchmark leaves no memory behind for the ones after it (leftover_test.go).
 func buildDriver(t, bin string) error {
 	logf("build %s", t)
 	cmd := exec.Command("go", "test", "-c", "-tags", t, "-o", filepath.Join(bin, testBin(t, runtime.GOOS)), ".")
@@ -287,8 +288,8 @@ func buildDriver(t, bin string) error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("build %s: %w", t, err)
 	}
-	if err := runIn(bin, nil, "./"+testBin(t, runtime.GOOS), "-test.count=1", "-test.run=^TestPragmas$"); err != nil {
-		return fmt.Errorf("%s: settings: %w", t, err)
+	if err := runIn(bin, nil, "./"+testBin(t, runtime.GOOS), "-test.count=1", "-test.run=^(TestPragmas|TestReadTxLeavesNoHeap)$"); err != nil {
+		return fmt.Errorf("%s: checks: %w", t, err)
 	}
 	return nil
 }

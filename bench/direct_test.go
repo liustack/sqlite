@@ -8,6 +8,7 @@ package bench
 import (
 	"context"
 	"database/sql"
+	"runtime"
 	"testing"
 )
 
@@ -62,6 +63,13 @@ func BenchmarkDirectReadTx(b *testing.B) {
 		if err := tx.Commit(); err != nil {
 			b.Fatal(err)
 		}
+		// database/sql started a goroutine for the transaction and one for
+		// each query, which end once they run. Let them run now, as a
+		// program waiting for its next request would: on one P this loop
+		// never blocks, and they would pile up by the ten thousand, whose
+		// memory Go keeps for the rest of the process
+		// (TestReadTxLeavesNoHeap).
+		runtime.Gosched()
 	}
 }
 
