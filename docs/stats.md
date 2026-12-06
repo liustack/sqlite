@@ -88,3 +88,4 @@ A queue's numbers come from its last cleanup round, which runs at most once a mi
 - **The WAL between writes.** `WAL.SizeBytes` is 0 until this process first writes to the file in WAL mode, and then updates only when a write ends. A replicator checkpoint shows at the next write, and a file that leaves WAL mode keeps its last size.
 - **Prepared statements.** `Statements` does not count a program's `*sql.Stmt`, since it is prepared once by design.
 - **A file only attached.** A file attached to a connection with `ATTACH` appears while attached, and writes to it count on the connection's file.
+- **Counts per SQL text.** `Stats` counts per file. To find which SQL takes the time, `sqlite.TrackSQL` and `sqlite.SQLStats` count each SQL text: its calls, rows, time, waits and the work SQLite did for it ([sql-stats.md](sql-stats.md)).

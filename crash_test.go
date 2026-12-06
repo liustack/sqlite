@@ -38,6 +38,11 @@ func TestMain(m *testing.M) {
 	if name := os.Getenv(sqlite.PeerEnv); name != "" {
 		os.Exit(sqlite.PeerHelper(name))
 	}
+	// The whole suite again with TrackSQL on (make check, CI): counting
+	// changes no result.
+	if os.Getenv("SQLITE_TEST_TRACKSQL") == "1" {
+		sqlite.TrackSQL(true)
+	}
 	os.Exit(m.Run())
 }
 

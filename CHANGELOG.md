@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **Find the SQL that makes a slow program slow, while it runs.** `sqlite.TrackSQL(true)` turns on counts per SQL text for every database of the process, with no restart, and `sqlite.SQLStats()` lists each text with its calls, errors, rows, time, the part of that time spent waiting for other writers or in a batch of group commit, and what SQLite did for it (steps of full scans, sorts, rows of automatic indexes, steps of its virtual machine, prepares again). Off, it costs each call one atomic load and allocates nothing. It shows the SQL as the program sent it, so keep it behind authentication. See [docs/sql-stats.md](docs/sql-stats.md).
+
 ## v0.6.0 (2026-12-07)
 
 - **A `Publish`, `Requeue`, `Delete` or `Unsubscribe` that waits too long for a connection and the write lock now matches the `sqlite.BUSY` check.** Under overload `Publish` gave `database is locked` or, when the wait of the queue ran out first, an error with no code, so a program that checks for `sqlite.BUSY` as documented missed it. Both now match, and the text of the second is as before.

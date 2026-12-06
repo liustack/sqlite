@@ -7,7 +7,7 @@ read_when:
   - 想看 queue 包的 Consume 能不能连上数据库，有没有卡住的名额
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: c640800d93b7
+translatedFrom: 06e2f03e1ccb
 ---
 
 # 驱动的运行数据
@@ -90,3 +90,4 @@ http.HandleFunc("GET /debug/sqlite", func(w http.ResponseWriter, r *http.Request
 - **两次写入之间的 WAL。** 进程第一次往 WAL 模式的文件里写之前，`WAL.SizeBytes` 是 0，之后只在写入结束时才变：复制器做的检查点要到下一次写入才反映出来，文件离开 WAL 模式后保留最后的长度。
 - **预编译的语句。** 程序自己的 `*sql.Stmt` 不算进 `Statements`：它本来就只预编译一次。
 - **只是被附加的文件。** 用 `ATTACH` 附加到某个连接上的文件，附加期间会出现在列表里，写它的操作算在那个连接自己的文件上。
+- **按 SQL 文本的计数。** `Stats` 按文件计数。想找出是哪条 SQL 费时间，用 `sqlite.TrackSQL` 和 `sqlite.SQLStats`，它们按每条 SQL 文本记下调用次数、行数、时间、等待，以及 SQLite 为它干了多少活（[sql-stats.zh-CN.md](sql-stats.zh-CN.md)）。

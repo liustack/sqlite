@@ -114,6 +114,13 @@ type conn struct {
 	heldRollbacks uint32
 	runTime       time.Duration
 	hits, misses  atomic.Int64
+
+	// For TrackSQL (sqlstats.go): tracking says the write that runs now is
+	// counted, waited is the time the call waited for the write lock, or in
+	// the queue until a batch took its statement, and taken is when a batch
+	// of another connection took it (clock), 0 when none did.
+	tracking      bool
+	waited, taken time.Duration
 }
 
 var (
@@ -555,6 +562,9 @@ func (c *conn) execAll(ctx context.Context, query string, args []driver.NamedVal
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if sqlTrack.Load() {
+		return c.queryTracked(ctx, query, args)
+	}
 	defer c.unmark()
 	if err := c.checkReplication(); err != nil {
 		return nil, c.noteErr(err)
