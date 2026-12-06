@@ -129,6 +129,13 @@ func (l *plLog) add(e plEntry) {
 	l.mu.Unlock()
 }
 
+// entries is the log up to now.
+func (l *plLog) entries() []plEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.log)
+}
+
 // plRecord starts the log of the database in dir and of its staging folder
 // stage, until stop.
 func plRecord(t *testing.T, dir, stage string) (l *plLog, stop func()) {
@@ -167,7 +174,10 @@ func plRecord(t *testing.T, dir, stage string) (l *plLog, stop func()) {
 
 // plStore puts a proxy before the store of cfg that writes each upload and
 // delete of the replica into l, before the replicator gets the answer.
-func plStore(t *testing.T, cfg config, l *plLog) config {
+// closeStore closes the proxy once the requests it serves are done: a
+// request the replicator gave up, as Close does to the work under way, can
+// still reach the store after Close returns, and adds to l then.
+func plStore(t *testing.T, cfg config, l *plLog) (_ config, closeStore func()) {
 	t.Helper()
 	u, err := url.Parse(cfg.URL)
 	if err != nil {
@@ -257,7 +267,7 @@ func plStore(t *testing.T, cfg config, l *plLog) config {
 		}
 		break
 	}
-	return cfg
+	return cfg, srv.Close
 }
 
 // plState is the machine and the store at a moment of the log.
@@ -474,7 +484,7 @@ func TestPowerLoss(t *testing.T) {
 				t.Fatal(err)
 			}
 			l, stop := plRecord(t, dir, capture.StageDir(name))
-			rcfg := plStore(t, cfg, l)
+			rcfg, closeStore := plStore(t, cfg, l)
 			rcfg.SyncInterval = 2 * time.Millisecond
 			if tc.maintain {
 				rcfg.Retention = 600 * time.Millisecond
@@ -511,13 +521,16 @@ func TestPowerLoss(t *testing.T) {
 				t.Fatal(err)
 			}
 			stop()
+			// The log is whole once the proxy served the requests Close gave up.
+			closeStore()
+			log := l.entries()
 			if t.Failed() {
 				t.FailNow()
 			}
 			// What the store got of each level, and what it deleted.
 			var puts [snapshotLevel + 1]int
 			deletes := 0
-			for _, e := range l.log {
+			for _, e := range log {
 				switch e.kind {
 				case plPutDone:
 					if level, err := strconv.ParseUint(e.obj.key[:4], 16, 8); err == nil && level <= snapshotLevel {
@@ -531,7 +544,7 @@ func TestPowerLoss(t *testing.T) {
 			if tc.maintain && (puts[1] == 0 || puts[2] == 0 || puts[snapshotLevel] < 2 || deletes == 0) {
 				t.Fatal("the run did not compact, take snapshots and delete")
 			}
-			plPlay(t, tc, cfg, start, l.log)
+			plPlay(t, tc, cfg, start, log)
 		})
 	}
 }
