@@ -334,3 +334,43 @@ func TestTrackSQLFoldLater(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// A write merged into a batch counts its steps under its own text, also when
+// the batch is the first to run it on its connection and the list is full:
+// its caller's call holds the entry.
+func TestTrackSQLMergedWhenFull(t *testing.T) {
+	trackOn(t)
+	const n = 16
+	db := mOpen(t, mPath(t))
+	mExec(t, db, "CREATE TABLE t(x)")
+	mExec(t, db, schemaH)
+	db.SetMaxIdleConns(n + 1)
+	openAll(t, db, n+1)
+	path := statsOf(t, db).path
+	ResetSQLStats()
+	const ins = "INSERT INTO t(x) VALUES (?)"
+	mExec(t, db, ins, 0)
+	mExec(t, db, "INSERT INTO h VALUES (1)")
+	reg := sqlReg.Load()
+	for i := 0; reg.count.Load() < maxSQLEntries; i++ {
+		reg.entry(keyOf(path, fmt.Sprintf("SELECT %d", i)), false)
+	}
+	queue(t, db, n, func(i int) error {
+		_, err := db.Exec(ins, i)
+		return err
+	})
+	r := SQLStats()
+	s, ok := findSQL(r, path, ins)
+	if !ok || s.Calls != n+1 || s.VMSteps == 0 {
+		t.Errorf("merged: %+v", s)
+	}
+	if o, ok := findSQL(r, path, otherSQL); ok && (o.Calls != 0 || o.VMSteps != 0) {
+		t.Errorf("other: %+v", o)
+	}
+	if r.Evicted != 0 {
+		t.Errorf("%d evicted", r.Evicted)
+	}
+	if statsOf(t, db).stats.merged.Load() == 0 {
+		t.Error("nothing merged")
+	}
+}
