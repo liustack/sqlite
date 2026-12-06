@@ -208,9 +208,9 @@ On an Apple M4 (WAL, `synchronous=NORMAL`, one autocommit `INSERT` per call, `be
 
 | Writers | mattn (cgo) | this driver |
 | --- | --- | --- |
-| 1 | 6.1 µs | 6.2 µs |
-| 8 | 6.7 µs | 3.1 µs |
-| 64 | 9.6 µs | 1.2 µs |
+| 1 | 6.0 µs | 6.3 µs |
+| 8 | 6.7 µs | 3.2 µs |
+| 64 | 9.8 µs | 1.2 µs |
 
 More drivers and linux are in [benchmarks.md](benchmarks.md).
 
@@ -262,7 +262,7 @@ The `queue` package stores a message queue in database tables. How to use it and
 
 ## Making the engine faster
 
-The engine is slower than the same C built by clang. On an Apple M4, work inside the engine takes up to 1.47 times as long, with a geometric mean of 1.21 times (see [benchmarks.md](benchmarks.md#against-sqlite-in-c)). Part of that is the price of this route itself. liustack/beastjs, which compiles its C the same way, measured 11 to 13% for the same C and options, coming from passing arguments and results on the Go stack, keeping address-taken locals on the shadow stack, and a few extra instructions per call. Work to win some of it back follows what beastjs learned from the routes it tried and dropped:
+The engine is slower than the same C built by clang. On an Apple M4, work inside the engine takes up to 1.46 times as long, with a geometric mean of 1.21 times (see [benchmarks.md](benchmarks.md#against-sqlite-in-c)). Part of that is the price of this route itself. liustack/beastjs, which compiles its C the same way, measured 11 to 13% for the same C and options, coming from passing arguments and results on the Go stack, keeping address-taken locals on the shadow stack, and a few extra instructions per call. Work to win some of it back follows what beastjs learned from the routes it tried and dropped:
 
 - **Nothing private to Go.** No `go:linkname` into the runtime, no reliance on how Go uses a register, and nothing the Go team may change in a release. Otherwise each Go version would need rechecking, and one could break the driver.
 - **The engine stays on the goroutine stack.** Running it on a stack of its own, as cgo, wazero, and purego do, would turn a C fault into a process crash instead of a panic of one call.
