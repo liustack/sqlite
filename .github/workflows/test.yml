@@ -134,6 +134,11 @@ jobs:
         env:
           FUZZDATA: ${{ github.workspace }}/.build/fuzzdata
           FUZZDATA_REQUIRED: "1"
+      # The tests of the driver again with TrackSQL on for each of them:
+      # counting per SQL text changes no result (docs/sql-stats.md).
+      - run: go test -count=1 .
+        env:
+          SQLITE_TEST_TRACKSQL: "1"
       - name: flush probe results
         if: failure() && runner.os == 'Windows'
         shell: pwsh
