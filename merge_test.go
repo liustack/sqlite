@@ -1473,6 +1473,33 @@ func TestMergeAfterSchemaChange(t *testing.T) {
 	}
 }
 
+// A statement a connection keeps for batches, sorted as not mergeable, is
+// sorted again when it comes in a batch: SQLite prepares a statement again
+// only as it steps, and one the connection sends back never steps there,
+// so its sort may be of a schema that is gone.
+func TestMergeBatchStatementSortedAgain(t *testing.T) {
+	c := batchConn(t)
+	if err := c.c.Exec(`CREATE TABLE t(x); CREATE TABLE log(x);
+		CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (changes()); END`); err != nil {
+		t.Fatal(err)
+	}
+	const q = `INSERT INTO t VALUES (1)`
+	first := batchReq(q)
+	if back := c.runBatch([]*request{first}); len(back) != 1 {
+		t.Fatalf("a write whose trigger reads changes() ran in a batch: %v", first.err)
+	}
+	if err := c.c.Exec(`DROP TRIGGER tr`); err != nil {
+		t.Fatal(err)
+	}
+	again := batchReq(q)
+	if back := c.runBatch([]*request{again}); len(back) != 0 || again.err != nil {
+		t.Fatalf("without the trigger: %d sent back, %v", len(back), again.err)
+	}
+	if n := batchCount(t, c, `SELECT count(*) FROM t`); n != 1 {
+		t.Fatalf("%d rows, want 1", n)
+	}
+}
+
 // More distinct statements than a connection caches, merged: the cache
 // makes room without closing a statement a batch is running.
 func TestMergeManyStatements(t *testing.T) {

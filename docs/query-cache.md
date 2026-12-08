@@ -53,7 +53,7 @@ A caller's own `*sql.Stmt` is not managed by the driver: the caller controls its
 
 14. **Only connections that have never changed themselves run batches for others** (see rule 6 of [group-commit.md](group-commit.md)). On those connections, the settings from rule 11 come only from the DSN, which is part of the merge key. Connections with the same key therefore have the same settings, and those settings never change. A DSN that turns `defer_foreign_keys` on never merges at all. Once a connection changes itself, it never runs another batch and its batch cache is never used again.
 15. **When the batch cache is full, any statement in it may be dropped.** None is running at that moment: earlier statements have been reset, and the one about to run is not in the cache yet. Control statements are kept separately and never dropped before the connection closes, so making room never drops the request's `SAVEPOINT` or `COMMIT`.
-16. **After a schema change, SQLite re-prepares a batch statement and `goClassify` classifies it again.** If it can no longer merge, it goes back to its caller's connection under rule 4 of group-commit.md.
+16. **After a schema change, SQLite re-prepares a batch statement and `goClassify` classifies it again.** If it can no longer merge, it goes back to its caller's connection under rule 4 of group-commit.md. SQLite re-prepares a statement only as it steps, and a batch statement the connection cannot run never steps there. So when one it classified as not mergeable comes in a batch, it is classified again from its SQL before it goes back: after a schema change that made it mergeable again (a trigger that read `changes()` dropped), it runs in the batch.
 
 ## 6. How a kept statement differs from one prepared each time
 

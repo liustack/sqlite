@@ -5,7 +5,7 @@ read_when:
   - 改 writer.go 的 cached 或 execCached
   - 改 engine/os.c 的 goClassify，或者新加一种会改连接的语句
   - 被问到 Query 为什么比别的驱动快，或者缓存会不会读到旧的东西
-translatedFrom: db777618d0f6
+translatedFrom: 0da8c9b2e3e9
 ---
 
 # 语句缓存的规则
@@ -53,7 +53,7 @@ translatedFrom: db777618d0f6
 
 14. **只有从没改过自己的连接才替别人跑批**（见 [group-commit.zh-CN.md](group-commit.zh-CN.md) 第 6 条）。在这些连接上，第 11 条说的设置只来自 DSN，而 DSN 是合并 key 的一部分。同一个 key 的连接因此设置完全一样，也不会变。打开了 `defer_foreign_keys` 的 DSN 本来就不合并。连接一旦改了自己，就永远不再跑批，它的批语句缓存也不再被用到。
 15. **批语句缓存满了，里面任意一条都可以扔掉。** 这时没有哪条在跑：跑过的都已经 reset，马上要跑的这条还没放进来。控制语句单独存放，连接关闭前从不扔掉，所以腾地方不会扔掉请求的 `SAVEPOINT` 或 `COMMIT`。
-16. **schema 变了，SQLite 重新准备批语句，`goClassify` 重新分类。** 不能再合并的，按 group-commit 第 4 条退回调用方的连接。
+16. **schema 变了，SQLite 重新准备批语句，`goClassify` 重新分类。** 不能再合并的，按 group-commit 第 4 条退回调用方的连接。SQLite 只在执行语句时才重新准备它，而这条连接跑不了的批语句在它上面从来不执行。所以批里来了一条这条连接分类为不能合并的语句，退回之前会按它的 SQL 重新分类一次：schema 变了以后它又能合并（比如读 `changes()` 的触发器被删了），就在这一批里跑。
 
 ## 六、和每次准备的区别
 
