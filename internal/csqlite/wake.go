@@ -29,7 +29,8 @@ const (
 
 // wakeGen counts the times a WakeTables listed a table it did not list
 // before (WakeTablesChanged). A statement sorted before is sorted again
-// (Sort): goClassify asks of the tables only as SQLite prepares.
+// (Sort, at its next Step): goClassify asks of the tables only as SQLite
+// prepares.
 var wakeGen atomic.Uint32
 
 // WakeTablesChanged says a WakeTables lists a table it did not list before.
@@ -55,9 +56,9 @@ func (c *Conn) askQueues() uint32 {
 // Wakes says the statement inserts into the table of a queue of the file,
 // itself or in the body of a trigger, as goClassify saw it when SQLite last
 // prepared it: the write that runs it wakes the queues of the file. A table
-// listed after that is seen once the statement is sorted again (Sort), and
-// a statement SQLite prepared again inside a step that inserts into one is
-// marked by that step.
+// listed after that is seen once the statement is sorted again (Sort),
+// which its next Step does, and a statement SQLite prepared again inside a
+// step that inserts into one is marked by that step.
 func (s *Stmt) Wakes() bool { return s.kind&wakes != 0 }
 
 // host_queue_table says table is one of the tables of queues of the file of

@@ -98,7 +98,7 @@ func TestWakes(t *testing.T) {
 }
 
 // A statement prepared before a table was listed wakes once it is sorted
-// again, and one that SQLite prepares again inside its step, with a
+// again or stepped, and one that SQLite prepares again inside its step, with a
 // trigger that inserts into the table now, wakes from that step.
 func TestWakesAfterChange(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "w.db")
@@ -113,10 +113,25 @@ func TestWakesAfterChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Finalize()
-	if s.Wakes() {
+	stepped, _, err := c.Prepare(`INSERT INTO q VALUES (2)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stepped.Finalize()
+	if s.Wakes() || stepped.Wakes() {
 		t.Fatal("wakes before the table was listed")
 	}
 	tables.add("q")
+	// Stepped with no Sort before, as in a transaction.
+	if _, err := stepped.Step(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stepped.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if !stepped.Wakes() {
+		t.Fatal("does not wake once stepped after the table was listed")
+	}
 	if err := s.Sort(); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +163,7 @@ func TestWakesAfterChange(t *testing.T) {
 	if !o.Wakes() {
 		t.Fatal("the step that prepared the insert again with the trigger does not wake")
 	}
-	if v := mustOne(t, c, `SELECT count(*) FROM q`); v != "1" {
+	if v := mustOne(t, c, `SELECT count(*) FROM q`); v != "2" {
 		t.Fatalf("q has %s rows", v)
 	}
 }

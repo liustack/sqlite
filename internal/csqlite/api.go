@@ -927,6 +927,17 @@ func (s *Stmt) Step() (bool, error) {
 		sqlite3_reset(s.c.sp, s.p)
 		return false, ErrRolledBack
 	}
+	// A statement that may write, sorted before a WakeTables listed a table
+	// it did not list, is sorted again: it may insert into that table, and
+	// SQLite does not prepare it again for that. On every path it runs by,
+	// in a transaction or not. With no table ever listed, this is one load
+	// and compare. A prepare that failed may have rolled the transaction
+	// back, so the statement does not run then.
+	if s.writes && s.gen != wakeGen.Load() && s.kind&changesConn == 0 {
+		if err := s.Sort(); err != nil {
+			return false, err
+		}
+	}
 	// A statement that does not read PRAGMA wal_autocheckpoint and was
 	// prepared with no authorizer costs a test here and one after the
 	// step, as before there were authorizers.
