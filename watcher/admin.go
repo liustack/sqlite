@@ -113,6 +113,10 @@ type TableStats struct {
 	// Expired is how many dead changes were deleted 30 days after they
 	// died, since the table was first watched.
 	Expired int64
+	// MissedAt is when the triggers of the table were found gone, as
+	// after a migration, until a Run gave it to OnError: the zero time
+	// when no such gap waits to be told.
+	MissedAt time.Time
 	// OldestWait is how long the change that came due first has waited to
 	// be handed out, 0 when none waits. When it grows, no Run handles the
 	// table, or not as fast as the changes come.
@@ -146,7 +150,7 @@ func stats(ctx context.Context, db *sql.DB, low string, rec *record) (TableStats
 	if err != nil {
 		return TableStats{}, err
 	}
-	out := TableStats{Table: rec.table, Since: rec.since, Expired: rec.expired}
+	out := TableStats{Table: rec.table, Since: rec.since, Expired: rec.expired, MissedAt: rec.missedAt}
 	for _, s := range subs {
 		out.Waiting += s.Waiting
 		out.Delayed += s.Delayed

@@ -7,6 +7,7 @@ package watcher
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"strings"
@@ -309,5 +310,72 @@ func TestDead(t *testing.T) {
 	}
 	if _, err := Dead(t.Context(), db, "nope", 1); err == nil {
 		t.Fatal("Dead of a table not watched")
+	}
+}
+
+// migrate rebuilds orders as a migration that SQLite's ALTER TABLE cannot
+// do: its triggers go with the old table.
+func migrate(t *testing.T, db *sql.DB) {
+	t.Helper()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, s := range []string{
+		`CREATE TABLE orders_new (id INTEGER PRIMARY KEY, status TEXT, total REAL, note TEXT, data BLOB)`,
+		`INSERT INTO orders_new SELECT id, status, total, note, data FROM orders`,
+		`DROP TABLE orders`,
+		`ALTER TABLE orders_new RENAME TO orders`,
+	} {
+		mustExec(t, tx, s)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The gap New finds is kept in the database until a Run gave it to
+// OnError: a process that dies after New, or a program that only calls
+// New, does not lose it. Stats shows it until then.
+func TestGapKept(t *testing.T) {
+	db, path := openDB(t)
+	newWatcher(t, db, "orders")
+	migrate(t, db)
+	mustExec(t, db, `INSERT INTO orders (id) VALUES (1)`) // no change: no trigger
+	newWatcher(t, db, "orders")                           // finds the gap, and the process dies
+	other := openPath(t, path)
+	w := newWatcher(t, other, "orders") // the next process: nothing to make
+	s, err := Stats(t.Context(), other, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.MissedAt.IsZero() {
+		t.Fatalf("Stats %+v: no gap", s)
+	}
+	// A Run with no OnError leaves it for one that has one.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*checkEvery)
+	defer cancel()
+	if err := w.Run(ctx, func(context.Context, *Change) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run: %v", err)
+	}
+	if s, err := Stats(t.Context(), other, "orders"); err != nil || s.MissedAt.IsZero() {
+		t.Fatalf("Stats after a Run with no OnError: %+v, %v", s, err)
+	}
+	r := start(t, w, nil)
+	if err := r.waitErr(t, ErrChangesLost); !strings.Contains(err.Error(), "lost its triggers") {
+		t.Fatalf("OnError got %v", err)
+	}
+	eventually(t, 5*time.Second, "the gap cleared once reported", func() bool {
+		s, err := Stats(t.Context(), other, "orders")
+		return err == nil && s.MissedAt.IsZero()
+	})
+	r.stop(t)
+	r = start(t, w, nil)
+	mustExec(t, db, `INSERT INTO orders (id) VALUES (2)`)
+	r.wait(t, 1)
+	time.Sleep(3 * checkEvery)
+	if n := len(r.errors()); n != 0 {
+		t.Fatalf("the gap was reported again: %v", r.errors())
 	}
 }

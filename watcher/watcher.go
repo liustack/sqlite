@@ -31,7 +31,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/liustack/sqlite/internal/queuewatch"
@@ -123,8 +122,6 @@ type Watcher struct {
 	table string // as New was given it
 	low   string
 	q     *queue.Queue
-	// gap is the error of a gap New found, for the first Run to report.
-	gap atomic.Pointer[error]
 }
 
 // ErrStopped is what Run returns once Stop stopped watching its table, in
@@ -152,8 +149,9 @@ var ErrChangesLost = errors.New("watcher: changes of the table may be lost")
 //
 // When the triggers are gone while the table is watched, as after a
 // migration that dropped the table and made it again, New makes them
-// again, and the first Run of the Watcher tells OnError that the changes
-// made in between were not seen (ErrChangesLost).
+// again. The database keeps when they were found gone (TableStats.MissedAt)
+// until a Run with OnError, in any process, tells it that the changes made
+// in between were not seen (ErrChangesLost).
 func New(ctx context.Context, db *sql.DB, table string, opts ...Option) (*Watcher, error) {
 	var cfg config
 	for _, o := range opts {
@@ -187,12 +185,17 @@ func New(ctx context.Context, db *sql.DB, table string, opts ...Option) (*Watche
 	if s.matches(want, &cfg) {
 		return w, nil
 	}
-	missing, err := w.write(ctx, func(tx *sql.Tx, s *state) ([]string, error) {
+	if len(s.missing(w.low)) > 0 {
+		if err := noteMissed(ctx, db, w.low); err != nil {
+			return nil, err
+		}
+	}
+	err = w.write(ctx, func(tx *sql.Tx, s *state) error {
 		if s.tbl == nil {
-			return nil, errNoTable
+			return errNoTable
 		}
 		if err := cfg.resolve(s.tbl); err != nil {
-			return nil, err
+			return err
 		}
 		return install(ctx, tx, w.low, s, &cfg, false)
 	})
@@ -204,10 +207,6 @@ func New(ctx context.Context, db *sql.DB, table string, opts ...Option) (*Watche
 	}
 	if err != nil {
 		return nil, err
-	}
-	if len(missing) > 0 {
-		gap := w.gapError(missing)
-		w.gap.Store(&gap)
 	}
 	return w, nil
 }
@@ -257,11 +256,10 @@ func (c *config) resolve(t *table) error {
 	return nil
 }
 
-// gapError is the error of the triggers missing that the record of the
-// table names.
-func (w *Watcher) gapError(missing []string) error {
-	return fmt.Errorf("%w: table %q lost its triggers (%s) while it was watched, as when a migration drops the table and makes it again: they are made again, and the writes made without them have no change",
-		ErrChangesLost, w.table, strings.Join(missing, ", "))
+// gapError is the error of the triggers of the table found gone at at.
+func (w *Watcher) gapError(at time.Time) error {
+	return fmt.Errorf("%w: table %q lost its triggers while it was watched, as when a migration drops the table and makes it again, and they were found gone at %s: they are made again, and the writes made without them have no change",
+		ErrChangesLost, w.table, at.Format(time.RFC3339))
 }
 
 // gone gives the error of a table that is not there, s being how it
@@ -273,16 +271,16 @@ func (w *Watcher) gone(ctx context.Context, s *state) error {
 		return &tableError{fmt.Sprintf("watcher: table %q: %v in the main database", w.table, errNoTable)}
 	}
 	var to []string
-	_, err := w.write(ctx, func(tx *sql.Tx, s *state) ([]string, error) {
+	err := w.write(ctx, func(tx *sql.Tx, s *state) error {
 		to = s.elsewhere(w.low)
 		for _, t := range s.trigs {
 			if slices.Contains(triggerNames(w.low), t.name) && lower(t.table) != w.low {
 				if _, err := tx.ExecContext(ctx, `DROP TRIGGER main.`+ident(t.name)); err != nil {
-					return nil, err
+					return err
 				}
 			}
 		}
-		return nil, nil
+		return nil
 	})
 	if err != nil {
 		return err
@@ -295,21 +293,20 @@ func (w *Watcher) gone(ctx context.Context, s *state) error {
 
 // write runs f in a transaction that holds the write lock, with how the
 // table stands then, and commits.
-func (w *Watcher) write(ctx context.Context, f func(tx *sql.Tx, s *state) ([]string, error)) ([]string, error) {
+func (w *Watcher) write(ctx context.Context, f func(tx *sql.Tx, s *state) error) error {
 	tx, err := begin(ctx, w.db)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback()
 	s, err := readState(ctx, tx, w.low, w.table)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	out, err := f(tx, s)
-	if err != nil {
-		return nil, err
+	if err := f(tx, s); err != nil {
+		return err
 	}
-	return out, tx.Commit()
+	return tx.Commit()
 }
 
 // openQueue gives the queue of the table whose name in lower case is low,
@@ -413,9 +410,6 @@ func (w *Watcher) Run(ctx context.Context, h func(context.Context, *Change) erro
 		return fmt.Errorf("watcher: MaxRun(%v): want more than 0", cfg.maxRun)
 	}
 	r := &runner{w: w, report: &reporter{f: cfg.onError}}
-	if gap := w.gap.Swap(nil); gap != nil {
-		r.report.send(*gap)
-	}
 	if err := r.round(ctx); err != nil {
 		return err
 	}
@@ -479,7 +473,16 @@ func (r *runner) round(ctx context.Context) error {
 	case err != nil:
 		r.report.send(err)
 		return nil
-	case !r.counted:
+	}
+	if !rec.missedAt.IsZero() && r.report.f != nil {
+		// Told once: the Run that told it clears it, unless the
+		// triggers were found gone again since.
+		r.report.send(r.w.gapError(rec.missedAt))
+		if _, err := r.w.db.ExecContext(ctx, `UPDATE main.`+recordTable+` SET missed_at = NULL WHERE name = ?1 AND missed_at = ?2`, r.w.low, rec.missedAt.UnixMilli()); err != nil && ctx.Err() == nil {
+			r.report.send(err)
+		}
+	}
+	if !r.counted {
 		r.expired, r.counted = rec.expired, true
 		return nil
 	}
@@ -512,12 +515,19 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 	if s.matches(want, &s.rec.cfg) {
 		return s.rec, nil
 	}
-	missing, err := w.write(ctx, func(tx *sql.Tx, s *state) ([]string, error) {
+	if len(s.missing(w.low)) > 0 {
+		// Kept before the triggers are made again, which may fail, so
+		// that the gap is told however that ends.
+		if err := noteMissed(ctx, w.db, w.low); err != nil {
+			return nil, err
+		}
+	}
+	err = w.write(ctx, func(tx *sql.Tx, s *state) error {
 		switch {
 		case s.rec == nil:
-			return nil, fmt.Errorf("%w (table %q)", ErrStopped, w.table)
+			return fmt.Errorf("%w (table %q)", ErrStopped, w.table)
 		case s.tbl == nil:
-			return nil, errNoTable
+			return errNoTable
 		}
 		return install(ctx, tx, w.low, s, &s.rec.cfg, true)
 	})
@@ -529,10 +539,11 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(missing) > 0 {
-		r.report.send(w.gapError(missing))
+	rec, err := readRecord(ctx, w.db, w.low)
+	if err == nil && rec == nil {
+		err = fmt.Errorf("%w (table %q)", ErrStopped, w.table)
 	}
-	return s.rec, nil
+	return rec, err
 }
 
 // A reporter hands errors to OnError, from one goroutine at a time.

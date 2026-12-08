@@ -24,18 +24,21 @@ type record struct {
 	triggers []string
 	since    time.Time
 	expired  int64
+	missedAt time.Time // zero when no gap waits to be told
 }
 
 // recordSQL makes the table of records: one row for each table watched,
 // with what New was last given, the names of the triggers it made, when the
-// table was first watched, and how many dead changes of it expired.
+// table was first watched, how many dead changes of it expired, and when its
+// triggers were found gone, until a Run told OnError.
 const recordSQL = `CREATE TABLE IF NOT EXISTS main.` + recordTable + ` (
 	name       TEXT    NOT NULL PRIMARY KEY,
 	tbl        TEXT    NOT NULL,
 	options    TEXT    NOT NULL,
 	triggers   TEXT    NOT NULL,
 	created_at INTEGER NOT NULL,
-	expired    INTEGER NOT NULL DEFAULT 0
+	expired    INTEGER NOT NULL DEFAULT 0,
+	missed_at  INTEGER
 ) STRICT, WITHOUT ROWID`
 
 // hasTable says whether the main database has the table name.
@@ -54,8 +57,9 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 	var r record
 	var opts, trigs string
 	var since int64
-	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, expired FROM main.`+recordTable+` WHERE name = ?1`, low).
-		Scan(&r.table, &opts, &trigs, &since, &r.expired)
+	var missed sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, expired, missed_at FROM main.`+recordTable+` WHERE name = ?1`, low).
+		Scan(&r.table, &opts, &trigs, &since, &r.expired, &missed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -69,6 +73,9 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 		return nil, fmt.Errorf("watcher: the triggers of table %q in %s: %w", r.table, recordTable, err)
 	}
 	r.since = time.UnixMilli(since)
+	if missed.Valid {
+		r.missedAt = time.UnixMilli(missed.Int64)
+	}
 	return &r, nil
 }
 
@@ -206,59 +213,71 @@ func begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 // own functions. It writes the record with them when rec is nil, and else
 // keeps it as it is, as when Run makes the triggers of the record again.
 // It drops the triggers of the package that are on the table and not
-// wanted, and those named for it that are on another table. It says which
-// triggers the record had and the table did not.
-func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config, keep bool) (missing []string, err error) {
+// wanted, and those named for it that are on another table. When the
+// record names triggers that the table does not have, it keeps when they
+// were found gone (noteMissed).
+func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config, keep bool) error {
 	want, err := wanted(low, s.tbl, cfg)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	names := slices.Sorted(maps.Keys(want))
-	missing = s.missing(low)
+	if len(s.missing(low)) > 0 {
+		if err := noteMissed(ctx, tx, low); err != nil {
+			return err
+		}
+	}
 	for _, t := range s.trigs {
 		if w, ok := want[t.name]; ok && w.sql == t.sql && w.table == t.table {
 			delete(want, t.name)
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `DROP TRIGGER main.`+ident(t.name)); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(want)) {
 		if _, err := tx.ExecContext(ctx, want[name].sql); err != nil {
-			return nil, fmt.Errorf("watcher: the trigger of table %q: %w", s.tbl.name, err)
+			return fmt.Errorf("watcher: the trigger of table %q: %w", s.tbl.name, err)
 		}
 	}
 	// What SQLite keeps is the statement as it was made: a When that ends
 	// the trigger and starts another statement would make it otherwise.
 	made, err := readTriggers(ctx, tx, low, s.tbl.name)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for name, w := range want {
 		if !slices.ContainsFunc(made, func(t trigger) bool { return t.name == name && t.sql == w.sql && t.table == w.table }) {
-			return nil, fmt.Errorf("watcher: the trigger of table %q is not what New made: When must be one expression", s.tbl.name)
+			return fmt.Errorf("watcher: the trigger of table %q is not what New made: When must be one expression", s.tbl.name)
 		}
 	}
 	if !keep {
 		names, err := json.Marshal(names)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		opts, err := cfg.encode()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+recordTable+` (name, tbl, options, triggers, created_at)
 			VALUES (?1, ?2, ?3, ?4, `+nowMS+`)
 			ON CONFLICT (name) DO UPDATE SET tbl = ?2, options = ?3, triggers = ?4`, low, s.tbl.name, string(opts), string(names)); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	if err := check(ctx, tx, low, s.tbl, cfg); err != nil {
-		return nil, err
-	}
-	return missing, nil
+	return check(ctx, tx, low, s.tbl, cfg)
+}
+
+// noteMissed keeps in the record of the table, whose name in lower case is
+// low, that its triggers were found gone now, unless a gap not yet told is
+// kept already: a Run with OnError tells it, and clears it.
+func noteMissed(ctx context.Context, ex interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, low string) error {
+	_, err := ex.ExecContext(ctx, `UPDATE main.`+recordTable+` SET missed_at = coalesce(missed_at, `+nowMS+`) WHERE name = ?1`, low)
+	return err
 }
 
 // check makes SQLite compile, in tx, the trigger of each op of cfg on t,
