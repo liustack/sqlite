@@ -47,6 +47,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/queuehook"
+	"github.com/liustack/sqlite/internal/queuewatch"
 )
 
 // defaultTable is the table of messages when New is given no Table. Its
@@ -98,7 +99,9 @@ type Queue struct {
 	publish, publishKey string
 
 	lim limits
-	cl  *cleaner
+	// watch is set for a queue of package watcher (watch.go).
+	watch *queuewatch.Config
+	cl    *cleaner
 	// hook, when set by a test, is told of cleanup as it runs.
 	hook *cleanHook
 }
@@ -129,7 +132,8 @@ type limits struct {
 	deadFor time.Duration
 	maxDead int
 	// stale is how long a message that came due waits to be taken before
-	// it is dead.
+	// it is dead. stale and maxDead are 0 for a queue of package watcher,
+	// which has neither limit.
 	stale time.Duration
 	// every is how often a process cleans a queue up, and batch the most
 	// rows one statement of cleanup changes.
@@ -152,6 +156,8 @@ type config struct {
 	table string
 	subs  []string
 	lim   limits
+	// watch, given by package watcher, makes the queue one of its own.
+	watch *queuewatch.Config
 }
 
 // Option is an option of New.
@@ -190,7 +196,8 @@ func Subscriptions(names ...string) Option {
 
 // New gives the queue name of the database db, which must be a database
 // file opened with github.com/liustack/sqlite. It makes the tables on first
-// use, and declares the subscriptions given.
+// use, and declares the subscriptions given. Names that start with
+// "watcher:" are kept for package watcher.
 //
 // A Queue has nothing to close. A round of cleanup that Publish started
 // stops once the program closes the database, and the one a Consume started
@@ -203,6 +210,8 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	switch {
 	case name == "":
 		return nil, errors.New("queue: the queue has no name")
+	case strings.HasPrefix(name, queuewatch.Prefix) && c.watch == nil:
+		return nil, fmt.Errorf("queue: queue %q: names that start with %q are kept for package watcher", name, queuewatch.Prefix)
 	case !validTable(c.table):
 		return nil, fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)
 	case len(c.subs) > maxSubscriptions:
@@ -216,7 +225,10 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 			return nil, fmt.Errorf("queue: subscription %q is given twice", s)
 		}
 	}
-	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs", lim: c.lim}
+	if c.watch != nil {
+		watchLimits(&c.lim, c.watch)
+	}
+	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs", lim: c.lim, watch: c.watch}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
 	}
