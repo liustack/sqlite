@@ -14,6 +14,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 func isRoot() bool { return os.Geteuid() == 0 }
@@ -389,5 +392,72 @@ func TestOpenModeOf(t *testing.T) {
 	}
 	if got := modeOf(t, db+"-journal"); got != 0600 {
 		t.Errorf("journal mode = %v, want 0600", got)
+	}
+}
+
+// A write that fails leaves in the file no byte it was not given. On APFS
+// a pwrite that would make a file longer and fails partway (here half of
+// its buffer cannot be read, as when the process is killed while the
+// kernel pages the buffer in) leaves the file longer all the same, and the
+// new bytes are often those of a removed file. In a new rollback journal
+// they were once the header of an earlier journal of the same database,
+// which the next open played back, cutting the database short.
+func TestFailedWriteAddsNoOldBytes(t *testing.T) {
+	pg := unix.Getpagesize()
+	m, err := unix.Mmap(-1, 0, 2*pg, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Munmap(m)
+	if err := unix.Mprotect(m[pg:], unix.PROT_NONE); err != nil {
+		t.Fatal(err)
+	}
+	// 256 bytes that can be read, then 256 that cannot.
+	const given = 0xa5
+	for i := pg - 256; i < pg; i++ {
+		m[i] = given
+	}
+	buf := unsafe.Slice(&m[pg-256], 512)
+
+	dir := t.TempDir()
+	db := filepath.Join(dir, "test.db")
+	openT(t, db, mainDB)
+	removed := bytes.Repeat([]byte("removed "), 4096)
+	for i := range 200 {
+		// Blocks that held data, free again.
+		old := filepath.Join(dir, "old")
+		if err := os.WriteFile(old, removed, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		of, err := os.Open(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		of.Sync()
+		of.Close()
+		if err := os.Remove(old); err != nil {
+			t.Fatal(err)
+		}
+
+		j, _, rc := Open(db+"-journal", mainJrnl)
+		if rc != OK {
+			t.Fatalf("Open = %d", rc)
+		}
+		if rc := j.WriteAt(buf, 0); rc != IOErrWrite {
+			t.Fatalf("WriteAt from memory that cannot be read = %d, want IOErrWrite", rc)
+		}
+		b, err := os.ReadFile(db + "-journal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, c := range b {
+			if c != 0 && c != given {
+				t.Fatalf("failed write %d: the journal of %d bytes holds at %d a byte no write gave it", i+1, len(b), k)
+			}
+		}
+		j.Close()
+		if err := os.Remove(db + "-journal"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
