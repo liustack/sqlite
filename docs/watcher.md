@@ -15,6 +15,8 @@ English · [简体中文](watcher.zh-CN.md)
 
 Package `watcher` hands each committed change of a table to a function of your program: each row inserted, updated or deleted, by any writer. Use it to keep a search index, a cache or another service in step with the table, without finding and changing every place that writes it, and without losing a write when the process dies.
 
+To push changes to browsers, keep an index or a cache in step, or send mail when a status changes, see [Show changes live](realtime.md).
+
 A change is written by a trigger, in the same statement as the row. So it is there exactly when the write is: a commit means the change is there, and a write that does not commit leaves none. The changes wait in the database until your handler has run on them, also while no process runs one.
 
 ## Use
@@ -105,7 +107,7 @@ What the handler returns works as in the queue ([What happens to a message](queu
 
 ## Several processes
 
-Any number of processes on the machine can run `Run` on one table, such as two copies of a server during a deploy. Each change goes to one of them at a time. They share the changes, so a table has one handler: two programs that each run `Run` on the table with different handlers take changes from each other. To send a change to two places, do both in the one handler.
+Any number of processes on the machine can run `Run` on one table, such as two copies of a server during a deploy. Each change goes to one of them at a time. They share the changes, so a table has one handler: two programs that each run `Run` on the table with different handlers take changes from each other. To send a change to two places, do both in the one handler. A process that pushes changes to its own browsers cannot get them all this way: see [Limits](realtime.md#limits).
 
 ## Stop, and finding tables you forgot
 
