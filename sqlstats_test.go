@@ -499,11 +499,18 @@ func TestTrackSQLResetWhileRunning(t *testing.T) {
 
 // The counts stay under 5000 texts and 4 MiB of text: the texts with the
 // fewest calls go to make room.
+//
+// The statements the query cache lets go start a fold in a goroutine of its
+// own (foldLater), and a text that needs room while that fold holds the
+// reader's mutex counts under "(other)" (TestTrackSQLNoWaitOnReader). Each
+// call here waits for that fold, so that every text either keeps its entry
+// or is let go.
 func TestTrackSQLBound(t *testing.T) {
 	trackOn(t)
 	db, path := trackDB(t, mPath(t))
 	ResetSQLStats()
 	calls := map[string]int{}
+	total := 0
 	for i := range 12000 {
 		q := fmt.Sprintf("SELECT %d", i)
 		k := 1
@@ -515,12 +522,22 @@ func TestTrackSQLBound(t *testing.T) {
 			if err := db.QueryRow(q).Scan(&x); err != nil {
 				t.Fatal(err)
 			}
+			waitFold(t)
 		}
 		calls[q] = k
+		total += k
 	}
 	r := SQLStats()
-	if len(r.Statements) > maxSQLEntries || r.Evicted == 0 || int(r.Evicted)+len(r.Statements) < 12000 {
+	if len(r.Statements) > maxSQLEntries || r.Evicted == 0 || int(r.Evicted)+len(r.Statements) != 12000 {
 		t.Fatalf("%d texts, %d evicted", len(r.Statements), r.Evicted)
+	}
+	// The texts let go are called once: with them, every call is counted.
+	sum := r.Evicted
+	for _, s := range r.Statements {
+		sum += s.Calls
+	}
+	if sum != int64(total) {
+		t.Fatalf("%d calls counted with the texts let go, %d made", sum, total)
 	}
 	for _, s := range r.Statements {
 		if s.Calls != int64(calls[s.SQL]) {
@@ -541,6 +558,7 @@ func TestTrackSQLBound(t *testing.T) {
 		if err := db.QueryRow(fmt.Sprintf("SELECT %d -- %s", i, pad)).Scan(&x); err != nil {
 			t.Fatal(err)
 		}
+		waitFold(t)
 	}
 	r = SQLStats()
 	size := 0
