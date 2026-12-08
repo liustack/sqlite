@@ -1,4 +1,4 @@
-<!-- translatedFrom: 0b5772a6bb55 -->
+<!-- translatedFrom: 6317fc6f3d77 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -326,24 +326,25 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 
 | 文档 | 什么时候读 |
 | :-- | :-- |
-| [原则](docs/principles.zh-CN.md) | 想知道驱动保证什么、保证不了什么、哪些东西不拿来换速度 |
-| [基准测试](docs/benchmarks.zh-CN.md) | 想看完整数据，或者在自己机器上跑一遍 |
-| [架构](docs/architecture.zh-CN.md) | 想知道 C 怎么变成 Go 汇编，或者合并提交怎么工作 |
+| [在生产环境跑 SQLite：这个驱动保证什么](docs/principles.zh-CN.md) | 想知道驱动保证什么、保证不了什么、哪些东西不拿来换速度 |
+| [Go SQLite 驱动基准测试：mattn、modernc、ncruces](docs/benchmarks.zh-CN.md) | 想看完整数据，或者在自己机器上跑一遍 |
+| [不用 cgo 的纯 Go SQLite：这个驱动是怎么做的](docs/architecture.zh-CN.md) | 想知道 C 怎么变成 Go 汇编，或者合并提交怎么工作 |
 | [database is locked](docs/database-is-locked.zh-CN.md) | 有写操作报了 `database is locked`，或者想知道事务怎么写才不会碰上 |
 | [改表结构，写入不报 locked](docs/migrations.zh-CN.md) | 你要给一个正在被服务使用的数据库改表结构或回填数据，想知道什么会占着写锁、占多久 |
 | [一个 SQLite 文件写不动了怎么办](docs/scaling.zh-CN.md) | 写入量快到一个文件的上限，想知道是什么在限制它，拆成多个文件有没有用 |
-| [WAL 越涨越大](docs/wal-growth.zh-CN.md) | `-wal` 文件很大或一直在涨，或者程序会长时间开着读 |
-| [合并提交](docs/group-commit.zh-CN.md) | 想知道并发写入哪些会合并、失败时各自拿到什么错误 |
+| [SQLite 的 -wal 文件越涨越大：原因和让它变小的办法](docs/wal-growth.zh-CN.md) | `-wal` 文件很大或一直在涨，或者程序会长时间开着读 |
+| [Go 里并发写 SQLite：合并提交](docs/group-commit.zh-CN.md) | 想知道并发写入哪些会合并、失败时各自拿到什么错误 |
 | [语句缓存](docs/query-cache.zh-CN.md) | 想知道驱动替你留下哪些语句，以及留下的语句为什么不会读到旧东西 |
-| [复制](docs/replication.zh-CN.md) | 想把数据库复制到 S3、R2 或 MinIO，或者从副本恢复 |
-| [放在数据库里的队列](docs/queue.zh-CN.md) | 想在后台发邮件、调 webhook，失败了自动重试，进程死了也一条不丢 |
+| [用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复](docs/replication.zh-CN.md) | 想把数据库复制到 S3、R2 或 MinIO，或者从副本恢复 |
+| [Go 里用 SQLite 做任务队列：不用 Redis 的后台任务](docs/queue.zh-CN.md) | 想在后台发邮件、调 webhook，失败了自动重试，进程死了也一条不丢 |
 | [队列和 RabbitMQ、BullMQ、honker 对比](docs/queue-compared.zh-CN.md) | 想知道不上 RabbitMQ、不上 Redis，只用数据库里一张表够不够 |
+| [用 SQLite 做实时更新和变化通知](docs/realtime.zh-CN.md) | 一行提交了，页面、看板或缓存马上跟着变，别的进程和 sqlite3 命令行写的也算 |
 | [让搜索索引或缓存跟一张表保持一致](docs/watcher.zh-CN.md) | 每个提交了的改动都会交给你的代码，别的进程和 sqlite3 命令行写的也算，程序停着时也不丢 |
 | [Laravel for Go](docs/laravel-go.zh-CN.md) | 用 SQLite 做 Laravel for Go 应用，想在里面用这个驱动和它的队列 |
 | [所有核都忙的时候](docs/busy-cores.zh-CN.md) | 读或写偶尔要等几十毫秒以上，或者只在一两个核上跑 |
 | [运行 LLM 或用户写的 SQL](docs/untrusted-sql.zh-CN.md) | 程序要跑 LLM、agent 或用户写的 SQL，或者要打开用户上传的文件 |
-| [驱动的运行数据](docs/stats.zh-CN.md) | 想在状态页或监控里看数据库过得怎么样：提交、等待、错误、WAL、内存、队列和副本 |
-| [哪条 SQL 最费时间](docs/sql-stats.zh-CN.md) | 程序慢了，想知道是哪条 SQL 拖慢的，它是自己在干活还是在等别人 |
+| [在 Go 程序里监控 SQLite](docs/stats.zh-CN.md) | 想在状态页或监控里看数据库过得怎么样：提交、等待、错误、WAL、内存、队列和副本 |
+| [找出 Go SQLite 程序里的慢 SQL 查询](docs/sql-stats.zh-CN.md) | 程序慢了，想知道是哪条 SQL 拖慢的，它是自己在干活还是在等别人 |
 | [上游](docs/upstream.zh-CN.md) | 想知道用的是哪个 SQLite，或者怎么升级到新版 |
 | [更新记录](CHANGELOG.md)（英文） | 升级前想知道这一版改了什么 |
 | [Testing](docs/testing.md)、[Commits](docs/commit.md)（英文） | 准备改代码 |

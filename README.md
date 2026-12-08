@@ -326,24 +326,25 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 
 | Doc | Read it when |
 | :-- | :-- |
-| [Principles](docs/principles.md) | You want to know what the driver promises, what it cannot, and what it will not trade for speed |
-| [Benchmarks](docs/benchmarks.md) | You want the full numbers, or to run them on your machine |
-| [Architecture](docs/architecture.md) | You want to know how C becomes Go assembly, or how group commit works |
+| [Running SQLite in production: what this driver promises](docs/principles.md) | You want to know what the driver promises, what it cannot, and what it will not trade for speed |
+| [Go SQLite driver benchmarks: mattn, modernc, ncruces](docs/benchmarks.md) | You want the full numbers, or to run them on your machine |
+| [Pure Go SQLite without cgo: how this driver is built](docs/architecture.md) | You want to know how C becomes Go assembly, or how group commit works |
 | [database is locked](docs/database-is-locked.md) | A write got `database is locked`, or you want to know how to write transactions so that none does |
 | [Migrations without locked errors](docs/migrations.md) | You are about to change the schema or backfill data of a database a server is using, and want to know what holds the write lock and for how long |
 | [When one SQLite file can't keep up with your writes](docs/scaling.md) | Your writes are getting close to what one file takes, and you want to know what limits them and whether more files would help |
-| [A WAL that grows](docs/wal-growth.md) | The `-wal` file is large or keeps growing, or your program holds reads open for long |
-| [Group commit](docs/group-commit.md) | You want to know which concurrent writes merge, and what error each gets when one fails |
+| [SQLite -wal file keeps growing: why, and how to keep it small](docs/wal-growth.md) | The `-wal` file is large or keeps growing, or your program holds reads open for long |
+| [Concurrent writes to SQLite in Go: group commit](docs/group-commit.md) | You want to know which concurrent writes merge, and what error each gets when one fails |
 | [Statement cache](docs/query-cache.md) | You want to know which statements the driver keeps for you, and why a kept one never reads something stale |
-| [Replication](docs/replication.md) | You want a copy of the database in S3, R2 or MinIO, or to restore one |
-| [A queue in the database](docs/queue.md) | You want emails and webhooks sent in the background, tried again when they fail, and none lost when the process dies |
+| [Back up SQLite to S3 or Cloudflare R2 from a Go program, and restore it](docs/replication.md) | You want a copy of the database in S3, R2 or MinIO, or to restore one |
+| [A job queue in SQLite for Go: background jobs without Redis](docs/queue.md) | You want emails and webhooks sent in the background, tried again when they fail, and none lost when the process dies |
 | [The queue beside RabbitMQ, BullMQ and honker](docs/queue-compared.md) | You want to know whether one table in the database is enough, with no RabbitMQ and no Redis |
+| [Realtime updates and change notifications with SQLite](docs/realtime.md) | A page, a dashboard or a cache should change the moment a row is committed, also when another process or the sqlite3 shell wrote it |
 | [Keep a search index or cache in step with a table](docs/watcher.md) | Each committed change reaches your code, also from other processes and the sqlite3 shell, and none is lost while your program is down |
 | [Laravel for Go](docs/laravel-go.md) | You build a Laravel for Go app on SQLite and want this driver and its queue in it |
 | [When every core is busy](docs/busy-cores.md) | A read or a write waits tens of milliseconds or more now and then, or you run on one core or two |
 | [Running SQL from an LLM or a user](docs/untrusted-sql.md) | Your program runs SQL that an LLM, an agent or a user wrote, or opens a file a user uploaded |
-| [The numbers of the driver](docs/stats.md) | You want a status page or metrics that show how the database is doing: commits, waits, errors, the WAL, memory, queues and the replica |
-| [Which SQL takes the time](docs/sql-stats.md) | Your program is slow and you want to know which SQL makes it slow, and whether that SQL works or waits |
+| [Monitor SQLite in a Go program](docs/stats.md) | You want a status page or metrics that show how the database is doing: commits, waits, errors, the WAL, memory, queues and the replica |
+| [Find the slow SQL queries in a Go SQLite program](docs/sql-stats.md) | Your program is slow and you want to know which SQL makes it slow, and whether that SQL works or waits |
 | [Upstream](docs/upstream.md) | You want to know which SQLite it is, or how it moves to a new one |
 | [Changelog](CHANGELOG.md) | You want to know what a release changed before you upgrade |
 | [Testing](docs/testing.md), [Commits](docs/commit.md) | You are about to change the code |
