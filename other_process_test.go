@@ -39,7 +39,10 @@ type writers struct {
 	writes  atomic.Int64
 	locked  atomic.Int64
 	slowest atomic.Int64 // the longest call, in nanoseconds
-	failed  atomic.Value // the first error that is not "database is locked"
+	// slowFrom is when the longest call began, set with slowMu held.
+	slowMu   sync.Mutex
+	slowFrom time.Time
+	failed   atomic.Value // the first error that is not "database is locked"
 }
 
 func startWriters(db *sql.DB, n int) *writers {
@@ -57,11 +60,13 @@ func startWriters(db *sql.DB, n int) *writers {
 				start := time.Now()
 				_, err := db.Exec(`INSERT INTO s VALUES (1)`)
 				d := int64(time.Since(start))
-				for {
-					m := w.slowest.Load()
-					if d <= m || w.slowest.CompareAndSwap(m, d) {
-						break
+				if d > w.slowest.Load() {
+					w.slowMu.Lock()
+					if d > w.slowest.Load() {
+						w.slowest.Store(d)
+						w.slowFrom = start
 					}
+					w.slowMu.Unlock()
 				}
 				var e *Error
 				switch {
@@ -146,6 +151,13 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 // Two processes that both write with no pause for long are not what the
 // driver is for (docs/database-is-locked.md): the WAL may then not start
 // over and grow without end, and the waits with it.
+//
+// A write past its bound fails the test with what happened while it ran
+// (record): the transactions of the other process, the waits of the
+// connections of this one in the busy handler and what kept them out, the
+// checkpoints of this process, the reads, writes and syncs of the files
+// over 5ms, the pauses of the collector, and the times the goroutines of
+// this process did not run, with whether the system ran it then.
 func TestOtherProcessMigratesInSteps(t *testing.T) {
 	path := mPath(t)
 	db, err := Open("file:" + path + "?" + normalSync)
@@ -161,13 +173,19 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	here := watchCheckpoints(fileReport(t, path).Path)
 	defer here.stop()
 	disk := watchDisk(t, filepath.Dir(path))
+	rec := &record{}
+	rec.beat(t)
+	rec.io(t, filepath.Dir(path))
+	here.recordTo(rec)
+	busy := recordBusy(t, db, 64, rec)
 
 	w := startWriters(db, 64)
 	time.Sleep(300 * time.Millisecond)
 	const step = `WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i < 2000) INSERT INTO c SELECT i FROM r`
 	start := time.Now()
 	var failed []string
-	var slowest time.Duration
+	var slowest, slept time.Duration
+	var slowFrom time.Time // when the slowest began
 	n := 0
 	for time.Since(start) < 3*time.Second {
 		for begun := time.Now(); time.Since(begun) < 250*time.Millisecond; {
@@ -175,13 +193,23 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 			if out := p.do(step); out != "" {
 				failed = append(failed, out)
 			}
-			slowest = max(slowest, time.Since(s))
+			e := time.Now()
+			rec.addRun(s, e, "transactions of the other process")
+			if e.Sub(s) > slowest {
+				slowest, slowFrom = e.Sub(s), s
+			}
 			n++
 		}
+		s := time.Now()
 		time.Sleep(250 * time.Millisecond)
+		e := time.Now()
+		rec.add(s, e, "the test slept 250ms, the other process wrote nothing")
+		slept = max(slept, e.Sub(s))
 	}
 	took := time.Since(start)
 	w.end(t)
+	busy.end()
+	rec.pauses(start)
 	var theirs checkpointCount
 	if _, err := fmt.Sscanf(p.do(peerCheckpoints), "%d|%d", &theirs.n, &theirs.longest); err != nil {
 		t.Fatalf("the checkpoints of the other process: %v", err)
@@ -202,19 +230,21 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	longest := max(ours.longest, theirs.longest)
 	theirLimit := 200*time.Millisecond + 2*longest + 2*stall
 	ourLimit := 200*time.Millisecond + 4*longest + 2*stall
-	t.Logf("the other process wrote %d transactions in %v, %d failed, its longest took %v (limit %v), and it ran %d checkpoints, the longest %v. This process wrote %d rows, got database is locked %d times, its longest write took %v (limit %v), and it ran %d checkpoints, the longest %v. The probe of the disk waited %v at most",
-		n, took, len(failed), slowest, theirLimit, theirs.n, theirs.longest, w.writes.Load(), w.locked.Load(), time.Duration(w.slowest.Load()), ourLimit, ours.n, ours.longest, stall)
+	t.Logf("the other process wrote %d transactions in %v, %d failed, its longest took %v (limit %v), and it ran %d checkpoints, the longest %v. This process wrote %d rows, got database is locked %d times, its longest write took %v (limit %v), and it ran %d checkpoints, the longest %v. The probe of the disk waited %v at most, and a sleep of 250ms of the test took %v at most",
+		n, took, len(failed), slowest, theirLimit, theirs.n, theirs.longest, w.writes.Load(), w.locked.Load(), time.Duration(w.slowest.Load()), ourLimit, ours.n, ours.longest, stall, slept)
 	if len(failed) > 0 {
 		t.Errorf("the other process: %d of its writes failed, the first with %s", len(failed), failed[0])
 	}
 	if slowest > theirLimit {
-		t.Errorf("a write of the other process took %v", slowest)
+		t.Errorf("a write of the other process took %v, begun %v after its steps began. What happened while it ran, from when it began:\n%s",
+			slowest, slowFrom.Sub(start), rec.during(slowFrom, slowFrom.Add(slowest)))
 	}
 	if n := w.locked.Load(); n > 0 {
 		t.Errorf("this process got database is locked %d times", n)
 	}
 	if d := time.Duration(w.slowest.Load()); d > ourLimit {
-		t.Errorf("a write of this process took %v", d)
+		t.Errorf("a write of this process took %v, begun %v after the steps of the other process began. What happened while it ran, from when it began:\n%s",
+			d, w.slowFrom.Sub(start), rec.during(w.slowFrom, w.slowFrom.Add(d)))
 	}
 }
 
@@ -292,6 +322,9 @@ type checkpointWatch struct {
 	d    time.Duration // and their time
 	seen checkpointCount
 	done chan struct{}
+	// rec, when not nil, is told of the checkpoints that ended since the
+	// last read, with their time ending at the read (recordTo).
+	rec *record
 }
 
 // watchCheckpoints watches the checkpoints of the file Stats names path,
@@ -334,12 +367,23 @@ func (w *checkpointWatch) now() checkpointCount {
 	if n > w.n {
 		w.seen.n += n - w.n
 		w.seen.longest = max(w.seen.longest, d-w.d)
+		if w.rec != nil {
+			at := time.Now()
+			w.rec.add(at.Add(-(d - w.d)), at, "%d checkpoint(s) of this process, ended by then", n-w.n)
+		}
 	}
 	w.n, w.d = n, d
 	return w.seen
 }
 
 func (w *checkpointWatch) stop() { close(w.done) }
+
+// recordTo has w tell rec of the checkpoints it sees from now on.
+func (w *checkpointWatch) recordTo(rec *record) {
+	w.mu.Lock()
+	w.rec = rec
+	w.mu.Unlock()
+}
 
 // A writer kept out by another process gives up once its busy timeout has
 // passed on the clock, however often it looks: the time of its sleeps and

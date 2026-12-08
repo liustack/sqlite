@@ -5,16 +5,16 @@
 
 //go:build unix
 
-package queue
+package procstat
 
 import (
 	"syscall"
 	"time"
 )
 
-// processCPU is the CPU time the process used so far, in user and system
+// CPU is the CPU time the process used so far, in user and system
 // mode.
-func processCPU() (time.Duration, error) {
+func CPU() (time.Duration, error) {
 	var u syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
 		return 0, err

@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/procstat"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -1274,7 +1275,7 @@ type tickRec struct {
 // time the process used meanwhile (-1 when it could not be read),
 // GOMAXPROCS then, and how long the threads of the process waited for a
 // CPU in waitSpan, a span that ends at to and holds the stall (-1 when the
-// system does not say: processWait). Or, with sync set, a write, sync or
+// system does not say: procstat.Wait). Or, with sync set, a write, sync or
 // truncate of a file of the database (for a trial, a read too), named in
 // sync, that took from from to to: the disk held the commit that made it,
 // and every write of the database waited for it.
@@ -1351,14 +1352,14 @@ func (rt *roundTrace) beat(t *testing.T) {
 	go func() {
 		defer close(stopped)
 		cpu := func() time.Duration {
-			d, err := processCPU()
+			d, err := procstat.CPU()
 			if err != nil {
 				return -1
 			}
 			return d
 		}
 		wait := func() time.Duration {
-			d, err := processWait()
+			d, err := procstat.Wait()
 			if err != nil {
 				return -1
 			}
@@ -1460,7 +1461,7 @@ func TestStallStarving(t *testing.T) {
 // the system says it: on darwin and linux.
 func TestProcessWait(t *testing.T) {
 	t.Parallel()
-	d, err := processWait()
+	d, err := procstat.Wait()
 	if err != nil {
 		t.Fatal(err)
 	}
