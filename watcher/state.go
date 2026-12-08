@@ -25,12 +25,17 @@ type record struct {
 	since    time.Time
 	expired  int64
 	missedAt time.Time // zero when no gap waits to be told
+	// stopping is the ID of the last change Stop deletes, once it dropped
+	// the triggers.
+	stopping sql.NullInt64
 }
 
 // recordSQL makes the table of records: one row for each table watched,
 // with what New was last given, the names of the triggers it made, when the
 // table was first watched, how many dead changes of it expired, and when its
-// triggers were found gone, until a Run told OnError.
+// triggers were found gone, until a Run told OnError. stopping is set
+// once Stop dropped the triggers, to the ID of the last change it deletes,
+// and the record goes once they are deleted.
 const recordSQL = `CREATE TABLE IF NOT EXISTS main.` + recordTable + ` (
 	name       TEXT    NOT NULL PRIMARY KEY,
 	tbl        TEXT    NOT NULL,
@@ -38,7 +43,8 @@ const recordSQL = `CREATE TABLE IF NOT EXISTS main.` + recordTable + ` (
 	triggers   TEXT    NOT NULL,
 	created_at INTEGER NOT NULL,
 	expired    INTEGER NOT NULL DEFAULT 0,
-	missed_at  INTEGER
+	missed_at  INTEGER,
+	stopping   INTEGER
 ) STRICT, WITHOUT ROWID`
 
 // hasTable says whether the main database has the table name.
@@ -58,8 +64,8 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 	var opts, trigs string
 	var since int64
 	var missed sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, expired, missed_at FROM main.`+recordTable+` WHERE name = ?1`, low).
-		Scan(&r.table, &opts, &trigs, &since, &r.expired, &missed)
+	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, expired, missed_at, stopping FROM main.`+recordTable+` WHERE name = ?1`, low).
+		Scan(&r.table, &opts, &trigs, &since, &r.expired, &missed, &r.stopping)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -142,7 +148,7 @@ func (s *state) elsewhere(low string) []string {
 // matches says whether the triggers of the table are want and no other,
 // and the record says so.
 func (s *state) matches(want map[string]trigger, cfg *config) bool {
-	if s.rec == nil || !s.rec.cfg.equal(cfg) || !slices.Equal(s.rec.triggers, slices.Sorted(maps.Keys(want))) {
+	if s.rec == nil || s.rec.stopping.Valid || !s.rec.cfg.equal(cfg) || !slices.Equal(s.rec.triggers, slices.Sorted(maps.Keys(want))) {
 		return false
 	}
 	if len(s.trigs) != len(want) {
@@ -276,7 +282,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 func noteMissed(ctx context.Context, ex interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }, low string) error {
-	_, err := ex.ExecContext(ctx, `UPDATE main.`+recordTable+` SET missed_at = coalesce(missed_at, `+nowMS+`) WHERE name = ?1`, low)
+	_, err := ex.ExecContext(ctx, `UPDATE main.`+recordTable+` SET missed_at = coalesce(missed_at, `+nowMS+`) WHERE name = ?1 AND stopping IS NULL`, low)
 	return err
 }
 

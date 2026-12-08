@@ -20,19 +20,22 @@ import (
 // writes of others go on in between.
 const stopBatch = 1000
 
-// Stop stops watching the table for good: it drops its triggers and its
-// record in one transaction, so that a write that commits after it has no
-// change, and then deletes the changes not handled yet, the dead ones too, a
-// batch at a time. A Run of the table returns ErrStopped at its next check,
-// within a minute, and the contexts of its handlers end as their changes
-// are deleted. A table that is not watched is left as it is, and Stop
-// returns nil.
+// Stop stops watching the table for good: it drops its triggers in one
+// transaction, so that a write that commits after it has no change. It
+// keeps the record, which says the table is stopping and the ID
+// of the last change written before, and then deletes the changes not
+// handled yet, the dead ones too, a batch at a time, and the record last.
+// A Run of the table returns ErrStopped at its next check, within a minute,
+// and the contexts of its handlers end as their changes are deleted. A
+// table that is not watched is left as it is, and Stop returns nil.
 //
-// If Stop stops before it deleted them all, as when ctx ends, Stop again
-// deletes the rest. A New of the table while Stop deletes starts afresh:
-// Stop deletes only the changes written before it dropped the triggers.
-// Stop works on a table that is gone, or was renamed: it finds the
-// triggers by their names.
+// If Stop stops before it deleted them all, as when ctx ends or the process
+// dies, the table stays stopping: List shows it, Run returns ErrStopped,
+// and Stop again, or New of the table, deletes the rest. No handler gets
+// those changes. A New of the table while Stop deletes starts afresh, as
+// it deletes them first: Stop deletes only the changes written before it
+// dropped the triggers. Stop works on a table that is gone, or was renamed:
+// it finds the triggers by their names.
 func Stop(ctx context.Context, db *sql.DB, table string) error {
 	if table == "" {
 		return errors.New("watcher: Stop with no table")
@@ -42,7 +45,7 @@ func Stop(ctx context.Context, db *sql.DB, table string) error {
 	if ok, err := hasTable(ctx, db, recordTable); err != nil || !ok {
 		return err
 	}
-	var last int64
+	var last sql.NullInt64
 	err := func() error {
 		tx, err := begin(ctx, db)
 		if err != nil {
@@ -54,38 +57,47 @@ func Stop(ctx context.Context, db *sql.DB, table string) error {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM main.`+recordTable+` WHERE name = ?1`, low); err != nil {
+		rec, err := readRecord(ctx, tx, low)
+		if err != nil || rec == nil {
 			return err
 		}
-		ok, err := hasTable(ctx, tx, queuewatch.Table)
-		if err != nil {
-			return err
-		}
-		if ok {
-			// Of the whole table: the last row, found at once, where max(id)
-			// of the queue reads each row of it in an index while it holds
-			// the write lock. The IDs are AUTOINCREMENT, and no change of
-			// the table comes after the triggers are dropped: those after
-			// it are of a New after this Stop.
-			var id sql.NullInt64
-			if err := tx.QueryRowContext(ctx, `SELECT max(id) FROM main.`+queuewatch.Table).Scan(&id); err != nil {
+		if !rec.stopping.Valid {
+			// Of the whole table: the last row, found at once, where
+			// max(id) of the queue reads each row of it in an index while
+			// it holds the write lock. The IDs are AUTOINCREMENT, and no
+			// change of the table comes after the triggers are dropped:
+			// those after it are of a New after this Stop.
+			if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM main.`+queuewatch.Table).Scan(&rec.stopping); err != nil {
 				return err
 			}
-			last = id.Int64
+			if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET stopping = ?2 WHERE name = ?1`, low, rec.stopping); err != nil {
+				return err
+			}
 		}
+		last = rec.stopping
 		return tx.Commit()
 	}()
+	if err == nil && last.Valid {
+		err = finishStop(ctx, db, low, last.Int64)
+	}
 	if err != nil {
 		return fmt.Errorf("watcher: Stop(%q): %w", table, err)
 	}
-	for last > 0 {
+	return nil
+}
+
+// finishStop deletes the changes of a table stopping, whose name in lower
+// case is low, up to the ID last, a batch at a time, and then its record,
+// unless a New watches the table again by then.
+func finishStop(ctx context.Context, db *sql.DB, low string, last int64) error {
+	for {
 		if stopHook != nil {
 			stopHook()
 		}
 		res, err := db.ExecContext(ctx, `DELETE FROM main.`+queuewatch.Table+` WHERE id IN (
 			SELECT id FROM main.`+queuewatch.Table+` WHERE queue = ?1 AND id <= ?2 LIMIT ?3)`, queueName(low), last, stopBatch)
 		if err != nil {
-			return fmt.Errorf("watcher: Stop(%q): deleting the changes: %w", table, err)
+			return fmt.Errorf("deleting the changes: %w", err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
@@ -95,7 +107,8 @@ func Stop(ctx context.Context, db *sql.DB, table string) error {
 			break
 		}
 	}
-	return nil
+	_, err := db.ExecContext(ctx, `DELETE FROM main.`+recordTable+` WHERE name = ?1 AND stopping = ?2`, low, last)
+	return err
 }
 
 // stopHook, when set by a test, is called before each batch Stop deletes.
@@ -122,6 +135,10 @@ type TableStats struct {
 	// after a migration, until a Run gave it to OnError: the zero time
 	// when no such gap waits to be told.
 	MissedAt time.Time
+	// Stopping says Stop dropped the triggers of the table and did not
+	// delete all its changes yet, as when it stopped part way. Stop again,
+	// or New, ends it.
+	Stopping bool
 	// OldestWait is how long the change that came due first has waited to
 	// be handed out, 0 when none waits. When it grows, no Run handles the
 	// table, or not as fast as the changes come.
@@ -155,7 +172,7 @@ func stats(ctx context.Context, db *sql.DB, low string, rec *record) (TableStats
 	if err != nil {
 		return TableStats{}, err
 	}
-	out := TableStats{Table: rec.table, Since: rec.since, Expired: rec.expired, MissedAt: rec.missedAt}
+	out := TableStats{Table: rec.table, Since: rec.since, Expired: rec.expired, MissedAt: rec.missedAt, Stopping: rec.stopping.Valid}
 	for _, s := range subs {
 		out.Waiting += s.Waiting
 		out.Delayed += s.Delayed
@@ -216,8 +233,11 @@ func watched(ctx context.Context, db *sql.DB, table string) (*queue.Queue, error
 	if err != nil {
 		return nil, err
 	}
-	if rec == nil {
+	switch {
+	case rec == nil:
 		return nil, notWatched(table)
+	case rec.stopping.Valid:
+		return nil, fmt.Errorf("watcher: table %q is stopping: Stop deletes its changes", table)
 	}
 	return openQueue(ctx, db, low)
 }

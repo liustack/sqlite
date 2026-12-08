@@ -164,34 +164,64 @@ func New(ctx context.Context, db *sql.DB, table string, opts ...Option) (*Watche
 		return nil, errors.New("watcher: New with no table")
 	}
 	w := &Watcher{db: db, table: table, low: lower(table)}
+	for try := 0; ; try++ {
+		err := w.install(ctx, cfg)
+		var st *stoppingError
+		switch {
+		case err == nil:
+			return w, nil
+		case !errors.As(err, &st) || try == 1:
+			return nil, err
+		}
+		// What a Stop left: its changes are not this New's.
+		if err := finishStop(ctx, db, w.low, st.last); err != nil {
+			return nil, fmt.Errorf("watcher: New(%q): ending a Stop: %w", table, err)
+		}
+	}
+}
+
+// stoppingError is the error of a table Stop did not end.
+type stoppingError struct{ last int64 }
+
+func (e *stoppingError) Error() string { return "watcher: the table is stopping" }
+
+// install does the work of New with cfg.
+func (w *Watcher) install(ctx context.Context, cfg config) error {
+	db, table := w.db, w.table
 	s, err := readState(ctx, db, w.low, table)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if s.rec != nil && s.rec.stopping.Valid {
+		return &stoppingError{s.rec.stopping.Int64}
 	}
 	if s.tbl == nil {
-		return nil, w.gone(ctx, s)
+		return w.gone(ctx, s)
 	}
 	if err := cfg.resolve(s.tbl); err != nil {
-		return nil, err
+		return err
 	}
 	want, err := wanted(w.low, s.tbl, &cfg)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Before the triggers: they write to the table of the queues.
 	if w.q, err = openQueue(ctx, db, w.low); err != nil {
-		return nil, err
+		return err
 	}
 	if s.matches(want, &cfg) {
-		return w, nil
+		return nil
 	}
 	if len(s.missing(w.low)) > 0 {
 		if err := noteMissed(ctx, db, w.low); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	err = w.write(ctx, func(tx *sql.Tx, s *state) error {
-		if s.tbl == nil {
+		switch {
+		case s.rec != nil && s.rec.stopping.Valid:
+			return &stoppingError{s.rec.stopping.Int64}
+		case s.tbl == nil:
 			return errNoTable
 		}
 		if err := cfg.resolve(s.tbl); err != nil {
@@ -206,9 +236,9 @@ func New(ctx context.Context, db *sql.DB, table string, opts ...Option) (*Watche
 		}
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return w, nil
+	return nil
 }
 
 // normalize checks the options and puts them in one order.
@@ -503,7 +533,7 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 		return nil, err
 	}
 	switch {
-	case s.rec == nil:
+	case s.rec == nil || s.rec.stopping.Valid:
 		return nil, fmt.Errorf("%w (table %q)", ErrStopped, w.table)
 	case s.tbl == nil:
 		return nil, w.gone(ctx, s)
@@ -524,7 +554,7 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 	}
 	err = w.write(ctx, func(tx *sql.Tx, s *state) error {
 		switch {
-		case s.rec == nil:
+		case s.rec == nil || s.rec.stopping.Valid:
 			return fmt.Errorf("%w (table %q)", ErrStopped, w.table)
 		case s.tbl == nil:
 			return errNoTable
@@ -540,7 +570,7 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 		return nil, err
 	}
 	rec, err := readRecord(ctx, w.db, w.low)
-	if err == nil && rec == nil {
+	if err == nil && (rec == nil || rec.stopping.Valid) {
 		err = fmt.Errorf("%w (table %q)", ErrStopped, w.table)
 	}
 	return rec, err
