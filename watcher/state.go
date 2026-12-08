@@ -255,37 +255,64 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 			return nil, err
 		}
 	}
-	if err := check(ctx, tx, s.tbl, cfg); err != nil {
+	if err := check(ctx, tx, low, s.tbl, cfg); err != nil {
 		return nil, err
 	}
 	return missing, nil
 }
 
-// check prepares, in tx, a statement that compiles the trigger of each op
-// of cfg on t, so that an error in When fails New, and checks that the
-// triggers call no function but SQLite's own: another program that writes
-// the table, which has no function of this one, would fail.
-func check(ctx context.Context, tx *sql.Tx, t *table, cfg *config) error {
-	own, err := builtins(ctx, tx)
-	if err != nil {
-		return err
-	}
+// check makes SQLite compile, in tx, the trigger of each op of cfg on t,
+// whose name in lower case is low, with a statement that writes nothing:
+// an error in When fails New. And it checks that the When adds nothing
+// that another program writing the table would lack: a function, a
+// collation or a module of virtual tables of this program. What the table
+// needs of them itself, as a generated column or a trigger of the program
+// that calls a function of it, it needs without the When too: so the
+// check compares the statement with the trigger made without the When, and
+// leaves the trigger as cfg has it.
+func check(ctx context.Context, tx *sql.Tx, low string, t *table, cfg *config) error {
+	bare := *cfg
+	bare.When = ""
 	for _, op := range cfg.Ops {
 		p, err := probe(t, cfg, op)
 		if err != nil {
 			return err
 		}
-		calls, err := functions(ctx, tx, p)
+		if cfg.When == "" {
+			if _, err := depsOf(ctx, tx, p); err != nil {
+				return fmt.Errorf("watcher: the trigger of %s on table %q does not compile: %w", op, t.name, err)
+			}
+			continue
+		}
+		without, err := swap(ctx, tx, low, t, &bare, op, p)
+		if err != nil {
+			return fmt.Errorf("watcher: the trigger of %s on table %q does not compile: %w", op, t.name, err)
+		}
+		with, err := swap(ctx, tx, low, t, cfg, op, p)
 		if err != nil {
 			return fmt.Errorf("watcher: the trigger of %s on table %q does not compile (When?): %w", op, t.name, err)
 		}
-		for _, f := range calls {
-			if !own[f] {
-				return fmt.Errorf("watcher: the trigger of %s on table %q calls %s(), which is not a function of SQLite's own: another program that writes the table would fail without it", op, t.name, f)
-			}
+		if err := added(ctx, tx, with, without, fmt.Sprintf("the When of the trigger of %s on table %q", op, t.name)); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// swap makes the trigger of op on t that cfg says, in place of the one
+// there, and gives what the probe p needs then.
+func swap(ctx context.Context, tx *sql.Tx, low string, t *table, cfg *config, op Op, p string) (deps, error) {
+	s, err := triggerSQL(low, t, cfg, op)
+	if err != nil {
+		return deps{}, err
+	}
+	if _, err := tx.ExecContext(ctx, "DROP TRIGGER IF EXISTS main."+ident(triggerName(low, op))); err != nil {
+		return deps{}, err
+	}
+	if _, err := tx.ExecContext(ctx, s); err != nil {
+		return deps{}, err
+	}
+	return depsOf(ctx, tx, p)
 }
 
 // str gives a TEXT column as a string, "" for others.
@@ -297,66 +324,4 @@ func str(v any) string {
 		return string(v)
 	}
 	return ""
-}
-
-// builtins gives the names, in lower case, of SQLite's own functions that
-// no function of the program replaced.
-func builtins(ctx context.Context, q querier) (map[string]bool, error) {
-	rows, err := q.QueryContext(ctx, `SELECT name, max(builtin), min(builtin) FROM pragma_function_list GROUP BY name`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]bool{}
-	for rows.Next() {
-		var name string
-		var most, least int
-		if err := rows.Scan(&name, &most, &least); err != nil {
-			return nil, err
-		}
-		if most == 1 && least == 1 {
-			out[lower(name)] = true
-		}
-	}
-	return out, rows.Err()
-}
-
-// functions gives the names, in lower case, of the functions a statement
-// calls, its triggers included: EXPLAIN lists the programs of the triggers
-// after the statement's own, and the opcodes that call a function name it
-// in P4, as name(arguments).
-func functions(ctx context.Context, q querier, stmt string) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `EXPLAIN `+stmt)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	vals := make([]any, len(cols))
-	ptrs := make([]any, len(cols))
-	for i := range vals {
-		ptrs[i] = &vals[i]
-	}
-	var out []string
-	for rows.Next() {
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
-		}
-		switch str(vals[1]) {
-		case "Function", "PureFunc", "AggStep", "AggStep1", "AggFinal", "AggValue", "AggInverse":
-		default:
-			continue
-		}
-		p4 := str(vals[5])
-		if i := strings.IndexByte(p4, '('); i > 0 {
-			name := lower(p4[:i])
-			if !slices.Contains(out, name) {
-				out = append(out, name)
-			}
-		}
-	}
-	return out, rows.Err()
 }

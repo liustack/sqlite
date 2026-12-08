@@ -243,16 +243,17 @@ func TestNewGoFunction(t *testing.T) {
 		return args[0], nil
 	}, sqlite.Deterministic))
 	mustExec(t, db, `CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL, status TEXT)`)
-	for _, when := range []string{"cents(NEW.total) > 0", "lower(NEW.status) = 'x'", "(SELECT cents(1)) = 1"} {
+	for _, when := range []string{"cents(NEW.total) > 0", "(SELECT cents(1)) = 1"} {
 		_, err := New(t.Context(), db, "orders", On(Insert), When(when))
-		if err == nil || !strings.Contains(err.Error(), "not a function of SQLite's own") {
+		if err == nil || !strings.Contains(err.Error(), "another program") {
 			t.Errorf("When(%q): %v, want an error that says it calls a function of the program", when, err)
 		}
 	}
 	if n := count(t, db, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'`); n != 0 {
 		t.Fatalf("%d triggers after New failed", n)
 	}
-	newWatcher(t, db, "orders", On(Insert), When("abs(NEW.total) > 0 AND upper(NEW.status) = 'X'"))
+	// SQLite's own, also one the program replaced: another program has it.
+	newWatcher(t, db, "orders", On(Insert), When("abs(NEW.total) > 0 AND upper(NEW.status) = 'X' AND lower(NEW.status) = 'x'"))
 }
 
 // SQLite does not tell apart the names of a table in other cases of ASCII
