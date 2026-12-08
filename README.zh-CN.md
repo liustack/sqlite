@@ -1,4 +1,4 @@
-<!-- translatedFrom: 04d1f8ae8c4c -->
+<!-- translatedFrom: f2c7508f0260 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -338,6 +338,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 | [复制](docs/replication.zh-CN.md) | 想把数据库复制到 S3、R2 或 MinIO，或者从副本恢复 |
 | [放在数据库里的队列](docs/queue.zh-CN.md) | 想在后台发邮件、调 webhook，失败了自动重试，进程死了也一条不丢 |
 | [队列和 RabbitMQ、BullMQ、honker 对比](docs/queue-compared.zh-CN.md) | 想知道不上 RabbitMQ、不上 Redis，只用数据库里一张表够不够 |
+| [监视一张表的改动](docs/watcher.zh-CN.md) | 想让搜索索引、缓存或别的服务跟一张表保持一致，把它每个提交了的改动交给你的代码，不管是谁写的 |
 | [Laravel for Go](docs/laravel-go.zh-CN.md) | 用 SQLite 做 Laravel for Go 应用，想在里面用这个驱动和它的队列 |
 | [所有核都忙的时候](docs/busy-cores.zh-CN.md) | 读或写偶尔要等几十毫秒以上，或者只在一两个核上跑 |
 | [运行 LLM 或用户写的 SQL](docs/untrusted-sql.zh-CN.md) | 程序要跑 LLM、agent 或用户写的 SQL，或者要打开用户上传的文件 |

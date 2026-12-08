@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **Have each committed change of a table handed to your code, whoever wrote it.** `watcher.New(ctx, db, "orders")` puts triggers on the table, and `w.Run(ctx, handler)` hands each insert, update and delete to the handler, with the primary key and the columns you choose: retried when it fails, and kept in the database while no process runs it. A committed write always has its change and one that did not commit never has, as the trigger writes it in the same statement: writes of other processes and of the `sqlite3` shell too. `watcher.Stop` ends it for good, `watcher.List` finds the tables still watched, and a migration that drops the table and makes it again gets its triggers back, with `watcher.ErrChangesLost` to `OnError`. Queue names that start with `watcher:` are now refused by `queue.New`. See [docs/watcher.md](docs/watcher.md).
+
 ## v0.6.1 (2026-12-07)
 
 - **Find the SQL that makes a slow program slow, while it runs.** `sqlite.TrackSQL(true)` turns on counts per SQL text for every database of the process, with no restart, and `sqlite.SQLStats()` lists each text with its calls, errors, rows, time, the part of that time spent waiting for other writers or in a batch of group commit, and what SQLite did for it (steps of full scans, sorts, rows of automatic indexes, steps of its virtual machine, prepares again). Off, it costs each call one atomic load and allocates nothing. It shows the SQL as the program sent it, so keep it behind authentication. See [docs/sql-stats.md](docs/sql-stats.md).

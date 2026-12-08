@@ -441,7 +441,7 @@ Any number of processes on the same machine that open the database can publish t
 
 ## The tables
 
-The queue stores messages in `_liustack_queue` and subscriptions in `_liustack_queue_subs`, created by `New` on first use. All queues in a database share these tables. `queue.Table("jobs")` chooses other names, here `jobs` and `jobs_subs`. A table name may contain letters, digits and underscores, and must not start with a digit. `New` fails if a table with that name already exists with different columns.
+The queue stores messages in `_liustack_queue` and subscriptions in `_liustack_queue_subs`, created by `New` on first use. All queues in a database share these tables. `queue.Table("jobs")` chooses other names, here `jobs` and `jobs_subs`. A table name may contain letters, digits and underscores, and must not start with a digit. `New` fails if a table with that name already exists with different columns. Queue names that start with `watcher:` are kept for the [watcher](watcher.md) package, whose changes are messages in these tables.
 
 You can read the tables if you like, but change them only through the queue: `Stats`, `Dead`, `Requeue`, `Delete` and `Unsubscribe` do what a program needs. Do not put triggers on them. A trigger that fails a queue statement can leave rows changed that the queue counts as unchanged, and one that waits keeps the queue waiting.
 
