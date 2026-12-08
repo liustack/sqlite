@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 380c4017137c
+translatedFrom: e65cd2105546
 ---
 
 # 放在数据库里的队列
@@ -441,7 +441,7 @@ func publishEvery(ctx context.Context, q *queue.Queue, name string, period time.
 
 ## 这两张表
 
-队列把消息存在表 `_liustack_queue` 里，把订阅存在 `_liustack_queue_subs` 里，第一次用的时候由 `New` 建好。一个数据库的所有队列共用它们。`queue.Table("jobs")` 换成别的名字，这里就是 `jobs` 和 `jobs_subs`。名字只能用字母、数字和下划线，不能以数字开头。如果已经有一张同名但列不一样的表，`New` 会失败。
+队列把消息存在表 `_liustack_queue` 里，把订阅存在 `_liustack_queue_subs` 里，第一次用的时候由 `New` 建好。一个数据库的所有队列共用它们。`queue.Table("jobs")` 换成别的名字，这里就是 `jobs` 和 `jobs_subs`。名字只能用字母、数字和下划线，不能以数字开头。如果已经有一张同名但列不一样的表，`New` 会失败。以 `watcher:` 开头的队列名留给 [watcher](watcher.zh-CN.md) 包用，它的改动就是这两张表里的消息。
 
 这两张表你想读就读，但只通过队列去改：`Stats`、`Dead`、`Requeue`、`Delete` 和 `Unsubscribe` 就够程序用了。不要在这两张表上建触发器：触发器让队列的语句失败时，可能已经改了一些行，队列却当它们没改。触发器要是卡住，队列也跟着等。
 

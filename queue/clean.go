@@ -45,7 +45,7 @@ func (q *Queue) cleanSQL() cleanSQL {
 		// 1 for a hold that ended) that came due by ?6. Up to ?7.
 		stale: `UPDATE ` + t + ` SET state = 3, run_at = ?4, dead_at = ?4, token = 0, error = ?5
 			WHERE id IN (SELECT id` + in + ` AND state = ?3 AND run_at <= ?6 ORDER BY run_at, id LIMIT ?7)`,
-		// Drops the dead messages that died by ?4. Up to ?5.
+		// Drops the dead messages that died by ?4. Up to ?5 (expire).
 		expired: `UPDATE ` + t + ` SET ` + dropRow + `
 			WHERE id IN (SELECT id` + in + ` AND dead_at <= ?4 LIMIT ?5)`,
 		// Drops the dead messages past the newest ?4 of them, the oldest
@@ -239,15 +239,20 @@ func (q *Queue) clean(ctx context.Context) error {
 	due := now.Add(-q.lim.stale).UnixMilli()
 	for _, sub := range have {
 		for _, state := range []int{stateWaiting, stateTaken} {
+			if q.lim.stale == 0 {
+				break // a queue of package watcher
+			}
 			if err := q.batches(ctx, s.stale, q.name, sub, state, now.UnixMilli(), why, due, batch, queuehook.Wake{}); err != nil {
 				return err
 			}
 		}
-		if err := q.batches(ctx, s.expired, q.name, sub, keep, now.Add(-q.lim.deadFor).UnixMilli(), batch); err != nil {
+		if err := q.expire(ctx, s.expired, sub, keep, now.Add(-q.lim.deadFor).UnixMilli()); err != nil {
 			return err
 		}
-		if err := q.batches(ctx, s.over, q.name, sub, keep, q.lim.maxDead, batch); err != nil {
-			return err
+		if q.lim.maxDead > 0 {
+			if err := q.batches(ctx, s.over, q.name, sub, keep, q.lim.maxDead, batch); err != nil {
+				return err
+			}
 		}
 		if err := q.batches(ctx, s.sweep, q.name, sub, now.UnixMilli(), batch); err != nil {
 			return err

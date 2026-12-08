@@ -1,0 +1,234 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package watcher
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Each INSERT, UPDATE and DELETE of a row has a change, with the row after
+// and before it as the change carries it: the primary key if not told
+// otherwise.
+func TestChanges(t *testing.T) {
+	db, _ := openDB(t)
+	w := newWatcher(t, db, "orders")
+	before := time.Now().Add(-time.Second)
+	mustExec(t, db, `INSERT INTO orders (id, status) VALUES (1, 'new')`)
+	mustExec(t, db, `UPDATE orders SET status = 'paid' WHERE id = 1`)
+	mustExec(t, db, `DELETE FROM orders WHERE id = 1`)
+	r := start(t, w, nil)
+	got := r.wait(t, 3)
+	want := []struct {
+		op       Op
+		new, old string
+	}{
+		{Insert, `{"id":1}`, ""},
+		{Update, `{"id":1}`, `{"id":1}`},
+		{Delete, "", `{"id":1}`},
+	}
+	for i, c := range got {
+		if c.Op != want[i].op || string(c.New) != want[i].new || string(c.Old) != want[i].old {
+			t.Errorf("change %d: %v new %s old %s, want %v new %s old %s", i, c.Op, c.New, c.Old, want[i].op, want[i].new, want[i].old)
+		}
+		if c.Attempt != 1 || c.Error != "" || c.At.Before(before) || c.At.After(time.Now()) {
+			t.Errorf("change %d: attempt %d, error %q, at %v", i, c.Attempt, c.Error, c.At)
+		}
+	}
+	if err := r.stop(t); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run returned %v, want the error of its context", err)
+	}
+	if n := pending(t, db, "orders"); n != 0 {
+		t.Fatalf("%d changes left after they were handled", n)
+	}
+}
+
+// A write commits with its changes, and a write that does not commit has
+// none: a transaction rolled back, a statement that fails, the rows of a
+// statement that fails part way, and what a ROLLBACK TO undoes.
+func TestCommitOrNothing(t *testing.T) {
+	db, _ := openDB(t)
+	mustExec(t, db, `CREATE TABLE nope (id INTEGER PRIMARY KEY)`)
+	w := newWatcher(t, db, "orders")
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, tx, `INSERT INTO orders (id) VALUES (100)`)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	mustExec(t, db, `INSERT INTO orders (id) VALUES (1)`)
+	if _, err := db.Exec(`INSERT INTO orders (id) VALUES (1)`); err == nil {
+		t.Fatal("a second row with id 1")
+	}
+	// The first row goes in before the second fails: the statement takes
+	// back both.
+	if _, err := db.Exec(`INSERT INTO orders (id) VALUES (101), (1)`); err == nil {
+		t.Fatal("a second row with id 1")
+	}
+
+	tx, err = db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, tx, `INSERT INTO orders (id) VALUES (2)`)
+	mustExec(t, tx, `SAVEPOINT s`)
+	mustExec(t, tx, `INSERT INTO orders (id) VALUES (102)`)
+	mustExec(t, tx, `UPDATE orders SET status = 'x' WHERE id = 1`)
+	mustExec(t, tx, `ROLLBACK TO s`)
+	mustExec(t, tx, `INSERT INTO orders (id) VALUES (3)`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only the changes of committed rows are in the queue, before a Run
+	// takes any.
+	if n := pending(t, db, "orders"); n != 3 {
+		t.Fatalf("%d changes in the queue, want 3", n)
+	}
+	r := start(t, w, nil)
+	if got := r.wait(t, 3); len(got) != 3 || !slices.Equal(ids(t, got), []int64{1, 2, 3}) || got[0].Op != Insert {
+		t.Fatalf("changes of rows %v, want those of 1, 2 and 3", ids(t, got))
+	}
+}
+
+// Writes of many goroutines at once, each on its own, have a change each,
+// and those that fail beside them none: when the driver merges them into
+// one transaction (group commit), a statement that fails is rolled back
+// alone, its change with it.
+func TestConcurrentWrites(t *testing.T) {
+	db, _ := openDB(t)
+	w := newWatcher(t, db, "orders")
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			for i := range 50 {
+				if _, err := db.Exec(`INSERT INTO orders (id, status) VALUES (?, 'new')`, g*1000+i); err != nil {
+					t.Error(err)
+					return
+				}
+				// The row is there: this one fails after it wrote the first.
+				if _, err := db.Exec(`INSERT INTO orders (id, status) VALUES (?, 'dup'), (?, 'dup')`, g*1000+i+500, g*1000+i); err == nil {
+					t.Error("a second row with one id")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if n := pending(t, db, "orders"); n != 800 {
+		t.Fatalf("%d changes for 800 rows", n)
+	}
+	r := start(t, w, nil, Workers(8))
+	got := ids(t, r.wait(t, 800))
+	slices.Sort(got)
+	if len(slices.Compact(got)) != 800 {
+		t.Fatalf("%d rows among the changes, want 800", len(slices.Compact(got)))
+	}
+}
+
+// Rows another process writes, with the driver or the sqlite3 shell, have
+// their changes.
+func TestOtherProcess(t *testing.T) {
+	db, path := openDB(t)
+	w := newWatcher(t, db, "orders")
+	r := start(t, w, nil)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"=insert", dbEnv+"="+path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the other process: %v: %s", err, out)
+	}
+	got := ids(t, r.wait(t, 50))
+	if got[0] != 1000 || got[49] != 1049 {
+		t.Fatalf("changes of rows %v", got)
+	}
+
+	shell := os.Getenv("SQLITE3")
+	if shell == "" {
+		if shell, err = exec.LookPath("sqlite3"); err != nil {
+			t.Skip("no sqlite3 shell on PATH, and SQLITE3 is not set")
+		}
+	}
+	var script strings.Builder
+	script.WriteString(".timeout 60000\n")
+	for i := 2000; i < 2020; i++ {
+		fmt.Fprintf(&script, "INSERT INTO orders (id, status, data, total) VALUES (%d, 'shell', x'00ff', 1e999);\n", i)
+	}
+	script.WriteString("UPDATE orders SET status = 'done' WHERE id = 2000;\nDELETE FROM orders WHERE id = 2001;\n")
+	sh := exec.Command(shell, "-bail", path)
+	sh.Stdin = strings.NewReader(script.String())
+	if out, err := sh.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3: %v: %s", err, out)
+	}
+	got = ids(t, r.wait(t, 72)[50:])
+	if len(got) != 22 || got[0] != 2000 || got[19] != 2019 || got[20] != 2000 || got[21] != 2001 {
+		t.Fatalf("changes of rows %v from the shell", got)
+	}
+}
+
+// Values and the types Blob and Real decode what JSON has no way to say: a
+// BLOB, a REAL that is infinite, and an integer past 2^53. A TEXT that looks
+// like the encoding of a BLOB stays TEXT. A BLOB may be the primary key.
+func TestValues(t *testing.T) {
+	db, _ := openDB(t)
+	mustExec(t, db, `CREATE TABLE files (k BLOB PRIMARY KEY, data BLOB, n INTEGER, r REAL, s TEXT, j TEXT) WITHOUT ROWID`)
+	w := newWatcher(t, db, "files", Columns("data", "n", "r", "s", "j"))
+	big := int64(1<<53 + 1)
+	mustExec(t, db, `INSERT INTO files VALUES (x'0001ff', x'', ?, 1e999, '{"$blob":"00"}', '{"a":1}')`, big)
+	mustExec(t, db, `INSERT INTO files VALUES (x'02', NULL, -1, -1e999, 'é', NULL)`)
+	mustExec(t, db, `INSERT INTO files VALUES (x'03', x'7b7d', 0, 1.5, '', '')`)
+	r := start(t, w, nil)
+	got := r.wait(t, 3)
+
+	v := values(t, got[0].New)
+	if !bytes.Equal(v["k"].([]byte), []byte{0, 1, 0xff}) || len(v["data"].([]byte)) != 0 || v["n"] != big ||
+		v["r"] != math.Inf(1) || v["s"] != `{"$blob":"00"}` || v["j"] != `{"a":1}` {
+		t.Errorf("values %#v", v)
+	}
+	v = values(t, got[1].New)
+	if v["data"] != nil || v["n"] != int64(-1) || v["r"] != math.Inf(-1) || v["s"] != "é" || v["j"] != nil {
+		t.Errorf("values %#v", v)
+	}
+	var row struct {
+		K    Blob
+		Data Blob
+		N    int64
+		R    Real
+		S    string
+	}
+	for i, want := range []struct {
+		k, data []byte
+		r       float64
+	}{{[]byte{0, 1, 0xff}, []byte{}, math.Inf(1)}, {[]byte{2}, nil, math.Inf(-1)}, {[]byte{3}, []byte("{}"), 1.5}} {
+		row.Data = []byte("before")
+		if err := jsonUnmarshal(got[i].New, &row); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(row.K, want.k) || !bytes.Equal(row.Data, want.data) || (row.Data == nil) != (want.data == nil) || float64(row.R) != want.r {
+			t.Errorf("change %d decoded %+v", i, row)
+		}
+	}
+	if err := jsonUnmarshal([]byte(`{"k":"AAE="}`), &row); err == nil {
+		t.Error("a Blob decoded base64")
+	}
+}
