@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package queue
+package procstat
 
 import (
 	"os"
@@ -22,10 +22,10 @@ type rusageInfoV4 struct {
 	runnableTime         uint64
 }
 
-// processWait is how long the threads of the process were ready to run and
+// Wait is how long the threads of the process were ready to run and
 // waited for a CPU so far, all of them together, as the system counts it
 // (proc_pid_rusage, RUSAGE_INFO_V4).
-func processWait() (time.Duration, error) {
+func Wait() (time.Duration, error) {
 	var ri rusageInfoV4
 	var ru syscall.Rusage
 	// proc_info(PROC_INFO_CALL_PIDRUSAGE, pid, RUSAGE_INFO_V4, 0, &ri, 0)

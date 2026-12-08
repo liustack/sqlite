@@ -15,12 +15,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/internal/procstat"
 )
 
-// cpuTime is processCPU, failing t when it fails.
+// cpuTime is procstat.CPU, failing t when it fails.
 func cpuTime(t *testing.T) time.Duration {
 	t.Helper()
-	d, err := processCPU()
+	d, err := procstat.CPU()
 	if err != nil {
 		t.Fatal(err)
 	}

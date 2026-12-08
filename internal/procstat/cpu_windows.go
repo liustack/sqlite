@@ -3,16 +3,16 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package queue
+package procstat
 
 import (
 	"syscall"
 	"time"
 )
 
-// processCPU is the CPU time the process used so far, in user and kernel
+// CPU is the CPU time the process used so far, in user and kernel
 // mode.
-func processCPU() (time.Duration, error) {
+func CPU() (time.Duration, error) {
 	h, err := syscall.GetCurrentProcess()
 	if err != nil {
 		return 0, err
@@ -28,6 +28,6 @@ func processCPU() (time.Duration, error) {
 	return span(kernel) + span(user), nil
 }
 
-// processWait is how long the threads of the process waited for a CPU, -1:
+// Wait is how long the threads of the process waited for a CPU, -1:
 // windows does not say.
-func processWait() (time.Duration, error) { return -1, nil }
+func Wait() (time.Duration, error) { return -1, nil }
