@@ -174,11 +174,16 @@ func TestFileWALConcurrent(t *testing.T) {
 }
 
 // Only DML that changes main and touches nothing of its own connection is
-// mergeable.
+// mergeable. A write of a trigger of the main schema is, on a connection
+// with no temporary trigger, unless the trigger reads what only its
+// connection has.
 func TestMergeable(t *testing.T) {
 	c := open(t, filepath.Join(t.TempDir(), "t.db"))
-	if err := c.Exec("CREATE TABLE t(a, b); CREATE TEMP TABLE tt(a); CREATE TABLE trig(a); " +
-		"CREATE TRIGGER tr AFTER INSERT ON trig BEGIN INSERT INTO t VALUES (new.a, 0); END"); err != nil {
+	if err := c.Exec("CREATE TABLE t(a, b); CREATE TEMP TABLE tt(a); CREATE TABLE trig(a); CREATE TABLE lir(a); " +
+		"CREATE TRIGGER tr AFTER INSERT ON trig BEGIN INSERT INTO t VALUES (new.a, 0); END; " +
+		"CREATE TRIGGER tl AFTER INSERT ON lir BEGIN INSERT INTO t VALUES (new.a, last_insert_rowid()); END; " +
+		"CREATE VIEW v AS SELECT a, b FROM t; " +
+		"CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES (new.a, new.b); END"); err != nil {
 		t.Fatal(err)
 	}
 	for sql, want := range map[string]bool{
@@ -191,7 +196,9 @@ func TestMergeable(t *testing.T) {
 		"INSERT INTO tt VALUES (1)":                                  false,
 		"INSERT INTO t SELECT a, 0 FROM tt":                          false,
 		"INSERT INTO t VALUES (last_insert_rowid(), 0)":              false,
-		"INSERT INTO trig VALUES (1)":                                false,
+		"INSERT INTO trig VALUES (1)":                                true,
+		"INSERT INTO lir VALUES (1)":                                 false,
+		"INSERT INTO v VALUES (1, 2)":                                true,
 		"CREATE TABLE u(a)":                                          false,
 		"PRAGMA user_version = 3":                                    false,
 		"BEGIN":                                                      false,
@@ -205,6 +212,25 @@ func TestMergeable(t *testing.T) {
 		}
 		if got := s.Mergeable(); got != want {
 			t.Errorf("%s: mergeable %v", sql, got)
+		}
+		s.Finalize()
+	}
+	// A temporary trigger, here of the name of one of main and on another
+	// table: a trigger that fires may be one of the connection's own.
+	if err := c.Exec("CREATE TEMP TRIGGER tr AFTER INSERT ON main.lir BEGIN SELECT 1; END"); err != nil {
+		t.Fatal(err)
+	}
+	for sql, want := range map[string]bool{
+		"INSERT INTO t VALUES (1, 2)": true,
+		"INSERT INTO trig VALUES (1)": false,
+		"INSERT INTO v VALUES (1, 2)": false,
+	} {
+		s, _, err := c.Prepare(sql)
+		if err != nil {
+			t.Fatal(sql, err)
+		}
+		if got := s.Mergeable(); got != want {
+			t.Errorf("with a temporary trigger, %s: mergeable %v", sql, got)
 		}
 		s.Finalize()
 	}

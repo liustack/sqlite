@@ -25667,7 +25667,7 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	WORD $0x54000229
 	WORD $0xb90026a8
 	WORD $0x7100099f
-	WORD $0x5400044a
+	WORD $0x5400050a
 	WORD $0xf94002d5
 	WORD $0xb4000a75
 	WORD $0xf940f2a8
@@ -25675,7 +25675,7 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	WORD $0x540009c2
 	WORD $0xf940eaa8
 	WORD $0xeb0802df
-	WORD $0x540008a3
+	WORD $0x54000343
 	WORD $0xf940e6a8
 	WORD $0xf900e6b6
 	WORD $0xf90002c8
@@ -25701,6 +25701,12 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	WORD $0xf900e6a9
 	WORD $0xf9000128
 	WORD $0x17ffffde
+	WORD $0xf940eea8
+	WORD $0xeb0802df
+	WORD $0x540005e3
+	WORD $0xf940dea8
+	WORD $0xf900deb6
+	WORD $0x17ffffe4
 	WORD $0x910062ca
 	WORD $0x5280004b
 	WORD $0xf8408555
@@ -25711,13 +25717,13 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	WORD $0x51000508
 	WORD $0xb90026a8
 	WORD $0xeb2cc17f
-	WORD $0x54fffaaa
+	WORD $0x54fff9ea
 	WORD $0x92679a88
 	WORD $0xf940c109
 	WORD $0xd1000529
 	WORD $0xf100013f
 	WORD $0xf900c109
-	WORD $0x54000d2d
+	WORD $0x54000c6d
 	WORD $0x9100056b
 	WORD $0x17fffff0
 	WORD $0xa902abeb
@@ -25731,25 +25737,19 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	WORD $0xf94027f4
 	WORD $0xf9401ff6
 	WORD $0xf9400d55
-	WORD $0xb4000835
+	WORD $0xb4000775
 	WORD $0xf940f2a8
 	WORD $0xeb08015f
-	WORD $0x54000782
+	WORD $0x540006c2
 	WORD $0xf940eaa8
 	WORD $0xeb08015f
-	WORD $0x54000663
+	WORD $0x540005a3
 	WORD $0xf940e6a8
 	WORD $0xf900e6aa
 	WORD $0xf9000148
 	WORD $0xa942abeb
 	WORD $0xb9400acc
 	WORD $0x17ffffdf
-	WORD $0xf940eea8
-	WORD $0xeb0802df
-	WORD $0x54000083
-	WORD $0xf940dea8
-	WORD $0xf900deb6
-	WORD $0x17ffffb9
 	WORD $0xf9417ea8
 	WORD $0xb5000768
 	MOVD $·engine_rodata+3600(SB), R9
@@ -25791,7 +25791,7 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	WORD $0x54000083
 	WORD $0xf940dea8
 	WORD $0xf900deaa
-	WORD $0x17ffffcb
+	WORD $0x17ffffd1
 	WORD $0xf9417ea8
 	WORD $0xb50004c8
 	MOVD $·engine_rodata+3600(SB), R9
@@ -25806,7 +25806,7 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	CALL (R9)
 	WORD $0xf94027f4
 	WORD $0xf9401ff6
-	WORD $0x17ffffbc
+	WORD $0x17ffffc2
 	WORD $0xf90007f4
 	WORD $0xf9000bf5
 	WORD $0xf9000ff6
@@ -25829,7 +25829,7 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	WORD $0xb94023ec
 	WORD $0xf94027f4
 	WORD $0xf9401ff6
-	WORD $0x17ffff8e
+	WORD $0x17ffff94
 	WORD $0xf94027f4
 	WORD $0xaa0a03f6
 	WORD $0xf90007f4
@@ -25940,7 +25940,7 @@ TEXT ·jsonCacheDeleteGeneric(SB), $72-16
 	MOVD $·engine_rodata+4040(SB), R8
 	WORD $0xf9401ff6
 	WORD $0xf9400115
-	WORD $0xb4ffe4b5
+	WORD $0xb4ffe575
 	MOVD $·engine_rodata+3600(SB), R8
 	WORD $0xf94027f4
 	WORD $0xf9404908

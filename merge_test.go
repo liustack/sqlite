@@ -1453,17 +1453,37 @@ func TestMergeAfterSchemaChange(t *testing.T) {
 	if wl.stats.merged.Load() == m0 {
 		t.Fatal("nothing merged before the change")
 	}
-	// A write from a trigger never merges.
-	mExec(t, other, `CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x); END`)
+	// A trigger that reads a count of its connection does not merge.
+	mExec(t, other, `CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (changes()); END`)
 	m0 = wl.stats.merged.Load()
 	queue(t, other, n, insert)
 	if m := wl.stats.merged.Load() - m0; m != 0 {
-		t.Errorf("%d inserts with a trigger merged", m)
+		t.Errorf("%d inserts with a trigger that reads changes() merged", m)
 	}
 	if got := mCount(t, db, `SELECT count(*) FROM log`); got != n {
 		t.Errorf("%d rows in log, want %d", got, n)
 	}
-	// Without it again, they merge again.
+	// One that writes only what the statement gives it merges. A
+	// connection sorts a statement under the schema it last read, which a
+	// change of another connection leaves old until it next runs one: the
+	// first round may run alone.
+	mExec(t, other, `DROP TRIGGER tr; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x); END`)
+	queue(t, other, n, insert)
+	m0 = wl.stats.merged.Load()
+	queue(t, other, n, insert)
+	if m := wl.stats.merged.Load() - m0; m != n {
+		t.Errorf("%d of %d inserts with a trigger that writes merged", m, n)
+	}
+	if got := mCount(t, db, `SELECT count(*) FROM log`); got != 3*n {
+		t.Errorf("%d rows in log, want %d", got, 3*n)
+	}
+	// The first again: they no longer merge, and merge again without it.
+	mExec(t, other, `DROP TRIGGER tr; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (changes()); END`)
+	m0 = wl.stats.merged.Load()
+	queue(t, other, n, insert)
+	if m := wl.stats.merged.Load() - m0; m != 0 {
+		t.Errorf("%d inserts merged after the trigger read changes() again", m)
+	}
 	mExec(t, other, `DROP TRIGGER tr`)
 	m0 = wl.stats.merged.Load()
 	queue(t, other, n, insert)

@@ -5,7 +5,7 @@ read_when:
   - 改 writer.go 的 cached 或 execCached
   - 改 engine/os.c 的 goClassify，或者新加一种会改连接的语句
   - 被问到 Query 为什么比别的驱动快，或者缓存会不会读到旧的东西
-translatedFrom: 0da8c9b2e3e9
+translatedFrom: 9e8bc6aef2b9
 ---
 
 # 语句缓存的规则
@@ -46,7 +46,7 @@ translatedFrom: 0da8c9b2e3e9
 ## 四、留哪些写语句
 
 11. **只有从没改过自己的连接才留写语句。** SQLite 准备写语句时会把一些连接设置编进程序，比如 `foreign_keys` 和 `defer_foreign_keys`，这些设置变了也不一定重新准备。准备过但没执行的 PRAGMA 已经改了设置，`defer_foreign_keys` 则会在每个事务结束时被 SQLite 自动关掉，留下的写语句就可能跳过外键检查。从没改过自己的连接（第 6 条），这些设置从打开时就由 DSN 定死，之后不变。DSN 打开了 `defer_foreign_keys` 的连接、被 SQLite 以只读打开的连接，以及 connector 带 authorizer 或 `LimitVDBEOp` 的连接，都不留写语句。批语句缓存也是同一条规则（第 14 条）。连接一旦准备了会改自己的语句，留下的写语句全部扔掉，之后也不再留。
-12. **写语句缓存只留单条语句的 `Exec`，要求写 main 库且不碰只属于该连接的东西**，也就是合并提交能合并的写（`Mergeable`）。以下情况每次都重新准备：多条语句的 `Exec`、会触发「写东西的触发器」的写、写 temp 库、attach 进来的库或 Go 虚表的写、DDL，以及 PRAGMA（SQLite 每次执行 PRAGMA 都会重新准备）。留下的写语句跑完就放掉文本和 BLOB 参数。在这条连接上被 SQLite 重新准备过的写语句不留，计划看参数的写语句在这里第一次执行时就会这样（`LIMIT ?`、部分索引）。留下的写语句执行出错或被 SQLite 重新准备过就会扔掉，下次调用重新分类（同查询的第 7、8 条）。留满 64 条或连同 SQL 占到 512 KiB 时，扔掉最久没用的那条。超过 64 KiB 的写语句不留，比如 SQL 里写了很多行数据的：它准备的开销和执行比起来很小。
+12. **写语句缓存只留单条语句的 `Exec`，要求写 main 库且不碰只属于该连接的东西**，也就是合并提交能合并的写（`Mergeable`）。触发器写 main 库的写也会留。以下情况每次都重新准备：多条语句的 `Exec`、触发器读了只属于这个连接的东西的写（`last_insert_rowid()`、Go 表）、写 temp 库、attach 进来的库或 Go 虚表的写、DDL，以及 PRAGMA（SQLite 每次执行 PRAGMA 都会重新准备）。留下的写语句跑完就放掉文本和 BLOB 参数。在这条连接上被 SQLite 重新准备过的写语句不留，计划看参数的写语句在这里第一次执行时就会这样（`LIMIT ?`、部分索引）。留下的写语句执行出错或被 SQLite 重新准备过就会扔掉，下次调用重新分类（同查询的第 7、8 条）。留满 64 条或连同 SQL 占到 512 KiB 时，扔掉最久没用的那条。超过 64 KiB 的写语句不留，比如 SQL 里写了很多行数据的：它准备的开销和执行比起来很小。
 13. **`EXPLAIN` 从不留下，而且每次执行前都重新准备**（`stmt.prepareAgain`），调用方的 `*sql.Stmt` 也一样。SQLite 执行 `EXPLAIN` 时不检查 schema，旧程序会列出旧 schema 的计划和已经释放的表名。
 
 ## 五、批语句缓存为什么可以留写语句

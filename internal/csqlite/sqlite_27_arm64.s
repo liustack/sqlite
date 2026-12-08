@@ -26485,7 +26485,7 @@ TEXT ·sqlite3_table_column_metadata_block(SB), $200-24
 	WORD $0x540015c2
 	WORD $0xf940e928
 	WORD $0xeb0802df
-	WORD $0x54001443
+	WORD $0x54001243
 	WORD $0xf940e528
 	WORD $0xf900e536
 	WORD $0xf90002c8
@@ -26537,10 +26537,10 @@ TEXT ·sqlite3_table_column_metadata_block(SB), $200-24
 	WORD $0xf9405fea
 	WORD $0xf9400936
 	WORD $0xb4000176
-	WORD $0xb4000bca
+	WORD $0xb4000c8a
 	WORD $0xf940f148
 	WORD $0xeb0802df
-	WORD $0x54000b22
+	WORD $0x54000be2
 	WORD $0xf940e948
 	WORD $0xeb0802df
 	WORD $0x54000363
@@ -26572,7 +26572,7 @@ TEXT ·sqlite3_table_column_metadata_block(SB), $200-24
 	WORD $0x17ffff98
 	WORD $0xf940ed48
 	WORD $0xeb0802df
-	WORD $0x54000723
+	WORD $0x540007e3
 	WORD $0xf940dd48
 	WORD $0xf900dd56
 	WORD $0x17ffffe3
@@ -26627,11 +26627,17 @@ TEXT ·sqlite3_table_column_metadata_block(SB), $200-24
 	WORD $0xf94047ea
 	WORD $0xf94067f4
 	WORD $0x17ffffe2
+	WORD $0xf940ed28
+	WORD $0xeb0802df
+	WORD $0x540002e3
+	WORD $0xf940dd28
+	WORD $0xf900dd36
+	WORD $0x17ffff6c
 	WORD $0xf9417d48
-	WORD $0xb5004008
+	WORD $0xb5003f48
 	MOVD $·engine_rodata+3600(SB), R10
 	WORD $0xb9400148
-	WORD $0x350041e8
+	WORD $0x35004128
 	WORD $0xf9401548
 	WORD $0x91008134
 	WORD $0xaa1603f5
@@ -26641,13 +26647,7 @@ TEXT ·sqlite3_table_column_metadata_block(SB), $200-24
 	CALL (R9)
 	WORD $0xf94067e9
 	WORD $0xf9405fea
-	WORD $0x17ffff9f
-	WORD $0xf940ed28
-	WORD $0xeb0802df
-	WORD $0x540000e3
-	WORD $0xf940dd28
-	WORD $0xf900dd36
-	WORD $0x17ffff5c
+	WORD $0x17ffff99
 	WORD $0xaa1f03eb
 	WORD $0x2a1f03e8
 	WORD $0x140000ee

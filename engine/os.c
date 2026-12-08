@@ -386,9 +386,9 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    statement is prepared, it sorts it into *flags: GO_WRITES_MAIN when it
    changes a table of the main database, GO_PRIVATE when it is not plain DML
    or touches something only its own connection has (another schema such as
-   temp, a write of a trigger, which may be a temporary one, a table of
-   SQLite's pragma module, or a function that reads the connection's
-   state). The driver merges a statement into another
+   temp, a write of a trigger on a connection that has temporary ones, a
+   table of SQLite's pragma module, or a function that reads the
+   connection's state, also in the body of a trigger). The driver merges a statement into another
    connection's transaction only with GO_WRITES_MAIN and no GO_PRIVATE.
    GO_STATE marks a statement that changes the connection itself (a PRAGMA
    with an argument but the few that set nothing, ATTACH, DETACH, a
@@ -517,6 +517,16 @@ static Parse *goTop(sqlite3 *db) {
   }
 }
 
+/* goTempTriggers says the temp schema of db may hold a trigger. SQLite
+   reads it before it codes a statement that writes (sqlite3Init), and keeps
+   its triggers in trigHash, a temporary trigger on a table of main too.
+   With no temp schema, which SQLite always has once a connection opened,
+   it says yes. Schema and its hash are internal to SQLite, as Parse is. */
+static int goTempTriggers(sqlite3 *db) {
+  Schema *s = db->nDb > 1 ? db->aDb[1].pSchema : 0;
+  return !s || sqliteHashFirst(&s->trigHash) != 0;
+}
+
 /* goReprepare says the statement being parsed on db, or the one it is
    parsed for, is one SQLite prepares again in sqlite3_step after a change
    of the schema (sqlite3Reprepare). */
@@ -529,12 +539,17 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
   case SQLITE_INSERT:
   case SQLITE_UPDATE:
   case SQLITE_DELETE:
-    /* trigger names the trigger a write comes from, which may be a
-       temporary one. For a read it names a view or a common table
-       expression. */
+    /* trigger names the trigger a write comes from. For a read it names a
+       view or a common table expression. A trigger of the main schema is
+       on every connection of the file, and its body names only tables of
+       main. A temporary one is only on the connection that made it, and
+       may have the name of one of main: a write from a trigger merges only
+       on a connection with no temporary trigger at all, whose triggers are
+       then all of main. */
     /* A write to a table of the writable Go module never merges: its
        transaction methods run in Go, outside what a batch can undo. */
-    *flags |= isMain(db) && !trigger && !goWritesGoTable(w->db, a, db) ? GO_WRITES_MAIN : GO_PRIVATE;
+    *flags |= isMain(db) && !(trigger && goTempTriggers(w->db)) && !goWritesGoTable(w->db, a, db) ? GO_WRITES_MAIN
+                                                                                                   : GO_PRIVATE;
     break;
   case SQLITE_READ:
     /* A read with no schema is of a table no column of which is read
