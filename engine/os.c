@@ -427,6 +427,12 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    writer of the process after the statement started to read (it would get
    SQLITE_BUSY at once). */
 #define GO_WRITES 32
+/* GO_WAKES: the statement inserts into the table of a queue of the file,
+   itself or in the body of a trigger (host_queue_table): the host fires the
+   signal of the file as the write ends, which wakes the Consume calls of
+   the queues there. Only an INSERT makes a new message: the queue marks
+   its own writes that make one ready. */
+#define GO_WAKES 64
 
 static int isMain(const char *db) { return db && strcmp(db, "main") == 0; }
 static int isTemp(const char *db) { return db && strcmp(db, "temp") == 0; }
@@ -476,7 +482,10 @@ static int infoPragma(const char *name) {
    words keep a call from it: cleanup is not 0 while the driver rolls back a
    transaction the program left open, whose ROLLBACK the program is not
    asked about (SQLITE_TRANSACTION), and vtab is not 0 while goVtabRead makes
-   the driver's own check. */
+   the driver's own check. queues is not 0 while the file has tables of
+   queues (host_queue_table), and goClassify sets wakes to 1 when a
+   statement it sorts inserts into one (GO_WAKES), also as SQLite prepares a
+   statement again inside sqlite3_step. */
 struct goClassifyWord {
   int flags;
   int merging;
@@ -485,6 +494,8 @@ struct goClassifyWord {
   int ask;
   int cleanup;
   int vtab;
+  int queues;
+  int wakes;
 };
 _Static_assert(__builtin_offsetof(struct goClassifyWord, merging) == 4, "goClassifyWord.merging");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, db) == 8, "goClassifyWord.db");
@@ -492,7 +503,9 @@ _Static_assert(__builtin_offsetof(struct goClassifyWord, guard) == 16, "goClassi
 _Static_assert(__builtin_offsetof(struct goClassifyWord, ask) == 20, "goClassifyWord.ask");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, cleanup) == 24, "goClassifyWord.cleanup");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, vtab) == 28, "goClassifyWord.vtab");
-_Static_assert(sizeof(struct goClassifyWord) == 32, "goClassifyWord");
+_Static_assert(__builtin_offsetof(struct goClassifyWord, queues) == 32, "goClassifyWord.queues");
+_Static_assert(__builtin_offsetof(struct goClassifyWord, wakes) == 36, "goClassifyWord.wakes");
+_Static_assert(sizeof(struct goClassifyWord) == 40, "goClassifyWord");
 #define GO_MERGING 1
 #define GO_REFUSED 2
 
@@ -550,6 +563,10 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
        transaction methods run in Go, outside what a batch can undo. */
     *flags |= isMain(db) && !(trigger && goTempTriggers(w->db)) && !goWritesGoTable(w->db, a, db) ? GO_WRITES_MAIN
                                                                                                    : GO_PRIVATE;
+    if (op == SQLITE_INSERT && w->queues && isMain(db) && a && host_queue_table(a)) {
+      *flags |= GO_WAKES;
+      w->wakes = 1;
+    }
     break;
   case SQLITE_READ:
     /* A read with no schema is of a table no column of which is read

@@ -57,6 +57,8 @@ struct goClassifyWord {
   int ask;
   int cleanup;
   int vtab;
+  int queues;
+  int wakes;
 };
 int go_classify(sqlite3 *db, struct goClassifyWord *w);
 int go_count_rollbacks(sqlite3 *db, unsigned *n);

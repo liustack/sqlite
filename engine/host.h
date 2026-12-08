@@ -64,6 +64,12 @@ void host_func_destroy(long h);
    none: SQLITE_OK, SQLITE_DENY or SQLITE_IGNORE. */
 int host_authorize(int op, const char *a, const char *b, const char *db, const char *trigger);
 
+/* The queues of the file of the connection (package queue): whether table,
+   a table of the main database, keeps the messages of one, in any case of
+   ASCII letters. goClassify asks only while the host says the file has
+   such tables (goClassifyWord.queues). */
+int host_queue_table(const char *table);
+
 /* Collations written in Go: host_collate compares with the Go function of
    handle h. */
 int host_collate(long h, int n1, const void *p1, int n2, const void *p2);

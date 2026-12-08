@@ -451,6 +451,11 @@ int host_authorize(int op, const char *a, const char *b, const char *db, const c
   unused("host_authorize");
   return SQLITE_DENY;
 }
+int host_queue_table(const char *table) {
+  (void)table;
+  unused("host_queue_table");
+  return 0;
+}
 int host_vtab_connect(struct host_vtab_connect_args *a) {
   (void)a;
   unused("host_vtab_connect");
