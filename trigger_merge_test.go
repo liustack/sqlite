@@ -453,10 +453,14 @@ func TestMergeRecursiveTriggers(t *testing.T) {
 }
 
 // Another connection drops and makes the trigger again, in one transaction,
-// while writers merge: each row gets exactly one row of the trigger. A
-// trigger that reads last_insert_rowid() comes and goes too: a statement
-// that SQLite prepares again with it no longer merges, and runs on its own
-// connection.
+// while writers merge, the body switching between one that reads
+// last_insert_rowid() and one that does not. No write is lost or runs
+// twice: each row of t gets exactly one row of the trigger. A row of the
+// trigger that reads last_insert_rowid() holds the rowid of the insert that
+// fired it, merged or not. That a statement SQLite prepares again with a
+// trigger that reads its connection no longer merges is
+// TestMergeAfterSchemaChange: here the merges are only logged, as they
+// depend on when the trigger changes.
 func TestMergeTriggerChangedWhileWriting(t *testing.T) {
 	const writers, each = 8, 150
 	p := mPath(t)
@@ -497,7 +501,10 @@ func TestMergeTriggerChangedWhileWriting(t *testing.T) {
 	if c := mCount(t, db, `SELECT count(*) FROM t WHERE (SELECT count(*) FROM log WHERE log.x = t.x) <> 1`); c != 0 {
 		t.Fatalf("%d rows without exactly one row of the trigger", c)
 	}
-	t.Logf("%d of %d writes merged", mergedNow(t, path)-m0, writers*each)
+	if c := mCount(t, db, `SELECT count(*) FROM log JOIN t ON log.x = t.x WHERE log.op GLOB 'b*' AND log.op <> 'b' || t.id`); c != 0 {
+		t.Fatalf("%d rows of the trigger that reads last_insert_rowid() hold another rowid", c)
+	}
+	t.Logf("%d of %d writes merged, %d fired the trigger that reads last_insert_rowid()", mergedNow(t, path)-m0, writers*each, mCount(t, db, `SELECT count(*) FROM log WHERE op GLOB 'b*'`))
 }
 
 // The sync triggers of an FTS5 table with external content write the FTS5
