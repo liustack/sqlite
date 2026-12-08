@@ -9,7 +9,7 @@ read_when:
 audience: users
 ---
 
-# Which SQL takes the time
+# Find the slow SQL queries in a Go SQLite program
 
 English · [简体中文](sql-stats.zh-CN.md)
 

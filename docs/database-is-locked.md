@@ -12,7 +12,7 @@ audience: users
 
 English · [简体中文](database-is-locked.zh-CN.md)
 
-With this driver, your program's writers wait their turn instead of failing with `database is locked`. The driver sets this up automatically: it opens the database in WAL mode, and transactions take the write lock at `BEGIN`. Your part is to start transactions that only read as read-only and keep write transactions short. This page explains why, and what is left.
+With this driver, your Go program's writers wait their turn instead of failing with `database is locked`. The driver sets this up automatically: it opens the database in WAL mode, and transactions take the write lock at `BEGIN`. Your part is to start transactions that only read as read-only and keep write transactions short. This page explains why, and what is left.
 
 ## Why SQLite says it
 

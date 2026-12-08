@@ -5,7 +5,7 @@ read_when:
   - 要决定是否把数据库拆成多个文件，怎么拆
   - 被问到 SQLite 在一台服务器上能撑到多大
   - 给有多个数据库文件的程序配置复制、队列或备份
-translatedFrom: 21ffff70e0d7
+translatedFrom: 2ef7db5928a3
 ---
 
 # 一个 SQLite 文件写不动了怎么办

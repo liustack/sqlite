@@ -1,5 +1,5 @@
-<!-- translatedFrom: 95922880ce71 -->
-# 架构
+<!-- translatedFrom: dc62ad36b9b2 -->
+# 不用 cgo 的纯 Go SQLite：这个驱动是怎么做的
 
 [English](architecture.md) · 简体中文
 

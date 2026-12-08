@@ -6,10 +6,10 @@ read_when:
   - 被问到驱动能不能让 WAL 保持小
   - 要选 journal_size_limit 或 _wal_limit
 audience: users
-translatedFrom: 392e18974d8e
+translatedFrom: 052a12ee0c64
 ---
 
-# WAL 越涨越大
+# SQLite 的 -wal 文件越涨越大：原因和让它变小的办法
 
 [English](wal-growth.md) · 简体中文
 

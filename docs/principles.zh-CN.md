@@ -4,10 +4,10 @@ read_when:
   - 决定要不要用这个驱动在服务器上跑 SQLite
   - 提一个让驱动更快或更省内存的改动
   - 被问到驱动为什么不做别的驱动做的事（给读让路、等着凑批、让 C 在自己的栈上跑）
-translatedFrom: 59af4662e6b2
+translatedFrom: 4a9140d4b2c2
 ---
 
-# 原则
+# 在生产环境跑 SQLite：这个驱动保证什么
 
 [English](principles.md) · 简体中文
 

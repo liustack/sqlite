@@ -5,14 +5,14 @@ read_when:
   - 想决定要不要改事务开始的方式（_txlock）
   - 要写一个先读后写的事务
   - 被问到 SQLite 能不能承受很多写者同时写
-translatedFrom: eef7f3aadfee
+translatedFrom: 46791f064ff7
 ---
 
 # database is locked
 
 [English](database-is-locked.md) · 简体中文
 
-用这个驱动，你程序里的写者会排队等，不会报 `database is locked`。驱动打开数据库时已经为此设好了：WAL 模式，事务在 `BEGIN` 时就拿写锁。留给你做的是：只读的事务标明只读，写事务尽量短。下面讲为什么，以及还剩哪些情况。
+用这个驱动，你的 Go 程序里的写者会排队等，不会报 `database is locked`。驱动打开数据库时已经为此设好了：WAL 模式，事务在 `BEGIN` 时就拿写锁。留给你做的是：只读的事务标明只读，写事务尽量短。下面讲为什么，以及还剩哪些情况。
 
 ## SQLite 为什么会报这个错
 

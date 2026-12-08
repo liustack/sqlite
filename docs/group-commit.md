@@ -8,7 +8,7 @@ read_when:
 audience: users
 ---
 
-# Group commit
+# Concurrent writes to SQLite in Go: group commit
 
 English · [简体中文](group-commit.zh-CN.md)
 

@@ -6,10 +6,10 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 751ab96914aa
+translatedFrom: 48d8cf5828c4
 ---
 
-# 复制
+# 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
 
 [English](replication.md) · 简体中文
 

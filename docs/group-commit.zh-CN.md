@@ -5,10 +5,10 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: 62c7f37a2823
+translatedFrom: 3e384d26fcfe
 ---
 
-# 合并提交的规则
+# Go 里并发写 SQLite：合并提交
 
 [English](group-commit.md) · 简体中文
 
