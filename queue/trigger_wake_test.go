@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,8 +59,13 @@ func TestConsumeWakesOnTrigger(t *testing.T) {
 					t.Fatal(err)
 				}
 				handled := make(chan time.Time, 64)
+				// The batch holds its handlers until its merges are counted:
+				// the acks of Consume are writes that merge too.
+				var hold sync.RWMutex
 				consume(t, q, func(ctx context.Context, m *Message) error {
 					handled <- time.Now()
+					hold.RLock()
+					hold.RUnlock()
 					return nil
 				}, timed(func(t *timing) { t.poll = time.Hour }))
 				took := func(what string, after time.Time) {
@@ -83,6 +89,18 @@ func TestConsumeWakesOnTrigger(t *testing.T) {
 				// The inserts wait behind a transaction that writes another
 				// table, and its connection runs them in a batch.
 				const n = 8
+				// The acks of the inserts alone are done: no message is left.
+				deadline := time.Now().Add(5 * time.Second)
+				for count(t, db, `SELECT count(*) FROM `+table) != 0 {
+					if time.Now().After(deadline) {
+						t.Fatal("the inserts alone are not acked")
+					}
+					time.Sleep(time.Millisecond)
+				}
+				hold.Lock()
+				var once sync.Once
+				release := func() { once.Do(hold.Unlock) }
+				t.Cleanup(release) // a test that stops lets Consume stop
 				time.Sleep(100 * time.Millisecond)
 				tx, err := db.Begin()
 				if err != nil {
@@ -99,7 +117,7 @@ func TestConsumeWakesOnTrigger(t *testing.T) {
 						errs <- err
 					}()
 				}
-				deadline := time.Now().Add(5 * time.Second)
+				deadline = time.Now().Add(5 * time.Second)
 				for writesOf(t, db).LockWaits-w0.LockWaits < n {
 					if time.Now().After(deadline) {
 						t.Fatal("the inserts do not wait for the write lock")
@@ -115,7 +133,9 @@ func TestConsumeWakesOnTrigger(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if m := writesOf(t, db).Merged - w0.Merged; m != n {
+				m := writesOf(t, db).Merged - w0.Merged
+				release()
+				if m != n {
 					t.Fatalf("%d of %d inserts merged", m, n)
 				}
 				for i := range n {
