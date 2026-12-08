@@ -81,7 +81,7 @@ w, err := watcher.New(ctx, db, "orders",
 )
 ```
 
-- **`When`** is the `WHEN` of a trigger: it may name `NEW` (in an INSERT or UPDATE) and `OLD` (in an UPDATE or DELETE). With `NEW` in it, leave DELETE out with `On`. It may call SQLite's own functions only: another program that writes the table has none of yours, and its writes would fail. `New` fails on an error in it, and changes nothing.
+- **`When`** is the `WHEN` of a trigger: it may name `NEW` (in an INSERT or UPDATE) and `OLD` (in an UPDATE or DELETE). With `NEW` in it, leave DELETE out with `On`. It may add nothing of your program: no function, collation or module of virtual tables given to the driver (`sqlite.WithFunction`, `WithAggregate`, `WithWindow`, `WithCollation`, `WithModule`). Another program that writes the table, such as the `sqlite3` shell, has none of them, and its writes would fail. What the table uses already, in a generated column, a CHECK, an index or a trigger of yours, is fine: such a program needs it anyway. `New` fails on an error in it, and changes nothing.
 - **`New` with the options the table has writes nothing.** With other options it changes the triggers in one transaction, and the last `New` wins. Give every process the same options, from the same code.
 - **The table** must be a table of the main database with a declared primary key. A rowid is no key: `VACUUM` may change it, and a change would name another row. Views, virtual tables and temporary tables are refused.
 
@@ -113,7 +113,7 @@ Any number of processes on the machine can run `Run` on one table, such as two c
 err := watcher.Stop(ctx, db, "orders")
 ```
 
-`Stop` drops the triggers and the record of the table in one transaction, then deletes the changes not handled yet, the dead ones too. It is for good: a `Run` of the table in any process returns `watcher.ErrStopped` within a minute, and makes no trigger again. Stopped part way, as when ctx ends, `Stop` again deletes the rest. A table that is not watched is left alone.
+`Stop` drops the triggers in one transaction, so that a write that commits after it has no change, and marks the table as stopping. Then it deletes the changes not handled yet, the dead ones too, and the record of the table last. It is for good: a `Run` that started before it, in any process, returns `watcher.ErrStopped` within a minute and makes no trigger again, also when `New` has watched the table again since. If `Stop` stops part way, as when ctx ends or the process dies, the table stays stopping: `List` shows it, a `Run` of it returns `watcher.ErrStopped`, and `Stop` again, or `New` of the table, deletes the rest. A table that is not watched is left alone.
 
 A watched table keeps its changes until a handler runs on them. If you remove the code that watches a table and forget `Stop`, they pile up. `watcher.List(ctx, db)` lists every watched table with its backlog, and `watcher.Stats(ctx, db, "orders")` gives one:
 
@@ -124,6 +124,8 @@ A watched table keeps its changes until a handler runs on them. If you remove th
 | `Held` | Changes a handler runs now. |
 | `Dead` | Dead changes. |
 | `Expired` | Dead changes deleted 30 days after they died, since the table was first watched. |
+| `MissedAt` | When the triggers were found gone ([When changes may be lost](#when-changes-may-be-lost)), until a `Run` with `OnError` has told it. The zero time otherwise. |
+| `Stopping` | `Stop` dropped the triggers and has not deleted all the changes yet. `Stop` again, or `New`, ends it. |
 | `OldestWait` | How long the oldest waiting change has waited. When it grows, no `Run` keeps up. |
 
 ## Dead changes
@@ -143,7 +145,7 @@ A dead change that expires is deleted and counted in `Stats().Expired`, and a ru
 
 Two things make the package lose changes, and it tells you of both through `OnError`, with an error that is `watcher.ErrChangesLost`. Then build what you keep in step again from the table.
 
-- **The triggers were gone.** A migration that SQLite's `ALTER TABLE` cannot do makes a new table, copies the rows, drops the old one and renames the new one. Dropping the table drops its triggers, so writes after that have no change. The record of the table says it is watched: the next `Run` check, or `New` as the program starts again, makes the triggers again, and `Run` tells `OnError`.
+- **The triggers were gone.** A migration that SQLite's `ALTER TABLE` cannot do makes a new table, copies the rows, drops the old one and renames the new one. Dropping the table drops its triggers, so writes after that have no change. The record of the table says it is watched: the next `Run` check, or `New` as the program starts again, makes the triggers again. The record keeps when they were found gone until a `Run` with `OnError` has told it, so the news is not lost when `New` made them, or the process died first. `Stats().MissedAt` shows it meanwhile.
 - **Dead changes expired**, 30 days after they died.
 
 A table renamed with `ALTER TABLE ... RENAME TO` takes its triggers with it, which would go on writing its changes under the old name. The package drops them: `New` and `Run` of the old name return an error that says the table may have been renamed. Watch it with `New` under its new name, and `Stop` the old name to remove what is left of it.

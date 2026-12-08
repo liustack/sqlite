@@ -7,7 +7,7 @@ read_when:
   - 迁移重建了或改名了一张被监视的表，或者 OnError 收到了 ErrChangesLost
   - 改 watcher/ 或 internal/queuewatch
 audience: users
-translatedFrom: 447836e9d407
+translatedFrom: 61970a21aa01
 ---
 
 # 监视一张表的改动
@@ -82,7 +82,7 @@ w, err := watcher.New(ctx, db, "orders",
 )
 ```
 
-- **`When`** 就是触发器的 `WHEN`：可以用 `NEW`（INSERT 和 UPDATE 里）和 `OLD`（UPDATE 和 DELETE 里）。里面用了 `NEW`，就用 `On` 把 DELETE 去掉。里面只能调用 SQLite 自带的函数：别的程序写这张表时没有你的函数，它的写入会失败。`When` 写错了，`New` 报错，什么也不改。
+- **`When`** 就是触发器的 `WHEN`：可以用 `NEW`（INSERT 和 UPDATE 里）和 `OLD`（UPDATE 和 DELETE 里）。里面用了 `NEW`，就用 `On` 把 DELETE 去掉。它不能多用你程序里的东西：交给驱动的函数、排序规则、虚拟表模块都不行（`sqlite.WithFunction`、`WithAggregate`、`WithWindow`、`WithCollation`、`WithModule`）。别的程序写这张表时（比如 `sqlite3` 命令行）没有这些，它的写入会失败。表本身已经在用的（生成列、CHECK、索引、你自己的触发器里用到的）可以用：那样的程序本来就得有它们。`When` 写错了，`New` 报错，什么也不改。
 - **`New` 的选项和表现在的一样时，什么都不写。** 选项不一样，它在一个事务里换掉触发器，最后一次 `New` 说了算。所有进程都用同样的选项，出自同一份代码。
 - **表**必须是 main 库里的表，并且声明了主键。rowid 不算主键：`VACUUM` 可能改掉它，改动就指到别的行上去了。视图、虚拟表和临时表都会被拒绝。
 
@@ -114,7 +114,7 @@ w, err := watcher.New(ctx, db, "orders",
 err := watcher.Stop(ctx, db, "orders")
 ```
 
-`Stop` 在一个事务里删掉表的触发器和它的记录，然后删掉还没处理的改动，死掉的也删。它是永久的：任何进程里这张表的 `Run` 一分钟内返回 `watcher.ErrStopped`，不会把触发器建回来。中途停下（比如 ctx 结束），再调一次 `Stop` 把剩下的删完。没在被监视的表，它不碰。
+`Stop` 在一个事务里删掉表的触发器，这样它之后提交的写入就没有改动了，同时把表标成正在停止。然后删掉还没处理的改动，死掉的也删，最后删表的记录。它是永久的：在它之前就开始跑的 `Run`，不管在哪个进程，一分钟内返回 `watcher.ErrStopped`，不会把触发器建回来，哪怕这期间又有 `New` 重新监视了这张表。`Stop` 中途停下（比如 ctx 结束或进程挂了），表就一直处在正在停止的状态：`List` 能看到它，它的 `Run` 返回 `watcher.ErrStopped`，再调一次 `Stop` 或者对这张表 `New`，会把剩下的删完。没在被监视的表，它不碰。
 
 被监视的表会一直攒着改动，直到处理函数处理掉。删掉了监视这张表的代码却忘了 `Stop`，改动就越攒越多。`watcher.List(ctx, db)` 列出每张被监视的表和它的积压，`watcher.Stats(ctx, db, "orders")` 给出其中一张：
 
@@ -125,6 +125,8 @@ err := watcher.Stop(ctx, db, "orders")
 | `Held` | 处理函数正在处理的改动。 |
 | `Dead` | 死掉的改动。 |
 | `Expired` | 自表第一次被监视以来，死掉 30 天后被删掉的改动有多少。 |
+| `MissedAt` | 发现触发器没了的时间（[什么时候会丢改动](#什么时候会丢改动)），直到某个带 `OnError` 的 `Run` 报告过它。没有就是零值。 |
+| `Stopping` | `Stop` 删了触发器，但还没把改动删完。再调一次 `Stop` 或者 `New` 就能收尾。 |
 | `OldestWait` | 等得最久的那个改动等了多久。它一直变大，说明没有 `Run` 跟得上。 |
 
 ## 死掉的改动
@@ -144,7 +146,7 @@ n, err = watcher.DeleteDead(ctx, db, "orders", dead[1].ID)  // 不要了：删�
 
 有两种情况会让这个包丢改动，两种都会经 `OnError` 告诉你，错误是 `watcher.ErrChangesLost`。遇到了就从表里把你要保持一致的东西重建一遍。
 
-- **触发器没了。** SQLite 的 `ALTER TABLE` 做不了的迁移，会建一张新表，把行拷过去，删掉旧表，再把新表改名。删表会连带删掉它的触发器，之后的写入就没有改动了。表的记录还说它在被监视：下一次 `Run` 检查，或者程序重新启动时的 `New`，会把触发器建回来，`Run` 再告诉 `OnError`。
+- **触发器没了。** SQLite 的 `ALTER TABLE` 做不了的迁移，会建一张新表，把行拷过去，删掉旧表，再把新表改名。删表会连带删掉它的触发器，之后的写入就没有改动了。表的记录还说它在被监视：下一次 `Run` 检查，或者程序重新启动时的 `New`，会把触发器建回来。记录里会一直留着发现触发器没了的时间，直到某个带 `OnError` 的 `Run` 报告过它，所以就算是 `New` 建回来的，或者进程先挂了，这件事也不会漏掉。在那之前 `Stats().MissedAt` 能看到它。
 - **死掉的改动到期了**，在它死掉 30 天后。
 
 用 `ALTER TABLE ... RENAME TO` 改名的表会把触发器一起带走，这些触发器会继续用旧名字写它的改动。这个包会删掉它们：对旧名字的 `New` 和 `Run` 返回一个错误，说这张表可能改了名。用新名字 `New` 来监视它，再对旧名字 `Stop`，把旧名字剩下的东西删掉。
