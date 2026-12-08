@@ -45,11 +45,12 @@ func allocate(fd int, from, size int64, blksize int64) error {
 // empty file that fails, as when the process is killed while the kernel
 // pages in the memory it copies from, leaves the file longer all the same,
 // and the new bytes can be those of a removed file: with half of the buffer
-// unreadable, 1 write in 8 or so. In a new rollback journal they were once
-// the header of an earlier journal of the same database, and the next open
-// took it for a hot journal and cut the database to that journal's size. A
-// file made longer by ftruncate reads as zeros, and a write inside the file
-// that fails leaves what was there.
+// unreadable, from none to all of the writes shorter than 4096 bytes, varying
+// with the state of the free blocks (no whole 4096-byte write showed it). In a
+// new rollback journal they were once the header of an earlier journal of
+// the same database, and the next open took it for a hot journal and cut the
+// database to that journal's size. A file made longer by ftruncate reads
+// as zeros, and a write inside the file that fails leaves what was there.
 //
 // Only a write into an empty file showed old bytes: of 1000 failed writes
 // that each added to a file holding data, or went past its end, none did,

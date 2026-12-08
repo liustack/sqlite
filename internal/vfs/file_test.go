@@ -401,7 +401,9 @@ func TestOpenModeOf(t *testing.T) {
 // kernel pages the buffer in) leaves the file longer all the same, and the
 // new bytes are often those of a removed file. In a new rollback journal
 // they were once the header of an earlier journal of the same database,
-// which the next open played back, cutting the database short.
+// which the next open played back, cutting the database short. Whether old
+// bytes show up depends on the free blocks of the disk, so without the fix
+// this test fails often but not on every run.
 func TestFailedWriteAddsNoOldBytes(t *testing.T) {
 	pg := unix.Getpagesize()
 	m, err := unix.Mmap(-1, 0, 2*pg, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
