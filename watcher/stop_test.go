@@ -10,6 +10,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 )
 
 // A Stop that dies between dropping the triggers and deleting the changes
@@ -47,5 +48,25 @@ func TestStopCrash(t *testing.T) {
 	}
 	if l, err := List(t.Context(), db); err != nil || len(l) != 1 || l[0].Stopping {
 		t.Fatalf("List: %+v, %v", l, err)
+	}
+}
+
+// Stop, then New in another process, both between two checks of a Run:
+// the Run still returns ErrStopped, as its table was stopped.
+func TestStopThenNew(t *testing.T) {
+	old := checkEvery
+	checkEvery = 500 * time.Millisecond
+	defer func() { checkEvery = old }()
+	db, path := openDB(t)
+	w := newWatcher(t, db, "orders")
+	r := start(t, w, nil)
+	time.Sleep(50 * time.Millisecond)
+	other := openPath(t, path)
+	if err := Stop(t.Context(), other, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	newWatcher(t, other, "orders")
+	if err := r.returned(t); !errors.Is(err, ErrStopped) {
+		t.Fatalf("Run: %v, want ErrStopped", err)
 	}
 }

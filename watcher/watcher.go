@@ -122,6 +122,9 @@ type Watcher struct {
 	table string // as New was given it
 	low   string
 	q     *queue.Queue
+	// gen is that of the record New found or made: another is a record made
+	// after a Stop, and the table is no longer watched for this Watcher.
+	gen int64
 }
 
 // ErrStopped is what Run returns once Stop stopped watching its table, in
@@ -210,6 +213,7 @@ func (w *Watcher) install(ctx context.Context, cfg config) error {
 		return err
 	}
 	if s.matches(want, &cfg) {
+		w.gen = s.rec.gen
 		return nil
 	}
 	if len(s.missing(w.low)) > 0 {
@@ -227,7 +231,15 @@ func (w *Watcher) install(ctx context.Context, cfg config) error {
 		if err := cfg.resolve(s.tbl); err != nil {
 			return err
 		}
-		return install(ctx, tx, w.low, s, &cfg, false)
+		if err := install(ctx, tx, w.low, s, &cfg, false); err != nil {
+			return err
+		}
+		rec, err := readRecord(ctx, tx, w.low)
+		if err != nil {
+			return err
+		}
+		w.gen = rec.gen
+		return nil
 	})
 	if errors.Is(err, errNoTable) {
 		s, err = readState(ctx, db, w.low, table)
@@ -533,7 +545,7 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 		return nil, err
 	}
 	switch {
-	case s.rec == nil || s.rec.stopping.Valid:
+	case !w.mine(s.rec):
 		return nil, fmt.Errorf("%w (table %q)", ErrStopped, w.table)
 	case s.tbl == nil:
 		return nil, w.gone(ctx, s)
@@ -554,7 +566,7 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 	}
 	err = w.write(ctx, func(tx *sql.Tx, s *state) error {
 		switch {
-		case s.rec == nil || s.rec.stopping.Valid:
+		case !w.mine(s.rec):
 			return fmt.Errorf("%w (table %q)", ErrStopped, w.table)
 		case s.tbl == nil:
 			return errNoTable
@@ -570,10 +582,16 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 		return nil, err
 	}
 	rec, err := readRecord(ctx, w.db, w.low)
-	if err == nil && (rec == nil || rec.stopping.Valid) {
+	if err == nil && !w.mine(rec) {
 		err = fmt.Errorf("%w (table %q)", ErrStopped, w.table)
 	}
 	return rec, err
+}
+
+// mine says whether rec is the record of the table that New of w found
+// or made, and not stopping: else Stop was called since.
+func (w *Watcher) mine(rec *record) bool {
+	return rec != nil && !rec.stopping.Valid && rec.gen == w.gen
 }
 
 // A reporter hands errors to OnError, from one goroutine at a time.

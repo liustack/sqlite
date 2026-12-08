@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,9 @@ type record struct {
 	// stopping is the ID of the last change Stop deletes, once it dropped
 	// the triggers.
 	stopping sql.NullInt64
+	// gen is drawn at random as the record is made: a record of the table
+	// made after a Stop has another.
+	gen int64
 }
 
 // recordSQL makes the table of records: one row for each table watched,
@@ -35,7 +39,8 @@ type record struct {
 // table was first watched, how many dead changes of it expired, and when its
 // triggers were found gone, until a Run told OnError. stopping is set
 // once Stop dropped the triggers, to the ID of the last change it deletes,
-// and the record goes once they are deleted.
+// and the record goes once they are deleted. gen, made at random as the
+// record is, tells a record from one made after a Stop.
 const recordSQL = `CREATE TABLE IF NOT EXISTS main.` + recordTable + ` (
 	name       TEXT    NOT NULL PRIMARY KEY,
 	tbl        TEXT    NOT NULL,
@@ -44,7 +49,8 @@ const recordSQL = `CREATE TABLE IF NOT EXISTS main.` + recordTable + ` (
 	created_at INTEGER NOT NULL,
 	expired    INTEGER NOT NULL DEFAULT 0,
 	missed_at  INTEGER,
-	stopping   INTEGER
+	stopping   INTEGER,
+	gen        INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID`
 
 // hasTable says whether the main database has the table name.
@@ -64,8 +70,8 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 	var opts, trigs string
 	var since int64
 	var missed sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, expired, missed_at, stopping FROM main.`+recordTable+` WHERE name = ?1`, low).
-		Scan(&r.table, &opts, &trigs, &since, &r.expired, &missed, &r.stopping)
+	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, expired, missed_at, stopping, gen FROM main.`+recordTable+` WHERE name = ?1`, low).
+		Scan(&r.table, &opts, &trigs, &since, &r.expired, &missed, &r.stopping, &r.gen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -267,9 +273,9 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+recordTable+` (name, tbl, options, triggers, created_at)
-			VALUES (?1, ?2, ?3, ?4, `+nowMS+`)
-			ON CONFLICT (name) DO UPDATE SET tbl = ?2, options = ?3, triggers = ?4`, low, s.tbl.name, string(opts), string(names)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+recordTable+` (name, tbl, options, triggers, created_at, gen)
+			VALUES (?1, ?2, ?3, ?4, `+nowMS+`, ?5)
+			ON CONFLICT (name) DO UPDATE SET tbl = ?2, options = ?3, triggers = ?4`, low, s.tbl.name, string(opts), string(names), rand.Int64()); err != nil {
 			return err
 		}
 	}
