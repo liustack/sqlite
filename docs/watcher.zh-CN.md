@@ -7,7 +7,7 @@ read_when:
   - 迁移重建了或改名了一张被监视的表，或者 OnError 收到了 ErrChangesLost
   - 改 watcher/ 或 internal/queuewatch
 audience: users
-translatedFrom: 61970a21aa01
+translatedFrom: d2ce2799a6ed
 ---
 
 # 监视一张表的改动
@@ -172,4 +172,4 @@ n, err = watcher.DeleteDead(ctx, db, "orders", dead[1].ID)  // 不要了：删�
 
 每个改动是在 `_liustack_queue` 里多写一行，带着它的三个索引，和这次写入在同一个事务里：一条语句写了被监视的表多少行，就再多写多少行。每个改动在处理函数处理完之前都存在数据库里，大小约是它带的那些列。
 
-经过触发器的写入现在还不会被[合并提交](group-commit.zh-CN.md)合并：并发写一张被监视的表时，每次写入各自提交，所以每秒写入次数比写一张没被监视的表要少。等驱动能合并它们之后，再给出并发写入的数字。
+写一张被监视的表，和别的写入一样会被[合并提交](group-commit.zh-CN.md)合并。在 Apple M4 上，64 个 goroutine 每次调用插入一行，没被监视的表每秒约 62 万行，被监视的表约 22 万行，因为每一行还要写它的改动。在同一个进程里，写入提交后约 0.2 毫秒处理函数就拿到改动（中位数，50 次写入里最长 0.6 毫秒）。

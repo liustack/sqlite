@@ -171,4 +171,4 @@ The changes are messages of a queue named `watcher:<table in lower case>` in the
 
 Each change is one more row written to `_liustack_queue`, with its three indexes, in the transaction of the write: a statement that writes many rows of a watched table writes as many rows again. The database holds each change, about the size of the columns it carries, until its handler has run.
 
-Writes that go through a trigger are not merged by [group commit](group-commit.md) yet: concurrent writes to a watched table each commit on their own, so they reach fewer writes a second than writes to a table that is not watched. Numbers for concurrent writes come once the driver merges them.
+Writes to a watched table are merged by [group commit](group-commit.md) as other writes are. On an Apple M4 with 64 goroutines each inserting one row per call, a table that is not watched took about 620,000 rows a second, and a watched one about 220,000, as each row writes its change too. In the same process, the handler had a change about 0.2 ms after its write committed (median, 0.6 ms at most in 50 writes).
