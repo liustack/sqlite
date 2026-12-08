@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: 56d9123a8fe9
+translatedFrom: 62c7f37a2823
 ---
 
 # 合并提交的规则
@@ -29,10 +29,12 @@ translatedFrom: 56d9123a8fe9
 2. **用户事务里的语句永远不合并。** 在 `stmt.go` 的 `exec` 里，语句可以合并，而且连接不在事务中、没持有写锁、没改过自己，这几个条件都满足才进队列。用户事务的边界是调用方定的：驱动不能把别人的语句塞进去，也不能把它的语句拿出来。
 3. **语句不能碰只属于自己连接的东西**，在准备语句时由 `engine/os.c` 的授权回调 `goClassify` 判断：
    - 不碰 temp 库和 ATTACH 进来的库
-   - 不经触发器写表（触发器可能是临时的）。只在触发器里读或调用函数的，不受这条限制
+   - 连接上有临时触发器时，不经触发器写表。临时触发器只在建它的连接上有，名字还可以和 main schema 里的触发器一样。所以经触发器的写，只在连接上一个临时触发器都没有时才合并：这时它的触发器全是 main schema 的，连这个文件的每个连接都有，触发器体里也只能写 main 库的表。语句和它的触发器写的东西都在它自己的 `SAVEPOINT` 里跑，所以触发器出错，或者用 `RAISE` 拦下语句，结果都和单独执行一样（第 4 节）。建过临时触发器的连接也算改过自己（第 6 条），根本不合并
    - 不写也不读 Go 虚表（Go 状态 SQLite 撤不回来，每个连接的表实例也可能不同）
    - 不调用 `last_insert_rowid()`、`changes()`、`total_changes()`（它们读的是连接自己的计数）
    - 不读名字以 `pragma_` 开头的表，比如 `pragma_data_version`。SQLite 的 pragma 表在跑这条语句的连接上执行它的 PRAGMA，而两个连接的 `data_version` 不一样。`pragma_optimize` 会跑 ANALYZE，所以它也和 `PRAGMA optimize` 一样先等写锁。读你自己建的、叫这种名字的表的写，也不合并
+
+   这些检查对语句触发的每个触发器体同样有效：触发器里调用了 `last_insert_rowid()` 或读了 Go 表，语句就留在自己的连接上跑。合并的语句的 `RowsAffected()` 和 `LastInsertId()` 不算触发器写的行，和单独执行一样。
 
    SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表会被漏掉。Go 虚表由 Go 模块的 `xBestIndex` 补报，SQLite 给每张要读的虚表做计划时都会调用它，重新准备时也一样。temp 库和 attach 进来的库在那里仍会漏掉，但用到它们的连接已经改过自己（第 6 条），永远不合并。只在那里出现的 pragma 表会漏掉，外部内容 FTS5 表读的 pragma 表也会漏掉，因为 FTS5 要到语句执行时才去读它。pragma 表里，`pragma_data_version`（值是连接自己的）、`pragma_optimize`（它会写）和 `pragma_module_list`（连接列出它自己用过的 pragma 表）这时可能给出不同的结果。
 
@@ -57,7 +59,7 @@ translatedFrom: 56d9123a8fe9
    - 锁空闲时，语句拿锁直接执行，不等着凑批。只有一个写入者时没有额外开销。
    - 锁被占着时，语句进队列，保留它的排队序号。
    - 持锁的连接还锁之前，从队列里取出和自己同一 key 的语句（最多 256 条），在自己身上跑：`BEGIN IMMEDIATE`，每条语句各套一个 `SAVEPOINT` 和 `RELEASE`，最后 `COMMIT`。还锁的那次调用（一次写入，或一个事务的 `Commit`）要等这一批跑完才返回，尽管它自己的工作早已提交。这是合批的代价：把这一批交给排队的请求去领实测更慢，因为每批多一次唤醒和换连接。
-   - 接着，如果刚结束的写入里有一条给队列打了标记（`queue` 包给让消息变成可领的写入打标记：`Publish`、待重试的消息和交回的消息），驱动就叫醒本进程里在这个文件上等着的 `Consume`（见 [architecture.zh-CN.md](architecture.zh-CN.md#队列)）。这只是提醒，不是结果：`Consume` 会去读表，只信表里的内容。没打标记的写入不叫醒任何人。
+   - 接着，如果刚结束的写入里有一条给队列打了标记（`queue` 包给让消息变成可领的写入打标记：`Publish`、待重试的消息和交回的消息），或者往本进程打开的队列的表里插入了行（语句自己插，或者在触发器里插），驱动就叫醒本进程里在这个文件上等着的 `Consume`（见 [architecture.zh-CN.md](architecture.zh-CN.md#队列)）。这只是提醒，不是结果：`Consume` 会去读表，只信表里的内容。别的写入不叫醒任何人。
    - 接着，连接在交锁前做提交后的收尾。开了复制的文件会调用复制的 committed 回调，不管这一批成没成功，因为持锁者自己之前提交的事务可能还没通知。没开复制的文件会在 WAL 超过 `_wal_limit` 时让它从头开始（见 [architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)），并做到期的自动检查点（见 [architecture.zh-CN.md](architecture.zh-CN.md#自动检查点)）。最后，把锁交给等锁写者和队首语句里先到的那个。
    - 拿到锁的排队语句会在自己的连接上领一批：自己排第一，再捎上同一 key 的排队语句。它还锁前还可能再跑一批。
 

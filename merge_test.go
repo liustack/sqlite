@@ -1453,23 +1453,70 @@ func TestMergeAfterSchemaChange(t *testing.T) {
 	if wl.stats.merged.Load() == m0 {
 		t.Fatal("nothing merged before the change")
 	}
-	// A write from a trigger never merges.
-	mExec(t, other, `CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x); END`)
+	// A trigger that reads a count of its connection does not merge.
+	mExec(t, other, `CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (changes()); END`)
 	m0 = wl.stats.merged.Load()
 	queue(t, other, n, insert)
 	if m := wl.stats.merged.Load() - m0; m != 0 {
-		t.Errorf("%d inserts with a trigger merged", m)
+		t.Errorf("%d inserts with a trigger that reads changes() merged", m)
 	}
 	if got := mCount(t, db, `SELECT count(*) FROM log`); got != n {
 		t.Errorf("%d rows in log, want %d", got, n)
 	}
-	// Without it again, they merge again.
+	// One that writes only what the statement gives it merges. A
+	// connection sorts a statement under the schema it last read, which a
+	// change of another connection leaves old until it next runs one: the
+	// first round may run alone.
+	mExec(t, other, `DROP TRIGGER tr; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x); END`)
+	queue(t, other, n, insert)
+	m0 = wl.stats.merged.Load()
+	queue(t, other, n, insert)
+	if m := wl.stats.merged.Load() - m0; m != n {
+		t.Errorf("%d of %d inserts with a trigger that writes merged", m, n)
+	}
+	if got := mCount(t, db, `SELECT count(*) FROM log`); got != 3*n {
+		t.Errorf("%d rows in log, want %d", got, 3*n)
+	}
+	// The first again: they no longer merge, and merge again without it.
+	mExec(t, other, `DROP TRIGGER tr; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (changes()); END`)
+	m0 = wl.stats.merged.Load()
+	queue(t, other, n, insert)
+	if m := wl.stats.merged.Load() - m0; m != 0 {
+		t.Errorf("%d inserts merged after the trigger read changes() again", m)
+	}
 	mExec(t, other, `DROP TRIGGER tr`)
 	m0 = wl.stats.merged.Load()
 	queue(t, other, n, insert)
 	queue(t, other, n, insert)
 	if wl.stats.merged.Load() == m0 {
 		t.Error("nothing merged after the trigger was dropped")
+	}
+}
+
+// A statement a connection keeps for batches, sorted as not mergeable, is
+// sorted again when it comes in a batch: SQLite prepares a statement again
+// only as it steps, and one the connection sends back never steps there,
+// so its sort may be of a schema that is gone.
+func TestMergeBatchStatementSortedAgain(t *testing.T) {
+	c := batchConn(t)
+	if err := c.c.Exec(`CREATE TABLE t(x); CREATE TABLE log(x);
+		CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (changes()); END`); err != nil {
+		t.Fatal(err)
+	}
+	const q = `INSERT INTO t VALUES (1)`
+	first := batchReq(q)
+	if back := c.runBatch([]*request{first}); len(back) != 1 {
+		t.Fatalf("a write whose trigger reads changes() ran in a batch: %v", first.err)
+	}
+	if err := c.c.Exec(`DROP TRIGGER tr`); err != nil {
+		t.Fatal(err)
+	}
+	again := batchReq(q)
+	if back := c.runBatch([]*request{again}); len(back) != 0 || again.err != nil {
+		t.Fatalf("without the trigger: %d sent back, %v", len(back), again.err)
+	}
+	if n := batchCount(t, c, `SELECT count(*) FROM t`); n != 1 {
+		t.Fatalf("%d rows, want 1", n)
 	}
 }
 

@@ -386,9 +386,9 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    statement is prepared, it sorts it into *flags: GO_WRITES_MAIN when it
    changes a table of the main database, GO_PRIVATE when it is not plain DML
    or touches something only its own connection has (another schema such as
-   temp, a write of a trigger, which may be a temporary one, a table of
-   SQLite's pragma module, or a function that reads the connection's
-   state). The driver merges a statement into another
+   temp, a write of a trigger on a connection that has temporary ones, a
+   table of SQLite's pragma module, or a function that reads the
+   connection's state, also in the body of a trigger). The driver merges a statement into another
    connection's transaction only with GO_WRITES_MAIN and no GO_PRIVATE.
    GO_STATE marks a statement that changes the connection itself (a PRAGMA
    with an argument but the few that set nothing, ATTACH, DETACH, a
@@ -427,6 +427,12 @@ char *go_strdup(const char *z) { return sqlite3_mprintf("%s", z); }
    writer of the process after the statement started to read (it would get
    SQLITE_BUSY at once). */
 #define GO_WRITES 32
+/* GO_WAKES: the statement inserts into the table of a queue of the file,
+   itself or in the body of a trigger (host_queue_table): the host fires the
+   signal of the file as the write ends, which wakes the Consume calls of
+   the queues there. Only an INSERT makes a new message: the queue marks
+   its own writes that make one ready. */
+#define GO_WAKES 64
 
 static int isMain(const char *db) { return db && strcmp(db, "main") == 0; }
 static int isTemp(const char *db) { return db && strcmp(db, "temp") == 0; }
@@ -476,7 +482,10 @@ static int infoPragma(const char *name) {
    words keep a call from it: cleanup is not 0 while the driver rolls back a
    transaction the program left open, whose ROLLBACK the program is not
    asked about (SQLITE_TRANSACTION), and vtab is not 0 while goVtabRead makes
-   the driver's own check. */
+   the driver's own check. queues is not 0 while the file has tables of
+   queues (host_queue_table), and goClassify sets wakes to 1 when a
+   statement it sorts inserts into one (GO_WAKES), also as SQLite prepares a
+   statement again inside sqlite3_step. */
 struct goClassifyWord {
   int flags;
   int merging;
@@ -485,6 +494,8 @@ struct goClassifyWord {
   int ask;
   int cleanup;
   int vtab;
+  int queues;
+  int wakes;
 };
 _Static_assert(__builtin_offsetof(struct goClassifyWord, merging) == 4, "goClassifyWord.merging");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, db) == 8, "goClassifyWord.db");
@@ -492,7 +503,9 @@ _Static_assert(__builtin_offsetof(struct goClassifyWord, guard) == 16, "goClassi
 _Static_assert(__builtin_offsetof(struct goClassifyWord, ask) == 20, "goClassifyWord.ask");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, cleanup) == 24, "goClassifyWord.cleanup");
 _Static_assert(__builtin_offsetof(struct goClassifyWord, vtab) == 28, "goClassifyWord.vtab");
-_Static_assert(sizeof(struct goClassifyWord) == 32, "goClassifyWord");
+_Static_assert(__builtin_offsetof(struct goClassifyWord, queues) == 32, "goClassifyWord.queues");
+_Static_assert(__builtin_offsetof(struct goClassifyWord, wakes) == 36, "goClassifyWord.wakes");
+_Static_assert(sizeof(struct goClassifyWord) == 40, "goClassifyWord");
 #define GO_MERGING 1
 #define GO_REFUSED 2
 
@@ -517,6 +530,16 @@ static Parse *goTop(sqlite3 *db) {
   }
 }
 
+/* goTempTriggers says the temp schema of db may hold a trigger. SQLite
+   reads it before it codes a statement that writes (sqlite3Init), and keeps
+   its triggers in trigHash, a temporary trigger on a table of main too.
+   With no temp schema, which SQLite always has once a connection opened,
+   it says yes. Schema and its hash are internal to SQLite, as Parse is. */
+static int goTempTriggers(sqlite3 *db) {
+  Schema *s = db->nDb > 1 ? db->aDb[1].pSchema : 0;
+  return !s || sqliteHashFirst(&s->trigHash) != 0;
+}
+
 /* goReprepare says the statement being parsed on db, or the one it is
    parsed for, is one SQLite prepares again in sqlite3_step after a change
    of the schema (sqlite3Reprepare). */
@@ -529,12 +552,21 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
   case SQLITE_INSERT:
   case SQLITE_UPDATE:
   case SQLITE_DELETE:
-    /* trigger names the trigger a write comes from, which may be a
-       temporary one. For a read it names a view or a common table
-       expression. */
+    /* trigger names the trigger a write comes from. For a read it names a
+       view or a common table expression. A trigger of the main schema is
+       on every connection of the file, and its body names only tables of
+       main. A temporary one is only on the connection that made it, and
+       may have the name of one of main: a write from a trigger merges only
+       on a connection with no temporary trigger at all, whose triggers are
+       then all of main. */
     /* A write to a table of the writable Go module never merges: its
        transaction methods run in Go, outside what a batch can undo. */
-    *flags |= isMain(db) && !trigger && !goWritesGoTable(w->db, a, db) ? GO_WRITES_MAIN : GO_PRIVATE;
+    *flags |= isMain(db) && !(trigger && goTempTriggers(w->db)) && !goWritesGoTable(w->db, a, db) ? GO_WRITES_MAIN
+                                                                                                   : GO_PRIVATE;
+    if (op == SQLITE_INSERT && w->queues && isMain(db) && a && host_queue_table(a)) {
+      *flags |= GO_WAKES;
+      w->wakes = 1;
+    }
     break;
   case SQLITE_READ:
     /* A read with no schema is of a table no column of which is read

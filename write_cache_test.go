@@ -130,8 +130,8 @@ func TestExecWriteCacheNotWithDeferredKeys(t *testing.T) {
 // After a change of the schema, made on another connection, SQLite prepares
 // a kept write again as it runs: the write does what the new schema says.
 // It is let go then, so that the next one is prepared and sorted from
-// nothing: a write that fires a trigger is not kept, as a trigger may write
-// what only its connection has.
+// nothing: a write whose trigger writes main is kept, and one whose trigger
+// reads what only its connection has is not.
 func TestExecWriteCacheFollowsSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "w.db")
 	c := fileConn(t, path)
@@ -158,11 +158,25 @@ func TestExecWriteCacheFollowsSchema(t *testing.T) {
 	mustExec(t, other, `CREATE TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x * 10); END`)
 	mustExecArgs(t, c, q, int64(3))
 	mustExecArgs(t, c, q, int64(4))
-	if got := queryOne(t, c, `SELECT group_concat(x) FROM log`); fmt.Sprint(got) != "[30,40]" {
+	s = c.writes[q]
+	if s == nil {
+		t.Fatal("a write whose trigger writes main is not kept")
+	}
+	mustExecArgs(t, c, q, int64(5))
+	if c.writes[q] != s {
+		t.Fatal("a kept write whose trigger writes main was prepared again")
+	}
+	if got := queryOne(t, c, `SELECT group_concat(x) FROM log`); fmt.Sprint(got) != "[30,40,50]" {
 		t.Fatalf("log has %v", got)
 	}
+	mustExec(t, other, `DROP TRIGGER t_log; CREATE TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO log VALUES (last_insert_rowid()); END`)
+	mustExecArgs(t, c, q, int64(6))
+	mustExecArgs(t, c, q, int64(7))
+	if got := queryOne(t, c, `SELECT count(*) FROM log`); fmt.Sprint(got) != "[5]" {
+		t.Fatalf("log has %v rows", got)
+	}
 	if c.writes[q] != nil {
-		t.Fatal("a write that fires a trigger is kept")
+		t.Fatal("a write whose trigger reads last_insert_rowid() is kept")
 	}
 }
 
