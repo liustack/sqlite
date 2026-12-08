@@ -97,10 +97,13 @@ func TestCommitOrNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Only the changes of committed rows are in the queue, before a Run
+	// takes any.
+	if n := pending(t, db, "orders"); n != 3 {
+		t.Fatalf("%d changes in the queue, want 3", n)
+	}
 	r := start(t, w, nil)
-	got := r.wait(t, 3)
-	time.Sleep(300 * time.Millisecond)
-	if got = r.wait(t, 3); len(got) != 3 || !slices.Equal(ids(t, got), []int64{1, 2, 3}) || got[0].Op != Insert {
+	if got := r.wait(t, 3); len(got) != 3 || !slices.Equal(ids(t, got), []int64{1, 2, 3}) || got[0].Op != Insert {
 		t.Fatalf("changes of rows %v, want those of 1, 2 and 3", ids(t, got))
 	}
 }
@@ -162,7 +165,9 @@ func TestOtherProcess(t *testing.T) {
 
 	shell := os.Getenv("SQLITE3")
 	if shell == "" {
-		t.Skip("set SQLITE3 to the sqlite3 shell for the writes of the shell")
+		if shell, err = exec.LookPath("sqlite3"); err != nil {
+			t.Skip("no sqlite3 shell on PATH, and SQLITE3 is not set")
+		}
 	}
 	var script strings.Builder
 	script.WriteString(".timeout 60000\n")
