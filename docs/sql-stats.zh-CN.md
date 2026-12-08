@@ -7,10 +7,10 @@ read_when:
   - 被问到 sqlite.TrackSQL 开着和关着各花多少
   - 改驱动按 SQL 文本计数的地方（sqlstats.go，以及 stmt.go、conn.go、writer.go 里的计数）
 audience: users
-translatedFrom: 20589126a081
+translatedFrom: 46dbf2134929
 ---
 
-# 哪条 SQL 最费时间
+# 找出 Go SQLite 程序里的慢 SQL 查询
 
 [English](sql-stats.md) · 简体中文
 

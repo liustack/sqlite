@@ -12,7 +12,7 @@ audience: users
 
 English · [简体中文](scaling.zh-CN.md)
 
-One SQLite file takes one writer at a time. The driver merges waiting autocommit writes into one commit (see [group-commit.md](group-commit.md)). On a 4-core VM, one file did 57,000 small inserts a second with `synchronous=FULL` and over 300,000 with `NORMAL` (numbers below). When that is not enough, do these in order:
+One SQLite file takes one writer at a time. The driver merges waiting autocommit writes into one commit (see [group-commit.md](group-commit.md)). On a 4-core VM, one file did 57,000 small inserts per second with `synchronous=FULL` and over 300,000 per second with `NORMAL` (numbers below). When that is not enough, do these in order:
 
 1. **Find what limits the writes, and scale up.** A faster disk or CPU needs no change to your program.
 2. **Then split the data into several database files.** Each file has its own write lock, so writes to different files run at the same time. With `synchronous=FULL`, this raises the write rate when each file has its own writers. With `NORMAL`, it does not, and can lower it (see below).

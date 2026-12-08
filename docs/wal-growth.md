@@ -8,7 +8,7 @@ read_when:
 audience: users
 ---
 
-# A WAL that grows
+# SQLite -wal file keeps growing: why, and how to keep it small
 
 English · [简体中文](wal-growth.zh-CN.md)
 

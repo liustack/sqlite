@@ -9,10 +9,10 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: e65cd2105546
+translatedFrom: 2ef89abb5470
 ---
 
-# 放在数据库里的队列
+# Go 里用 SQLite 做任务队列：不用 Redis 的后台任务
 
 [English](queue.md) · 简体中文
 

@@ -8,7 +8,7 @@ read_when:
 audience: users
 ---
 
-# Architecture
+# Pure Go SQLite without cgo: how this driver is built
 
 English · [简体中文](architecture.zh-CN.md)
 

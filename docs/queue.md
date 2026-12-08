@@ -11,7 +11,7 @@ read_when:
 audience: users
 ---
 
-# A queue in the database
+# A job queue in SQLite for Go: background jobs without Redis
 
 English · [简体中文](queue.zh-CN.md)
 

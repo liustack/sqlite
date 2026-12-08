@@ -7,10 +7,10 @@ read_when:
   - 想看 queue 包的 Consume 能不能连上数据库，有没有卡住的名额
   - 改驱动计数的地方（stats.go，以及 writer.go、conn.go、stmt.go 里的计数）
 audience: users
-translatedFrom: 06e2f03e1ccb
+translatedFrom: bfdd51873fb1
 ---
 
-# 驱动的运行数据
+# 在 Go 程序里监控 SQLite
 
 [English](stats.md) · 简体中文
 
