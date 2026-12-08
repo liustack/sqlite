@@ -62,8 +62,13 @@ func Stop(ctx context.Context, db *sql.DB, table string) error {
 			return err
 		}
 		if ok {
+			// Of the whole table: the last row, found at once, where max(id)
+			// of the queue reads each row of it in an index while it holds
+			// the write lock. The IDs are AUTOINCREMENT, and no change of
+			// the table comes after the triggers are dropped: those after
+			// it are of a New after this Stop.
 			var id sql.NullInt64
-			if err := tx.QueryRowContext(ctx, `SELECT max(id) FROM main.`+queuewatch.Table+` WHERE queue = ?1`, queueName(low)).Scan(&id); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT max(id) FROM main.`+queuewatch.Table).Scan(&id); err != nil {
 				return err
 			}
 			last = id.Int64
