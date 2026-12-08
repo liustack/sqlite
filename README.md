@@ -338,7 +338,7 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 | [Replication](docs/replication.md) | You want a copy of the database in S3, R2 or MinIO, or to restore one |
 | [A queue in the database](docs/queue.md) | You want emails and webhooks sent in the background, tried again when they fail, and none lost when the process dies |
 | [The queue beside RabbitMQ, BullMQ and honker](docs/queue-compared.md) | You want to know whether one table in the database is enough, with no RabbitMQ and no Redis |
-| [Watch a table for changes](docs/watcher.md) | You keep a search index, a cache or another service in step with a table, and want each committed change of it handed to your code, whoever wrote it |
+| [Keep a search index or cache in step with a table](docs/watcher.md) | Each committed change reaches your code, also from other processes and the sqlite3 shell, and none is lost while your program is down |
 | [Laravel for Go](docs/laravel-go.md) | You build a Laravel for Go app on SQLite and want this driver and its queue in it |
 | [When every core is busy](docs/busy-cores.md) | A read or a write waits tens of milliseconds or more now and then, or you run on one core or two |
 | [Running SQL from an LLM or a user](docs/untrusted-sql.md) | Your program runs SQL that an LLM, an agent or a user wrote, or opens a file a user uploaded |
