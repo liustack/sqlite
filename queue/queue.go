@@ -362,17 +362,21 @@ var columnsOf = map[string][]string{
 // A message is in the table of messages once, and has a delivery, a row of
 // table_deliveries, for each subscription that has it to handle: the
 // default one (”), or each named one. Each delivery has the state of the
-// message for its subscription. Three triggers keep the two tables in step,
+// message for its subscription. Four triggers keep the two tables in step,
 // whoever writes them:
 //
 //   - _fanout gives a message published a delivery for each named
 //     subscription of its queue, or for the default one when it has none.
 //   - _done deletes a message once its last delivery is deleted, unless its
-//     queue keeps messages (retain, always 0 for now), and then frees its
-//     key: the key is kept in table_keys for keepKey from then on.
+//     queue keeps messages (retain, always 0 for now), and then marks the
+//     key of a message it kept freed (key_freed).
+//   - _keyfreed puts a key marked freed in table_keys, where it is kept for
+//     keepKey from then on.
 //   - _gone deletes the deliveries of a message deleted, by whatever
 //     statement, frees its key, and notes the largest ID deleted of a queue
-//     that keeps messages (trimmed_to).
+//     that keeps messages (trimmed_to). Its WHEN skips it when it has none
+//     of these to do, as after the last ack of a message without a key: the
+//     DELETE of the deliveries would build a temporary B-tree for nothing.
 //
 // _gone deletes deliveries, which fires _done, whose DELETE of the message
 // then finds it gone: the triggers nest two deep. The writes of the triggers
@@ -398,7 +402,7 @@ func schema(table string) (stmts []string, names map[string][]string) {
 	names = map[string][]string{
 		"table":   {table, d, s, k, qs},
 		"index":   {table + "_log", table + "_key", table + "_due", table + "_dead", table + "_freed"},
-		"trigger": {table + "_fanout", table + "_done", table + "_gone"},
+		"trigger": {table + "_fanout", table + "_done", table + "_gone", table + "_keyfreed"},
 	}
 	stmts = []string{
 		`CREATE TABLE IF NOT EXISTS main.` + table + ` (
@@ -463,11 +467,16 @@ func schema(table string) (stmts []string, names map[string][]string) {
 		WHEN NOT EXISTS (SELECT 1 FROM ` + d + ` WHERE msg = OLD.msg) BEGIN
 			DELETE FROM ` + table + ` WHERE id = OLD.msg AND NOT EXISTS (
 				SELECT 1 FROM ` + qs + ` WHERE queue = OLD.queue AND retain > 0 AND OLD.msg >= trim_from);
-			INSERT OR REPLACE INTO ` + k + ` (queue, dedup_key, freed_at)
-				SELECT queue, dedup_key, ` + nowMS + ` FROM ` + table + ` WHERE id = OLD.msg AND dedup_key IS NOT NULL AND key_freed = 0;
 			UPDATE ` + table + ` SET key_freed = 1 WHERE id = OLD.msg AND dedup_key IS NOT NULL AND key_freed = 0;
 		END`,
-		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_gone AFTER DELETE ON ` + table + ` BEGIN
+		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_keyfreed AFTER UPDATE OF key_freed ON ` + table + `
+		WHEN OLD.key_freed = 0 AND NEW.key_freed <> 0 AND OLD.dedup_key IS NOT NULL BEGIN
+			INSERT OR REPLACE INTO ` + k + ` (queue, dedup_key, freed_at) VALUES (OLD.queue, OLD.dedup_key, ` + nowMS + `);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_gone AFTER DELETE ON ` + table + `
+		WHEN EXISTS (SELECT 1 FROM ` + d + ` WHERE msg = OLD.id)
+			OR OLD.dedup_key IS NOT NULL AND OLD.key_freed = 0
+			OR EXISTS (SELECT 1 FROM ` + qs + ` WHERE queue = OLD.queue AND retain > 0 AND trimmed_to < OLD.id) BEGIN
 			DELETE FROM ` + d + ` WHERE msg = OLD.id;
 			INSERT OR REPLACE INTO ` + k + ` (queue, dedup_key, freed_at)
 				SELECT OLD.queue, OLD.dedup_key, ` + nowMS + ` WHERE OLD.dedup_key IS NOT NULL AND OLD.key_freed = 0;

@@ -345,6 +345,8 @@ func TestTriggerScans(t *testing.T) {
 		`DELETE FROM ` + deliveries + ` WHERE msg = ` + ids[0] + ` AND sub = 'a'`,
 		// _done for the last delivery, and _gone for its message
 		`DELETE FROM ` + deliveries + ` WHERE msg = ` + ids[1],
+		// _keyfreed, as _done marks the key of a message it keeps
+		`UPDATE main.` + defaultTable + ` SET key_freed = 1 WHERE queue = 'jobs' AND dedup_key = 'triggers' AND key_freed = 0`,
 		// _gone for a message with its deliveries
 		`DELETE FROM main.` + defaultTable + ` WHERE id = ` + ids[2],
 	}
