@@ -191,7 +191,7 @@ func (e *stoppingError) Error() string { return "watcher: the table is stopping"
 // install does the work of New with cfg.
 func (w *Watcher) install(ctx context.Context, cfg config) error {
 	db, table := w.db, w.table
-	s, err := readState(ctx, db, w.low, table)
+	s, err := loadState(ctx, db, w.low, table)
 	if err != nil {
 		return err
 	}
@@ -242,7 +242,7 @@ func (w *Watcher) install(ctx context.Context, cfg config) error {
 		return nil
 	})
 	if errors.Is(err, errNoTable) {
-		s, err = readState(ctx, db, w.low, table)
+		s, err = loadState(ctx, db, w.low, table)
 		if err == nil {
 			err = w.gone(ctx, s)
 		}
@@ -540,7 +540,7 @@ func (r *runner) round(ctx context.Context) error {
 // that changes may be lost. It gives the record.
 func (r *runner) check(ctx context.Context) (*record, error) {
 	w := r.w
-	s, err := readState(ctx, w.db, w.low, w.table)
+	s, err := loadState(ctx, w.db, w.low, w.table)
 	if err != nil {
 		return nil, err
 	}
@@ -574,7 +574,7 @@ func (r *runner) check(ctx context.Context) (*record, error) {
 		return install(ctx, tx, w.low, s, &s.rec.cfg, true)
 	})
 	if errors.Is(err, errNoTable) {
-		if s, err = readState(ctx, w.db, w.low, w.table); err == nil {
+		if s, err = loadState(ctx, w.db, w.low, w.table); err == nil {
 			err = w.gone(ctx, s)
 		}
 	}

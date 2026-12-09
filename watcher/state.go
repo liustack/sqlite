@@ -121,6 +121,19 @@ type state struct {
 	trigs []trigger
 }
 
+// loadState is readState in a read transaction of db, so that its queries
+// see one state of the database: each on a connection of its own could
+// find the table, and then no columns of it once a rename of another
+// connection commits between them.
+func loadState(ctx context.Context, db *sql.DB, low, name string) (*state, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	return readState(ctx, tx, low, name)
+}
+
 // readState reads how the table name, whose name in lower case is low,
 // stands. A table that is there and cannot be watched is an error.
 func readState(ctx context.Context, q querier, low, name string) (*state, error) {
