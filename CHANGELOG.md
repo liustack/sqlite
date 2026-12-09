@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.7.0 (2026-12-09)
 
 - **On macOS, a database in rollback journal mode no longer says `database disk image is malformed` after its process was killed.** When a process was killed just as a write transaction began (`journal_mode=delete`), macOS could leave the new journal holding the header of an earlier journal of the same database. The next open played that journal back and cut the database to its earlier size. It was rare: in our tests about once in tens of thousands of kills, with the machine fully loaded. A write into an empty file now makes the file long enough first, so a write cut short there leaves zeros.
 - **Writes to tables with triggers keep their speed under load.** A statement whose triggers write other tables of the main database now merges with other writers in group commit, as one without triggers does, unless the connection has temporary triggers or a trigger reads the state of the connection (`last_insert_rowid()`, `changes()`). Before, each such write committed on its own: on an Apple M4, 64 goroutines inserting into a table with a trigger went from about 19,000 rows a second to about 220,000. A row that a trigger inserts into the table of a queue also wakes `Consume` at once. See [docs/group-commit.md](docs/group-commit.md).
