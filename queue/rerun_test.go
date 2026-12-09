@@ -35,14 +35,14 @@ func TestRerunContextEnds(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, sql.ErrTxDone) {
 		t.Fatalf("the context ended before the commit: %v, want an error that is context.Canceled and sql.ErrTxDone", err)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 0 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)); n != 0 {
 		t.Fatalf("%d rows, want none", n)
 	}
 	rerunHook = nil
 	if _, err := q.rerun(t.Context(), q.db, query, args...); err != nil {
 		t.Fatal(err)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 1 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)); n != 1 {
 		t.Fatalf("%d rows after a rerun that commits, want 1", n)
 	}
 }

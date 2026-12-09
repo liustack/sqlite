@@ -6,10 +6,12 @@
 package queue
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
 )
 
@@ -46,7 +48,7 @@ func TestPublishPlans(t *testing.T) {
 	for name, s := range map[string]string{"publish": q.publish, "publish with a key": q.publishKey} {
 		a := args
 		if s == q.publishKey {
-			a = append(a, "k")
+			a = append(a, "k", 1000)
 		}
 		p := plan(t, q, s, a...)
 		t.Logf("%s:\n%s", name, strings.Join(p, "\n"))
@@ -86,7 +88,7 @@ func consumeStmts(q *Queue, dead bool) []stmt {
 		}
 		return args
 	}
-	held := []any{1, 2, 3, "error"}
+	held := []any{1, "", 3, 4, "error"}
 	return []stmt{
 		{"next", s.next, []any{"jobs", "a", 1}},
 		{"take", s.take, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
@@ -94,14 +96,13 @@ func consumeStmts(q *Queue, dead bool) []stmt {
 		{"fetch", s.fetch, []any{"jobs", "", 1}},
 		{"release", s.release, []any{"jobs", "", 1}},
 		{"taken", s.taken, []any{"jobs", "", 1}},
-		{"giveBack", s.giveBack, []any{"[[1,2],[3,4]]"}},
+		{"giveBack", s.giveBack, []any{"[[1,2],[3,4]]", ""}},
 		{"died", s.died, []any{"jobs", "", 1}},
-		{"renew", s.renew, []any{1, "[[1,2],[3,4]]"}},
-		{"done", s.done, held[:2]},
-		{"keep", s.keep, held[:3]},
+		{"renew", s.renew, []any{1, "[[1,2],[3,4]]", ""}},
+		{"done", s.done, held[:3]},
 		{"retry", s.retry, errs(held)},
-		{"again", s.again, held[:3]},
-		{"dead", s.dead, errs([]any{1, 2, "error"})},
+		{"again", s.again, held[:4]},
+		{"dead", s.dead, errs([]any{1, "", 3, "error"})},
 	}
 }
 
@@ -179,7 +180,7 @@ func TestHandOverPlans(t *testing.T) {
 	}
 	noScans(t, q, stmts)
 	for _, c := range stmts {
-		if p := strings.Join(plan(t, q, c.query, c.args...), "\n"); !strings.Contains(p, "INDEX "+defaultTable+"_due (queue=? AND sub=? AND state=?)") {
+		if p := strings.Join(plan(t, q, c.query, c.args...), "\n"); !strings.Contains(p, "INDEX "+defaultTable+"_due (queue=? AND sub=?") {
 			t.Errorf("%s does not read the messages by %s_due:\n%s", c.name, defaultTable, p)
 		}
 	}
@@ -195,7 +196,6 @@ func TestDeadPlans(t *testing.T) {
 		{"list", s.list, []any{"jobs", "", 0, 10}},
 		{"requeue", s.requeue, []any{"jobs", "[1,2]", 1}},
 		{"remove", s.remove, []any{"jobs", "[1,2]"}},
-		{"keep", s.keep, []any{"jobs", "[1,2]", 1}},
 	})
 	if p := strings.Join(plan(t, q, s.list, "jobs", "", 0, 10), "\n"); !strings.Contains(p, defaultTable+"_dead") {
 		t.Errorf("the list does not read %s_dead:\n%s", defaultTable, p)
@@ -203,18 +203,18 @@ func TestDeadPlans(t *testing.T) {
 	byID(t, q, []stmt{
 		{"requeue", s.requeue, []any{"jobs", "[1,2]", 1}},
 		{"remove", s.remove, []any{"jobs", "[1,2]"}},
-		{"keep", s.keep, []any{"jobs", "[1,2]", 1}},
 	})
 }
 
-// byID fails the test unless each statement finds its rows by ID only: a
+// byID fails the test unless each statement finds its rows by ID only, the
+// ID of a message or the first column of the key of a delivery: a
 // statement on a list of IDs that reads an index of the queue instead reads
 // all the rows of the queue that index has.
 func byID(t *testing.T, q *Queue, stmts []stmt) {
 	t.Helper()
 	for _, c := range stmts {
 		for _, step := range plan(t, q, c.query, c.args...) {
-			if strings.HasPrefix(step, "SEARCH ") && !strings.Contains(step, "INTEGER PRIMARY KEY") {
+			if strings.HasPrefix(step, "SEARCH ") && !strings.Contains(step, "INTEGER PRIMARY KEY") && !strings.Contains(step, "USING PRIMARY KEY (msg=?") {
 				t.Errorf("%s: %s", c.name, step)
 			}
 		}
@@ -228,7 +228,7 @@ func TestStatsPlans(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	noScans(t, q, []stmt{{"stats", q.statsSQL(), []any{"jobs"}}})
 	for _, step := range plan(t, q, q.statsSQL(), "jobs") {
-		if strings.HasPrefix(step, "SEARCH main."+defaultTable+" ") && !strings.Contains(step, "COVERING INDEX") {
+		if strings.HasPrefix(step, "SEARCH main."+deliveries+" ") && !strings.Contains(step, "COVERING INDEX") {
 			t.Errorf("stats reads the table: %s", step)
 		}
 	}
@@ -244,14 +244,14 @@ func TestCleanPlans(t *testing.T) {
 	noScans(t, q, []stmt{
 		{"subs", s.subs, []any{"jobs"}},
 		{"stale", s.stale, []any{"jobs", "", 0, 1, "why", 1, 10}},
-		{"expired", s.expired, []any{"jobs", "", 1, 1, 10}},
-		{"over", s.over, []any{"jobs", "", 1, 5, 10}},
-		{"drop", s.drop, []any{"jobs", "gone", 1, 10, 1}},
+		{"expired", s.expired, []any{"jobs", "", 1, 10}},
+		{"over", s.over, []any{"jobs", "", 5, 10}},
+		{"drop", s.drop, []any{"jobs", "gone", 10, 1}},
 		{"left", s.left, []any{"jobs", "gone"}},
-		{"sweep", s.sweep, []any{"jobs", "", 1, 10}},
+		{"keys", s.keys, []any{"jobs", 1, 10}},
 	})
 	for name, query := range map[string]string{"expired": s.expired, "over": s.over} {
-		if p := strings.Join(plan(t, q, query, "jobs", "", 1, 1, 10), "\n"); !strings.Contains(p, defaultTable+"_dead") {
+		if p := strings.Join(plan(t, q, query, "jobs", "", 1, 10), "\n"); !strings.Contains(p, defaultTable+"_dead") {
 			t.Errorf("%s does not read %s_dead:\n%s", name, defaultTable, p)
 		}
 	}
@@ -259,12 +259,12 @@ func TestCleanPlans(t *testing.T) {
 	// order of the index. Sorted, or counted, each batch would read all the
 	// dead messages of the subscription: a round that drops many would take
 	// time that grows as their square.
-	p := plan(t, q, s.over, "jobs", "", 1, 5, 10)
+	p := plan(t, q, s.over, "jobs", "", 5, 10)
 	if j := strings.Join(p, "\n"); strings.Contains(j, "TEMP B-TREE") {
 		t.Errorf("over sorts the dead messages:\n%s", j)
 	}
 	for _, step := range p {
-		if strings.HasPrefix(step, "SEARCH main."+defaultTable+" ") && !strings.Contains(step, "INTEGER PRIMARY KEY") && !strings.Contains(step, "COVERING INDEX "+defaultTable+"_dead ") {
+		if strings.HasPrefix(step, "SEARCH main."+deliveries+" ") && !strings.Contains(step, "PRIMARY KEY") && !strings.Contains(step, "COVERING INDEX "+defaultTable+"_dead ") {
 			t.Errorf("over reads the dead messages by more than their index: %s", step)
 		}
 	}
@@ -303,5 +303,66 @@ func noScans(t *testing.T, q *Queue, stmts []stmt) {
 				t.Errorf("%s: %s", c.name, step)
 			}
 		}
+	}
+}
+
+// The triggers of the queue find their rows by key: a full scan in one
+// would make each Publish, result or delete read a whole table. SQLite
+// counts the steps of full scans of a statement and of the triggers it
+// fires, which a trigger of the test that scans shows.
+func TestTriggerScans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", Subscriptions("a", "b", "c"))
+	other := newQueue(t, db, "other")
+	for i := range 200 {
+		publish(t, q, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))
+		publish(t, other, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))
+	}
+	for _, s := range []string{
+		`CREATE TABLE probe (x)`,
+		`CREATE TABLE scanned (y)`,
+		`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100) INSERT INTO scanned SELECT i FROM c`,
+		`CREATE TRIGGER probe_scan AFTER INSERT ON probe BEGIN
+			UPDATE probe SET x = (SELECT count(*) FROM scanned WHERE y = NEW.x) WHERE rowid = NEW.rowid;
+		END`,
+	} {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sqlite.TrackSQL(true)
+	t.Cleanup(func() { sqlite.TrackSQL(false) })
+	ids := column(t, db, `SELECT id FROM main.`+defaultTable+` WHERE queue = 'jobs' ORDER BY id LIMIT 3`)
+	stmts := []string{
+		// _fanout
+		`INSERT INTO ` + defaultTable + ` (queue, run_at, body, published_at, dedup_key) VALUES ('jobs', 0, x'01', 0, 'triggers')`,
+		// _done, with deliveries left
+		`DELETE FROM ` + deliveries + ` WHERE msg = ` + ids[0] + ` AND sub = 'a'`,
+		// _done for the last delivery, and _gone for its message
+		`DELETE FROM ` + deliveries + ` WHERE msg = ` + ids[1],
+		// _gone for a message with its deliveries
+		`DELETE FROM main.` + defaultTable + ` WHERE id = ` + ids[2],
+	}
+	for _, s := range append(stmts, `INSERT INTO probe VALUES (50)`) {
+		if res, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		} else if n, _ := res.RowsAffected(); n == 0 {
+			t.Fatalf("%s changed nothing", s)
+		}
+	}
+	scans := map[string]int64{}
+	for _, st := range sqlite.SQLStats().Statements {
+		scans[st.SQL] += st.FullScanSteps
+	}
+	if scans[`INSERT INTO probe VALUES (50)`] == 0 {
+		t.Fatal("no full scan counted for the trigger that scans")
+	}
+	for _, s := range stmts {
+		if n := scans[s]; n != 0 {
+			t.Errorf("%d steps of full scans: %s", n, s)
+		}
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+deliveries+` WHERE msg IN (`+strings.Join(ids, ", ")+`)`); n != 2 {
+		t.Fatalf("%d deliveries of the three messages left, want b's and c's of the first", n)
 	}
 }

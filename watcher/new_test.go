@@ -214,7 +214,7 @@ func TestNewBadWhen(t *testing.T) {
 			t.Fatalf("a New that failed left triggers %v", after)
 		}
 	}
-	if n := count(t, db, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'`); n != 2 {
+	if n := count(t, db, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'orders'`); n != 2 {
 		t.Fatalf("%d triggers", n)
 	}
 	var opts string
@@ -249,7 +249,7 @@ func TestNewGoFunction(t *testing.T) {
 			t.Errorf("When(%q): %v, want an error that says it calls a function of the program", when, err)
 		}
 	}
-	if n := count(t, db, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'`); n != 0 {
+	if n := count(t, db, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'orders'`); n != 0 {
 		t.Fatalf("%d triggers after New failed", n)
 	}
 	// SQLite's own, also one the program replaced: another program has it.

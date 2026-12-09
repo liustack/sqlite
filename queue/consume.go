@@ -467,46 +467,46 @@ const nowMS = `CAST(round(unixepoch('subsec') * 1000) AS INTEGER)`
 
 // consumeSQL is the statements of Consume.
 type consumeSQL struct {
-	next, take, takeAhead, fetch, release, taken, giveBack, died, renew, done, keep, retry, again, dead string
+	next, take, takeAhead, fetch, release, taken, giveBack, died, renew, done, retry, again, dead string
 }
 
 // consumeSQL gives the statements of a Consume of the live messages, or of
 // the dead ones when dead is set. Both go the same way, with these:
 //
-//   - waiting is the state of a message to hand out from run_at on, and
+//   - waiting is the state of a delivery to hand out from run_at on, and
 //     held that of one handed out, until run_at.
 //   - attempt is the column that counts the takes.
 //   - goneRunAt and goneDeadAt are the run_at and dead_at of a message
 //     taken as many times as it may be, or whose handler returned NoRetry:
 //     a live one is dead now, and a dead one is given up.
-//   - keep makes a message handled what is kept for its key.
+//
+// They change only the deliveries of the subscription, by message (msg),
+// and read the message for its body and when it was published.
 func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	waiting, held, attempt := "0", "1", "attempt"
 	goneRunAt, goneDeadAt := nowMS, nowMS
-	keep := `state = 2, run_at = ` + nowMS + ` + ?3, body = x'', error = NULL`
 	// The errors of a hold that ended (take, ?7, and takeAhead, ?9), of a
 	// handler that failed (retry) and of one that failed for the last time
 	// (dead).
-	takeErr, retryErr, deadErr := `, error = CASE WHEN state = 1 THEN ?%d ELSE error END`, `, error = ?4`, `, error = ?3`
+	takeErr, retryErr, deadErr := `, error = CASE WHEN state = 1 THEN ?%d ELSE error END`, `, error = ?5`, `, error = ?4`
 	// What tells a message gone from one given back, of the same token.
 	givenUp := ""
 	if dead {
 		waiting, held, attempt = "3", "4", "dead_attempt"
 		goneRunAt, goneDeadAt = strconv.FormatInt(never, 10), "dead_at"
-		keep = keepRow
 		// A dead message keeps why it died as its error (errArgs).
 		takeErr, retryErr, deadErr = "", "", ""
 		// A dead message given back keeps its token and is in state 3,
 		// as one given up is: only that one is due never.
 		givenUp = ` AND run_at = ` + goneRunAt
 	}
-	t := q.table
+	t := q.deliveries
 	in := ` FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = `
 	// A message of subscription ?2 of queue ?1 taken is held for the take
 	// until run_at. Each take has a token, chosen at random, so that a
 	// result is written only while the message is held for the take that
-	// handed it out.
-	byToken := ` WHERE id = ?1 AND token = ?2 AND state = ` + held
+	// handed it out: message ?1 of subscription ?2 held for token ?3.
+	byToken := ` WHERE msg = ?1 AND sub = ?2 AND token = ?3 AND state = ` + held
 	last := attempt + ` >= ?6`
 	// Whether subscription ?2 may take messages: a named one, or the
 	// default one of a queue with no named subscription. Once a queue has
@@ -532,9 +532,13 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	// The messages that came due and those whose hold ended, up to ?5 of
 	// each, the oldest first, with the columns cols, named as.
 	due := func(cols, as string) string {
-		return `SELECT ` + as + ` FROM (SELECT ` + cols + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT +?5)
+		return `SELECT ` + as + ` FROM (SELECT ` + cols + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, msg LIMIT +?5)
 				UNION ALL
-				SELECT ` + as + ` FROM (SELECT ` + cols + in + held + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT +?5)`
+				SELECT ` + as + ` FROM (SELECT ` + cols + in + held + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, msg LIMIT +?5)`
+	}
+	// The messages of a JSON array of [msg, token] in parameter p.
+	pairs := func(p string) string {
+		return `(msg, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(` + p + `))`
 	}
 	return consumeSQL{
 		// When the first waiting message comes due, when the first hold
@@ -553,9 +557,9 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// value bound and compiles the statement again for each new value,
 		// which would double what a take costs.
 		take: set(7, nowMS+` + ?4`) + `
-			WHERE id IN (SELECT id FROM (
-				` + due(`id, run_at`, `id, run_at`) + `
-				) WHERE ` + open + ` ORDER BY run_at, id LIMIT +?5)`,
+			WHERE sub = ?2 AND msg IN (SELECT msg FROM (
+				` + due(`msg, run_at`, `msg, run_at`) + `
+				) WHERE ` + open + ` ORDER BY run_at, msg LIMIT +?5)`,
 		// The take of a Consume with Prefetch. Of the messages take would
 		// take, it takes the first ?7, for the free workers, and those after
 		// them while the bodies of all the messages up to them hold ?8 bytes
@@ -568,39 +572,44 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// statement runs, as those of take, and those after them up to ?5 -
 		// ?7 ms later: no hold is shorter than without Prefetch.
 		takeAhead: set(9, nowMS+` + ?4 + max(s.k, ?7) - ?7`) + `
-			FROM (SELECT id AS sid, k FROM (
-				SELECT id, row_number() OVER w AS k, sum(size) OVER w AS upto FROM (
-					` + due(`id, run_at, length(body) AS size`, `id, run_at, size`) + `
+			FROM (SELECT msg AS sid, k FROM (
+				SELECT msg, row_number() OVER w AS k, sum(size) OVER w AS upto FROM (
+					` + due(`msg, run_at, (SELECT length(body) FROM `+q.table+` WHERE id = msg) AS size`, `msg, run_at, size`) + `
 					) WHERE ` + open + `
-				WINDOW w AS (ORDER BY run_at, id ROWS UNBOUNDED PRECEDING)
+				WINDOW w AS (ORDER BY run_at, msg ROWS UNBOUNDED PRECEDING)
 				) WHERE k <= ?5 AND (k <= ?7 OR upto <= ?8)) AS s
-			WHERE id = s.sid`,
+			WHERE sub = ?2 AND msg = s.sid`,
 		// The messages still held for token ?3, in the order of the end of
-		// their holds, then of id: takeAhead ends them in the order it picked
-		// the messages, and take all at the same time.
-		fetch: `SELECT id, body, ` + attempt + `, published_at, dedup_key IS NOT NULL, coalesce(error, ''), dead_at` + in + held + ` AND token = ?3 ORDER BY run_at, id`,
+		// their holds, then of ID: takeAhead ends them in the order it picked
+		// the messages, and take all at the same time. The body and when the
+		// message was published are the message's.
+		fetch: `SELECT d.msg, m.body, d.` + attempt + `, m.published_at, coalesce(d.error, ''), d.dead_at
+			FROM ` + t + ` AS d JOIN ` + q.table + ` AS m ON m.id = d.msg
+			WHERE d.queue = ?1 AND d.sub = ?2 AND d.state = ` + held + ` AND d.token = ?3 ORDER BY d.run_at, d.msg`,
 		// Gives back the messages still held for token ?3, as if they were
 		// not taken.
 		release: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
 			WHERE queue = ?1 AND sub = ?2 AND state = ` + held + ` AND token = ?3`,
 		// The messages still held for token ?3, as release left them when it
 		// failed.
-		taken: `SELECT id, ` + attempt + in + held + ` AND token = ?3 ORDER BY run_at, id`,
-		// Gives back the messages of ?1, a JSON array of [id, token], still
-		// held for their tokens, as if they were not taken.
+		taken: `SELECT msg, ` + attempt + in + held + ` AND token = ?3 ORDER BY run_at, msg`,
+		// Gives back the messages of subscription ?2 of ?1, a JSON array of
+		// [msg, token], still held for their tokens, as if they were not
+		// taken.
 		giveBack: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
-			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?1))`,
+			WHERE sub = ?2 AND state = ` + held + ` AND ` + pairs("?1"),
 		// The messages the take with token ?3 made gone.
-		died: `SELECT id, ` + attempt + `, error` + in + `3 AND token = ?3` + givenUp + ` ORDER BY run_at, id`,
-		// Holds for ?1 ms from when it runs the messages of ?2, a JSON
-		// array of [id, token], and gives those still held.
+		died: `SELECT msg, ` + attempt + `, error` + in + `3 AND token = ?3` + givenUp + ` ORDER BY run_at, msg`,
+		// Holds for ?1 ms from when it runs the messages of subscription ?3
+		// of ?2, a JSON array of [msg, token], and gives those still held.
 		renew: `UPDATE ` + t + ` SET run_at = ` + nowMS + ` + ?1
-			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))
-			RETURNING id, token`,
+			WHERE sub = ?3 AND state = ` + held + ` AND ` + pairs("?2") + `
+			RETURNING msg, token`,
+		// The triggers delete the message once no subscription has it to
+		// handle, and keep its key.
 		done:  `DELETE FROM ` + t + byToken,
-		keep:  `UPDATE ` + t + ` SET ` + keep + byToken,
-		retry: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3` + retryErr + byToken,
-		again: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3, ` + attempt + ` = ` + attempt + ` - 1` + byToken,
+		retry: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?4` + retryErr + byToken,
+		again: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?4, ` + attempt + ` = ` + attempt + ` - 1` + byToken,
 		dead:  `UPDATE ` + t + ` SET state = 3, run_at = ` + goneRunAt + `, dead_at = ` + goneDeadAt + deadErr + byToken,
 	}
 }
@@ -674,7 +683,6 @@ type holdKey struct{ id, token int64 }
 type job struct {
 	m      Message
 	token  int64
-	keyed  bool
 	start  time.Time
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -1274,7 +1282,7 @@ func (c *consumer) fetch(ctx context.Context, conn *sql.Conn, token int64) ([]*j
 		j := &job{token: token}
 		var published int64
 		var died sql.NullInt64
-		if err := rows.Scan(&j.m.ID, &j.m.Body, &j.m.Attempt, &published, &j.keyed, &j.m.Error, &died); err != nil {
+		if err := rows.Scan(&j.m.ID, &j.m.Body, &j.m.Attempt, &published, &j.m.Error, &died); err != nil {
 			return nil, err
 		}
 		j.m.PublishedAt = time.UnixMilli(published)
@@ -1481,7 +1489,7 @@ func (c *consumer) giveBack(js []*job) {
 	list, err := json.Marshal(pairs)
 	if err == nil {
 		start := time.Now()
-		_, err = c.q.write(c.bg, c.sql.giveBack, string(list), queuehook.Wake{})
+		_, err = c.q.write(c.bg, c.sql.giveBack, string(list), c.cfg.sub, queuehook.Wake{})
 		if c.cfg.trace != nil {
 			c.cfg.trace("give back", start, time.Since(start))
 		}
@@ -1695,17 +1703,14 @@ func (c *consumer) write(j *job, r result) (sql.Result, error) {
 	now := time.Now()
 	switch r.kind {
 	case done:
-		if j.keyed {
-			return q.write(c.bg, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds())
-		}
-		return q.write(c.bg, c.sql.done, j.m.ID, j.token)
+		return q.write(c.bg, c.sql.done, j.m.ID, c.cfg.sub, j.token)
 	case retry:
-		return q.write(c.bg, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{})...)
+		return q.write(c.bg, c.sql.retry, append(c.errArgs(r.err, j.m.ID, c.cfg.sub, j.token, runAt(now, r.at)), queuehook.Wake{})...)
 	case dead:
 		// A Consume of the dead messages waits for one that died.
-		return q.write(c.bg, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{})...)
+		return q.write(c.bg, c.sql.dead, append(c.errArgs(r.err, j.m.ID, c.cfg.sub, j.token), queuehook.Wake{})...)
 	default: // again
-		return q.write(c.bg, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
+		return q.write(c.bg, c.sql.again, j.m.ID, c.cfg.sub, j.token, runAt(now, r.at), queuehook.Wake{})
 	}
 }
 
@@ -1875,7 +1880,7 @@ func (c *consumer) renew() (err error) {
 		// Read to the end: the renewal commits as its rows are done. A
 		// query is in no batch of group commit, so no other caller can end
 		// it.
-		rows, err := conn.QueryContext(ctx, c.sql.renew, c.leaseMS(), string(list))
+		rows, err := conn.QueryContext(ctx, c.sql.renew, c.leaseMS(), string(list), c.cfg.sub)
 		if err != nil {
 			return err
 		}

@@ -29,7 +29,7 @@ type deadRow struct {
 func deadRowOf(t *testing.T, db *sql.DB, id int64) deadRow {
 	t.Helper()
 	var r deadRow
-	if err := db.QueryRow(`SELECT state, attempt, dead_attempt, run_at, dead_at, coalesce(error, '') FROM `+defaultTable+` WHERE id = ?`, id).
+	if err := db.QueryRow(`SELECT state, attempt, dead_attempt, run_at, dead_at, coalesce(error, '') FROM `+deliveries+` WHERE msg = ?`, id).
 		Scan(&r.state, &r.attempt, &r.deadAttempt, &r.runAt, &r.deadAt, &r.err); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func deadRowOf(t *testing.T, db *sql.DB, id int64) deadRow {
 // messages until runAt, taken deadAttempt times.
 func holdDead(t *testing.T, db *sql.DB, id int64, deadAttempt int, runAt time.Time) {
 	t.Helper()
-	if _, err := db.Exec(`UPDATE `+defaultTable+` SET state = 4, dead_attempt = ?, run_at = ? WHERE id = ?`, deadAttempt, ms(runAt), id); err != nil {
+	if _, err := db.Exec(`UPDATE `+deliveries+` SET state = 4, dead_attempt = ?, run_at = ? WHERE msg = ?`, deadAttempt, ms(runAt), id); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -66,7 +66,7 @@ func TestConsumeDead(t *testing.T) {
 		}
 	}
 	eventually(t, 5*time.Second, "the results are written", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dead_at IS NOT NULL`) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dead_at IS NOT NULL`) == 0
 	})
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
@@ -76,14 +76,14 @@ func TestConsumeDead(t *testing.T) {
 		t.Fatalf("handled %+v too", m)
 	default:
 	}
-	gone(t, db, plain)
-	kept(t, db, time.Now().Add(24*time.Hour), keyed)
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 0`); n != 1 {
+	gone(t, db, plain, keyed)
+	kept(t, db, "jobs", time.Now(), "k")
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 0 AND attempt = 0`); n != 1 {
 		t.Fatalf("%d live messages not taken, want 1", n)
 	}
 	publish(t, q, "again", Dedup("k"))
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dedup_key = 'k'`); n != 1 {
-		t.Fatalf("%d rows with the key, want it kept", n)
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dedup_key = 'k'`); n != 0 {
+		t.Fatalf("%d messages with the key, want it kept", n)
 	}
 }
 
@@ -113,7 +113,7 @@ func TestConsumeDeadRetry(t *testing.T) {
 		return fmt.Errorf("boom %d", m.Attempt)
 	}, Dead(), MaxAttempts(3), rs.option(), timed(func(t *timing) { t.backoff = func(int) time.Duration { return 10 * time.Millisecond } }))
 	eventually(t, 5*time.Second, "both are given up", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 3 AND run_at = ?`, int64(never)) == 2
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 3 AND run_at = ?`, int64(never)) == 2
 	})
 	time.Sleep(100 * time.Millisecond)
 	if err := r.stop(t, 5*time.Second); err != nil {
@@ -187,7 +187,7 @@ func TestConsumeDeadHoldEnded(t *testing.T) {
 		t.Fatalf("handled %+v, want message %d at attempt 2 with why it died", m, ended)
 	}
 	eventually(t, 5*time.Second, "the message handled is deleted", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, ended) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ?`, ended) == 0
 	})
 	if r := deadRowOf(t, db, last); r.state != stateDead || r.deadAttempt != 3 || r.runAt != never || r.err != "failed" {
 		t.Fatalf("the message taken for the last time: %+v, want it given up with why it died", r)
@@ -216,7 +216,7 @@ func TestConsumeDeadStopGivesBack(t *testing.T) {
 	back := insertDead(t, db, "jobs", "", now.Add(-time.Hour), "back", "")
 	last := insertDead(t, db, "jobs", "", now.Add(-time.Hour), "last", "")
 	holdDead(t, db, last, 3, now.Add(-time.Millisecond))
-	if _, err := db.Exec(`CREATE TRIGGER taking AFTER UPDATE ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER taking AFTER UPDATE ON ` + deliveries + `
 		WHEN OLD.state = 3 AND NEW.state = 4 BEGIN SELECT block(); END`); err != nil {
 		t.Fatal(err)
 	}

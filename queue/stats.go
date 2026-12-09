@@ -29,12 +29,12 @@ type SubStats struct {
 	OldestWait time.Duration
 }
 
-// statsSQL counts, for each subscription of queue ?1, its messages at the
+// statsSQL counts, for each subscription of queue ?1, its deliveries at the
 // time it runs, and gives when the first waiting one, and the first held
 // one, came due, and that time. It is one statement, so that it reads the
 // table at one time, and reads the clock once, as it starts.
 func (q *Queue) statsSQL() string {
-	in := ` FROM ` + q.table + ` WHERE queue = ?1 AND sub = s.sub`
+	in := ` FROM ` + q.deliveries + ` WHERE queue = ?1 AND sub = s.sub`
 	return `WITH c(now) AS MATERIALIZED (SELECT ` + nowMS + `)
 		SELECT s.sub,
 		(SELECT count(*)` + in + ` AND state = 0 AND run_at <= c.now) + (SELECT count(*)` + in + ` AND state = 1 AND run_at <= c.now),

@@ -53,8 +53,8 @@ func TestConsumeWakesOnTrigger(t *testing.T) {
 				// as SQLite lets it.
 				if _, err := db.Exec(`CREATE TABLE h(x); CREATE TABLE orders(id INTEGER PRIMARY KEY, x);
 					CREATE TRIGGER orders_ins AFTER INSERT ON orders BEGIN
-						INSERT INTO ` + strings.ToUpper(table) + ` (queue, sub, state, run_at, body, published_at)
-						VALUES ('jobs', '', 0, ` + nowMS + `, CAST(new.x AS BLOB), ` + nowMS + `);
+						INSERT INTO ` + strings.ToUpper(table) + ` (queue, run_at, body, published_at)
+						VALUES ('jobs', ` + nowMS + `, CAST(new.x AS BLOB), ` + nowMS + `);
 					END`); err != nil {
 					t.Fatal(err)
 				}

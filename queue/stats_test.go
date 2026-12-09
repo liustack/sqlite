@@ -23,7 +23,7 @@ func TestStats(t *testing.T) {
 	insert(t, db, "jobs", stateTaken, 1, now.Add(-2*time.Minute), "its hold ended two minutes ago")
 	insert(t, db, "jobs", stateWaiting, 0, now.Add(time.Hour), "delayed")
 	insert(t, db, "jobs", stateTaken, 1, now.Add(time.Minute), "held")
-	insert(t, db, "jobs", stateDone, 1, now.Add(time.Hour), "handled, kept for its key")
+	freeKey(t, db, "jobs", "handled, kept for its key", now)
 	insertDead(t, db, "jobs", "", now, "dead", "")
 	insertDead(t, db, "jobs", "", now, "dead too", "")
 	insert(t, db, "other", stateWaiting, 0, now.Add(-time.Hour), "of another queue")

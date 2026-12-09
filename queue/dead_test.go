@@ -19,21 +19,12 @@ import (
 // 20 times, with its last error, published an hour before it died.
 func insertDead(t *testing.T, db *sql.DB, queue, sub string, deadAt time.Time, body, key string) int64 {
 	t.Helper()
-	var k any
+	d := delivery{queue: queue, sub: sub, state: stateDead, attempt: 20, runAt: ms(deadAt), publishedAt: ms(deadAt.Add(-time.Hour)),
+		token: 7, body: []byte(body), err: "failed", deadAt: ms(deadAt)}
 	if key != "" {
-		k = key
+		d.key = key
 	}
-	res, err := db.Exec(`INSERT INTO `+defaultTable+` (queue, sub, state, attempt, run_at, token, body, published_at, dedup_key, error, dead_at)
-		VALUES (?, ?, 3, 20, ?, 7, CAST(? AS BLOB), ?, ?, 'failed', ?)`,
-		queue, sub, ms(deadAt), body, ms(deadAt.Add(-time.Hour)), k, ms(deadAt))
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
+	return add(t, db, d)
 }
 
 // idsOf gives the IDs of dead messages.
@@ -168,7 +159,7 @@ func TestRequeueHeld(t *testing.T) {
 	}
 	free()
 	eventually(t, 5*time.Second, "the handler of dead messages handles it", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ?`, id) == 0
 	})
 }
 
@@ -202,19 +193,16 @@ func TestDelete(t *testing.T) {
 	if n, err := q.Delete(t.Context(), plain, keyed, other, waiting); err != nil || n != 2 {
 		t.Fatalf("changed %d, want 2: %v", n, err)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, plain); n != 0 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ?`, plain); n != 0 {
 		t.Fatal("the message with no key is still there")
 	}
-	r := rowOf(t, db, keyed)
-	if r.state != stateDone || len(r.body) != 0 || r.err.Valid || r.runAt < ms(start.Add(24*time.Hour)) || r.runAt > ms(time.Now().Add(24*time.Hour)) {
-		t.Fatalf("the message with a key: %+v, want it kept for its key for 24 hours", r)
-	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ? AND dead_at IS NULL`, keyed); n != 1 {
-		t.Fatal("the message with a key is still dead")
+	gone(t, db, plain, keyed)
+	if at, ok := freedAt(t, db, "jobs", "k"); !ok || at < ms(start) || at > ms(time.Now()) {
+		t.Fatalf("the key freed at %d (%v), want it kept from Delete on", at, ok)
 	}
 	publish(t, q, "again", Dedup("k"))
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dedup_key = 'k'`); n != 1 {
-		t.Fatalf("%d rows with the key, want the key kept", n)
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dedup_key = 'k'`); n != 0 {
+		t.Fatalf("%d messages with the key, want the key kept", n)
 	}
 	if rowOf(t, db, other).state != stateDead || rowOf(t, db, waiting).state != stateWaiting {
 		t.Fatal("Delete changed what is not a dead message of the queue")

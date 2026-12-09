@@ -64,7 +64,23 @@ func publish(t *testing.T, q *Queue, body string, opts ...PublishOption) {
 	}
 }
 
-// row is a row of the table of messages.
+// The tables of the queues of defaultTable, but for the messages: the
+// deliveries and the keys kept after their messages.
+const (
+	deliveries = defaultTable + "_deliveries"
+	keysTable  = defaultTable + "_keys"
+)
+
+// view is the deliveries of the queues of table, the table of messages,
+// each with its message: a row as the tests read it, by the ID of the
+// message (id).
+func view(table string) string {
+	return `(SELECT d.msg AS id, d.queue, d.sub, d.state, d.attempt, d.run_at, d.token, d.error, d.dead_at, d.dead_attempt,
+		m.published_at, m.body, m.dedup_key
+		FROM ` + table + `_deliveries AS d JOIN ` + table + ` AS m ON m.id = d.msg)`
+}
+
+// row is a delivery of the table of deliveries, with its message.
 type row struct {
 	id                 int64
 	queue, sub         string
@@ -74,11 +90,12 @@ type row struct {
 	key, err           sql.NullString
 }
 
-// rowsOf gives the rows of the table where cond holds, by id.
+// rowsOf gives the deliveries of the queues of table, the table of
+// messages, where cond holds, with their messages, by id and then sub.
 func rowsOf(t *testing.T, db *sql.DB, table, cond string, args ...any) []row {
 	t.Helper()
-	rs, err := db.Query(`SELECT id, queue, sub, state, attempt, run_at, published_at, body, dedup_key, error FROM `+table+
-		` WHERE `+cond+` ORDER BY id`, args...)
+	rs, err := db.Query(`SELECT id, queue, sub, state, attempt, run_at, published_at, body, dedup_key, error FROM `+view(table)+
+		` WHERE `+cond+` ORDER BY id, sub`, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +112,80 @@ func rowsOf(t *testing.T, db *sql.DB, table, cond string, args ...any) []row {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// delivery is a message with its one delivery, as a test adds it. A nil
+// key, err or deadAt is NULL.
+type delivery struct {
+	queue, sub                  string
+	state, attempt, deadAttempt int
+	runAt, publishedAt, token   int64
+	body                        []byte
+	key, err, deadAt            any
+}
+
+// add adds the message of d to the table of messages, with the delivery d
+// as its only one, as a process may leave them, and gives the ID of the
+// message.
+func add(t *testing.T, db *sql.DB, d delivery) int64 {
+	t.Helper()
+	if d.body == nil {
+		d.body = []byte{}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`INSERT INTO `+defaultTable+` (queue, dedup_key, published_at, run_at, body) VALUES (?, ?, ?, ?, ?)`,
+		d.queue, d.key, d.publishedAt, d.runAt, d.body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The trigger gave it the deliveries of the subscriptions of its queue:
+	// it keeps the one of d only.
+	if _, err := tx.Exec(`INSERT INTO `+deliveries+` (msg, sub, queue, state, run_at, attempt, token, error, dead_at, dead_attempt)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+		ON CONFLICT (msg, sub) DO UPDATE SET state = excluded.state, run_at = excluded.run_at, attempt = excluded.attempt,
+			token = excluded.token, error = excluded.error, dead_at = excluded.dead_at, dead_attempt = excluded.dead_attempt`,
+		id, d.sub, d.queue, d.state, d.runAt, d.attempt, d.token, d.err, d.deadAt, d.deadAttempt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`DELETE FROM `+deliveries+` WHERE msg = ? AND sub <> ?`, id, d.sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// freeKey adds key of queue to the keys kept after their messages, as freed
+// at freed.
+func freeKey(t *testing.T, db *sql.DB, queue, key string, freed time.Time) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO `+keysTable+` (queue, dedup_key, freed_at) VALUES (?, ?, ?)`, queue, key, ms(freed)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// freedAt gives when key of queue was freed, as the table of keys has it,
+// and whether it has it.
+func freedAt(t *testing.T, db *sql.DB, queue, key string) (int64, bool) {
+	t.Helper()
+	var at int64
+	err := db.QueryRow(`SELECT freed_at FROM `+keysTable+` WHERE queue = ? AND dedup_key = ?`, queue, key).Scan(&at)
+	if err == sql.ErrNoRows {
+		return 0, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at, true
 }
 
 func count(t *testing.T, db *sql.DB, query string, args ...any) int {

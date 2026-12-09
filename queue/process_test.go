@@ -686,7 +686,7 @@ func TestKilledPrefetch(t *testing.T) {
 // state.
 func presentBodies(t *testing.T, db *sql.DB) map[string]int {
 	t.Helper()
-	rows, err := db.Query(`SELECT body, state FROM ` + defaultTable)
+	rows, err := db.Query(`SELECT body, state FROM ` + view(defaultTable))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -969,7 +969,7 @@ func busyRun(t *testing.T, n int, normal bool, run time.Duration) {
 		t.Errorf("of %d messages published, %d are neither handled nor in the table, %d left in the table do not wait",
 			len(published), lost, notWaiting)
 	}
-	if c := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state <> ?`, stateWaiting); c > 0 {
+	if c := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state <> ?`, stateWaiting); c > 0 {
 		t.Errorf("%d rows of the table do not wait", c)
 	}
 	orders := column(t, db, `SELECT body FROM orders`)

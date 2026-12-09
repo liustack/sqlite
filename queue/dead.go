@@ -49,34 +49,32 @@ func (o afterOption) deadOption(c *deadConfig) { c.after = int64(o) }
 // page.
 func After(id int64) DeadOption { return afterOption(id) }
 
-// keepRow, set by an UPDATE, makes a row what is left of a message no
-// subscription has to handle any more: no body, kept for its key for ?3 ms
-// from when the statement runs.
-const keepRow = `state = 2, body = x'', error = NULL, dead_at = NULL, token = 0, run_at = ` + nowMS + ` + ?3`
-
 // deadSQL is the statements on dead messages. Those on IDs take them in
-// ?2, a JSON array, and change only the dead messages of queue ?1.
+// ?2, a JSON array, and change only the dead deliveries of queue ?1: of
+// each message, those of every subscription of the queue that has it dead.
 type deadSQL struct {
-	list, requeue, remove, keep string
+	list, requeue, remove string
 }
 
 func (q *Queue) deadSQL() deadSQL {
-	t := q.table
-	// By ID: the + keeps SQLite from reading the dead messages of the
-	// queue, or its keys, by an index that starts with the queue.
-	dead := ` WHERE id IN (SELECT value FROM json_each(?2)) AND +queue = ?1 AND dead_at IS NOT NULL`
+	d := q.deliveries
+	// By ID: the + keeps SQLite from reading the dead deliveries of the
+	// queue by an index that starts with the queue.
+	dead := ` WHERE msg IN (SELECT value FROM json_each(?2)) AND +queue = ?1 AND dead_at IS NOT NULL`
 	return deadSQL{
 		// Up to ?4 dead messages of subscription ?2 after ID ?3.
-		list: `SELECT id, body, attempt, coalesce(error, ''), published_at, dead_at FROM ` + t + `
-			WHERE queue = ?1 AND sub = ?2 AND dead_at IS NOT NULL AND id > ?3 ORDER BY id LIMIT ?4`,
+		list: `SELECT d.msg, m.body, d.attempt, coalesce(d.error, ''), m.published_at, d.dead_at
+			FROM ` + d + ` AS d JOIN ` + q.table + ` AS m ON m.id = d.msg
+			WHERE d.queue = ?1 AND d.sub = ?2 AND d.dead_at IS NOT NULL AND d.msg > ?3 ORDER BY d.msg LIMIT ?4`,
 		// Due at ?3, as if just published. Not one that a handler of dead
 		// messages holds (state 4 until run_at): two handlers would run it
 		// at once. One whose hold ended, as when the process of its handler
 		// died, is held no more.
-		requeue: `UPDATE ` + t + ` SET state = 0, run_at = ?3, attempt = 0, dead_attempt = 0, dead_at = NULL, token = 0, error = NULL` + dead +
+		requeue: `UPDATE ` + d + ` SET state = 0, run_at = ?3, attempt = 0, dead_attempt = 0, dead_at = NULL, token = 0, error = NULL` + dead +
 			` AND (state = 3 OR state = 4 AND run_at <= ` + nowMS + `)`,
-		remove: `DELETE FROM ` + t + dead + ` AND dedup_key IS NULL`,
-		keep:   `UPDATE ` + t + ` SET ` + keepRow + dead + ` AND dedup_key IS NOT NULL`,
+		// The triggers delete the message once no subscription has it to
+		// handle, and keep its key.
+		remove: `DELETE FROM ` + d + dead,
 	}
 }
 
@@ -124,8 +122,11 @@ func (q *Queue) Dead(ctx context.Context, n int, opts ...DeadOption) ([]DeadMess
 // as if just published: their attempts count from 0 again, and the error
 // that Dead lists is gone. An ID that is not a dead message of the queue
 // is left out, and so is a dead message that a Consume with Dead holds for
-// its handler, until the hold ends. It says how many messages it gave
-// back, also when it fails: it works on up to 1,000 IDs at a time.
+// its handler, until the hold ends. A message has one ID in every
+// subscription: Requeue gives it back in each subscription where it is
+// dead. It says how many it gave back, a message once for each of those
+// subscriptions, also when it fails: it works on up to 1,000 IDs at a
+// time.
 func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
 	return q.byIDs(ctx, "Requeue", ids, func(ctx context.Context, list string) (int64, error) {
@@ -135,8 +136,10 @@ func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 
 // Delete deletes dead messages. A message with a key keeps it for 24 hours
 // more, as a message handled does (Dedup). An ID that is not a dead message
-// of the queue is left out. It says how many messages it deleted, also when
-// it fails: it works on up to 1,000 IDs at a time.
+// of the queue is left out. A message has one ID in every subscription:
+// Delete deletes it in each subscription where it is dead. It says how
+// many it deleted, a message once for each of those subscriptions, also
+// when it fails: it works on up to 1,000 IDs at a time.
 //
 // Delete also deletes a dead message that a Consume with Dead holds for its
 // handler: the context of that handler is cancelled at the next renewal of
@@ -145,12 +148,7 @@ func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
 func (q *Queue) Delete(ctx context.Context, ids ...int64) (int, error) {
 	s := q.deadSQL()
 	return q.byIDs(ctx, "Delete", ids, func(ctx context.Context, list string) (int64, error) {
-		kept, err := changed(q.exec(ctx, s.keep, q.name, list, q.lim.keepKey.Milliseconds()))
-		if err != nil {
-			return 0, err
-		}
-		removed, err := changed(q.exec(ctx, s.remove, q.name, list))
-		return kept + removed, err
+		return changed(q.exec(ctx, s.remove, q.name, list))
 	})
 }
 

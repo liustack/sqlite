@@ -19,28 +19,19 @@ import (
 // limited sets the limits of a queue for a test.
 func limited(f func(*limits)) Option { return func(c *config) { f(&c.lim) } }
 
-// put adds a row to the table: a message of a subscription in a state,
-// with a key unless key is "". A dead one died at runAt.
+// put adds a message of a subscription in a state, with a key unless key is
+// "". A dead one died at runAt.
 func put(t *testing.T, db *sql.DB, queue, sub string, state int, runAt time.Time, key string) int64 {
 	t.Helper()
-	var k, deadAt any
+	d := delivery{queue: queue, sub: sub, state: state, attempt: 1, runAt: ms(runAt), publishedAt: ms(runAt.Add(-time.Hour)),
+		token: 7, body: []byte("*"), err: "failed"}
 	if key != "" {
-		k = key
+		d.key = key
 	}
 	if state == stateDead || state == stateDeadHeld {
-		deadAt = ms(runAt)
+		d.deadAt = ms(runAt)
 	}
-	res, err := db.Exec(`INSERT INTO `+defaultTable+` (queue, sub, state, attempt, run_at, token, body, published_at, dedup_key, error, dead_at)
-		VALUES (?, ?, ?, 1, ?, 7, x'2a', ?, ?, 'failed', ?)`,
-		queue, sub, state, ms(runAt), ms(runAt.Add(-time.Hour)), k, deadAt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
+	return add(t, db, d)
 }
 
 // clean runs a round of cleanup of q, once the one New started ended.
@@ -60,19 +51,28 @@ func (c *cleaner) due() {
 	c.next.Store(0)
 }
 
-// expired adds a row kept for a key that is no longer kept, which a round
-// of cleanup deletes.
-func expired(t *testing.T, db *sql.DB, key string) int64 {
+// expired adds key of queue jobs to the keys kept after their messages,
+// freed so long ago that it is no longer kept, which a round of cleanup
+// deletes. It gives key.
+func expired(t *testing.T, db *sql.DB, key string) string {
 	t.Helper()
-	return put(t, db, "jobs", "", stateDone, time.Now().Add(-time.Millisecond), key)
+	freeKey(t, db, "jobs", key, time.Now().Add(-25*time.Hour))
+	return key
 }
 
-// expiredMany adds n rows kept for keys no longer kept, with one statement.
+// keyThere says whether queue jobs keeps key after its message.
+func keyThere(t *testing.T, db *sql.DB, key string) bool {
+	t.Helper()
+	_, ok := freedAt(t, db, "jobs", key)
+	return ok
+}
+
+// expiredMany adds n keys no longer kept, with one statement.
 func expiredMany(t *testing.T, db *sql.DB, n int) {
 	t.Helper()
 	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-		INSERT INTO `+defaultTable+` (queue, sub, state, attempt, run_at, token, body, published_at, dedup_key)
-		SELECT 'jobs', '', 2, 1, ?2, 7, x'', ?2, 'k' || i FROM n`, n, ms(time.Now().Add(-time.Millisecond))); err != nil {
+		INSERT INTO `+keysTable+` (queue, dedup_key, freed_at)
+		SELECT 'jobs', 'k' || i, ?2 FROM n`, n, ms(time.Now().Add(-25*time.Hour))); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -94,11 +94,9 @@ func TestCleanStarts(t *testing.T) {
 		if q2 := newQueue(t, db, "jobs", hour); q2.cl != q.cl {
 			t.Fatal("two Queues of one queue clean up on their own")
 		}
-		deleted := func(what string, id int64) {
+		deleted := func(what, key string) {
 			t.Helper()
-			eventually(t, 5*time.Second, what, func() bool {
-				return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id) == 0
-			})
+			eventually(t, 5*time.Second, what, func() bool { return !keyThere(t, db, key) })
 		}
 
 		publish(t, q, "within every of the first use: no round")
@@ -116,7 +114,9 @@ func TestCleanStarts(t *testing.T) {
 		if q.cl.running() {
 			t.Fatal("a round runs within every of the first use")
 		}
-		in(t, db, stateDone, a)
+		if !keyThere(t, db, a) {
+			t.Fatal("a round deleted the key within every of the first use")
+		}
 		q.cl.due()
 		publish(t, q, "x")
 		deleted("Publish starts a round", a)
@@ -219,7 +219,7 @@ func TestCleanConsumeStarts(t *testing.T) {
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = time.Hour }))
 	r := consume(t, q, func(context.Context, *Message) error { return nil })
 	eventually(t, 5*time.Second, "the round of Consume runs", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, a) == 0
+		return !keyThere(t, db, a)
 	})
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
@@ -236,7 +236,7 @@ func TestCleanConsumeOnce(t *testing.T) {
 	a := expired(t, db, "a")
 	r := consume(t, q, h)
 	eventually(t, 5*time.Second, "the round of the first Consume runs", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, a) == 0
+		return !keyThere(t, db, a)
 	})
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
@@ -247,7 +247,9 @@ func TestCleanConsumeOnce(t *testing.T) {
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	in(t, db, stateDone, b)
+	if !keyThere(t, db, b) {
+		t.Fatal("a second round ran within every")
+	}
 }
 
 // A round that Consume started ends before Consume returns, so that the
@@ -260,7 +262,7 @@ func TestCleanEndsWithConsume(t *testing.T) {
 	q.cl.due()
 	r := consume(t, q, func(context.Context, *Message) error { return nil })
 	eventually(t, 5*time.Second, "the round of Consume runs", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) < 20000
+		return count(t, db, `SELECT count(*) FROM `+keysTable) < 20000
 	})
 	if err := r.stop(t, 5*time.Second); err != nil {
 		t.Fatal(err)
@@ -268,7 +270,7 @@ func TestCleanEndsWithConsume(t *testing.T) {
 	if q.cl.running() {
 		t.Fatal("a round runs once Consume returned")
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`); n == 0 {
+	if n := count(t, db, `SELECT count(*) FROM `+keysTable); n == 0 {
 		t.Fatal("the round ran to its end: it did not stop with Consume")
 	}
 }
@@ -284,7 +286,7 @@ func TestStopDoesNotInterruptCleanup(t *testing.T) {
 	// A message of b, due a month ago: the first write of the round makes
 	// it dead, and calls block().
 	id := put(t, db, "jobs", "b", stateWaiting, time.Now().Add(-30*24*time.Hour), "")
-	if _, err := db.Exec(`CREATE TRIGGER dying AFTER UPDATE ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER dying AFTER UPDATE ON ` + deliveries + `
 		WHEN OLD.state = 0 AND NEW.state = 3 BEGIN SELECT block(); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +317,7 @@ func TestCleanClosed(t *testing.T) {
 	q.cl.due()
 	publish(t, q, "x") // starts a round
 	eventually(t, 5*time.Second, "the round runs", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) < 20000
+		return count(t, db, `SELECT count(*) FROM `+keysTable) < 20000
 	})
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -328,28 +330,31 @@ func TestCleanClosed(t *testing.T) {
 	recv(t, done, "the round ends")
 }
 
-// gone fails the test unless the rows of ids are deleted.
+// gone fails the test unless the messages of ids are deleted, with their
+// deliveries.
 func gone(t *testing.T, db *sql.DB, ids ...int64) {
 	t.Helper()
 	for _, id := range ids {
 		if rs := rowsOf(t, db, defaultTable, "id = ?", id); len(rs) != 0 {
 			t.Errorf("message %d is still there: %+v", id, rs[0])
 		}
+		if n := count(t, db, `SELECT count(*) FROM main.`+defaultTable+` WHERE id = ?`, id) + count(t, db, `SELECT count(*) FROM `+deliveries+` WHERE msg = ?`, id); n != 0 {
+			t.Errorf("message %d: %d rows left", id, n)
+		}
 	}
 }
 
-// kept fails the test unless the rows of ids are what is left of messages
-// with a key: no body, no error, kept until about when.
-func kept(t *testing.T, db *sql.DB, when time.Time, ids ...int64) {
+// kept fails the test unless queue keeps keys after their messages, each
+// freed about at when.
+func kept(t *testing.T, db *sql.DB, queue string, when time.Time, keys ...string) {
 	t.Helper()
-	for _, id := range ids {
-		r := rowOf(t, db, id)
-		if r.state != stateDone || len(r.body) != 0 || r.err.Valid ||
-			r.runAt < ms(when.Add(-time.Second)) || r.runAt > ms(when.Add(time.Second)) {
-			t.Errorf("message %d: %+v, want it kept for its key until %v", id, r, when)
+	for _, k := range keys {
+		at, ok := freedAt(t, db, queue, k)
+		if !ok || at < ms(when.Add(-time.Second)) || at > ms(when.Add(time.Second)) {
+			t.Errorf("key %s: freed at %d (%v), want about %d", k, at, ok, ms(when))
 		}
-		if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ? AND dead_at IS NULL`, id); n != 1 {
-			t.Errorf("message %d is still dead", id)
+		if n := count(t, db, `SELECT count(*) FROM main.`+defaultTable+` WHERE dedup_key = ? AND key_freed = 0`, k); n != 0 {
+			t.Errorf("key %s: a message has it still", k)
 		}
 	}
 }
@@ -364,18 +369,22 @@ func in(t *testing.T, db *sql.DB, state int, ids ...int64) {
 	}
 }
 
-// A message handled and kept for its key is deleted once the key is no
-// longer kept.
+// A key kept after its message is deleted once it is no longer kept: in
+// its queue, keepKey after it was freed.
 func TestCleanKeys(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	now := time.Now()
-	ended := put(t, db, "jobs", "", stateDone, now.Add(-time.Millisecond), "a")
-	keeps := put(t, db, "jobs", "", stateDone, now.Add(time.Hour), "b")
-	other := put(t, db, "other", "", stateDone, now.Add(-time.Hour), "c")
+	freeKey(t, db, "jobs", "a", now.Add(-24*time.Hour-time.Millisecond))
+	freeKey(t, db, "jobs", "b", now.Add(-23*time.Hour))
+	freeKey(t, db, "other", "c", now.Add(-48*time.Hour))
 	clean(t, q)
-	gone(t, db, ended)
-	in(t, db, stateDone, keeps, other)
+	if keyThere(t, db, "a") || !keyThere(t, db, "b") {
+		t.Fatalf("a there %v, b there %v: want b only", keyThere(t, db, "a"), keyThere(t, db, "b"))
+	}
+	if _, ok := freedAt(t, db, "other", "c"); !ok {
+		t.Fatal("the round of jobs deleted a key of another queue")
+	}
 }
 
 // A dead message is deleted 30 days after it died. One with a key keeps it
@@ -389,12 +398,12 @@ func TestCleanDead(t *testing.T) {
 	oldKeyed := put(t, db, "jobs", "", stateDead, now.Add(-month-time.Minute), "k")
 	young := put(t, db, "jobs", "", stateDead, now.Add(-month+time.Hour), "")
 	clean(t, q)
-	gone(t, db, old)
-	kept(t, db, now.Add(24*time.Hour), oldKeyed)
+	gone(t, db, old, oldKeyed)
+	kept(t, db, "jobs", now, "k")
 	in(t, db, stateDead, young)
 	publish(t, q, "again", Dedup("k"))
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dedup_key = 'k'`); n != 1 {
-		t.Fatalf("%d rows with the key, want it kept", n)
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dedup_key = 'k'`); n != 0 {
+		t.Fatalf("%d messages with the key, want it kept", n)
 	}
 }
 
@@ -414,8 +423,8 @@ func TestCleanDeadLimit(t *testing.T) {
 	}
 	other := put(t, db, "other", "", stateDead, now.Add(-time.Hour), "")
 	clean(t, q)
-	gone(t, db, ids[0], ids[2], ids[3])
-	kept(t, db, now.Add(24*time.Hour), ids[1])
+	gone(t, db, ids[0], ids[1], ids[2], ids[3])
+	kept(t, db, "jobs", now, "k")
 	in(t, db, stateDead, ids[4:]...)
 	in(t, db, stateDead, other)
 }
@@ -432,22 +441,22 @@ func TestCleanDeadLimitOldest(t *testing.T) {
 	}
 	over := func(limit int) {
 		t.Helper()
-		if _, err := q.exec(t.Context(), q.cleanSQL().over, q.name, "", int64(1), limit, 1); err != nil {
+		if _, err := q.exec(t.Context(), q.cleanSQL().over, q.name, "", limit, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
 	over(2)
-	in(t, db, stateDone, ids[0])
+	gone(t, db, ids[0])
 	in(t, db, stateDead, ids[1:]...)
 	over(2)
 	over(2)
-	in(t, db, stateDone, ids[:3]...)
+	gone(t, db, ids[:3]...)
 	in(t, db, stateDead, ids[3:]...)
 	over(2)
 	in(t, db, stateDead, ids[3:]...)
 	// The last two died at the same time: the one with the lower ID goes.
 	over(1)
-	in(t, db, stateDone, ids[3])
+	gone(t, db, ids[3])
 	in(t, db, stateDead, ids[4])
 }
 
@@ -471,7 +480,7 @@ func TestCleanStale(t *testing.T) {
 		if !strings.Contains(r.err.String, "7 days") || r.runAt < ms(now) {
 			t.Errorf("message %d: %+v, want it dead now with why", id, r)
 		}
-		if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ? AND dead_at >= ?`, id, ms(now)); n != 1 {
+		if n := count(t, db, `SELECT count(*) FROM `+deliveries+` WHERE msg = ? AND dead_at >= ?`, id, ms(now)); n != 1 {
 			t.Errorf("message %d did not die now", id)
 		}
 	}
@@ -482,14 +491,16 @@ func TestCleanBatches(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.batch = 2 }))
 	now := time.Now()
-	var stale, ended []int64
-	for range 5 {
+	var stale []int64
+	for i := range 5 {
 		stale = append(stale, put(t, db, "jobs", "", stateWaiting, now.Add(-8*24*time.Hour), ""))
-		ended = append(ended, put(t, db, "jobs", "", stateDone, now.Add(-time.Minute), fmt.Sprint(len(ended))))
+		expired(t, db, fmt.Sprint(i))
 	}
 	clean(t, q)
 	in(t, db, stateDead, stale...)
-	gone(t, db, ended...)
+	if n := count(t, db, `SELECT count(*) FROM `+keysTable); n != 0 {
+		t.Fatalf("%d keys left", n)
+	}
 }
 
 // Unsubscribe of a subscription that is not declared removes its messages,
@@ -511,7 +522,8 @@ func TestUnsubscribeLeft(t *testing.T) {
 		t.Fatal(err)
 	}
 	gone(t, db, plain...)
-	kept(t, db, now.Add(24*time.Hour), keyed...)
+	gone(t, db, keyed...)
+	kept(t, db, "orders", time.Now(), "0", "1", "2", "3")
 	in(t, db, stateWaiting, a, other)
 	in(t, db, stateDead, def)
 }
@@ -560,7 +572,7 @@ func TestKeyKeptFromWrite(t *testing.T) {
 		released := holdLock(t, db, wait)
 		close(end)
 		eventually(t, 5*time.Second, "the message is handled", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) == 1
+			return count(t, db, `SELECT count(*) FROM `+keysTable) == 1
 		})
 		return released
 	}
@@ -596,12 +608,15 @@ func TestKeyKeptFromWrite(t *testing.T) {
 			q := newQueue(t, db, "jobs", short)
 			q.cl.wait()
 			released := c.free(t, db, q)()
-			rs := rowsOf(t, db, defaultTable, "dedup_key = 'k'")
-			if len(rs) != 1 || rs[0].state != stateDone {
-				t.Fatalf("rows with the key: %+v, want the one kept for it", rs)
+			if rs := rowsOf(t, db, defaultTable, "dedup_key = 'k'"); len(rs) != 0 {
+				t.Fatalf("deliveries with the key: %+v, want none", rs)
 			}
-			if want := released.Add(keep).UnixMilli(); rs[0].runAt < want {
-				t.Fatalf("the key is kept until %d, %d ms before the lock was let go and keep more", rs[0].runAt, want-rs[0].runAt)
+			at, ok := freedAt(t, db, "jobs", "k")
+			if !ok {
+				t.Fatal("the key is not kept")
+			}
+			if want := released.UnixMilli(); at < want {
+				t.Fatalf("the key was freed at %d, %d ms before the lock was let go", at, want-at)
 			}
 		})
 	}
@@ -614,8 +629,8 @@ func TestCleanFailsTold(t *testing.T) {
 	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.every = 200 * time.Millisecond }))
 	q.cl.wait()
 	insertDead(t, db, "jobs", "", time.Now().Add(-365*24*time.Hour), "old", "")
-	if _, err := db.Exec(`CREATE TRIGGER no_drop BEFORE UPDATE ON ` + defaultTable + `
-		WHEN NEW.state = 2 BEGIN SELECT RAISE(ABORT, 'no drop'); END`); err != nil {
+	if _, err := db.Exec(`CREATE TRIGGER no_drop BEFORE DELETE ON ` + deliveries + `
+		BEGIN SELECT RAISE(ABORT, 'no drop'); END`); err != nil {
 		t.Fatal(err)
 	}
 	rs := &reports{}

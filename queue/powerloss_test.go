@@ -122,7 +122,7 @@ func TestPowerLoss(t *testing.T) {
 		t.FailNow()
 	}
 	eventually(t, 30*time.Second, "every message is handled", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 	if err := r.stop(t, 10*time.Second); err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ func plCheck(path string, published, got map[string]bool) error {
 	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&ok); err != nil || ok != "ok" {
 		return fmt.Errorf("integrity_check: %q, %v", ok, err)
 	}
-	there, err := plSet(db, `SELECT CAST(body AS TEXT) FROM `+defaultTable)
+	there, err := plSet(db, `SELECT CAST(body AS TEXT) FROM `+view(defaultTable))
 	if err != nil {
 		return err
 	}

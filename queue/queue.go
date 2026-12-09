@@ -62,14 +62,13 @@ const maxSubscriptions = 64
 // sets when the DSN sets none.
 const noBusyWait = 5 * time.Second
 
-// The states of a row of the table of messages, as the column state has
-// them. A row is a message for one subscription. A dead message is handed
-// out to a Consume with Dead as a live one is to the others, and is given
-// up with run_at never.
+// The states of a delivery, a message for one subscription, as the column
+// state of the table of deliveries has them. A dead message is handed out
+// to a Consume with Dead as a live one is to the others, and is given up
+// with run_at never. A delivery handled is deleted.
 const (
 	stateWaiting  = 0 // to be handed out from run_at on
 	stateTaken    = 1 // handed out, until run_at
-	stateDone     = 2 // handled, kept with no body for its key until run_at
 	stateDead     = 3 // dead: handed out as many times as it may be, or NoRetry
 	stateDeadHeld = 4 // dead, handed out to a Consume with Dead until run_at
 )
@@ -82,11 +81,15 @@ const never = math.MaxInt64
 type Queue struct {
 	db   *sql.DB
 	name string
-	// table is the table of messages, and subs the table of subscriptions,
-	// both named with their database: a temporary table of the same name
-	// on a connection would be found first.
-	table, subs string
-	sig         *queuehook.Signal
+	// table is the table of messages, each once, deliveries the table of
+	// the deliveries, a row for each message and subscription that has it
+	// to handle, subs the table of subscriptions, keys the table of the
+	// keys kept after their messages, and queues the table of the queues,
+	// each named with their database: a temporary table of the same name on
+	// a connection would be found first.
+	table, deliveries, subs, keys, queues string
+
+	sig *queuehook.Signal
 	// reg is the queue as the driver holds it for sqlite.Stats: each round
 	// of cleanup gives it the messages it counted (count).
 	reg *queuehook.Queue
@@ -164,9 +167,9 @@ type config struct {
 type Option func(*config)
 
 // Table names the table the queue keeps its messages in: letters, digits
-// and underscores. Its subscriptions are kept in the table of that name
-// with "_subs" after it. The queues of one table share it. If not given,
-// the tables are _liustack_queue and _liustack_queue_subs.
+// and underscores. The queue also keeps tables of that name with
+// "_deliveries", "_subs", "_keys" and "_queues" after it. The queues of one
+// table share them. If not given, the table is _liustack_queue.
 func Table(name string) Option { return func(c *config) { c.table = name } }
 
 // Subscriptions declares named subscriptions of the queue: each message
@@ -228,11 +231,16 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	if c.watch != nil {
 		watchLimits(&c.lim, c.watch)
 	}
-	q := &Queue{db: db, name: name, table: "main." + c.table, subs: "main." + c.table + "_subs", lim: c.lim, watch: c.watch}
+	m := "main." + c.table
+	q := &Queue{db: db, name: name, table: m, deliveries: m + "_deliveries", subs: m + "_subs", keys: m + "_keys", queues: m + "_queues",
+		lim: c.lim, watch: c.watch}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
 	}
 	if err := q.setUp(ctx, c.table); err != nil {
+		return nil, err
+	}
+	if err := q.addQueue(ctx, c.table); err != nil {
 		return nil, err
 	}
 	var ms int64
@@ -255,17 +263,17 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	if err := q.handOver(ctx); err != nil {
 		return nil, err
 	}
-	// The subscriptions of the queue when the message is published.
-	subs := q.subsSQL()
-	q.publish = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at)
-		SELECT ?1, sub, 0, ?2, ?3, ?4 FROM (` + subs + `)`
-	// A row with the key takes it, but for a message handled whose key is
-	// kept no more (state 2 until run_at), which cleanup deletes later. It
-	// is kept no more by the time the write runs, not the time Publish
-	// began to wait for it.
-	q.publishKey = `INSERT INTO ` + q.table + ` (queue, sub, state, run_at, body, published_at, dedup_key)
-		SELECT ?1, sub, 0, ?2, ?3, ?4, ?5 FROM (` + subs + `)
-		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND NOT (state = 2 AND run_at <= ` + nowMS + `))`
+	// The trigger _fanout gives the message a delivery for each
+	// subscription the queue has as it is published.
+	q.publish = `INSERT INTO ` + q.table + ` (queue, run_at, body, published_at) VALUES (?1, ?2, ?3, ?4)`
+	// The key is taken while a message with it has a subscription to handle
+	// it (key_freed 0), and then in the table of keys for ?6 ms from when
+	// it was freed. It is kept no more by the time the write runs, not the
+	// time Publish began to wait for it.
+	q.publishKey = `INSERT INTO ` + q.table + ` (queue, run_at, body, published_at, dedup_key)
+		SELECT ?1, ?2, ?3, ?4, ?5
+		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND key_freed = 0)
+			AND NOT EXISTS (SELECT 1 FROM ` + q.keys + ` WHERE queue = ?1 AND dedup_key = ?5 AND freed_at > ` + nowMS + ` - ?6)`
 	// SQLite does not tell apart names of tables in other cases of ASCII
 	// letters, and the name has no other letters (validTable).
 	q.cl = cleanerOf(db, strings.ToLower(c.table), name, c.lim.every)
@@ -338,78 +346,189 @@ func (q *Queue) signal(ctx context.Context) error {
 }
 
 // The columns of the tables, for New to tell the tables of a queue from
-// others of the same names.
-var (
-	messageColumns = []string{"id", "queue", "sub", "state", "run_at", "attempt", "token", "body", "dedup_key", "error", "published_at", "dead_at", "dead_attempt"}
-	subColumns     = []string{"queue", "sub", "declared_at"}
-)
+// others of the same names, by the name after that of the table of messages.
+var columnsOf = map[string][]string{
+	"":            {"id", "queue", "dedup_key", "key_freed", "published_at", "run_at", "nonce", "body"},
+	"_deliveries": {"msg", "sub", "queue", "state", "run_at", "attempt", "token", "error", "dead_at", "dead_attempt"},
+	"_subs":       {"queue", "sub", "declared_at"},
+	"_keys":       {"queue", "dedup_key", "freed_at"},
+	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from"},
+}
 
-// setUp makes the tables of the queue and their indexes if they are not
-// there, and checks that tables of those names are the queue's. table is
-// the name of the table of messages.
+// schema gives the statements that make the tables of the queues of table,
+// the table of messages, with their indexes and triggers, and the names of
+// what they make by type.
 //
-// A row of the table of messages is a message for one subscription, the
-// default one (”) or a named one. The indexes:
+// A message is in the table of messages once, and has a delivery, a row of
+// table_deliveries, for each subscription that has it to handle: the
+// default one (”), or each named one. Each delivery has the state of the
+// message for its subscription. Three triggers keep the two tables in step,
+// whoever writes them:
 //
-//   - _due finds the messages of a subscription by state and run_at: those
-//     to hand out, oldest first (with the id the index ends with), when the
-//     next comes due, the hold that ends first, and those to clean up.
-//   - _key finds the rows with a key, for Publish to know whether the key
-//     is taken in the queue.
-//   - _dead has the dead messages only, by subscription and when they
-//     died: to count them, list them, and delete the oldest. A row is dead
-//     when dead_at is set.
+//   - _fanout gives a message published a delivery for each named
+//     subscription of its queue, or for the default one when it has none.
+//   - _done deletes a message once its last delivery is deleted, unless its
+//     queue keeps messages (retain, always 0 for now), and then frees its
+//     key: the key is kept in table_keys for keepKey from then on.
+//   - _gone deletes the deliveries of a message deleted, by whatever
+//     statement, frees its key, and notes the largest ID deleted of a queue
+//     that keeps messages (trimmed_to).
+//
+// _gone deletes deliveries, which fires _done, whose DELETE of the message
+// then finds it gone: the triggers nest two deep. The writes of the triggers
+// have no conflict clause of their own but OR REPLACE on table_keys: no
+// trigger is on that table.
+//
+// The indexes:
+//
+//   - _log finds the messages of a queue by ID.
+//   - _key finds a message with a key that no subscription has handled yet,
+//     for Publish to know whether the key is taken in the queue.
+//   - _due finds the deliveries of a subscription by state and run_at:
+//     those to hand out, oldest first (with the msg the index ends with),
+//     when the next comes due, the hold that ends first, and those to clean
+//     up.
+//   - _dead has the dead deliveries only, by subscription and when they
+//     died: to count them, list them, and delete the oldest. A delivery is
+//     dead when dead_at is set.
+//   - _freed finds the keys of a queue by when they were freed, for cleanup
+//     to delete those kept long enough.
+func schema(table string) (stmts []string, names map[string][]string) {
+	d, s, k, qs := table+"_deliveries", table+"_subs", table+"_keys", table+"_queues"
+	names = map[string][]string{
+		"table":   {table, d, s, k, qs},
+		"index":   {table + "_log", table + "_key", table + "_due", table + "_dead", table + "_freed"},
+		"trigger": {table + "_fanout", table + "_done", table + "_gone"},
+	}
+	stmts = []string{
+		`CREATE TABLE IF NOT EXISTS main.` + table + ` (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			queue        TEXT    NOT NULL,
+			dedup_key    TEXT,
+			key_freed    INTEGER NOT NULL DEFAULT 0,
+			published_at INTEGER NOT NULL,
+			run_at       INTEGER NOT NULL,
+			nonce        INTEGER NOT NULL DEFAULT (random()),
+			body         BLOB    NOT NULL
+		) STRICT`,
+		`CREATE TABLE IF NOT EXISTS main.` + d + ` (
+			msg          INTEGER NOT NULL,
+			sub          TEXT    NOT NULL,
+			queue        TEXT    NOT NULL,
+			state        INTEGER NOT NULL,
+			run_at       INTEGER NOT NULL,
+			attempt      INTEGER NOT NULL DEFAULT 0,
+			token        INTEGER NOT NULL DEFAULT 0,
+			error        TEXT,
+			dead_at      INTEGER,
+			dead_attempt INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (msg, sub)
+		) STRICT, WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS main.` + s + ` (
+			queue       TEXT    NOT NULL,
+			sub         TEXT    NOT NULL,
+			declared_at INTEGER NOT NULL,
+			PRIMARY KEY (queue, sub)
+		) STRICT, WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS main.` + k + ` (
+			queue     TEXT    NOT NULL,
+			dedup_key TEXT    NOT NULL,
+			freed_at  INTEGER NOT NULL,
+			PRIMARY KEY (queue, dedup_key)
+		) STRICT, WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS main.` + qs + ` (
+			queue      TEXT    NOT NULL PRIMARY KEY,
+			retain     INTEGER NOT NULL DEFAULT 0,
+			no_default INTEGER NOT NULL DEFAULT 0,
+			trimmed_to INTEGER NOT NULL DEFAULT 0,
+			trim_from  INTEGER NOT NULL DEFAULT 0
+		) STRICT, WITHOUT ROWID`,
+		// The tables first: setUp checks their columns before it adds the
+		// rest.
+		`CREATE INDEX IF NOT EXISTS main.` + table + `_log ON ` + table + `(queue, id)`,
+		`CREATE INDEX IF NOT EXISTS main.` + table + `_key ON ` + table + `(queue, dedup_key) WHERE dedup_key IS NOT NULL AND key_freed = 0`,
+		`CREATE INDEX IF NOT EXISTS main.` + table + `_due ON ` + d + `(queue, sub, state, run_at)`,
+		`CREATE INDEX IF NOT EXISTS main.` + table + `_dead ON ` + d + `(queue, sub, dead_at) WHERE dead_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS main.` + table + `_freed ON ` + k + `(queue, freed_at)`,
+		// In a trigger of main, the tables named are those of main.
+		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_fanout AFTER INSERT ON ` + table + ` BEGIN
+			INSERT INTO ` + d + ` (msg, sub, queue, state, run_at)
+			SELECT NEW.id, sub, NEW.queue, 0, NEW.run_at FROM (
+				SELECT sub FROM ` + s + ` WHERE queue = NEW.queue
+				UNION ALL
+				SELECT '' WHERE NOT EXISTS (SELECT 1 FROM ` + s + ` WHERE queue = NEW.queue)
+					AND NOT EXISTS (SELECT 1 FROM ` + qs + ` WHERE queue = NEW.queue AND no_default));
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_done AFTER DELETE ON ` + d + `
+		WHEN NOT EXISTS (SELECT 1 FROM ` + d + ` WHERE msg = OLD.msg) BEGIN
+			DELETE FROM ` + table + ` WHERE id = OLD.msg AND NOT EXISTS (
+				SELECT 1 FROM ` + qs + ` WHERE queue = OLD.queue AND retain > 0 AND OLD.msg >= trim_from);
+			INSERT OR REPLACE INTO ` + k + ` (queue, dedup_key, freed_at)
+				SELECT queue, dedup_key, ` + nowMS + ` FROM ` + table + ` WHERE id = OLD.msg AND dedup_key IS NOT NULL AND key_freed = 0;
+			UPDATE ` + table + ` SET key_freed = 1 WHERE id = OLD.msg AND dedup_key IS NOT NULL AND key_freed = 0;
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_gone AFTER DELETE ON ` + table + ` BEGIN
+			DELETE FROM ` + d + ` WHERE msg = OLD.id;
+			INSERT OR REPLACE INTO ` + k + ` (queue, dedup_key, freed_at)
+				SELECT OLD.queue, OLD.dedup_key, ` + nowMS + ` WHERE OLD.dedup_key IS NOT NULL AND OLD.key_freed = 0;
+			UPDATE ` + qs + ` SET trimmed_to = OLD.id
+				WHERE queue = OLD.queue AND retain > 0 AND trimmed_to < OLD.id;
+		END`,
+	}
+	return stmts, names
+}
+
+// setUp makes the tables of the queue, their indexes and triggers if they
+// are not there, and checks that tables of those names are the queue's.
+// table is the name of the table of messages.
 func (q *Queue) setUp(ctx context.Context, table string) error {
-	subs := table + "_subs"
+	stmts, names := schema(table)
+	var pairs []string
+	var args []any
+	for typ, ns := range names {
+		for _, n := range ns {
+			pairs = append(pairs, "(?, ?)")
+			args = append(args, typ, n)
+		}
+	}
 	var have int
-	err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
-		WHERE type = 'table' AND name IN (?1, ?2) OR type = 'index' AND tbl_name = ?1 AND name IN (?3, ?4, ?5)`,
-		table, subs, table+"_due", table+"_key", table+"_dead").Scan(&have)
+	if err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
+		WHERE (type, name) IN (VALUES `+strings.Join(pairs, ", ")+`)`, args...).Scan(&have); err != nil {
+		return err
+	}
+	if have == len(pairs) {
+		return checkTables(ctx, q.db, table)
+	}
+	tx, err := q.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if have < 5 {
-		tx, err := q.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		for _, s := range []string{
-			`CREATE TABLE IF NOT EXISTS main.` + table + ` (
-				id           INTEGER PRIMARY KEY AUTOINCREMENT,
-				queue        TEXT    NOT NULL,
-				sub          TEXT    NOT NULL,
-				state        INTEGER NOT NULL,
-				run_at       INTEGER NOT NULL,
-				attempt      INTEGER NOT NULL DEFAULT 0,
-				token        INTEGER NOT NULL DEFAULT 0,
-				body         BLOB    NOT NULL,
-				dedup_key    TEXT,
-				error        TEXT,
-				published_at INTEGER NOT NULL,
-				dead_at      INTEGER,
-				dead_attempt INTEGER NOT NULL DEFAULT 0
-			) STRICT`,
-			`CREATE INDEX IF NOT EXISTS main.` + table + `_due ON ` + table + `(queue, sub, state, run_at)`,
-			`CREATE INDEX IF NOT EXISTS main.` + table + `_key ON ` + table + `(queue, dedup_key) WHERE dedup_key IS NOT NULL`,
-			`CREATE INDEX IF NOT EXISTS main.` + table + `_dead ON ` + table + `(queue, sub, dead_at) WHERE dead_at IS NOT NULL`,
-			`CREATE TABLE IF NOT EXISTS main.` + subs + ` (
-				queue       TEXT    NOT NULL,
-				sub         TEXT    NOT NULL,
-				declared_at INTEGER NOT NULL,
-				PRIMARY KEY (queue, sub)
-			) STRICT, WITHOUT ROWID`,
-		} {
-			if _, err := tx.ExecContext(ctx, s); err != nil {
-				return fmt.Errorf("queue: table %s: %w", table, err)
+	defer tx.Rollback()
+	for i, s := range stmts {
+		if i == len(names["table"]) {
+			// A table of a name the queue uses that is not the queue's
+			// gets no index or trigger.
+			if err := checkTables(ctx, tx, table); err != nil {
+				return err
 			}
 		}
-		if err := tx.Commit(); err != nil {
-			return err
+		if _, err := tx.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("queue: table %s: %w", table, err)
 		}
 	}
-	for t, want := range map[string][]string{table: messageColumns, subs: subColumns} {
-		if err := q.checkColumns(ctx, t, want); err != nil {
+	return tx.Commit()
+}
+
+// A querier runs queries: the database, or a transaction of it.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// checkTables checks that the tables of the queues of table have the
+// columns of the queue's.
+func checkTables(ctx context.Context, db querier, table string) error {
+	for suffix, want := range columnsOf {
+		if err := checkColumns(ctx, db, table+suffix, want); err != nil {
 			return err
 		}
 	}
@@ -417,8 +536,8 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 }
 
 // checkColumns checks that table has the columns want.
-func (q *Queue) checkColumns(ctx context.Context, table string, want []string) error {
-	rows, err := q.db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?1, 'main')`, table)
+func checkColumns(ctx context.Context, db querier, table string, want []string) error {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?1, 'main')`, table)
 	if err != nil {
 		return err
 	}
@@ -440,6 +559,21 @@ func (q *Queue) checkColumns(ctx context.Context, table string, want []string) e
 		}
 	}
 	return nil
+}
+
+// addQueue adds the row of the queue to the table of queues, unless it is
+// there. Its trimmed_to is the largest ID the table of messages ever gave
+// then: a reader by position never reads a message from before the row.
+// table is the name of the table of messages.
+func (q *Queue) addQueue(ctx context.Context, table string) error {
+	var there bool
+	if err := q.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+q.queues+` WHERE queue = ?1)`, q.name).Scan(&there); err != nil || there {
+		return err
+	}
+	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to)
+		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0))
+		ON CONFLICT DO NOTHING`, q.name, table)
+	return err
 }
 
 // declare declares the subscriptions names of the queue, in one
@@ -510,36 +644,43 @@ func (q *Queue) declare(ctx context.Context, names []string) error {
 // handOverSQL is the statements that hand the messages of the default
 // subscription of queue ?1 in state ?2 to its named subscriptions, up to ?3
 // of them (all with -1), in the order they would be handed out. copy gives
-// each named subscription a row of each, with an ID of its own. One that
-// waits or is held waits, due when it would have been. One held comes due
-// as its hold ends, so that a subscription does not run it while a handler
-// of the default subscription may still run it: the next renewal of that
-// handler's Consume, before the hold ends, finds the message gone and
-// cancels its context, what it then writes finds no row, and the
-// subscriptions run the message again. One dead stays dead as it is: when
-// it died, how many times it was taken, its error. drop deletes them,
-// unless the queue has no named subscription, which copy then gave none of
-// them to. left gives how many named subscriptions queue ?1 has, and
-// whether its default subscription has messages to hand over.
+// each named subscription a delivery of each, of the same message: the body
+// stays where it is, once. One that waits or is held waits, due when it
+// would have been. One held comes due as its hold ends, so that a
+// subscription does not run it while a handler of the default subscription
+// may still run it: the next renewal of that handler's Consume, before the
+// hold ends, finds the delivery gone and cancels its context, what it then
+// writes finds no row, and the subscriptions run the message again. One
+// dead stays dead as it is: when it died, how many times it was taken, its
+// error. A subscription that has a delivery of the message already, as one
+// a write from outside the queue made, keeps it. drop deletes the
+// deliveries of the default subscription, unless the queue has no named
+// subscription, which copy then gave none of them to: their messages stay,
+// as the named deliveries are there. left gives how many named
+// subscriptions queue ?1 has, and whether its default subscription has
+// messages to hand over.
 type handOverSQL struct{ left, copy, drop string }
 
 func (q *Queue) handOverSQL() handOverSQL {
-	pick := `SELECT id FROM ` + q.table + ` WHERE queue = ?1 AND sub = '' AND state = ?2 ORDER BY run_at, id LIMIT ?3`
+	d := q.deliveries
+	pick := `SELECT msg FROM ` + d + ` WHERE queue = ?1 AND sub = '' AND state = ?2 ORDER BY run_at, msg LIMIT ?3`
 	return handOverSQL{
 		left: `SELECT (SELECT count(*) FROM ` + q.subs + ` WHERE queue = ?1),
-			EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND sub = '' AND state IN (0, 1, 3, 4))`,
-		copy: `INSERT INTO ` + q.table + `
-				(queue, sub, state, run_at, body, dedup_key, published_at, attempt, error, dead_at, dead_attempt)
-			SELECT m.queue, s.sub,
+			EXISTS (SELECT 1 FROM ` + d + ` WHERE queue = ?1 AND sub = '')`,
+		// The WHERE is there also so that SQLite reads ON CONFLICT as the
+		// clause of the INSERT, not of the join.
+		copy: `INSERT INTO ` + d + ` (msg, sub, queue, state, run_at, attempt, error, dead_at, dead_attempt)
+			SELECT m.msg, s.sub, m.queue,
 				CASE WHEN m.state IN (0, 1) THEN 0 ELSE 3 END,
-				m.run_at, m.body, m.dedup_key, m.published_at,
+				m.run_at,
 				CASE WHEN m.state IN (0, 1) THEN 0 ELSE m.attempt END,
 				CASE WHEN m.state IN (0, 1) THEN NULL ELSE m.error END,
 				m.dead_at, m.dead_attempt
-			FROM ` + q.table + ` AS m JOIN ` + q.subs + ` AS s ON s.queue = m.queue
-			WHERE m.id IN (` + pick + `)
-			ORDER BY m.run_at, m.id, s.sub`,
-		drop: `DELETE FROM ` + q.table + ` WHERE id IN (` + pick + `) AND EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`,
+			FROM ` + d + ` AS m JOIN ` + q.subs + ` AS s ON s.queue = m.queue
+			WHERE m.sub = '' AND m.msg IN (` + pick + `)
+			ORDER BY m.run_at, m.msg, s.sub
+			ON CONFLICT DO NOTHING`,
+		drop: `DELETE FROM ` + d + ` WHERE sub = '' AND msg IN (` + pick + `) AND EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`,
 	}
 }
 
@@ -659,15 +800,14 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 	if !at.Valid && !left {
 		return nil
 	}
-	keep := q.lim.keepKey.Milliseconds()
 	for {
-		if err := q.batches(ctx, s.drop, q.name, name, keep, q.lim.batch, at); err != nil {
+		if err := q.batches(ctx, s.drop, q.name, name, q.lim.batch, at); err != nil {
 			return q.unsubscribeError(ctx, err)
 		}
 		if !at.Valid {
 			break
 		}
-		done, err := q.undeclare(ctx, name, keep, at.Int64)
+		done, err := q.undeclare(ctx, name, at.Int64)
 		if err != nil {
 			return q.unsubscribeError(ctx, err)
 		}
@@ -675,7 +815,7 @@ func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
 			break
 		}
 	}
-	return q.unsubscribeError(ctx, q.batches(ctx, s.sweep, q.name, name, time.Now().UnixMilli(), q.lim.batch))
+	return nil
 }
 
 // unsubscribeError is err, the error of a step of Unsubscribe, unless the wait
@@ -704,7 +844,7 @@ var undeclareHook func()
 // The transaction ends once the millisecond the declaration was made in
 // has passed, and declare reads the time once it has the write lock: so the
 // subscription declared again after it has a later declared_at.
-func (q *Queue) undeclare(ctx context.Context, name string, keep, at int64) (done bool, err error) {
+func (q *Queue) undeclare(ctx context.Context, name string, at int64) (done bool, err error) {
 	if undeclareHook != nil {
 		undeclareHook()
 	}
@@ -721,7 +861,7 @@ func (q *Queue) undeclare(ctx context.Context, name string, keep, at int64) (don
 	defer tx.Rollback()
 	// The first statement writes: a deferred transaction takes the write
 	// lock with it, and reads what is there then.
-	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, keep, q.lim.batch, at))
+	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, q.lim.batch, at))
 	if err != nil || n >= int64(q.lim.batch) {
 		return false, err
 	}
@@ -780,13 +920,11 @@ func (q *Queue) subscriptions(ctx context.Context) ([]string, error) {
 
 // Message is a message as a handler gets it.
 type Message struct {
-	// ID is the same each time the message is handed out to its
-	// subscription, and no other row of the table ever has it. Each
-	// subscription has a copy of a message with an ID of its own. When a
-	// queue gets its first named subscriptions, the messages of the default
-	// subscription that wait or are held go to each of them with new IDs:
-	// one that a handler of the default subscription ran may come again
-	// under another ID.
+	// ID is the ID of the message, the same each time it is handed out, and
+	// no other message of the table ever has it. The message is stored once:
+	// each subscription that has it gets it with the same ID, also when a
+	// queue gets its first named subscriptions and the messages of the
+	// default subscription go to each of them.
 	ID   int64
 	Body []byte
 	// Attempt is how many times the message was taken for its

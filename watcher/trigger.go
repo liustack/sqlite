@@ -266,8 +266,8 @@ func triggerSQL(low string, t *table, cfg *config, op Op) (string, error) {
 	if op != Insert {
 		body += ", 'old', " + row("OLD", cols)
 	}
-	b.WriteString(" BEGIN INSERT INTO " + queuewatch.Table + " (queue, sub, state, run_at, body, published_at) VALUES (" +
-		literal(queueName(low)) + ", '', 0, " + nowMS + ", CAST(json_object(" + body + ") AS BLOB), " + nowMS + "); END")
+	b.WriteString(" BEGIN INSERT INTO " + queuewatch.Table + " (queue, body, published_at, run_at) VALUES (" +
+		literal(queueName(low)) + ", CAST(json_object(" + body + ") AS BLOB), " + nowMS + ", " + nowMS + "); END")
 	return b.String(), nil
 }
 

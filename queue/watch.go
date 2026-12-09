@@ -33,18 +33,18 @@ func watchLimits(lim *limits, w *queuewatch.Config) {
 	}
 }
 
-// expire drops the dead messages of sub that died by before, up to a
+// expire deletes the dead messages of sub that died by before, up to a
 // batch with each statement. For a queue of package watcher, each runs in
 // a transaction of its own with the count of watch.Expired.
-func (q *Queue) expire(ctx context.Context, query, sub string, keep, before int64) error {
+func (q *Queue) expire(ctx context.Context, query, sub string, before int64) error {
 	if q.watch == nil || q.watch.Expired == nil {
-		return q.batches(ctx, query, q.name, sub, keep, before, q.lim.batch)
+		return q.batches(ctx, query, q.name, sub, before, q.lim.batch)
 	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, err := q.expireBatch(ctx, query, sub, keep, before)
+		n, err := q.expireBatch(ctx, query, sub, before)
 		if err != nil {
 			return err
 		}
@@ -54,9 +54,9 @@ func (q *Queue) expire(ctx context.Context, query, sub string, keep, before int6
 	}
 }
 
-// expireBatch drops up to a batch of expired dead messages of sub and
+// expireBatch deletes up to a batch of expired dead messages of sub and
 // counts them, in one transaction, and says how many.
-func (q *Queue) expireBatch(ctx context.Context, query, sub string, keep, before int64) (int64, error) {
+func (q *Queue) expireBatch(ctx context.Context, query, sub string, before int64) (int64, error) {
 	wctx, cancel := context.WithTimeout(ctx, q.wait)
 	defer cancel()
 	tx, err := q.db.BeginTx(wctx, nil)
@@ -64,7 +64,7 @@ func (q *Queue) expireBatch(ctx context.Context, query, sub string, keep, before
 		return 0, err
 	}
 	defer tx.Rollback()
-	n, err := changed(tx.ExecContext(wctx, query, q.name, sub, keep, before, q.lim.batch))
+	n, err := changed(tx.ExecContext(wctx, query, q.name, sub, before, q.lim.batch))
 	if err != nil || n == 0 {
 		return 0, err
 	}

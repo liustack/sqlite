@@ -21,8 +21,8 @@ import (
 
 // The statement of Publish is one group commit merges: with many goroutines
 // publishing, they share commits and no call gets database is locked. So it
-// is with named subscriptions, where the statement writes a row for each,
-// and with a key, where it reads the table first.
+// is with named subscriptions, where its trigger writes a delivery for
+// each, and with a key, where it reads the table first.
 func TestQueueMerges(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -83,9 +83,12 @@ func TestQueueMerges(t *testing.T) {
 			if merged < n/2 {
 				t.Errorf("%d of %d Publish calls merged: the statement of Publish does not merge", merged, n)
 			}
+			if got := mCount(t, db, `SELECT count(*) FROM _liustack_queue`); int64(got) != n {
+				t.Errorf("%d messages, want %d", got, n)
+			}
 			rows := n * int64(max(1, len(c.subs)))
-			if got := mCount(t, db, `SELECT count(*) FROM _liustack_queue`); int64(got) != rows {
-				t.Errorf("%d rows, want %d", got, rows)
+			if got := mCount(t, db, `SELECT count(*) FROM _liustack_queue_deliveries`); int64(got) != rows {
+				t.Errorf("%d deliveries, want %d", got, rows)
 			}
 		})
 	}

@@ -61,7 +61,7 @@ func TestIdleCPU(t *testing.T) {
 	}
 	// Past its result, and the first round of cleanup.
 	eventually(t, 5*time.Second, "the message is gone", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 	waitRounds()
 	for n := 1; ; n++ {

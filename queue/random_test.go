@@ -499,7 +499,7 @@ func (r *randomRun) settle(rn *runner) {
 	}
 	r.mu.Unlock()
 	for _, tk := range takes {
-		if count(r.t, r.db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ? AND state = ? AND `+attempt+` = ?`, tk.id, held, tk.attempt) > 0 {
+		if count(r.t, r.db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ? AND sub = ? AND state = ? AND `+attempt+` = ?`, tk.id, rn.sub, held, tk.attempt) > 0 {
 			r.mu.Lock()
 			r.notWritten[tk] = true
 			r.mu.Unlock()
@@ -555,12 +555,12 @@ func (r *randomRun) unsubscribe() {
 		return
 	}
 	name := r.subs[r.rng.IntN(len(r.subs))]
-	notKept := `FROM ` + defaultTable + ` WHERE queue = 'jobs' AND sub = ? AND state <> ` + strconv.Itoa(stateDone)
-	had := column(r.t, r.db, `SELECT CAST(body AS TEXT) `+notKept, name)
+	ofSub := `FROM ` + view(defaultTable) + ` WHERE queue = 'jobs' AND sub = ?`
+	had := column(r.t, r.db, `SELECT CAST(body AS TEXT) `+ofSub, name)
 	if err := r.q.Unsubscribe(r.t.Context(), name); err != nil {
 		r.t.Fatalf("op %d: Unsubscribe(%q): %v", r.op, name, err)
 	}
-	if n := count(r.t, r.db, `SELECT count(*) `+notKept, name); n > 0 {
+	if n := count(r.t, r.db, `SELECT count(*) `+ofSub, name); n > 0 {
 		r.t.Errorf("op %d: Unsubscribe(%q) left %d messages of it", r.op, name, n)
 	}
 	r.mu.Lock()
@@ -608,20 +608,38 @@ func (r *randomRun) requeue() {
 	}
 }
 
-// delete deletes some dead messages, each with a Delete of its own, which
-// says whether it deleted it: a handler of dead messages may have taken it
-// since.
+// delete deletes some dead messages, each with a Delete of its own. A
+// message has one ID in every subscription, and Delete deletes it in each
+// subscription where it is dead, which a handler may make it between the
+// read and the Delete. So a message counts as deleted in each subscription
+// that had it before the Delete and has it no more after: one of those a
+// handler ended in the meantime counts as handled as well.
 func (r *randomRun) delete() {
-	sub, dead := r.someDead()
+	_, dead := r.someDead()
+	subsOf := func(id int64) []string {
+		return column(r.t, r.db, `SELECT sub FROM `+deliveries+` WHERE msg = ?`, id)
+	}
 	for _, d := range dead {
+		before := subsOf(d.ID)
 		n, err := r.q.Delete(r.t.Context(), d.ID)
 		if err != nil {
 			r.t.Fatalf("op %d: Delete: %v", r.op, err)
 		}
-		if n == 1 {
-			r.mu.Lock()
-			r.deleted[pair{string(d.Body), sub}] = true
-			r.mu.Unlock()
+		if n == 0 {
+			continue
+		}
+		after := subsOf(d.ID)
+		gone := 0
+		r.mu.Lock()
+		for _, sub := range before {
+			if !slices.Contains(after, sub) {
+				r.deleted[pair{string(d.Body), sub}] = true
+				gone++
+			}
+		}
+		r.mu.Unlock()
+		if int(n) > gone {
+			r.t.Fatalf("op %d: Delete(%d) says %d deleted, %d of its subscriptions had it before and not after", r.op, d.ID, n, gone)
 		}
 	}
 }
@@ -667,7 +685,7 @@ func (r *randomRun) drain() {
 	}
 	// Also the messages of the default subscription that cleanup is still
 	// to hand to the named ones.
-	left := `SELECT count(*) FROM ` + defaultTable + ` WHERE queue = 'jobs' AND (state IN (0, 1) OR sub = '' AND state IN (3, 4) AND EXISTS (SELECT 1 FROM ` + defaultTable + `_subs WHERE queue = 'jobs'))`
+	left := `SELECT count(*) FROM ` + view(defaultTable) + ` WHERE queue = 'jobs' AND (state IN (0, 1) OR sub = '' AND state IN (3, 4) AND EXISTS (SELECT 1 FROM ` + defaultTable + `_subs WHERE queue = 'jobs'))`
 	end := time.Now().Add(time.Minute)
 	for count(r.t, r.db, left) > 0 {
 		if time.Now().After(end) {
@@ -687,7 +705,7 @@ func (r *randomRun) check() {
 	// A handler that ignored its context may still run.
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	rows, err := r.db.Query(`SELECT sub, state, CAST(body AS TEXT), dead_at IS NOT NULL FROM ` + defaultTable + ` WHERE queue = 'jobs'`)
+	rows, err := r.db.Query(`SELECT sub, state, CAST(body AS TEXT), dead_at IS NOT NULL FROM ` + view(defaultTable) + ` WHERE queue = 'jobs'`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,7 +720,7 @@ func (r *randomRun) check() {
 		switch {
 		case isDead:
 			dead[pair{body, sub}]++
-		case state != stateDone:
+		default:
 			t.Errorf("%s of %q is in state %d at the end", body, sub, state)
 		}
 	}
