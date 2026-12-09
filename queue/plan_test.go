@@ -194,15 +194,15 @@ func TestDeadPlans(t *testing.T) {
 	s := q.deadSQL()
 	noScans(t, q, []stmt{
 		{"list", s.list, []any{"jobs", "", 0, 10}},
-		{"requeue", s.requeue, []any{"jobs", "[1,2]", 1}},
-		{"remove", s.remove, []any{"jobs", "[1,2]"}},
+		{"requeue", s.requeue, []any{"jobs", "[1,2]", "", 1}},
+		{"remove", s.remove, []any{"jobs", "[1,2]", ""}},
 	})
 	if p := strings.Join(plan(t, q, s.list, "jobs", "", 0, 10), "\n"); !strings.Contains(p, defaultTable+"_dead") {
 		t.Errorf("the list does not read %s_dead:\n%s", defaultTable, p)
 	}
 	byID(t, q, []stmt{
-		{"requeue", s.requeue, []any{"jobs", "[1,2]", 1}},
-		{"remove", s.remove, []any{"jobs", "[1,2]"}},
+		{"requeue", s.requeue, []any{"jobs", "[1,2]", "", 1}},
+		{"remove", s.remove, []any{"jobs", "[1,2]", ""}},
 	})
 }
 

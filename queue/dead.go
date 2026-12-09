@@ -50,8 +50,8 @@ func (o afterOption) deadOption(c *deadConfig) { c.after = int64(o) }
 func After(id int64) DeadOption { return afterOption(id) }
 
 // deadSQL is the statements on dead messages. Those on IDs take them in
-// ?2, a JSON array, and change only the dead deliveries of queue ?1: of
-// each message, those of every subscription of the queue that has it dead.
+// ?2, a JSON array, and change only the dead deliveries of queue ?1 in
+// subscription ?3.
 type deadSQL struct {
 	list, requeue, remove string
 }
@@ -60,17 +60,17 @@ func (q *Queue) deadSQL() deadSQL {
 	d := q.deliveries
 	// By ID: the + keeps SQLite from reading the dead deliveries of the
 	// queue by an index that starts with the queue.
-	dead := ` WHERE msg IN (SELECT value FROM json_each(?2)) AND +queue = ?1 AND dead_at IS NOT NULL`
+	dead := ` WHERE msg IN (SELECT value FROM json_each(?2)) AND +queue = ?1 AND sub = ?3 AND dead_at IS NOT NULL`
 	return deadSQL{
 		// Up to ?4 dead messages of subscription ?2 after ID ?3.
 		list: `SELECT d.msg, m.body, d.attempt, coalesce(d.error, ''), m.published_at, d.dead_at
 			FROM ` + d + ` AS d JOIN ` + q.table + ` AS m ON m.id = d.msg
 			WHERE d.queue = ?1 AND d.sub = ?2 AND d.dead_at IS NOT NULL AND d.msg > ?3 ORDER BY d.msg LIMIT ?4`,
-		// Due at ?3, as if just published. Not one that a handler of dead
+		// Due at ?4, as if just published. Not one that a handler of dead
 		// messages holds (state 4 until run_at): two handlers would run it
 		// at once. One whose hold ended, as when the process of its handler
 		// died, is held no more.
-		requeue: `UPDATE ` + d + ` SET state = 0, run_at = ?3, attempt = 0, dead_attempt = 0, dead_at = NULL, token = 0, error = NULL` + dead +
+		requeue: `UPDATE ` + d + ` SET state = 0, run_at = ?4, attempt = 0, dead_attempt = 0, dead_at = NULL, token = 0, error = NULL` + dead +
 			` AND (state = 3 OR state = 4 AND run_at <= ` + nowMS + `)`,
 		// The triggers delete the message once no subscription has it to
 		// handle, and keep its key.
@@ -80,7 +80,9 @@ func (q *Queue) deadSQL() deadSQL {
 
 // Dead lists up to n dead messages of a subscription, by ID: those of the
 // default subscription, or with Sub those of a named one. With After it
-// lists those after a message, to go through them a page at a time.
+// lists those after a message, to go through them a page at a time. A message
+// has the same ID in every subscription, so give the same Sub to Requeue and
+// Delete to act on what Dead listed.
 //
 // A dead message stays until it is requeued or deleted, or for 30 days
 // from when it died. A subscription keeps at most 10,000: past that, the
@@ -118,38 +120,65 @@ func (q *Queue) Dead(ctx context.Context, n int, opts ...DeadOption) ([]DeadMess
 	return out, rows.Err()
 }
 
-// Requeue gives dead messages back to their subscriptions, to be taken now
-// as if just published: their attempts count from 0 again, and the error
-// that Dead lists is gone. An ID that is not a dead message of the queue
-// is left out, and so is a dead message that a Consume with Dead holds for
-// its handler, until the hold ends. A message has one ID in every
-// subscription: Requeue gives it back in each subscription where it is
-// dead. It says how many it gave back, a message once for each of those
-// subscriptions, also when it fails: it works on up to 1,000 IDs at a
-// time.
-func (q *Queue) Requeue(ctx context.Context, ids ...int64) (int, error) {
+// Requeue gives dead messages of one subscription back to it, to be taken
+// now as if just published: their attempts count from 0 again, and the error
+// that Dead lists is gone. The subscription is the default one, or with Sub
+// a named one: a message has one ID in every subscription, and Requeue
+// touches it only in the subscription it is given. Without Sub, a queue with
+// named subscriptions is an error and nothing changes. An ID that is not a
+// dead message of the subscription is left out, and so is a dead message
+// that a Consume with Dead holds for its handler, until the hold ends. It
+// says how many it gave back, also when it fails: it works on up to 1,000
+// IDs at a time.
+func (q *Queue) Requeue(ctx context.Context, ids []int64, opts ...DeadOption) (int, error) {
+	sub, err := q.deadSub(ctx, opts)
+	if err != nil {
+		return 0, err
+	}
 	s := q.deadSQL()
 	return q.byIDs(ctx, "Requeue", ids, func(ctx context.Context, list string) (int64, error) {
-		return changed(q.exec(ctx, s.requeue, q.name, list, time.Now().UnixMilli(), queuehook.Wake{}))
+		return changed(q.exec(ctx, s.requeue, q.name, list, sub, time.Now().UnixMilli(), queuehook.Wake{}))
 	})
 }
 
-// Delete deletes dead messages. A message with a key keeps it for 24 hours
-// more, as a message handled does (Dedup). An ID that is not a dead message
-// of the queue is left out. A message has one ID in every subscription:
-// Delete deletes it in each subscription where it is dead. It says how
-// many it deleted, a message once for each of those subscriptions, also
-// when it fails: it works on up to 1,000 IDs at a time.
+// Delete deletes dead messages of one subscription, the default one or with
+// Sub a named one: a message has one ID in every subscription, and Delete
+// touches it only in the subscription it is given. Without Sub, a queue with
+// named subscriptions is an error and nothing changes. A message with a key
+// keeps it for 24 hours more, as a message handled does (Dedup). An ID that
+// is not a dead message of the subscription is left out. It says how many it
+// deleted, also when it fails: it works on up to 1,000 IDs at a time.
 //
 // Delete also deletes a dead message that a Consume with Dead holds for its
-// handler: the context of that handler is cancelled at the next renewal of
-// the hold, and what it returns finds no message, and is not written.
-// Requeue leaves such a message out until the hold ends.
-func (q *Queue) Delete(ctx context.Context, ids ...int64) (int, error) {
+// handler in that subscription: the context of that handler is cancelled at
+// the next renewal of the hold, and what it returns finds no message, and is
+// not written. Requeue leaves such a message out until the hold ends.
+func (q *Queue) Delete(ctx context.Context, ids []int64, opts ...DeadOption) (int, error) {
+	sub, err := q.deadSub(ctx, opts)
+	if err != nil {
+		return 0, err
+	}
 	s := q.deadSQL()
 	return q.byIDs(ctx, "Delete", ids, func(ctx context.Context, list string) (int64, error) {
-		return changed(q.exec(ctx, s.remove, q.name, list))
+		return changed(q.exec(ctx, s.remove, q.name, list, sub))
 	})
+}
+
+// deadSub gives the subscription the options name, after checking it against
+// the subscriptions the database has for the queue.
+func (q *Queue) deadSub(ctx context.Context, opts []DeadOption) (string, error) {
+	var c deadConfig
+	for _, o := range opts {
+		o.deadOption(&c)
+	}
+	subs, err := q.subscriptions(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := q.checkSub(subs, c.named, c.sub); err != nil {
+		return "", err
+	}
+	return c.sub, nil
 }
 
 // changed gives how many rows a statement changed.

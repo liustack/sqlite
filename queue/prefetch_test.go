@@ -1264,7 +1264,7 @@ func TestPrefetchDeleted(t *testing.T) {
 	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ?`, stateDeadHeld); n != 2 {
 		t.Fatalf("%d dead messages held, want a and b", n)
 	}
-	if n, err := q.Delete(t.Context(), b); err != nil || n != 1 {
+	if n, err := q.Delete(t.Context(), []int64{b}); err != nil || n != 1 {
 		t.Fatalf("deleted %d: %v, want 1", n, err)
 	}
 	// The hook runs as a renewal starts: the second after the Delete starts

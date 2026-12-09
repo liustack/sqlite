@@ -421,7 +421,7 @@ func requeueAll(ctx context.Context, q *queue.Queue) (int, error) {
 		for i, m := range dead {
 			ids[i] = m.ID
 		}
-		n, err := q.Requeue(ctx, ids...)
+		n, err := q.Requeue(ctx, ids)
 		total += n
 		if err != nil {
 			return total, err

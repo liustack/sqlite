@@ -117,7 +117,7 @@ func TestRequeue(t *testing.T) {
 		}, timed(func(t *timing) { t.poll = time.Hour }))
 		time.Sleep(50 * time.Millisecond) // Consume waits
 		start := time.Now()
-		if n, err := q.Requeue(t.Context(), a, other, 1<<40); err != nil || n != 1 {
+		if n, err := q.Requeue(t.Context(), []int64{a, other, 1 << 40}); err != nil || n != 1 {
 			t.Fatalf("changed %d, want 1: %v", n, err)
 		}
 		m := recv(t, got, "the message requeued is handled")
@@ -130,7 +130,7 @@ func TestRequeue(t *testing.T) {
 				t.Errorf("message %d in state %d, want %d", id, r.state, state)
 			}
 		}
-		if n, err := q.Requeue(t.Context()); err != nil || n != 0 {
+		if n, err := q.Requeue(t.Context(), nil); err != nil || n != 0 {
 			t.Fatalf("changed %d, want 0: %v", n, err)
 		}
 	})
@@ -151,7 +151,7 @@ func TestRequeueHeld(t *testing.T) {
 	}, Dead())
 	t.Cleanup(free) // before Consume is stopped
 	recv(t, started, "the handler of dead messages runs")
-	if n, err := q.Requeue(t.Context(), id); err != nil || n != 0 {
+	if n, err := q.Requeue(t.Context(), []int64{id}); err != nil || n != 0 {
 		t.Fatalf("changed %d, want 0: %v", n, err)
 	}
 	if r := rowOf(t, db, id); r.state != stateDeadHeld {
@@ -171,7 +171,7 @@ func TestRequeueHoldEnded(t *testing.T) {
 	id := insertDead(t, db, "jobs", "", time.Now(), "dead", "")
 	holdDead(t, db, id, 1, time.Now().Add(-time.Second))
 	before := time.Now()
-	if n, err := q.Requeue(t.Context(), id); err != nil || n != 1 {
+	if n, err := q.Requeue(t.Context(), []int64{id}); err != nil || n != 1 {
 		t.Fatalf("changed %d, want 1: %v", n, err)
 	}
 	if r := deadRowOf(t, db, id); r.state != stateWaiting || r.deadAttempt != 0 || r.deadAt.Valid || r.runAt < ms(before) {
@@ -190,7 +190,7 @@ func TestDelete(t *testing.T) {
 	other := insertDead(t, db, "other", "", now, "of another queue", "")
 	waiting := insert(t, db, "jobs", stateWaiting, 0, now, "waiting")
 	start := time.Now()
-	if n, err := q.Delete(t.Context(), plain, keyed, other, waiting); err != nil || n != 2 {
+	if n, err := q.Delete(t.Context(), []int64{plain, keyed, other, waiting}); err != nil || n != 2 {
 		t.Fatalf("changed %d, want 2: %v", n, err)
 	}
 	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ?`, plain); n != 0 {

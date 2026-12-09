@@ -133,8 +133,8 @@ func TestDeadWaitIsBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, f := range map[string]func() (int, error){
-		"Requeue": func() (int, error) { return q.Requeue(t.Context(), 1) },
-		"Delete":  func() (int, error) { return q.Delete(t.Context(), 1) },
+		"Requeue": func() (int, error) { return q.Requeue(t.Context(), []int64{1}) },
+		"Delete":  func() (int, error) { return q.Delete(t.Context(), []int64{1}) },
 	} {
 		_, err := f()
 		var se *sqlite.Error

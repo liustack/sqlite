@@ -284,7 +284,7 @@ func Requeue(ctx context.Context, db *sql.DB, table string, ids ...int64) (int, 
 	if err != nil {
 		return 0, err
 	}
-	return q.Requeue(ctx, ids...)
+	return q.Requeue(ctx, ids)
 }
 
 // DeleteDead deletes dead changes of a table: not the rows of the table. An
@@ -295,5 +295,5 @@ func DeleteDead(ctx context.Context, db *sql.DB, table string, ids ...int64) (in
 	if err != nil {
 		return 0, err
 	}
-	return q.Delete(ctx, ids...)
+	return q.Delete(ctx, ids)
 }

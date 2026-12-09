@@ -583,7 +583,7 @@ func TestKeyKeptFromWrite(t *testing.T) {
 		{"Delete", func(t *testing.T, db *sql.DB, q *Queue) func() time.Time {
 			id := insertDead(t, db, "jobs", "", time.Now(), "x", "k")
 			released := holdLock(t, db, wait)
-			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
+			if n, err := q.Delete(t.Context(), []int64{id}); err != nil || n != 1 {
 				t.Fatalf("changed %d, want 1: %v", n, err)
 			}
 			return released

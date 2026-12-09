@@ -1039,7 +1039,7 @@ func TestDeleteCancels(t *testing.T) {
 			b := newBlocking()
 			consume(t, q, b.h, Dead(), shortHold)
 			recv(t, b.started, "the handler runs")
-			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
+			if n, err := q.Delete(t.Context(), []int64{id}); err != nil || n != 1 {
 				t.Fatalf("deleted %d: %v, want 1", n, err)
 			}
 			if err := recv(t, b.cause, "the handler ends"); !errors.Is(err, errNotHeld) {
@@ -1141,7 +1141,7 @@ func TestNotHeldRecord(t *testing.T) {
 				return nil
 			}, Dead(), shortHold, rs.option())
 			recv(t, b.started, "the handler runs")
-			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
+			if n, err := q.Delete(t.Context(), []int64{id}); err != nil || n != 1 {
 				t.Fatalf("deleted %d: %v, want 1", n, err)
 			}
 			recv(t, b.cause, "the handler ends")
@@ -2631,7 +2631,7 @@ func TestNotGivenBackDeleted(t *testing.T) {
 	eventually(t, 5*time.Second, "b and c are taken ahead", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 4`) == 3
 	})
-	if n, err := q.Delete(t.Context(), 2); n != 1 || err != nil {
+	if n, err := q.Delete(t.Context(), []int64{2}); n != 1 || err != nil {
 		t.Fatalf("Delete: %d, %v", n, err)
 	}
 	if _, err := db.Exec(`CREATE TRIGGER no_give_back BEFORE UPDATE OF dead_attempt ON ` + deliveries + `

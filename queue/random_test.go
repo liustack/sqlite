@@ -601,46 +601,45 @@ func ids(dead []DeadMessage) []int64 {
 }
 
 func (r *randomRun) requeue() {
-	if _, dead := r.someDead(); len(dead) > 0 {
-		if _, err := r.q.Requeue(r.t.Context(), ids(dead)...); err != nil {
+	if sub, dead := r.someDead(); len(dead) > 0 {
+		if _, err := r.q.Requeue(r.t.Context(), ids(dead), subOpts(sub)...); err != nil {
 			r.t.Fatalf("op %d: Requeue: %v", r.op, err)
 		}
 	}
 }
 
-// delete deletes some dead messages, each with a Delete of its own. A
-// message has one ID in every subscription, and Delete deletes it in each
-// subscription where it is dead, which a handler may make it between the
-// read and the Delete. So a message counts as deleted in each subscription
-// that had it before the Delete and has it no more after: one of those a
-// handler ended in the meantime counts as handled as well.
+// subOpts gives the option that names sub, none for the default subscription.
+func subOpts(sub string) []DeadOption {
+	if sub == "" {
+		return nil
+	}
+	return []DeadOption{Sub(sub)}
+}
+
+// delete deletes some dead messages of one subscription, each with a Delete
+// of its own. A message counts as deleted in the subscription when it had it
+// before the Delete and has it no more after: a handler of dead messages may
+// end it in the meantime, which counts as handled as well.
 func (r *randomRun) delete() {
-	_, dead := r.someDead()
-	subsOf := func(id int64) []string {
-		return column(r.t, r.db, `SELECT sub FROM `+deliveries+` WHERE msg = ?`, id)
+	sub, dead := r.someDead()
+	has := func(id int64) bool {
+		return slices.Contains(column(r.t, r.db, `SELECT sub FROM `+deliveries+` WHERE msg = ?`, id), sub)
 	}
 	for _, d := range dead {
-		before := subsOf(d.ID)
-		n, err := r.q.Delete(r.t.Context(), d.ID)
+		before := has(d.ID)
+		n, err := r.q.Delete(r.t.Context(), []int64{d.ID}, subOpts(sub)...)
 		if err != nil {
 			r.t.Fatalf("op %d: Delete: %v", r.op, err)
 		}
 		if n == 0 {
 			continue
 		}
-		after := subsOf(d.ID)
-		gone := 0
+		if !before || has(d.ID) {
+			r.t.Fatalf("op %d: Delete(%d) says %d deleted in %q, it had it before: %v, has it after: %v", r.op, d.ID, n, sub, before, has(d.ID))
+		}
 		r.mu.Lock()
-		for _, sub := range before {
-			if !slices.Contains(after, sub) {
-				r.deleted[pair{string(d.Body), sub}] = true
-				gone++
-			}
-		}
+		r.deleted[pair{string(d.Body), sub}] = true
 		r.mu.Unlock()
-		if int(n) > gone {
-			r.t.Fatalf("op %d: Delete(%d) says %d deleted, %d of its subscriptions had it before and not after", r.op, d.ID, n, gone)
-		}
 	}
 }
 

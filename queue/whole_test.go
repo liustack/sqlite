@@ -85,7 +85,7 @@ func TestNoDanglingRows(t *testing.T) {
 			if err != nil || len(dead) == 0 {
 				t.Fatalf("dead %v %v", dead, err)
 			}
-			if _, err := q.Delete(ctx, ids(dead)...); err != nil {
+			if _, err := q.Delete(ctx, ids(dead), Sub("b")); err != nil {
 				t.Fatal(err)
 			}
 		}},
