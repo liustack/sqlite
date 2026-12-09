@@ -250,6 +250,11 @@ func TestCleanPlans(t *testing.T) {
 		{"left", s.left, []any{"jobs", "gone"}},
 		{"keys", s.keys, []any{"jobs", 1, 10}},
 	})
+	// The keys no longer kept are found by when they were freed, not among
+	// all the keys of the queue.
+	if p := strings.Join(plan(t, q, s.keys, "jobs", 1, 10), "\n"); !strings.Contains(p, "INDEX "+defaultTable+"_freed (queue=? AND freed_at<?)") {
+		t.Errorf("keys does not read %s_freed:\n%s", defaultTable, p)
+	}
 	for name, query := range map[string]string{"expired": s.expired, "over": s.over} {
 		if p := strings.Join(plan(t, q, query, "jobs", "", 1, 10), "\n"); !strings.Contains(p, defaultTable+"_dead") {
 			t.Errorf("%s does not read %s_dead:\n%s", name, defaultTable, p)
