@@ -112,3 +112,30 @@ func TestTriggerDepth2(t *testing.T) {
 		t.Fatal("the key is not kept")
 	}
 }
+
+// New refuses a connector whose triggers may fire triggers only 1 deep,
+// with or without named subscriptions, before it runs any SQL: there each
+// result of a handler would fail, and a message would come again and again.
+func TestTriggerDepth1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	for _, depth := range []int{0, 1} {
+		db := depthDB(t, path, depth)
+		for _, opts := range [][]Option{nil, {Subscriptions("a")}} {
+			if _, err := New(t.Context(), db, "jobs", opts...); !errors.Is(err, queuehook.ErrTriggerDepth) {
+				t.Errorf("New at depth %d with %d options: %v", depth, len(opts), err)
+			}
+		}
+	}
+	if n := count(t, openPath(t, path), `SELECT count(*) FROM sqlite_schema`); n != 0 {
+		t.Errorf("%d objects in the database after New was refused", n)
+	}
+	// The last limit given is the one that holds.
+	cn, err := sqlite.NewConnector("file:"+filepath.ToSlash(path),
+		sqlite.WithLimit(sqlite.LimitTriggerDepth, 1), sqlite.WithLimit(sqlite.LimitTriggerDepth, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(cn)
+	defer db.Close()
+	newQueue(t, db, "jobs")
+}

@@ -337,7 +337,7 @@ func (q *Queue) signal(ctx context.Context) error {
 		return err
 	})
 	switch {
-	case errors.Is(err, queuehook.ErrRuled):
+	case errors.Is(err, queuehook.ErrRuled), errors.Is(err, queuehook.ErrTriggerDepth):
 		return fmt.Errorf("queue: %w", err)
 	case err != nil:
 		return fmt.Errorf("queue: %w: a queue needs a database file opened with github.com/liustack/sqlite", err)
