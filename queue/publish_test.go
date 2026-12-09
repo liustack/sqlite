@@ -323,7 +323,8 @@ func TestDedupFreeAtWrite(t *testing.T) {
 // message again.
 func TestDedupSubscriptions(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b", "c"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b", "c")
 	keyed := func() []row { return rowsOf(t, db, defaultTable, "dedup_key = 'k'") }
 	publish(t, q, "x", Dedup("k"))
 	publish(t, q, "x again", Dedup("k"))
@@ -360,7 +361,8 @@ func TestDedupConcurrent(t *testing.T) {
 	db := openDB(t)
 	db.SetMaxOpenConns(64)
 	q := newQueue(t, db, "jobs")
-	b := newQueue(t, db, "broadcast", Subscriptions("x", "y"))
+	b := newQueue(t, db, "broadcast")
+	subscribe(t, b, "x", "y")
 	var wg sync.WaitGroup
 	for i := range 64 {
 		wg.Go(func() {
@@ -394,7 +396,8 @@ func TestDedupConcurrent(t *testing.T) {
 // that says where large data goes.
 func TestBodyLimit(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+	q := newQueue(t, db, "jobs")
+	subscribe(t, q, "a", "b")
 	ctx := t.Context()
 	body := bytes.Repeat([]byte{7}, 1<<20)
 	if err := q.Publish(ctx, body); err != nil {
@@ -437,7 +440,8 @@ func TestBodyLimit(t *testing.T) {
 	// With a key, the statement reads the table it writes, and SQLite puts
 	// the rows aside before it writes them: 8 MiB here, more than SQLite
 	// keeps in memory for that.
-	wide := newQueue(t, db, "wide", Subscriptions(names("s", 8)...))
+	wide := newQueue(t, db, "wide")
+	subscribe(t, wide, names("s", 8)...)
 	start := time.Now()
 	if err := wide.Publish(ctx, body, Dedup("k")); err != nil {
 		t.Fatalf("1 MiB with a key to 8 subscriptions: %v", err)

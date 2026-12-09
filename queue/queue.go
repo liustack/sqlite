@@ -18,8 +18,15 @@
 // message is there with what else the transaction wrote, and never if it
 // is rolled back.
 //
-// A queue with named subscriptions, declared with Subscriptions, gives each
-// message to each of them.
+// A queue gives each message to each of its named subscriptions, made with
+// Subscribe, which a program handles with the methods of the Subscription
+// it gives:
+//
+//	s, err := q.Subscribe(ctx, "send")
+//	err = s.Consume(ctx, h)
+//
+// A queue with no named subscription has a default one, which the methods
+// of the Queue handle.
 //
 // A queue cleans up after itself. A message that came due and is not taken
 // for 7 days is dead. A dead message is deleted 30 days after it died, or
@@ -41,7 +48,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -64,13 +70,13 @@ const noBusyWait = 5 * time.Second
 
 // The states of a delivery, a message for one subscription, as the column
 // state of the table of deliveries has them. A dead message is handed out
-// to a Consume with Dead as a live one is to the others, and is given up
+// to a ConsumeDead as a live one is to a Consume, and is given up
 // with run_at never. A delivery handled is deleted.
 const (
 	stateWaiting  = 0 // to be handed out from run_at on
 	stateTaken    = 1 // handed out, until run_at
 	stateDead     = 3 // dead: handed out as many times as it may be, or NoRetry
-	stateDeadHeld = 4 // dead, handed out to a Consume with Dead until run_at
+	stateDeadHeld = 4 // dead, handed out to a ConsumeDead until run_at
 )
 
 // never is the run_at of a dead message given up: no Consume hands it out
@@ -105,6 +111,9 @@ type Queue struct {
 	// watch is set for a queue of package watcher (watch.go).
 	watch *queuewatch.Config
 	cl    *cleaner
+	// def is the default subscription, the one the methods of Queue on
+	// messages handle.
+	def *Subscription
 	// hook, when set by a test, is told of cleanup as it runs.
 	hook *cleanHook
 }
@@ -157,7 +166,6 @@ func defaultLimits() limits {
 
 type config struct {
 	table string
-	subs  []string
 	lim   limits
 	// watch, given by package watcher, makes the queue one of its own.
 	watch *queuewatch.Config
@@ -172,35 +180,9 @@ type Option func(*config)
 // table share them. If not given, the table is _liustack_queue.
 func Table(name string) Option { return func(c *config) { c.table = name } }
 
-// Subscriptions declares named subscriptions of the queue: each message
-// published from then on goes to each of them, and each is handled on its
-// own. They are kept in the database, so a process that only publishes
-// need not declare them. A queue has at most 64.
-//
-// The first time a queue gets named subscriptions, the messages of its
-// default subscription that are not handled yet go to each of them, the
-// dead ones too, so that what a process published before the one that
-// declares them started is not left behind. A message that a handler of
-// the default subscription holds goes once the hold ends, and the context
-// of the handler is cancelled before (Consume): the message may then be
-// handled twice, but not at once by a handler that stops when its context
-// is cancelled, as at MaxRun. From then on the default subscription
-// gets no message, and a Consume of it that runs takes none and returns
-// the error a Consume of it started then gets (Consume). New hands the
-// messages over a batch at a time, so that other writes go on in between,
-// and returns once it is done. A New that stops before, as when its ctx
-// ends, leaves the rest to the next New or round of cleanup of the queue.
-// A subscription declared later gets only what is published after it, and
-// what is left to hand over then: declare all the subscriptions of a queue
-// in one New.
-func Subscriptions(names ...string) Option {
-	return func(c *config) { c.subs = append(c.subs, names...) }
-}
-
 // New gives the queue name of the database db, which must be a database
 // file opened with github.com/liustack/sqlite. It makes the tables on first
-// use, and declares the subscriptions given. Names that start with
-// "watcher:" are kept for package watcher.
+// use. Names that start with "watcher:" are kept for package watcher.
 //
 // A Queue has nothing to close. A round of cleanup that Publish started
 // stops once the program closes the database, and the one a Consume started
@@ -217,16 +199,6 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		return nil, fmt.Errorf("queue: queue %q: names that start with %q are kept for package watcher", name, queuewatch.Prefix)
 	case !validTable(c.table):
 		return nil, fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)
-	case len(c.subs) > maxSubscriptions:
-		return nil, fmt.Errorf("queue: %d subscriptions, and a queue has at most %d", len(c.subs), maxSubscriptions)
-	}
-	for i, s := range c.subs {
-		switch {
-		case s == "":
-			return nil, errors.New("queue: a subscription with no name")
-		case slices.Contains(c.subs[:i], s):
-			return nil, fmt.Errorf("queue: subscription %q is given twice", s)
-		}
 	}
 	if c.watch != nil {
 		watchLimits(&c.lim, c.watch)
@@ -234,6 +206,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	m := "main." + c.table
 	q := &Queue{db: db, name: name, table: m, deliveries: m + "_deliveries", subs: m + "_subs", keys: m + "_keys", queues: m + "_queues",
 		lim: c.lim, watch: c.watch}
+	q.def = &Subscription{q: q}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
 	}
@@ -253,13 +226,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		// for a connection for ever.
 		q.wait = noBusyWait
 	}
-	if len(c.subs) > 0 {
-		if err := q.declare(ctx, c.subs); err != nil {
-			return nil, err
-		}
-	}
-	// Also when this New declared none: another may have stopped before it
-	// handed them all over.
+	// A Subscribe may have stopped before it handed them all over.
 	if err := q.handOver(ctx); err != nil {
 		return nil, err
 	}
@@ -585,71 +552,6 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 	return err
 }
 
-// declare declares the subscriptions names of the queue, in one
-// transaction: all of them, or none when the queue would have more than
-// maxSubscriptions. When they are the first of the queue, the messages of
-// the default subscription that its handlers hold go to each of them in the
-// same transaction, and handOver hands over the others after.
-func (q *Queue) declare(ctx context.Context, names []string) error {
-	have, err := q.subscriptions(ctx)
-	if err != nil {
-		return err
-	}
-	if !slices.ContainsFunc(names, func(s string) bool { return !slices.Contains(have, s) }) {
-		return nil // nothing to write
-	}
-	tx, err := q.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	left := q.cleanSQL().left
-	var added int64
-	for _, s := range names {
-		n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at) VALUES (?1, ?2, `+nowMS+`) ON CONFLICT DO NOTHING`, q.name, s))
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			continue
-		}
-		added++
-		// Unsubscribe removes the messages of a subscription with its
-		// declaration, so only a write from outside the queue leaves
-		// some: the subscription would hand out what was published before
-		// it was declared.
-		var have bool
-		if err := tx.QueryRowContext(ctx, left, q.name, s).Scan(&have); err != nil {
-			return err
-		}
-		if have {
-			return fmt.Errorf("queue: queue %q has messages of subscription %q, which is not declared: Unsubscribe(%q) removes them", q.name, s, s)
-		}
-	}
-	var total int64
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+q.subs+` WHERE queue = ?1`, q.name).Scan(&total); err != nil {
-		return err
-	}
-	if total > maxSubscriptions {
-		return fmt.Errorf("queue: queue %q would have %d subscriptions, and a queue has at most %d", q.name, total, maxSubscriptions)
-	}
-	if added > 0 && added == total {
-		// The first: from now on a Consume of the default subscription
-		// takes no message, and those its handlers hold go now, so that
-		// what the handlers write then finds no row. Were one left to a
-		// later batch, its handler could confirm it before, and the
-		// subscriptions would never get it. They are as many as the
-		// handlers held, not the messages that wait.
-		s := q.handOverSQL()
-		for _, state := range []int{stateTaken, stateDeadHeld} {
-			if _, err := s.run(ctx, tx, q.name, state, -1); err != nil {
-				return err
-			}
-		}
-	}
-	return tx.Commit()
-}
-
 // handOverSQL is the statements that hand the messages of the default
 // subscription of queue ?1 in state ?2 to its named subscriptions, up to ?3
 // of them (all with -1), in the order they would be handed out. copy gives
@@ -770,183 +672,32 @@ func (q *Queue) handBatch(ctx context.Context, s handOverSQL, state, n int) (int
 // handover. A round of cleanup may call it in a goroutine of its own.
 var handOverHook atomic.Pointer[func()]
 
-// Unsubscribe removes the named subscription name of the queue, and its
-// messages at once, those dead too. A message with a key keeps it for 24
-// hours (Dedup). A message published from then on does not go to the
-// subscription. A Consume of it fails, and one that runs returns an error
-// that says so the next time it looks for messages, also when the
-// subscription is declared again by then. The contexts of its handlers
-// that run are cancelled at the next renewal of their holds, and what they
-// write then finds no message. Once a queue has no named subscription
-// left, its messages go to the default subscription again.
-//
-// The messages are removed a batch at a time while the subscription is
-// still declared, so that other writes go on in between, and the last of
-// them with the declaration. If Unsubscribe stops before that, as when ctx
-// ends, the subscription is still declared, with the messages not removed
-// yet: Unsubscribe again ends the work. While messages are published
-// faster than it removes them, it goes on until ctx ends. A queue that
-// does not have the subscription is left as it is, and Unsubscribe returns
-// nil. So is a subscription removed and declared again while Unsubscribe
-// runs, as by another Unsubscribe: the new one is not Unsubscribe's to
-// remove.
-func (q *Queue) Unsubscribe(ctx context.Context, name string) error {
-	if name == "" {
-		return errors.New("queue: Unsubscribe with no name: the default subscription cannot be removed")
-	}
-	// The declaration to remove, by when it was made: when the subscription
-	// is removed and declared again as Unsubscribe runs, as by another
-	// Unsubscribe, the new one is not Unsubscribe's to remove. NULL when the
-	// subscription is not declared: then, unless a write from outside the
-	// queue left messages of it, there is nothing to write, and Unsubscribe
-	// does not wait for the write lock.
-	s := q.cleanSQL()
-	var at sql.NullInt64
-	var left bool
-	if err := q.db.QueryRowContext(ctx, `SELECT (SELECT declared_at FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2), (`+s.left+`)`, q.name, name).Scan(&at, &left); err != nil {
-		return err
-	}
-	if !at.Valid && !left {
-		return nil
-	}
-	for {
-		if err := q.batches(ctx, s.drop, q.name, name, q.lim.batch, at); err != nil {
-			return q.unsubscribeError(ctx, err)
-		}
-		if !at.Valid {
-			break
-		}
-		done, err := q.undeclare(ctx, name, at.Int64)
-		if err != nil {
-			return q.unsubscribeError(ctx, err)
-		}
-		if done {
-			break
-		}
-	}
-	return nil
-}
-
-// unsubscribeError is err, the error of a step of Unsubscribe, unless the wait
-// of the queue ran out: a step waits up to q.wait and the caller's context ends
-// it too, so a deadline error while ctx is still live is the wait of the
-// queue, and gets the error of waitedError.
-func (q *Queue) unsubscribeError(ctx context.Context, err error) error {
-	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-		return q.waitedError("Unsubscribe")
-	}
-	return err
-}
-
-// undeclareHook, when set by a test, is called before each transaction of
-// Unsubscribe that removes the declaration.
-var undeclareHook func()
-
-// undeclare removes the declaration of the subscription name made at at,
-// with its messages left, in one transaction: unless a batch or more are
-// left, as when they are published faster than Unsubscribe removes them.
-// Then it changes nothing and says it is not done, so that no transaction
-// changes many rows: the writes of others would wait for it. It is done,
-// and changes nothing, when the subscription has no declaration made at at
-// any more.
-//
-// The transaction ends once the millisecond the declaration was made in
-// has passed, and declare reads the time once it has the write lock: so the
-// subscription declared again after it has a later declared_at.
-func (q *Queue) undeclare(ctx context.Context, name string, at int64) (done bool, err error) {
-	if undeclareHook != nil {
-		undeclareHook()
-	}
-	// The clock may also have gone back since: then it is not waited for.
-	if d := time.UnixMilli(at + 1).Sub(time.Now()); d > 0 && d <= time.Millisecond {
-		time.Sleep(d)
-	}
-	wctx, cancel := context.WithTimeout(ctx, q.wait)
-	defer cancel()
-	tx, err := q.db.BeginTx(wctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	// The first statement writes: a deferred transaction takes the write
-	// lock with it, and reads what is there then.
-	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, q.lim.batch, at))
-	if err != nil || n >= int64(q.lim.batch) {
-		return false, err
-	}
-	m, err := changed(tx.ExecContext(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3`, q.name, name, at))
-	if err != nil || m == 0 {
-		// Not declared at at any more: the drop above changed nothing.
-		return err == nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		if errors.Is(err, sql.ErrTxDone) && wctx.Err() != nil {
-			// database/sql rolled the transaction back as wctx ended, and
-			// says only that it is done.
-			return false, fmt.Errorf("%w: %w", wctx.Err(), err)
-		}
-		return false, err
-	}
-	return true, nil
-}
-
-// checkSub checks that the queue, whose named subscriptions are subs, has
-// the subscription sub when named, or else the default one: Sub must name a
-// subscription declared, and is needed once there is one.
-func (q *Queue) checkSub(subs []string, named bool, sub string) error {
-	switch {
-	case named && sub == "":
-		return errors.New("queue: Sub with no name")
-	case named && !slices.Contains(subs, sub):
-		have := "none"
-		if len(subs) > 0 {
-			have = strings.Join(subs, ", ")
-		}
-		return fmt.Errorf("queue: queue %q has no subscription %q: it has %s", q.name, sub, have)
-	case !named && len(subs) > 0:
-		return fmt.Errorf("queue: queue %q has named subscriptions, give one with Sub: %s", q.name, strings.Join(subs, ", "))
-	}
-	return nil
-}
-
-// subscriptions gives the named subscriptions of the queue.
-func (q *Queue) subscriptions(ctx context.Context) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, `SELECT sub FROM `+q.subs+` WHERE queue = ?1 ORDER BY sub`, q.name)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
-// Message is a message as a handler gets it.
+// Message is a message as a handler gets it, or as Dead lists it.
 type Message struct {
 	// ID is the ID of the message, the same each time it is handed out, and
 	// no other message of the table ever has it. The message is stored once:
 	// each subscription that has it gets it with the same ID, also when a
-	// queue gets its first named subscriptions and the messages of the
-	// default subscription go to each of them.
-	ID   int64
+	// queue gets its first named subscription and the messages of the
+	// default subscription go to it. So a message is known by Sub and ID.
+	ID int64
+	// Sub is the name of the subscription the message is handed out for, or
+	// listed in: "" for the default one.
+	Sub  string
 	Body []byte
 	// Attempt is how many times the message was taken for its
 	// subscription, this time with them: 1 the first time. A take that
-	// RetryIn or a shutdown gave back does not count. For a Consume with
-	// Dead, it is how many times the message was taken since it died.
+	// RetryIn or a shutdown gave back does not count. For ConsumeDead, it
+	// is how many times the message was taken since it died, and for Dead
+	// how many times it was taken before it died.
 	Attempt int
 	// PublishedAt is when the message was published, to the millisecond.
 	PublishedAt time.Time
-	// Error is the error of the attempt before, "" the first time. For a
-	// Consume with Dead, it is why the message died, each time.
+	// Error is the error of the attempt before, "" the first time. For
+	// ConsumeDead and Dead, it is why the message died: the error of its
+	// last attempt, or what the queue says, such as a hold that ended or a
+	// message due and not taken. ConsumeDead does not change it.
 	Error string
-	// DeadAt is when the message died, for a Consume with Dead, to the
+	// DeadAt is when the message died, for ConsumeDead and Dead, to the
 	// millisecond. It is the zero time for the others.
 	DeadAt time.Time
 }

@@ -45,13 +45,25 @@ type running struct {
 	at time.Time
 }
 
-// consume runs q.Consume until the test stops it, or ends.
-func consume(t *testing.T, q *Queue, h func(context.Context, *Message) error, opts ...ConsumeOption) *running {
+// consume runs s.Consume until the test stops it, or ends.
+func consume(t *testing.T, s subscriber, h func(context.Context, *Message) error, opts ...ConsumeOption) *running {
+	t.Helper()
+	return runConsume(t, func(ctx context.Context) error { return s.Consume(ctx, h, opts...) })
+}
+
+// consumeDead runs s.ConsumeDead until the test stops it, or ends.
+func consumeDead(t *testing.T, s subscriber, h func(context.Context, *Message) error, opts ...ConsumeOption) *running {
+	t.Helper()
+	return runConsume(t, func(ctx context.Context) error { return s.ConsumeDead(ctx, h, opts...) })
+}
+
+// runConsume runs f, a Consume, until the test stops it, or ends.
+func runConsume(t *testing.T, f func(ctx context.Context) error) *running {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{ctx: ctx, cancel: cancel, ended: make(chan struct{})}
 	go func() {
-		r.err = q.Consume(ctx, h, opts...)
+		r.err = f(ctx)
 		r.at = time.Now()
 		close(r.ended)
 	}()
@@ -271,11 +283,12 @@ func TestConsumeDefaults(t *testing.T) {
 func TestConsumeOptions(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	named := newQueue(t, db, "orders", Subscriptions("email", "billing"))
+	named := newQueue(t, db, "orders")
+	subscribe(t, named, "email", "billing")
 	h := func(context.Context, *Message) error { return nil }
 	for _, c := range []struct {
 		name string
-		q    *Queue
+		q    subscriber
 		h    func(context.Context, *Message) error
 		opts []ConsumeOption
 		want string
@@ -286,10 +299,7 @@ func TestConsumeOptions(t *testing.T) {
 		{"too much prefetch", q, h, []ConsumeOption{Prefetch(maxPrefetch + 1)}, "Prefetch(1001)"},
 		{"no attempt", q, h, []ConsumeOption{MaxAttempts(0)}, "MaxAttempts(0)"},
 		{"no run", q, h, []ConsumeOption{MaxRun(0)}, "MaxRun(0s)"},
-		{"no name", named, h, []ConsumeOption{Sub("")}, "Sub with no name"},
-		{"a subscription not declared", named, h, []ConsumeOption{Sub("sms")}, `queue "orders" has no subscription "sms": it has billing, email`},
-		{"a subscription of a queue with none", q, h, []ConsumeOption{Sub("email")}, `queue "jobs" has no subscription "email": it has none`},
-		{"no subscription named", named, h, nil, `queue "orders" has named subscriptions, give one with Sub: billing, email`},
+		{"the default subscription of a queue with named ones", named, h, nil, `queue "orders" has named subscriptions, and its messages go to them: Subscribe or Subscription gives one to handle, of billing, email`},
 	} {
 		done := make(chan error, 1)
 		go func() { done <- c.q.Consume(context.Background(), c.h, c.opts...) }()
@@ -300,6 +310,18 @@ func TestConsumeOptions(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatalf("%s: Consume runs, want an error at once", c.name)
+		}
+	}
+	for _, c := range []struct {
+		q          *Queue
+		name, want string
+	}{
+		{named, "sms", `queue "orders" has no subscription "sms", Subscribe makes it: it has billing, email`},
+		{q, "email", `queue "jobs" has no subscription "email", Subscribe makes it: it has none`},
+		{named, "", "Subscription with no name"},
+	} {
+		if _, err := c.q.Subscription(t.Context(), c.name); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("Subscription(%q): %v, want an error with %q", c.name, err, c.want)
 		}
 	}
 }
@@ -973,26 +995,27 @@ func TestHandOverCancels(t *testing.T) {
 				db := openDB(t)
 				tr.watch(t, db)
 				q := newQueue(t, db, "orders")
-				opts := []ConsumeOption{shortHold}
+				run := consume
 				if dead {
 					insertDead(t, db, "orders", "", time.Now(), "m", "")
-					opts = append(opts, Dead())
+					run = consumeDead
 				} else {
 					publish(t, q, "m")
 				}
 				b := newBlocking()
-				consume(t, q, b.h, append(opts, Workers(1))...)
+				run(t, q, b.h, shortHold, Workers(1))
 				recv(t, b.started, "the handler of the default subscription runs")
 				time.Sleep(1200 * time.Millisecond) // past its first hold
-				a := newQueue(t, db, "orders", Subscriptions("a"))
+				a := newQueue(t, db, "orders")
+				subscribe(t, a, "a")
 				overlap := make(chan bool, 1)
-				consume(t, a, func(ctx context.Context, m *Message) error {
+				run(t, subOf(t, a, "a"), func(ctx context.Context, m *Message) error {
 					select {
 					case overlap <- b.running.Load():
 					default:
 					}
 					return nil
-				}, append(opts, Sub("a"))...)
+				}, shortHold)
 				switch err := recv(t, b.cause, "the handler of the default subscription ends"); {
 				case errors.Is(err, errHoldNotRenewed):
 					tr.holdEnded("the handler of the default subscription was cancelled", b.end, time.Second, 100*time.Millisecond)
@@ -1011,12 +1034,13 @@ func TestHandOverCancels(t *testing.T) {
 // their contexts are cancelled, with a cause that says so.
 func TestUnsubscribeCancels(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a")
 	publish(t, q, "m")
 	b := newBlocking()
-	r := consume(t, q, b.h, Sub("a"), shortHold)
+	r := consume(t, subOf(t, q, "a"), b.h, shortHold)
 	recv(t, b.started, "the handler runs")
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
 		t.Fatal(err)
 	}
 	if err := recv(t, b.cause, "the handler ends"); !errors.Is(err, errNotHeld) {
@@ -1037,7 +1061,7 @@ func TestDeleteCancels(t *testing.T) {
 			q := newQueue(t, db, "orders")
 			id := insertDead(t, db, "orders", "", time.Now(), "m", key)
 			b := newBlocking()
-			consume(t, q, b.h, Dead(), shortHold)
+			consumeDead(t, q, b.h, shortHold)
 			recv(t, b.started, "the handler runs")
 			if n, err := q.Delete(t.Context(), []int64{id}); err != nil || n != 1 {
 				t.Fatalf("deleted %d: %v, want 1", n, err)
@@ -1106,15 +1130,16 @@ func TestHandOverHoldNotRenewed(t *testing.T) {
 	consume(t, q, b.h, Workers(1), shortHold)
 	recv(t, b.started, "the handler of the default subscription runs")
 	refuseRenewals(t)
-	a := newQueue(t, db, "orders", Subscriptions("a"))
+	a := newQueue(t, db, "orders")
+	subscribe(t, a, "a")
 	overlap := make(chan bool, 1)
-	consume(t, a, func(ctx context.Context, m *Message) error {
+	consume(t, subOf(t, a, "a"), func(ctx context.Context, m *Message) error {
 		select {
 		case overlap <- b.running.Load():
 		default:
 		}
 		return nil
-	}, Sub("a"), shortHold)
+	}, shortHold)
 	if err := recv(t, b.cause, "the handler of the default subscription ends"); !errors.Is(err, errHoldNotRenewed) {
 		t.Fatalf("the context of the handler ended with %v, want %v", err, errHoldNotRenewed)
 	}
@@ -1134,12 +1159,12 @@ func TestNotHeldRecord(t *testing.T) {
 			id := insertDead(t, db, "orders", "", time.Now(), "m", "")
 			b := newBlocking()
 			rs := &reports{}
-			r := consume(t, q, func(ctx context.Context, m *Message) error {
+			r := consumeDead(t, q, func(ctx context.Context, m *Message) error {
 				if err := b.h(ctx, m); fail {
 					return err
 				}
 				return nil
-			}, Dead(), shortHold, rs.option())
+			}, shortHold, rs.option())
 			recv(t, b.started, "the handler runs")
 			if n, err := q.Delete(t.Context(), []int64{id}); err != nil || n != 1 {
 				t.Fatalf("deleted %d: %v, want 1", n, err)
@@ -1947,19 +1972,20 @@ func TestConsumeFails(t *testing.T) {
 // Consume handles its own subscription only.
 func TestConsumeSub(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("email", "billing"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "email", "billing")
 	other := newQueue(t, db, "other")
 	publish(t, q, "1")
 	publish(t, q, "2")
 	publish(t, other, "x")
 	var mu sync.Mutex
 	var got []string
-	consume(t, q, func(ctx context.Context, m *Message) error {
+	consume(t, subOf(t, q, "email"), func(ctx context.Context, m *Message) error {
 		mu.Lock()
 		got = append(got, string(m.Body))
 		mu.Unlock()
 		return nil
-	}, Sub("email"))
+	})
 	eventually(t, 5*time.Second, "the messages of email are handled", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'email'`) == 0
 	})
@@ -2622,11 +2648,11 @@ func TestNotGivenBackDeleted(t *testing.T) {
 	}
 	rs := &reports{}
 	started := make(chan struct{})
-	r := consume(t, q, func(ctx context.Context, _ *Message) error {
+	r := consumeDead(t, q, func(ctx context.Context, _ *Message) error {
 		close(started)
 		<-ctx.Done()
 		return nil
-	}, Dead(), Workers(1), Prefetch(2), rs.option(), timed(func(t *timing) { t.shutdown = 30 * time.Millisecond }))
+	}, Workers(1), Prefetch(2), rs.option(), timed(func(t *timing) { t.shutdown = 30 * time.Millisecond }))
 	recv(t, started, "the handler of a starts")
 	eventually(t, 5*time.Second, "b and c are taken ahead", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 4`) == 3

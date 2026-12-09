@@ -45,7 +45,7 @@ func holdDead(t *testing.T, db *sql.DB, id int64, deadAttempt int, runAt time.Ti
 	}
 }
 
-// Consume with Dead hands the dead messages of the subscription to h, the
+// ConsumeDead hands the dead messages of the subscription to h, the
 // oldest first, and not the live ones. A dead message handled is deleted:
 // one with a key is kept for it, as a message handled.
 func TestConsumeDead(t *testing.T) {
@@ -56,10 +56,10 @@ func TestConsumeDead(t *testing.T) {
 	keyed := insertDead(t, db, "jobs", "", now.Add(-time.Minute), "keyed", "k")
 	publish(t, q, "live")
 	got := make(chan Message, 3)
-	r := consume(t, q, func(ctx context.Context, m *Message) error {
+	r := consumeDead(t, q, func(ctx context.Context, m *Message) error {
 		got <- *m
 		return nil
-	}, Dead(), Workers(1))
+	}, Workers(1))
 	for _, want := range []int64{plain, keyed} {
 		if m := recv(t, got, "a dead message is handled"); m.ID != want || m.Attempt != 1 {
 			t.Fatalf("handled %+v, want message %d at attempt 1", m, want)
@@ -103,7 +103,7 @@ func TestConsumeDeadRetry(t *testing.T) {
 	var mu sync.Mutex
 	attempts := map[int64][]int{}
 	rs := &reports{}
-	r := consume(t, q, func(ctx context.Context, m *Message) error {
+	r := consumeDead(t, q, func(ctx context.Context, m *Message) error {
 		mu.Lock()
 		attempts[m.ID] = append(attempts[m.ID], m.Attempt)
 		mu.Unlock()
@@ -111,7 +111,7 @@ func TestConsumeDeadRetry(t *testing.T) {
 			return NoRetry(errors.New("bad"))
 		}
 		return fmt.Errorf("boom %d", m.Attempt)
-	}, Dead(), MaxAttempts(3), rs.option(), timed(func(t *timing) { t.backoff = func(int) time.Duration { return 10 * time.Millisecond } }))
+	}, MaxAttempts(3), rs.option(), timed(func(t *timing) { t.backoff = func(int) time.Duration { return 10 * time.Millisecond } }))
 	eventually(t, 5*time.Second, "both are given up", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 3 AND run_at = ?`, int64(never)) == 2
 	})
@@ -176,10 +176,10 @@ func TestConsumeDeadHoldEnded(t *testing.T) {
 	holdDead(t, db, last, 3, now.Add(-time.Millisecond))
 	got := make(chan Message, 2)
 	rs := &reports{}
-	consume(t, q, func(ctx context.Context, m *Message) error {
+	consumeDead(t, q, func(ctx context.Context, m *Message) error {
 		got <- *m
 		return nil
-	}, Dead(), MaxAttempts(3), OnError(func(err error) {
+	}, MaxAttempts(3), OnError(func(err error) {
 		time.Sleep(50 * time.Millisecond) // slow, as an OnError may be
 		rs.add(err)
 	}))
@@ -221,10 +221,10 @@ func TestConsumeDeadStopGivesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	rs := &reports{}
-	r := consume(t, q, func(context.Context, *Message) error {
+	r := consumeDead(t, q, func(context.Context, *Message) error {
 		t.Error("a message was handled after Consume stopped")
 		return nil
-	}, Dead(), MaxAttempts(3), rs.option())
+	}, MaxAttempts(3), rs.option())
 	recv(t, b.in, "the take runs")
 	r.cancel()
 	close(b.release)
@@ -258,14 +258,14 @@ func TestConsumeDeadRetryIn(t *testing.T) {
 		}
 		calls := make(chan call, 3)
 		var n atomic.Int32
-		r := consume(t, q, func(ctx context.Context, m *Message) error {
+		r := consumeDead(t, q, func(ctx context.Context, m *Message) error {
 			calls <- call{m.Attempt, time.Now()}
 			if n.Add(1) == 1 {
 				return RetryIn(300 * time.Millisecond)
 			}
 			<-ctx.Done()
 			return ctx.Err()
-		}, Dead(), timed(func(t *timing) { t.shutdown = 0 }))
+		}, timed(func(t *timing) { t.shutdown = 0 }))
 		first := recv(t, calls, "the first call")
 		second := recv(t, calls, "the second call")
 		if first.attempt != 1 || second.attempt != 1 {
@@ -292,10 +292,10 @@ func TestConsumeDeadWakes(t *testing.T) {
 		q := newQueue(t, db, "jobs")
 		hour := timed(func(t *timing) { t.poll = time.Hour })
 		handled := make(chan string, 2)
-		consume(t, q, func(ctx context.Context, m *Message) error {
+		consumeDead(t, q, func(ctx context.Context, m *Message) error {
 			handled <- string(m.Body)
 			return nil
-		}, Dead(), hour)
+		}, hour)
 		took := func(what, body string, start time.Time) {
 			t.Helper()
 			if b := recv(t, handled, what); b != body {
@@ -321,19 +321,20 @@ func TestConsumeDeadWakes(t *testing.T) {
 	})
 }
 
-// Consume with Dead and Sub handles the dead messages of a named
+// ConsumeDead of a Subscription handles the dead messages of a named
 // subscription only.
 func TestConsumeDeadSub(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b")
 	now := time.Now()
 	insertDead(t, db, "orders", "a", now, "a", "")
 	b := insertDead(t, db, "orders", "b", now, "b", "")
 	got := make(chan Message, 2)
-	consume(t, q, func(ctx context.Context, m *Message) error {
+	consumeDead(t, subOf(t, q, "b"), func(ctx context.Context, m *Message) error {
 		got <- *m
 		return nil
-	}, Dead(), Sub("b"))
+	})
 	if m := recv(t, got, "the dead message of b is handled"); m.ID != b {
 		t.Fatalf("handled %+v, want message %d", m, b)
 	}
@@ -354,10 +355,14 @@ func TestMessageError(t *testing.T) {
 	}
 	// run handles the messages of q until n calls, failing those before
 	// the last of each message with "failed <attempt>".
-	run := func(t *testing.T, q *Queue, n int, opts ...ConsumeOption) []seen {
+	run := func(t *testing.T, q *Queue, n int, dead bool) []seen {
 		t.Helper()
 		calls := make(chan seen, n)
-		r := consume(t, q, func(ctx context.Context, m *Message) error {
+		c := consume
+		if dead {
+			c = consumeDead
+		}
+		r := c(t, q, func(ctx context.Context, m *Message) error {
 			s := seen{err: m.Error}
 			if !m.DeadAt.IsZero() {
 				s.deadAt = m.DeadAt.UnixMilli()
@@ -367,7 +372,7 @@ func TestMessageError(t *testing.T) {
 				return fmt.Errorf("failed %d", m.Attempt)
 			}
 			return nil
-		}, append(opts, timed(func(t *timing) { t.backoff = func(int) time.Duration { return 10 * time.Millisecond } }))...)
+		}, timed(func(t *timing) { t.backoff = func(int) time.Duration { return 10 * time.Millisecond } }))
 		var out []seen
 		for range n {
 			out = append(out, recv(t, calls, "a call"))
@@ -388,7 +393,7 @@ func TestMessageError(t *testing.T) {
 		db := openDB(t)
 		q := newQueue(t, db, "jobs")
 		publish(t, q, "x")
-		check(t, run(t, q, 3), seen{}, seen{err: "failed 1"}, seen{err: "failed 2"})
+		check(t, run(t, q, 3, false), seen{}, seen{err: "failed 1"}, seen{err: "failed 2"})
 	})
 	t.Run("dead", func(t *testing.T) {
 		db := openDB(t)
@@ -396,7 +401,7 @@ func TestMessageError(t *testing.T) {
 		deadAt := time.Now().Add(-time.Hour)
 		insertDead(t, db, "jobs", "", deadAt, "x", "")
 		at := ms(deadAt)
-		check(t, run(t, q, 2, Dead()), seen{"failed", at}, seen{"failed", at})
+		check(t, run(t, q, 2, true), seen{"failed", at}, seen{"failed", at})
 	})
 	t.Run("requeued", func(t *testing.T) {
 		db := openDB(t)
@@ -405,6 +410,6 @@ func TestMessageError(t *testing.T) {
 		if n, err := q.Requeue(t.Context(), []int64{id}); err != nil || n != 1 {
 			t.Fatalf("changed %d, want 1: %v", n, err)
 		}
-		check(t, run(t, q, 1), seen{})
+		check(t, run(t, q, 1, false), seen{})
 	})
 }

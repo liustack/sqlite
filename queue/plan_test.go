@@ -43,7 +43,8 @@ func plan(t *testing.T, q *Queue, query string, args ...any) []string {
 // index.
 func TestPublishPlans(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+	q := newQueue(t, db, "jobs")
+	subscribe(t, q, "a", "b")
 	args := []any{"jobs", 1, []byte("x"), 1}
 	for name, s := range map[string]string{"publish": q.publish, "publish with a key": q.publishKey} {
 		a := args
@@ -63,7 +64,7 @@ func TestPublishPlans(t *testing.T) {
 	}
 }
 
-// No statement of Consume reads a whole table either, also with Dead: each
+// No statement of Consume reads a whole table either, also of ConsumeDead: each
 // finds its rows by the index of the subscription, state and run_at, or by
 // id. Those that look for the rows of one take read the rows of the
 // subscription in that state: those held, or those dead after a take made
@@ -76,7 +77,7 @@ func TestConsumePlans(t *testing.T) {
 	}
 }
 
-// consumeStmts are the statements of a Consume, with Dead or without, and
+// consumeStmts are the statements of a Consume or a ConsumeDead, and
 // arguments for them.
 func consumeStmts(q *Queue, dead bool) []stmt {
 	s := q.consumeSQL(dead)
@@ -194,27 +195,29 @@ func TestDeadPlans(t *testing.T) {
 	s := q.deadSQL()
 	noScans(t, q, []stmt{
 		{"list", s.list, []any{"jobs", "", 0, 10}},
-		{"requeue", s.requeue, []any{"jobs", "[1,2]", "", 1}},
-		{"remove", s.remove, []any{"jobs", "[1,2]", ""}},
+		{"requeue", s.requeue, []any{"jobs", "[1,2]", "", nil, 1}},
+		{"remove", s.remove, []any{"jobs", "[1,2]", "", nil}},
 	})
 	if p := strings.Join(plan(t, q, s.list, "jobs", "", 0, 10), "\n"); !strings.Contains(p, defaultTable+"_dead") {
 		t.Errorf("the list does not read %s_dead:\n%s", defaultTable, p)
 	}
 	byID(t, q, []stmt{
-		{"requeue", s.requeue, []any{"jobs", "[1,2]", "", 1}},
-		{"remove", s.remove, []any{"jobs", "[1,2]", ""}},
+		{"requeue", s.requeue, []any{"jobs", "[1,2]", "", nil, 1}},
+		{"remove", s.remove, []any{"jobs", "[1,2]", "", nil}},
 	})
 }
 
 // byID fails the test unless each statement finds its rows by ID only, the
 // ID of a message or the first column of the key of a delivery: a
 // statement on a list of IDs that reads an index of the queue instead reads
-// all the rows of the queue that index has.
+// all the rows of the queue that index has. A read of the subscriptions of
+// the queue by their key, to check that the subscription is there, is fine.
 func byID(t *testing.T, q *Queue, stmts []stmt) {
 	t.Helper()
 	for _, c := range stmts {
 		for _, step := range plan(t, q, c.query, c.args...) {
-			if strings.HasPrefix(step, "SEARCH ") && !strings.Contains(step, "INTEGER PRIMARY KEY") && !strings.Contains(step, "USING PRIMARY KEY (msg=?") {
+			if strings.HasPrefix(step, "SEARCH ") && !strings.Contains(step, "INTEGER PRIMARY KEY") && !strings.Contains(step, "USING PRIMARY KEY (msg=?") &&
+				!strings.Contains(step, "_subs USING PRIMARY KEY") {
 				t.Errorf("%s: %s", c.name, step)
 			}
 		}
@@ -317,7 +320,8 @@ func noScans(t *testing.T, q *Queue, stmts []stmt) {
 // fires, which a trigger of the test that scans shows.
 func TestTriggerScans(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "jobs", Subscriptions("a", "b", "c"))
+	q := newQueue(t, db, "jobs")
+	subscribe(t, q, "a", "b", "c")
 	other := newQueue(t, db, "other")
 	for i := range 200 {
 		publish(t, q, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))

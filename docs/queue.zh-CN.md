@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 2ef89abb5470
+translatedFrom: debde7c6d218
 ---
 
 # Go 里用 SQLite 做任务队列：不用 Redis 的后台任务
@@ -280,7 +280,7 @@ func requeueAll(ctx context.Context, q *queue.Queue) (int, error) {
 		for i, m := range dead {
 			ids[i] = m.ID
 		}
-		n, err := q.Requeue(ctx, ids...)
+		n, err := q.Requeue(ctx, ids)
 		total += n
 		if err != nil {
 			return total, err
@@ -302,11 +302,11 @@ func requeueAll(ctx context.Context, q *queue.Queue) (int, error) {
 
 ```go
 // 把每条死信存进程序自己的一张表，让人去那里看，再让队列把它删掉。
-err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
+err = q.ConsumeDead(ctx, func(ctx context.Context, m *queue.Message) error {
 	_, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO failed_emails(id, body, error, died_at) VALUES (?, ?, ?, ?)`,
 		m.ID, m.Body, m.Error, m.DeadAt)
 	return err
-}, queue.Dead())
+})
 ```
 
 - 处理函数返回 nil，这条死信就删掉。带 key 的再占着 key 24 小时。
@@ -321,13 +321,21 @@ err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
 有命名订阅的队列，把每条消息发给每个订阅，各个订阅各自处理：一个事件，好几样活儿。
 
 ```go
-q, err := queue.New(ctx, db, "orders", queue.Subscriptions("receipt", "stock"))
+q, err := queue.New(ctx, db, "orders")
+if err != nil {
+	return err
+}
+receipt, err := q.Subscribe(ctx, "receipt")
+if err != nil {
+	return err
+}
+stock, err := q.Subscribe(ctx, "stock")
 if err != nil {
 	return err
 }
 errs := make(chan error, 2)
-go func() { errs <- q.Consume(ctx, sendReceipt, queue.Sub("receipt")) }()
-go func() { errs <- q.Consume(ctx, updateStock, queue.Sub("stock")) }()
+go func() { errs <- receipt.Consume(ctx, sendReceipt) }()
+go func() { errs <- stock.Consume(ctx, updateStock) }()
 
 // 每个订单两边都会收到：发一张收据，再更新库存。
 err = q.Publish(ctx, order)

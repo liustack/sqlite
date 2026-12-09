@@ -39,7 +39,8 @@ func reported(t *testing.T, path string) *sqlite.FileStats {
 func TestReportQueues(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	db := openPath(t, path)
-	jobs := newQueue(t, db, "jobs", Subscriptions("mail", "audit"))
+	jobs := newQueue(t, db, "jobs")
+	subscribe(t, jobs, "mail", "audit")
 	newQueue(t, db, "beta", Table("other"))
 	newQueue(t, db, "alpha", Table("other"))
 	newQueue(t, db, "jobs") // the same queue again
@@ -109,8 +110,8 @@ func TestReportQueuesReopen(t *testing.T) {
 	runtime.KeepAlive(jobs)
 }
 
-// A New that fails lists no queue: one that finds a table that is not a
-// queue's, and one that would give a queue a subscription too many.
+// A New that fails, as one that finds a table that is not a queue's, lists
+// no queue.
 func TestReportFailedNew(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	db := openPath(t, path)
@@ -119,16 +120,6 @@ func TestReportFailedNew(t *testing.T) {
 	}
 	if _, err := New(t.Context(), db, "jobs", Table("other")); err == nil {
 		t.Fatal("New on a table that is not a queue's: no error")
-	}
-	subs := make([]string, maxSubscriptions)
-	for i := range subs {
-		subs[i] = fmt.Sprint("s", i)
-	}
-	first := openPath(t, path)
-	newQueue(t, first, "many", Subscriptions(subs...))
-	first.Close()
-	if _, err := New(t.Context(), db, "many", Subscriptions("one more")); err == nil {
-		t.Fatalf("New with subscription %d: no error", maxSubscriptions+1)
 	}
 	if f := reported(t, path); f == nil || len(f.Queues) != 0 {
 		t.Fatalf("sqlite.Stats after New failed: %+v", f)

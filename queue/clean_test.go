@@ -282,7 +282,8 @@ func TestCleanEndsWithConsume(t *testing.T) {
 // to its end, and the round stops after it.
 func TestStopDoesNotInterruptCleanup(t *testing.T) {
 	db, b := blockingDB(t)
-	q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+	q := newQueue(t, db, "jobs")
+	subscribe(t, q, "a", "b")
 	// A message of b, due a month ago: the first write of the round makes
 	// it dead, and calls block().
 	id := put(t, db, "jobs", "b", stateWaiting, time.Now().Add(-30*24*time.Hour), "")
@@ -292,7 +293,7 @@ func TestStopDoesNotInterruptCleanup(t *testing.T) {
 	}
 	var r *running
 	wrote := inBatchAfter(t, db, func() {
-		r = consume(t, q, func(context.Context, *Message) error { return nil }, Sub("a"))
+		r = consume(t, subOf(t, q, "a"), func(context.Context, *Message) error { return nil })
 	})
 	recv(t, b.in, "the round makes the message dead")
 	r.cancel()
@@ -503,31 +504,6 @@ func TestCleanBatches(t *testing.T) {
 	}
 }
 
-// Unsubscribe of a subscription that is not declared removes its messages,
-// which only a write from outside the queue leaves: those with a key are
-// kept for it.
-func TestUnsubscribeLeft(t *testing.T) {
-	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a"))
-	now := time.Now()
-	var plain, keyed []int64
-	for i, state := range []int{stateWaiting, stateTaken, stateDead, stateDeadHeld} {
-		plain = append(plain, put(t, db, "orders", "gone", state, now, ""))
-		keyed = append(keyed, put(t, db, "orders", "gone", state, now, fmt.Sprint(i)))
-	}
-	a := put(t, db, "orders", "a", stateWaiting, now, "")
-	def := put(t, db, "orders", "", stateDead, now, "")
-	other := put(t, db, "other", "gone", stateWaiting, now, "")
-	if err := q.Unsubscribe(t.Context(), "gone"); err != nil {
-		t.Fatal(err)
-	}
-	gone(t, db, plain...)
-	gone(t, db, keyed...)
-	kept(t, db, "orders", time.Now(), "0", "1", "2", "3")
-	in(t, db, stateWaiting, a, other)
-	in(t, db, stateDead, def)
-}
-
 // holdLock holds the write lock of the database for d from now, as a long
 // transaction of the program does. The func it returns waits until the
 // lock is let go and gives the time read just before: no write that waited
@@ -561,13 +537,17 @@ func holdLock(t *testing.T, db *sql.DB, d time.Duration) (released func() time.T
 func TestKeyKeptFromWrite(t *testing.T) {
 	const keep, wait = 200 * time.Millisecond, 400 * time.Millisecond
 	short := limited(func(l *limits) { l.keepKey = keep })
-	handled := func(t *testing.T, db *sql.DB, q *Queue, opts ...ConsumeOption) func() time.Time {
+	handled := func(t *testing.T, db *sql.DB, q *Queue, dead bool) func() time.Time {
 		started, end := make(chan struct{}), make(chan struct{})
-		consume(t, q, func(context.Context, *Message) error {
+		run := consume
+		if dead {
+			run = consumeDead
+		}
+		run(t, q, func(context.Context, *Message) error {
 			close(started)
 			<-end
 			return nil
-		}, opts...)
+		})
 		recv(t, started, "the handler runs")
 		released := holdLock(t, db, wait)
 		close(end)
@@ -596,11 +576,11 @@ func TestKeyKeptFromWrite(t *testing.T) {
 		}},
 		{"Consume", func(t *testing.T, db *sql.DB, q *Queue) func() time.Time {
 			publish(t, q, "x", Dedup("k"))
-			return handled(t, db, q)
+			return handled(t, db, q, false)
 		}},
-		{"Consume with Dead", func(t *testing.T, db *sql.DB, q *Queue) func() time.Time {
+		{"ConsumeDead", func(t *testing.T, db *sql.DB, q *Queue) func() time.Time {
 			insertDead(t, db, "jobs", "", time.Now(), "x", "k")
-			return handled(t, db, q, Dead())
+			return handled(t, db, q, true)
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {

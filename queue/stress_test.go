@@ -880,7 +880,8 @@ func TestManySubscriptions(t *testing.T) {
 		names = append(names, fmt.Sprintf("s%02d", i))
 	}
 	one := newQueue(t, db, "one")
-	many := newQueue(t, db, "many", Subscriptions(names...))
+	many := newQueue(t, db, "many")
+	subscribe(t, many, names...)
 	body := make([]byte, 1024)
 	checkpoint(t, db)
 	p0 := pages(t, db)
@@ -963,9 +964,10 @@ func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 	run := time.Duration(sized(1500, 20_000)) * time.Millisecond
 	stale, deadFor, every := 100*time.Millisecond, 300*time.Millisecond, 25*time.Millisecond
 	db := openDB(t)
-	q := newQueue(t, db, "jobs", Subscriptions("live", "stopped"), limited(func(l *limits) {
+	q := newQueue(t, db, "jobs", limited(func(l *limits) {
 		l.stale, l.deadFor, l.every = stale, deadFor, every
 	}))
+	subscribe(t, q, "live", "stopped")
 	for _, s := range []string{
 		`CREATE TABLE counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT`,
 		`INSERT INTO counts VALUES ('probe', 0)`,
@@ -976,7 +978,7 @@ func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 	}
 	commit := commitTime(t, db)
 	rt := traceRounds(t, db, q)
-	r := consume(t, q, func(context.Context, *Message) error { return nil }, Sub("live"))
+	r := consume(t, subOf(t, q, "live"), func(context.Context, *Message) error { return nil })
 	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(int64) []PublishOption { return nil })
 	const gone = -1
 	type trace struct {

@@ -56,7 +56,7 @@ func (q *Queue) cleanSQL() cleanSQL {
 				AND (dead_at, msg) < (SELECT dead_at, msg` + in + ` AND dead_at IS NOT NULL ORDER BY dead_at DESC, msg DESC LIMIT 1 OFFSET ?3 - 1)
 				ORDER BY dead_at, msg LIMIT ?4)`,
 		// Deletes the messages of the subscription, for Unsubscribe, while
-		// its declaration is the one made at ?4 (NULL: while it has none).
+		// it is the one made at ?4.
 		// Up to ?3.
 		drop: `DELETE FROM ` + d + `
 			WHERE sub = ?2 AND msg IN (SELECT msg` + in + `

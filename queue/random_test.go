@@ -377,19 +377,17 @@ func (r *randomRun) notWrittenOf(rn *runner) func(error) {
 
 // start starts a Consume of sub with the handler h.
 func (r *randomRun) start(sub string, dead bool, h func(context.Context, *Message, *runner) error, opts ...ConsumeOption) *runner {
-	if sub != "" {
-		opts = append(opts, Sub(sub))
-	}
+	s := subOf(r.t, r.q, sub)
+	consume := s.Consume
 	if dead {
-		opts = append(opts, Dead())
+		consume = s.ConsumeDead
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	rn := &runner{sub: sub, dead: dead, op: r.op, cancel: cancel, ended: make(chan struct{})}
 	opts = append(opts, OnError(r.notWrittenOf(rn)))
-	q := r.q
 	go func() {
 		defer close(rn.ended)
-		rn.err = q.Consume(ctx, func(ctx context.Context, m *Message) error {
+		rn.err = consume(ctx, func(ctx context.Context, m *Message) error {
 			rn.running.Add(1)
 			defer rn.running.Add(-1)
 			return h(ctx, m, rn)
@@ -525,7 +523,9 @@ func (r *randomRun) reap() {
 	}
 }
 
-// declare declares one or two subscriptions, of five names.
+// declare makes one or two subscriptions, of five names, one after the
+// other: only the first of a queue with none gets the messages of the
+// default subscription.
 func (r *randomRun) declare() {
 	var names []string
 	for range 1 + r.rng.IntN(2) {
@@ -533,11 +533,17 @@ func (r *randomRun) declare() {
 			names = append(names, s)
 		}
 	}
-	if _, err := New(r.t.Context(), r.db, "jobs", append(slices.Clone(r.newOpts), Subscriptions(names...))...); err != nil {
-		r.t.Fatalf("op %d: New with %v: %v", r.op, names, err)
+	q, err := New(r.t.Context(), r.db, "jobs", r.newOpts...)
+	if err != nil {
+		r.t.Fatalf("op %d: New: %v", r.op, err)
+	}
+	for _, s := range names {
+		if _, err := q.Subscribe(r.t.Context(), s); err != nil {
+			r.t.Fatalf("op %d: Subscribe(%q): %v", r.op, s, err)
+		}
 	}
 	if len(r.subs) == 0 {
-		r.firsts = append(r.firsts, declared{r.op, names})
+		r.firsts = append(r.firsts, declared{r.op, names[:1]})
 	}
 	for _, s := range names {
 		if !slices.Contains(r.subs, s) {
@@ -557,7 +563,7 @@ func (r *randomRun) unsubscribe() {
 	name := r.subs[r.rng.IntN(len(r.subs))]
 	ofSub := `FROM ` + view(defaultTable) + ` WHERE queue = 'jobs' AND sub = ?`
 	had := column(r.t, r.db, `SELECT CAST(body AS TEXT) `+ofSub, name)
-	if err := r.q.Unsubscribe(r.t.Context(), name); err != nil {
+	if err := unsubscribe(r.t.Context(), r.q, name); err != nil {
 		r.t.Fatalf("op %d: Unsubscribe(%q): %v", r.op, name, err)
 	}
 	if n := count(r.t, r.db, `SELECT count(*) `+ofSub, name); n > 0 {
@@ -573,14 +579,10 @@ func (r *randomRun) unsubscribe() {
 }
 
 // someDead lists up to 10 dead messages of a subscription, and picks some.
-func (r *randomRun) someDead() (sub string, picked []DeadMessage) {
+func (r *randomRun) someDead() (sub string, picked []Message) {
 	subs := r.current()
 	sub = subs[r.rng.IntN(len(subs))]
-	var opts []DeadOption
-	if sub != "" {
-		opts = append(opts, Sub(sub))
-	}
-	dead, err := r.q.Dead(r.t.Context(), 10, opts...)
+	dead, err := subOf(r.t, r.q, sub).Dead(r.t.Context(), 10)
 	if err != nil {
 		r.t.Fatalf("op %d: Dead: %v", r.op, err)
 	}
@@ -592,7 +594,7 @@ func (r *randomRun) someDead() (sub string, picked []DeadMessage) {
 	return sub, picked
 }
 
-func ids(dead []DeadMessage) []int64 {
+func ids(dead []Message) []int64 {
 	var out []int64
 	for _, d := range dead {
 		out = append(out, d.ID)
@@ -602,18 +604,10 @@ func ids(dead []DeadMessage) []int64 {
 
 func (r *randomRun) requeue() {
 	if sub, dead := r.someDead(); len(dead) > 0 {
-		if _, err := r.q.Requeue(r.t.Context(), ids(dead), subOpts(sub)...); err != nil {
+		if _, err := subOf(r.t, r.q, sub).Requeue(r.t.Context(), ids(dead)); err != nil {
 			r.t.Fatalf("op %d: Requeue: %v", r.op, err)
 		}
 	}
-}
-
-// subOpts gives the option that names sub, none for the default subscription.
-func subOpts(sub string) []DeadOption {
-	if sub == "" {
-		return nil
-	}
-	return []DeadOption{Sub(sub)}
 }
 
 // delete deletes some dead messages of one subscription, each with a Delete
@@ -627,7 +621,7 @@ func (r *randomRun) delete() {
 	}
 	for _, d := range dead {
 		before := has(d.ID)
-		n, err := r.q.Delete(r.t.Context(), []int64{d.ID}, subOpts(sub)...)
+		n, err := subOf(r.t, r.q, sub).Delete(r.t.Context(), []int64{d.ID})
 		if err != nil {
 			r.t.Fatalf("op %d: Delete: %v", r.op, err)
 		}
@@ -764,8 +758,7 @@ func (r *randomRun) check() {
 				continue
 			}
 			// A message of the default subscription not handled by the next
-			// New that gave the queue named subscriptions went to each of
-			// those.
+			// Subscribe that gave the queue a named subscription went to it.
 			if ended(body, "") {
 				continue
 			}

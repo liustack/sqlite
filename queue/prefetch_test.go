@@ -1241,7 +1241,7 @@ func TestPrefetchBytesFree(t *testing.T) {
 	}
 }
 
-// A dead message taken ahead by a Consume with Dead and deleted while it
+// A dead message taken ahead by a ConsumeDead and deleted while it
 // waits for a worker is not handed out once a renewal found it gone.
 func TestPrefetchDeleted(t *testing.T) {
 	db := openDB(t)
@@ -1251,13 +1251,13 @@ func TestPrefetchDeleted(t *testing.T) {
 	b := insertDead(t, db, "orders", "", now, "b", "")
 	started := make(chan string, 2)
 	release := make(chan struct{})
-	consume(t, q, func(ctx context.Context, m *Message) error {
+	consumeDead(t, q, func(ctx context.Context, m *Message) error {
 		started <- string(m.Body)
 		if string(m.Body) == "a" {
 			<-release
 		}
 		return nil
-	}, Dead(), Workers(1), Prefetch(1), shortHold)
+	}, Workers(1), Prefetch(1), shortHold)
 	if got := recv(t, started, "a runs"); got != "a" {
 		t.Fatalf("%s runs, want a", got)
 	}

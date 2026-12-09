@@ -36,13 +36,14 @@ func TestQueueMerges(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			db := mOpen(t, "file:"+mPath(t))
 			db.SetMaxOpenConns(64)
-			var opts []mq.Option
-			if c.subs != nil {
-				opts = append(opts, mq.Subscriptions(c.subs...))
-			}
-			q, err := mq.New(t.Context(), db, "jobs", opts...)
+			q, err := mq.New(t.Context(), db, "jobs")
 			if err != nil {
 				t.Fatal(err)
+			}
+			for _, s := range c.subs {
+				if _, err := q.Subscribe(t.Context(), s); err != nil {
+					t.Fatal(err)
+				}
 			}
 			sc, err := db.Conn(t.Context())
 			if err != nil {

@@ -72,7 +72,8 @@ func depthDB(t *testing.T, path string, depth int) *sql.DB {
 // on a connector whose LimitTriggerDepth is 2.
 func TestTriggerDepth2(t *testing.T) {
 	db := depthDB(t, filepath.Join(t.TempDir(), "q.db"), 2)
-	q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+	q := newQueue(t, db, "jobs")
+	subscribe(t, q, "a", "b")
 	if _, err := db.Exec(`CREATE TABLE orders (x TEXT);
 		CREATE TRIGGER orders_ins AFTER INSERT ON orders BEGIN
 			INSERT INTO ` + defaultTable + ` (queue, run_at, body, published_at)
@@ -86,10 +87,10 @@ func TestTriggerDepth2(t *testing.T) {
 	}
 	for _, sub := range []string{"a", "b"} {
 		got := &bodies{}
-		r := consume(t, q, func(_ context.Context, m *Message) error {
+		r := consume(t, subOf(t, q, sub), func(_ context.Context, m *Message) error {
 			got.add(string(m.Body))
 			return nil
-		}, Sub(sub))
+		})
 		eventually(t, 10*time.Second, sub+" handled both", func() bool {
 			s := statsOf(t, q)[sub]
 			return s.Waiting+s.Delayed+s.Held+s.Dead == 0
@@ -114,16 +115,14 @@ func TestTriggerDepth2(t *testing.T) {
 }
 
 // New refuses a connector whose triggers may fire triggers only 1 deep,
-// with or without named subscriptions, before it runs any SQL: there each
+// before it runs any SQL: there each
 // result of a handler would fail, and a message would come again and again.
 func TestTriggerDepth1(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	for _, depth := range []int{0, 1} {
 		db := depthDB(t, path, depth)
-		for _, opts := range [][]Option{nil, {Subscriptions("a")}} {
-			if _, err := New(t.Context(), db, "jobs", opts...); !errors.Is(err, queuehook.ErrTriggerDepth) {
-				t.Errorf("New at depth %d with %d options: %v", depth, len(opts), err)
-			}
+		if _, err := New(t.Context(), db, "jobs"); !errors.Is(err, queuehook.ErrTriggerDepth) {
+			t.Errorf("New at depth %d: %v", depth, err)
 		}
 	}
 	if n := count(t, openPath(t, path), `SELECT count(*) FROM sqlite_schema`); n != 0 {

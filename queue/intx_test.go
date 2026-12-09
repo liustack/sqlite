@@ -152,7 +152,9 @@ func TestUnsubscribeWaitIsBusy(t *testing.T) {
 	for _, callerFirst := range []bool{false, true} {
 		db := openDB(t, "_pragma=busy_timeout(200)")
 		db.SetMaxOpenConns(1)
-		q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+		q := newQueue(t, db, "jobs")
+		subscribe(t, q, "a", "b")
+		a := subOf(t, q, "a").(*Subscription)
 		var held *sql.Conn
 		undeclareHook = func() {
 			c, err := db.Conn(t.Context())
@@ -168,7 +170,7 @@ func TestUnsubscribeWaitIsBusy(t *testing.T) {
 			ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
 			defer cancel()
 		}
-		err := q.Unsubscribe(ctx, "a")
+		err := a.Unsubscribe(ctx)
 		undeclareHook = nil
 		if held != nil {
 			held.Close()

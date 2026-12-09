@@ -84,11 +84,8 @@ func TestEverySubscriptionHandlesEach(t *testing.T) {
 	for _, subs := range [][]string{nil, {"a", "b", "c"}} {
 		t.Run(fmt.Sprint(len(subs), " named"), func(t *testing.T) {
 			db := openDB(t)
-			var opts []Option
-			if len(subs) > 0 {
-				opts = append(opts, Subscriptions(subs...))
-			}
-			q := newQueue(t, db, "jobs", opts...)
+			q := newQueue(t, db, "jobs")
+			subscribe(t, q, subs...)
 			var want []string
 			for i := range 40 {
 				b := fmt.Sprint("m", i)
@@ -121,11 +118,7 @@ func TestEverySubscriptionHandlesEach(t *testing.T) {
 					}
 					return nil
 				}
-				co := []ConsumeOption{fast, Workers(4)}
-				if s != "" {
-					co = append(co, Sub(s))
-				}
-				consume(t, q, h, co...)
+				consume(t, subOf(t, q, s), h, fast, Workers(4))
 			}
 			eventually(t, 20*time.Second, "each subscription handles each message", func() bool {
 				for _, s := range names {
@@ -143,11 +136,7 @@ func TestEverySubscriptionHandlesEach(t *testing.T) {
 			}
 			eventually(t, 10*time.Second, "no subscription has a message left", func() bool { return empty(t, q) })
 			for _, s := range names {
-				var do []DeadOption
-				if s != "" {
-					do = append(do, Sub(s))
-				}
-				if dead, err := q.Dead(t.Context(), 10, do...); err != nil || len(dead) != 0 {
+				if dead, err := subOf(t, q, s).Dead(t.Context(), 10); err != nil || len(dead) != 0 {
 					t.Fatalf("subscription %q: dead %v, %v", s, dead, err)
 				}
 			}
@@ -161,7 +150,8 @@ func TestEverySubscriptionHandlesEach(t *testing.T) {
 func TestKeyKeptAfterEverySubscription(t *testing.T) {
 	const keep = 2 * time.Second
 	db := openDB(t)
-	q := newQueue(t, db, "jobs", Subscriptions("a", "b"), limited(func(l *limits) { l.keepKey = keep }))
+	q := newQueue(t, db, "jobs", limited(func(l *limits) { l.keepKey = keep }))
+	subscribe(t, q, "a", "b")
 	waiting := func() map[string]int {
 		out := map[string]int{}
 		for s, st := range statsOf(t, q) {
@@ -177,10 +167,10 @@ func TestKeyKeptAfterEverySubscription(t *testing.T) {
 	handled := func(sub string) {
 		t.Helper()
 		got := make(chan string, 10)
-		r := consume(t, q, func(ctx context.Context, m *Message) error {
+		r := consume(t, subOf(t, q, sub), func(ctx context.Context, m *Message) error {
 			got <- string(m.Body)
 			return nil
-		}, Sub(sub))
+		})
 		if b := recv(t, got, "the message of "+sub); b != "first" {
 			t.Fatalf("%s got %q", sub, b)
 		}
@@ -211,10 +201,10 @@ func TestKeyKeptAfterEverySubscription(t *testing.T) {
 	}
 }
 
-// The first named subscriptions get each message of the default
+// The first named subscription gets each message of the default
 // subscription that is not handled: those that wait, those a handler of the
-// default subscription holds, and the dead ones. Each named subscription
-// gets each once, no more, no less.
+// default subscription holds, and the dead ones, each once, no more, no
+// less. One made after it gets none of them.
 func TestFirstSubscriptionsGetEveryMessage(t *testing.T) {
 	db := openDB(t)
 	p := newQueue(t, db, "orders")
@@ -248,16 +238,20 @@ func TestFirstSubscriptionsGetEveryMessage(t *testing.T) {
 	for range 3 {
 		recv(t, started, "a handler of the default subscription")
 	}
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 7 }))
+	q := newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 7 }))
+	subscribe(t, q, "a", "b")
 	if err := r.wait(t, 15*time.Second); err == nil || !strings.Contains(err.Error(), "named subscriptions") {
 		t.Fatalf("the Consume of the default subscription returned %v", err)
 	}
-	for _, s := range []string{"a", "b"} {
+	if st := statsOf(t, q)["b"]; st != (SubStats{Sub: "b"}) {
+		t.Fatalf("b, made after a: %+v, want nothing", st)
+	}
+	for _, s := range []string{"a"} {
 		st := statsOf(t, q)[s]
 		if n := st.Waiting + st.Delayed + st.Held; n != len(live) || st.Dead != 2 {
 			t.Fatalf("%s: %+v, want %d live and 2 dead", s, st, len(live))
 		}
-		dead, err := q.Dead(t.Context(), 10, Sub(s))
+		dead, err := subOf(t, q, s).Dead(t.Context(), 10)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -269,10 +263,10 @@ func TestFirstSubscriptionsGetEveryMessage(t *testing.T) {
 			t.Fatalf("%s: dead %q", s, names)
 		}
 		got := &bodies{}
-		r := consume(t, q, func(ctx context.Context, m *Message) error {
+		r := consume(t, subOf(t, q, s), func(ctx context.Context, m *Message) error {
 			got.add(string(m.Body))
 			return nil
-		}, Sub(s), Workers(4))
+		}, Workers(4))
 		eventually(t, 15*time.Second, s+" handles its messages", func() bool {
 			st := statsOf(t, q)[s]
 			return len(got.all()) == len(live) && st.Waiting+st.Delayed+st.Held == 0
@@ -314,11 +308,11 @@ func TestUnsubscribeDuringHandOver(t *testing.T) {
 		if handed = statsOf(t, p)["a"].Waiting; handed == 0 {
 			return
 		}
-		if err := p.Unsubscribe(t.Context(), "a"); err != nil {
+		if err := unsubscribe(t.Context(), p, "a"); err != nil {
 			t.Error(err)
 		}
 	})
-	newQueue(t, db, "orders", Subscriptions("a"), limited(func(l *limits) { l.batch = 4 }))
+	subscribe(t, newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 4 })), "a")
 	handOverHook.Store(nil)
 	if handed == 0 || handed >= n {
 		t.Fatalf("a had %d messages as it was removed, want some of %d", handed, n)
@@ -438,7 +432,7 @@ func TestPowerLossKeepsPublished(t *testing.T) {
 	params := "_pragma=wal_autocheckpoint(25)"
 	func() {
 		db := openPath(t, path, params)
-		newQueue(t, db, "jobs", Subscriptions("a", "b"))
+		subscribe(t, newQueue(t, db, "jobs"), "a", "b")
 		if _, err := db.Exec(`CREATE TABLE orders (body TEXT PRIMARY KEY) STRICT`); err != nil {
 			t.Fatal(err)
 		}
@@ -579,16 +573,20 @@ func plPublished(t *testing.T, path string, published map[string]bool) error {
 		return err
 	}
 	for _, s := range []string{"a", "b"} {
+		sub, err := q.Subscription(ctx, s)
+		if err != nil {
+			return err
+		}
 		got := &bodies{}
 		cctx, stop := context.WithCancel(ctx)
 		var ended atomic.Pointer[error]
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			err := q.Consume(cctx, func(ctx context.Context, m *Message) error {
+			err := sub.Consume(cctx, func(ctx context.Context, m *Message) error {
 				got.add(string(m.Body))
 				return nil
-			}, Sub(s), Workers(8))
+			}, Workers(8))
 			ended.Store(&err)
 		}()
 		for {

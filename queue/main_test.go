@@ -6,6 +6,7 @@
 package queue
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"strings"
@@ -221,3 +222,45 @@ func subsOf(t *testing.T, db *sql.DB, table, queue string) []string {
 
 // ms is t in the milliseconds the table keeps.
 func ms(t time.Time) int64 { return t.UnixMilli() }
+
+// subscriber is what a Queue and a Subscription both have: the methods on
+// the messages of one subscription, the default one or a named one.
+type subscriber interface {
+	Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error
+	ConsumeDead(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error
+	Dead(ctx context.Context, n int, opts ...DeadOption) ([]Message, error)
+	Requeue(ctx context.Context, ids []int64) (int, error)
+	Delete(ctx context.Context, ids []int64) (int, error)
+}
+
+// subscribe makes the named subscriptions names of q, one after the other.
+func subscribe(t *testing.T, q *Queue, names ...string) {
+	t.Helper()
+	for _, n := range names {
+		if _, err := q.Subscribe(t.Context(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// subOf gives the subscription name of q: the default one for "".
+func subOf(t *testing.T, q *Queue, name string) subscriber {
+	t.Helper()
+	if name == "" {
+		return q
+	}
+	s, err := q.Subscription(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// unsubscribe removes the subscription name of q, which q must have.
+func unsubscribe(ctx context.Context, q *Queue, name string) error {
+	s, err := q.Subscription(ctx, name)
+	if err != nil {
+		return err
+	}
+	return s.Unsubscribe(ctx)
+}

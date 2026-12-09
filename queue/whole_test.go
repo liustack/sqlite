@@ -48,9 +48,13 @@ func TestNoDanglingRows(t *testing.T) {
 		}
 	}
 	// run consumes sub with h until cond holds.
-	run := func(sub string, h func(context.Context, *Message) error, cond func(SubStats) bool, opts ...ConsumeOption) {
+	run := func(sub string, h func(context.Context, *Message) error, cond func(SubStats) bool, dead bool) {
 		t.Helper()
-		r := consume(t, q, h, append(opts, Sub(sub))...)
+		c := consume
+		if dead {
+			c = consumeDead
+		}
+		r := c(t, subOf(t, q, sub), h)
 		eventually(t, 10*time.Second, sub+" is through", func() bool { return cond(statsOf(t, q)[sub]) })
 		r.cancel()
 		if err := r.wait(t, 10*time.Second); err != nil {
@@ -70,30 +74,31 @@ func TestNoDanglingRows(t *testing.T) {
 			}
 		}},
 		{"the hand-over to the first named subscriptions", func() {
-			q = newQueue(t, db, "jobs", Subscriptions("a", "b", "c", "d"), lim)
+			q = newQueue(t, db, "jobs", lim)
+			subscribe(t, q, "a", "b", "c", "d")
 		}},
 		{"Publish to named subscriptions", func() { pub("n", 20) }},
 		{"the results of a", func() {
-			run("a", func(context.Context, *Message) error { return nil }, nothing)
+			run("a", func(context.Context, *Message) error { return nil }, nothing, false)
 		}},
 		{"the deaths in b", func() {
 			run("b", func(context.Context, *Message) error { return NoRetry(errors.New("no")) },
-				func(s SubStats) bool { return s.Waiting+s.Delayed+s.Held == 0 })
+				func(s SubStats) bool { return s.Waiting+s.Delayed+s.Held == 0 }, false)
 		}},
 		{"Delete", func() {
-			dead, err := q.Dead(ctx, 3, Sub("b"))
+			dead, err := subOf(t, q, "b").Dead(ctx, 3)
 			if err != nil || len(dead) == 0 {
 				t.Fatalf("dead %v %v", dead, err)
 			}
-			if _, err := q.Delete(ctx, ids(dead), Sub("b")); err != nil {
+			if _, err := subOf(t, q, "b").Delete(ctx, ids(dead)); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"the handler of dead messages of b", func() {
-			run("b", func(context.Context, *Message) error { return nil }, nothing, Dead())
+			run("b", func(context.Context, *Message) error { return nil }, nothing, true)
 		}},
 		{"Unsubscribe", func() {
-			if err := q.Unsubscribe(ctx, "c"); err != nil {
+			if err := unsubscribe(ctx, q, "c"); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -121,18 +126,10 @@ func TestNoDanglingRows(t *testing.T) {
 				t.Fatalf("d keeps %d dead, want 3", s.Dead)
 			}
 		}},
-		{"Unsubscribe of a subscription not declared", func() {
-			// What a write from outside the queue leaves.
-			add(t, db, delivery{queue: "jobs", sub: "e", runAt: ms(time.Now()), publishedAt: ms(time.Now()), body: []byte("e")})
-			whole(t, db, "the delivery the test added")
-			if err := q.Unsubscribe(ctx, "e"); err != nil {
-				t.Fatal(err)
-			}
-		}},
 		{"the results of d", func() {
 			run("d", func(context.Context, *Message) error { return nil },
-				func(s SubStats) bool { return s.Waiting+s.Delayed+s.Held == 0 })
-			run("d", func(context.Context, *Message) error { return nil }, nothing, Dead())
+				func(s SubStats) bool { return s.Waiting+s.Delayed+s.Held == 0 }, false)
+			run("d", func(context.Context, *Message) error { return nil }, nothing, true)
 		}},
 	}
 	for _, s := range steps {

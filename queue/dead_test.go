@@ -28,7 +28,7 @@ func insertDead(t *testing.T, db *sql.DB, queue, sub string, deadAt time.Time, b
 }
 
 // idsOf gives the IDs of dead messages.
-func idsOf(ms []DeadMessage) []int64 {
+func idsOf(ms []Message) []int64 {
 	var out []int64
 	for _, m := range ms {
 		out = append(out, m.ID)
@@ -82,16 +82,14 @@ func TestDead(t *testing.T) {
 // Consume takes them.
 func TestDeadSub(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b")
 	a := insertDead(t, db, "orders", "a", time.Now(), "x", "")
 	insertDead(t, db, "orders", "b", time.Now(), "x", "")
-	if _, err := q.Dead(t.Context(), 10); err == nil || !strings.Contains(err.Error(), "Sub") {
-		t.Fatalf("Dead with no Sub of a queue with named subscriptions: %v", err)
+	if _, err := q.Dead(t.Context(), 10); err == nil || !strings.Contains(err.Error(), "Subscribe") {
+		t.Fatalf("Dead of the default subscription of a queue with named ones: %v", err)
 	}
-	if _, err := q.Dead(t.Context(), 10, Sub("c")); err == nil || !strings.Contains(err.Error(), `"c"`) {
-		t.Fatalf("Dead of a subscription not declared: %v", err)
-	}
-	page, err := q.Dead(t.Context(), 10, Sub("a"))
+	page, err := subOf(t, q, "a").Dead(t.Context(), 10)
 	if err != nil || fmt.Sprint(idsOf(page)) != fmt.Sprint([]int64{a}) {
 		t.Fatalf("dead of a: %v, %v", idsOf(page), err)
 	}
@@ -144,11 +142,11 @@ func TestRequeueHeld(t *testing.T) {
 	id := insertDead(t, db, "jobs", "", time.Now(), "dead", "")
 	started, end := make(chan struct{}), make(chan struct{})
 	free := sync.OnceFunc(func() { close(end) })
-	consume(t, q, func(context.Context, *Message) error {
+	consumeDead(t, q, func(context.Context, *Message) error {
 		close(started)
 		<-end
 		return nil
-	}, Dead())
+	})
 	t.Cleanup(free) // before Consume is stopped
 	recv(t, started, "the handler of dead messages runs")
 	if n, err := q.Requeue(t.Context(), []int64{id}); err != nil || n != 0 {
