@@ -290,3 +290,60 @@ func TestCDCLostRetold(t *testing.T) {
 		t.Fatalf("%d expired left to tell, want 0", n)
 	}
 }
+
+// A Consume tells OnError of the dead changes that expired as it starts,
+// and of those its rounds of cleanup delete as each ends, not a check
+// later: one that runs less than a minute tells them too.
+func TestCDCLostAtStart(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("counted before %v", before), func(t *testing.T) {
+			db := openDB(t)
+			q := newQueue(t, db, "cdc:orders", cdcOpt(&queuecdc.Config{Retain: time.Hour, Every: time.Hour,
+				Check: func(context.Context) error { return nil }}))
+			s, err := q.Subscribe(t.Context(), "s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if before {
+				// No round of cleanup runs as Consume starts: one ran.
+				done, ok := q.cl.claim(time.Hour, true)
+				if !ok {
+					t.Fatal("a round runs")
+				}
+				q.cl.end(done)
+				if _, err := db.Exec(`UPDATE `+defaultTable+`_subs SET expired = 2 WHERE queue = ? AND sub = 's'`, q.name); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				for range 2 {
+					put(t, db, q.name, "s", stateDead, time.Now().Add(-31*24*time.Hour), "")
+				}
+			}
+			told := make(chan error, 1)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				done <- s.Consume(ctx, func(context.Context, *Message) error { return nil }, OnError(func(err error) {
+					select {
+					case told <- err:
+					default:
+					}
+				}))
+			}()
+			defer func() {
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("Consume: %v", err)
+				}
+			}()
+			select {
+			case err := <-told:
+				if !errors.Is(err, queuecdc.ErrChangesLost) || !strings.Contains(err.Error(), " 2 dead changes expired") {
+					t.Fatalf("OnError got %v, want the 2 dead changes that expired", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("OnError heard of no dead change that expired within 5s")
+			}
+		})
+	}
+}

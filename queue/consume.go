@@ -362,7 +362,7 @@ func (s *Subscription) consume(ctx context.Context, h func(context.Context, *Mes
 	}
 	c := &consumer{
 		q: q, s: s, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
-		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}),
+		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}), cleaned: make(chan struct{}, 1),
 		notes: newNotifier(cfg.onError, cfg.t.errorEvery),
 	}
 	// sqlite.Stats shows it from now on, as it reads the subscriptions too.
@@ -443,6 +443,12 @@ func (c *consumer) cleanLoop(ctx context.Context) {
 		if ok {
 			err := c.q.round(ctx, "consume")
 			c.q.cl.end(done)
+			if c.q.cdc != nil {
+				select {
+				case c.cleaned <- struct{}{}:
+				default:
+				}
+			}
 			if err != nil && ctx.Err() == nil {
 				c.failed(err, cleanStmt)
 			}
@@ -649,6 +655,9 @@ type consumer struct {
 	bg context.Context
 	// quit is closed when Consume returns.
 	quit chan struct{}
+	// cleaned gets a value when a round of cleanup of Consume ended, on
+	// the queue of a table of package cdc, for cdcLoop.
+	cleaned chan struct{}
 
 	mu sync.Mutex
 	// held is the messages taken and not yet given a result in the table,

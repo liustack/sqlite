@@ -144,26 +144,34 @@ func (q *Queue) expireBatch(ctx context.Context, query, sub string, before int64
 
 // cdcLoop runs the Check of a queue of package cdc each every, until ctx
 // ends or Consume returns. An error that ends Consume ends it with stop,
-// the others go to OnError. Then it tells OnError of the dead messages of
-// the subscription that expired (lost).
+// the others go to OnError. It tells OnError of the dead messages of the
+// subscription that expired (lost) as it starts, after each check, and as
+// each round of cleanup of Consume ends, which counts those it deletes.
 func (c *consumer) cdcLoop(ctx context.Context, stop context.CancelCauseFunc) {
 	t := time.NewTicker(c.q.lim.every)
 	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-c.quit:
-			return
-		case <-t.C:
+	for first := true; ; first = false {
+		check := false
+		if !first {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.quit:
+				return
+			case <-t.C:
+				check = true
+			case <-c.cleaned:
+			}
 		}
-		fatal, err := c.q.check(ctx)
-		switch {
-		case fatal != nil:
-			stop(fatal)
-			return
-		case err != nil && ctx.Err() == nil:
-			c.failed(err, cleanStmt)
+		if check {
+			fatal, err := c.q.check(ctx)
+			switch {
+			case fatal != nil:
+				stop(fatal)
+				return
+			case err != nil && ctx.Err() == nil:
+				c.failed(err, cleanStmt)
+			}
 		}
 		if err := c.lost(ctx); err != nil && ctx.Err() == nil {
 			c.failed(err, cleanStmt)
