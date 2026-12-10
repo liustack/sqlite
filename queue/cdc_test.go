@@ -6,7 +6,10 @@
 package queue
 
 import (
+	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -79,52 +82,211 @@ func TestCDCClean(t *testing.T) {
 	}
 }
 
-// Of the Consumes of a subscription that see dead messages expired at once,
-// one tells OnError of them, once.
-func TestCDCLostOnce(t *testing.T) {
+// lostTest is a subscription of a queue of package cdc, with OnError
+// called on the consumers it makes.
+type lostTest struct {
+	t   *testing.T
+	db  *sql.DB
+	q   *Queue
+	s   *Subscription
+	mu  sync.Mutex
+	got []error
+	// block, when set, is where OnError waits, in its next call.
+	block chan struct{}
+}
+
+func newLostTest(t *testing.T) *lostTest {
 	db := openDB(t)
 	q := newQueue(t, db, "cdc:orders", cdcOpt(&queuecdc.Config{Retain: time.Hour}))
 	s, err := q.Subscribe(t.Context(), "s")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE `+defaultTable+`_subs SET expired = 2 WHERE queue = ? AND sub = 's'`, q.name); err != nil {
-		t.Fatal(err)
+	return &lostTest{t: t, db: db, q: q, s: s}
+}
+
+func (l *lostTest) onError(err error) {
+	l.mu.Lock()
+	l.got = append(l.got, err)
+	block := l.block
+	l.block = nil
+	l.mu.Unlock()
+	if block != nil {
+		<-block
 	}
-	var mu sync.Mutex
-	var got []error
-	f := func(err error) {
-		mu.Lock()
-		got = append(got, err)
-		mu.Unlock()
+}
+
+func (l *lostTest) consumer() *consumer {
+	return &consumer{q: l.q, s: l.s, cfg: consumeConfig{onError: l.onError}, notes: newNotifier(l.onError, time.Second)}
+}
+
+// set makes n the count of expired dead changes of the subscription.
+func (l *lostTest) set(n int) {
+	l.t.Helper()
+	if _, err := l.db.Exec(`UPDATE `+defaultTable+`_subs SET expired = ? WHERE queue = ? AND sub = 's'`, n, l.q.name); err != nil {
+		l.t.Fatal(err)
 	}
-	consumers := make([]*consumer, 2)
-	for i := range consumers {
-		consumers[i] = &consumer{q: q, s: s, cfg: consumeConfig{onError: f}, notes: newNotifier(f, time.Second)}
+}
+
+// left is the count of expired dead changes not told yet.
+func (l *lostTest) left() int {
+	return count(l.t, l.db, `SELECT expired FROM `+defaultTable+`_subs WHERE queue = ? AND sub = 's'`, l.q.name)
+}
+
+// told is what OnError got, each error checked to say n dead changes of
+// the n given expired.
+func (l *lostTest) told(n ...int) {
+	l.t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ok := len(l.got) == len(n)
+	for i := 0; ok && i < len(n); i++ {
+		ok = errors.Is(l.got[i], queuecdc.ErrChangesLost) && strings.Contains(l.got[i].Error(), fmt.Sprintf(" %d dead changes expired", n[i]))
 	}
-	// The second reads and writes between the read and the write of the
-	// first.
-	h := func() {
-		lostHook.Store(nil)
-		if err := consumers[1].lost(t.Context()); err != nil {
-			t.Error(err)
+	if !ok {
+		l.t.Fatalf("OnError got %v, want errors for %v dead changes", l.got, n)
+	}
+}
+
+// lost runs c.lost in a goroutine, and gives a channel closed as it returns.
+func (l *lostTest) lost(ctx context.Context, c *consumer) chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := c.lost(ctx); err != nil {
+			l.t.Error(err)
 		}
+	}()
+	return done
+}
+
+// Of two Consumes that see the count of the subscription at once, one
+// tells it, and the other leaves it held by none.
+func TestCDCLostOnce(t *testing.T) {
+	l := newLostTest(t)
+	consumers := []*consumer{l.consumer(), l.consumer()}
+	// between has the second run between the read and the hold of the
+	// first, and returns once it called OnError.
+	between := func(block chan struct{}) chan struct{} {
+		done := make(chan struct{})
+		h := func() {
+			lostHook.Store(nil)
+			l.mu.Lock()
+			l.block = block
+			want := len(l.got) + 1
+			l.mu.Unlock()
+			go func() {
+				defer close(done)
+				if err := consumers[1].lost(t.Context()); err != nil {
+					t.Error(err)
+				}
+			}()
+			eventually(t, 5*time.Second, "OnError called", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return len(l.got) == want })
+			if block == nil {
+				<-done
+			}
+		}
+		lostHook.Store(&h)
+		return done
 	}
-	lostHook.Store(&h)
 	defer lostHook.Store(nil)
+
+	// The second holds the count as OnError tells it.
+	l.set(2)
+	release := make(chan struct{})
+	done := between(release)
 	if err := consumers[0].lost(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range consumers {
-		eventually(t, 5*time.Second, "the errors given to OnError", func() bool { return c.notes.waiting() == 0 })
-		c.notes.end()
+	close(release)
+	<-done
+	l.told(2)
+
+	// The second told it all.
+	l.set(3)
+	between(nil)
+	if err := consumers[0].lost(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(got) != 1 || !errors.Is(got[0], queuecdc.ErrChangesLost) || !strings.Contains(got[0].Error(), "2 dead changes expired") {
-		t.Fatalf("OnError got %v, want one error for the 2 dead messages", got)
+	l.told(2, 3)
+
+	// Neither holds what is left.
+	l.set(4)
+	if err := consumers[1].lost(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	if n := count(t, db, `SELECT expired FROM `+defaultTable+`_subs WHERE queue = ? AND sub = 's'`, q.name); n != 0 {
+	l.told(2, 3, 4)
+	if n := l.left(); n != 0 {
 		t.Fatalf("%d expired left to tell", n)
+	}
+}
+
+// The count comes off only once OnError returned: a Consume that ends
+// while OnError is busy loses none of it.
+func TestCDCLostKept(t *testing.T) {
+	l := newLostTest(t)
+	release := make(chan struct{})
+	l.block = release // OnError is slow, as one that logs over the network
+	c := l.consumer()
+	l.set(2)
+	ctx, cancel := context.WithCancel(t.Context())
+	first := l.lost(ctx, c)
+	eventually(t, 5*time.Second, "OnError called", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return len(l.got) == 1 })
+	l.set(5) // 3 more expired meanwhile
+	<-l.lost(t.Context(), c)
+	// Consume ends now.
+	cancel()
+	ended := make(chan struct{})
+	go func() { c.notes.end(); close(ended) }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	<-ended
+	<-first
+	l.told(2)
+	if n := l.left(); n != 3 {
+		t.Fatalf("%d expired left to tell, want the 3 OnError did not hear of", n)
+	}
+	// The next Consume tells them.
+	c = l.consumer()
+	<-l.lost(t.Context(), c)
+	eventually(t, 5*time.Second, "OnError called", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return len(l.got) == 2 })
+	c.notes.end()
+	l.told(2, 3)
+	if n := l.left(); n != 0 {
+		t.Fatalf("%d expired left to tell", n)
+	}
+}
+
+// A Consume whose hold on the count ended, as one that died or whose
+// OnError did not return in time, leaves the count to another, which tells
+// it again: once each, and the first takes nothing off.
+func TestCDCLostRetold(t *testing.T) {
+	l := newLostTest(t)
+	l.set(2)
+	until := func(d time.Duration) {
+		if _, err := l.db.Exec(`UPDATE `+defaultTable+`_subs SET telling_until = ? WHERE queue = ? AND sub = 's'`,
+			time.Now().Add(d).UnixMilli(), l.q.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Held by a Consume that died.
+	until(time.Hour)
+	<-l.lost(t.Context(), l.consumer())
+	l.told()
+	until(-time.Second)
+
+	defer func(d time.Duration) { lostHold = d }(lostHold)
+	lostHold = 200 * time.Millisecond
+	release := make(chan struct{})
+	l.block = release
+	first := l.lost(t.Context(), l.consumer())
+	eventually(t, 5*time.Second, "OnError called", func() bool { l.mu.Lock(); defer l.mu.Unlock(); return len(l.got) == 1 })
+	time.Sleep(2 * lostHold)
+	<-l.lost(t.Context(), l.consumer())
+	l.told(2, 2)
+	close(release)
+	<-first
+	if n := l.left(); n != 0 {
+		t.Fatalf("%d expired left to tell, want 0", n)
 	}
 }

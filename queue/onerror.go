@@ -25,9 +25,11 @@ import (
 //   - *StuckError: a handler ran past MaxRun and has not returned 30
 //     seconds after its context was cancelled, and later returned.
 //   - On the queue of a table of package cdc, an error under
-//     cdc.ErrChangesLost: dead messages of the subscription expired. An
-//     error of the check of the table comes as a *DatabaseError of Op
-//     "cleanup".
+//     cdc.ErrChangesLost: dead messages of the subscription expired. It
+//     comes in a goroutine of its own, and they count as told once f
+//     returned: of a process that dies before, another Consume of the
+//     subscription tells them again, 5 minutes later. An error of the
+//     check of the table comes as a *DatabaseError of Op "cleanup".
 //
 // Without OnError, Consume gives them to no one and writes no log:
 // sqlite.Stats still shows the last error of the database, how many came,
@@ -289,21 +291,6 @@ func (n *notifier) database(e *DatabaseError) {
 	e.Skipped, k.skipped = k.skipped, 0
 	k.waits = true
 	n.list = append(n.list, e)
-	n.mu.Unlock()
-	n.poke()
-}
-
-// other has run give err, an error that is none of the others, to f.
-func (n *notifier) other(err error) {
-	if n.f == nil {
-		return
-	}
-	n.mu.Lock()
-	if n.ended {
-		n.mu.Unlock()
-		return
-	}
-	n.list = append(n.list, err)
 	n.mu.Unlock()
 	n.poke()
 }

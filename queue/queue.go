@@ -361,7 +361,7 @@ func (q *Queue) signal(ctx context.Context) error {
 var columnsOf = map[string][]string{
 	"":            {"id", "queue", "dedup_key", "key_freed", "published_at", "run_at", "nonce", "logged", "body"},
 	"_deliveries": {"msg", "sub", "queue", "state", "run_at", "attempt", "token", "error", "dead_at", "dead_attempt"},
-	"_subs":       {"queue", "sub", "declared_at", "inherits", "expired"},
+	"_subs":       {"queue", "sub", "declared_at", "inherits", "expired", "telling_until", "telling"},
 	"_keys":       {"queue", "dedup_key", "freed_at"},
 	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from", "gen"},
 	"_marks":      {"at", "seq"},
@@ -469,6 +469,11 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			-- For a queue of package cdc, how many dead messages of the
 			-- subscription expired and were not told to OnError yet.
 			expired     INTEGER NOT NULL DEFAULT 0,
+			-- Until when a Consume of the subscription holds that count, as
+			-- it tells OnError: the others leave it until then.
+			telling_until INTEGER NOT NULL DEFAULT 0,
+			-- The token of that hold, chosen at random.
+			telling       INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (queue, sub)
 		) STRICT, WITHOUT ROWID`,
 		`CREATE TABLE IF NOT EXISTS main.` + k + ` (

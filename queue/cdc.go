@@ -10,6 +10,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"sync/atomic"
 	"time"
 
@@ -170,36 +172,72 @@ func (c *consumer) cdcLoop(ctx context.Context, stop context.CancelCauseFunc) {
 }
 
 // lostHook, when set by a test, is called by lost between its read of the
-// count and its write.
+// count and the statement that holds it.
 var lostHook atomic.Pointer[func()]
+
+// lostHold is how long a Consume that tells OnError of the dead messages
+// that expired holds the count of its subscription: other Consumes of the
+// subscription tell it only once the hold ended. A Consume that died, or
+// whose OnError did not return in time, leaves the count to them.
+var lostHold = 5 * time.Minute
 
 // lost tells OnError of the dead messages of the subscription that expired
 // since it was last told, under queuecdc.ErrChangesLost, and takes them off
-// the count of the subscription. Of the Consumes of the subscription that
-// see the count at once, one tells it. Without OnError, the count stays
-// for one that has it.
+// the count of the subscription once OnError returned: when Consume dies
+// before, another tells them again. It holds the count meanwhile, so that
+// of the Consumes of the subscription that see it at once, one tells it.
+// Without OnError, the count stays for one that has it. OnError is called
+// in the goroutine of lost.
 func (c *consumer) lost(ctx context.Context) error {
 	s := c.s
 	if c.cfg.onError == nil || s.name == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.q.wait)
+	where := ` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3`
+	free := where + ` AND telling_until <= ` + nowMS
+	rctx, cancel := context.WithTimeout(ctx, c.q.wait)
 	defer cancel()
 	var n int64
-	err := c.q.db.QueryRowContext(ctx, `SELECT coalesce((SELECT expired FROM `+c.q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3), 0)`,
-		c.q.name, s.name, s.declared).Scan(&n)
+	err := c.q.db.QueryRowContext(rctx, `SELECT coalesce((SELECT expired FROM `+c.q.subs+free+`), 0)`, c.q.name, s.name, s.declared).Scan(&n)
 	if err != nil || n == 0 {
 		return err
 	}
 	if h := lostHook.Load(); h != nil {
 		(*h)()
 	}
-	took, err := changed(c.q.write(ctx, `UPDATE `+c.q.subs+` SET expired = expired - ?4
-		WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3 AND expired >= ?4`, c.q.name, s.name, s.declared, n))
-	if err != nil || took == 0 {
+	// The hold has a token, chosen at random, so that a Consume whose hold
+	// ended and was taken by another takes nothing off.
+	token := rand.Int64N(math.MaxInt64) + 1
+	n, err = c.holdLost(ctx, `UPDATE `+c.q.subs+` SET telling_until = `+nowMS+` + ?4, telling = ?5`+free+`
+		AND expired > 0 RETURNING expired`, c.q.name, s.name, s.declared, lostHold.Milliseconds(), token)
+	if err != nil || n == 0 {
 		return err
 	}
-	c.notes.other(fmt.Errorf("%w: queue %q subscription %q: %d dead changes expired %s after they died, and were deleted",
+	c.cfg.onError(fmt.Errorf("%w: queue %q subscription %q: %d dead changes expired %s after they died, and were deleted",
 		queuecdc.ErrChangesLost, c.q.name, s.name, n, span(c.q.lim.deadFor)))
-	return nil
+	// OnError heard of them: they come off, also when Consume ends now,
+	// unless the hold ended and another Consume holds them, which tells
+	// them again.
+	_, err = c.q.write(context.WithoutCancel(ctx), `UPDATE `+c.q.subs+` SET expired = expired - ?4, telling_until = 0, telling = 0`+where+`
+		AND telling = ?5`, c.q.name, s.name, s.declared, n, token)
+	return err
+}
+
+// holdLost runs query, which holds the count of expired dead messages of
+// the subscription where no Consume holds it, and gives the count, 0 when
+// it held nothing.
+func (c *consumer) holdLost(ctx context.Context, query string, args ...any) (n int64, err error) {
+	sctx, cancel := c.q.stmtCtx(ctx)
+	defer cancel()
+	rows, err := c.q.db.QueryContext(sctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(&n); err != nil {
+			return 0, err
+		}
+	}
+	return n, rows.Err()
 }
