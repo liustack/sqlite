@@ -606,6 +606,53 @@ func TestOtherProcessWakes(t *testing.T) {
 	})
 }
 
+// A Follow that waits reads a message another process published within
+// 300ms, as a Consume does, and does not wait for its next read. The
+// helper's New gives no Retain, which leaves the one of the queue.
+func TestOtherProcessWakesFollow(t *testing.T) {
+	t.Parallel()
+	trials(t, func(t *testing.T, tr *trial) {
+		path := filepath.Join(t.TempDir(), "q.db")
+		db := openPath(t, path)
+		tr.watch(t, db)
+		q := newQueue(t, db, "jobs", Retain(time.Hour), limited(func(l *limits) { l.poll = time.Hour }))
+		pos, err := q.Last(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := startHelper(t, "lines", path)
+		h.waitFor(t, "ready", 1)
+		got := make(chan time.Time, 5)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- q.Follow(ctx, pos, func(ms []*Message, _ Pos) error {
+				for range ms {
+					got <- time.Now()
+				}
+				return nil
+			})
+		}()
+		defer func() {
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("Follow: %v", err)
+			}
+		}()
+		for i := range 5 {
+			time.Sleep(time.Duration(rand.IntN(100)) * time.Millisecond)
+			if _, err := io.WriteString(h.in, fmt.Sprintln(i)); err != nil {
+				t.Fatal(err)
+			}
+			h.waitFor(t, fmt.Sprintf("published %d ", i), 1)
+			at := recv(t, got, "the message of the other process is read")
+			published := h.publishedAt(t, fmt.Sprint(i))
+			t.Logf("read %v after it was published", at.Sub(published))
+			tr.late("read after the other process published it", published, at, -time.Second, 300*time.Millisecond)
+		}
+	})
+}
+
 // publishedAt is when the lines helper said it published body.
 func (h *helper) publishedAt(t *testing.T, body string) time.Time {
 	t.Helper()

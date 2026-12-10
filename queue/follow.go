@@ -285,12 +285,17 @@ func Follow(ctx context.Context, pos Pos, fn func(ms []*Message, pos Pos) error,
 			continue
 		}
 		poll.Reset(r.q.lim.poll)
+		// While it waits, the driver also fires the signal for commits of
+		// other processes.
+		watched := r.q.sig.Watch()
 		select {
 		case <-ctx.Done():
+			watched()
 			return ctx.Err()
 		case <-fired:
 		case <-poll.C:
 		}
+		watched()
 	}
 }
 
