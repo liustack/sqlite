@@ -26,7 +26,8 @@ import (
 type Subscription struct {
 	q    *Queue
 	name string
-	// declared is when the subscription was made (declared_at), which
+	// declared is when the subscription was made (declared_at), later
+	// than any subscription of the queue made before (declare), which
 	// tells it from one of the same name made again after it was removed.
 	// 0 for the default subscription.
 	declared int64
@@ -66,7 +67,8 @@ func (s *Subscription) at() any {
 // Unsubscribe of the first removes those it was not handed yet with it.
 //
 // Processes that call Subscribe at once make the subscription once, and
-// hand over each message once.
+// hand over each message once. On the queue of a table that package cdc no
+// longer watches, Subscribe fails with ErrStopped.
 func (q *Queue) Subscribe(ctx context.Context, name string) (*Subscription, error) {
 	if name == "" {
 		return nil, errors.New("queue: Subscribe with no name: the methods of Queue handle the default subscription")
@@ -108,9 +110,16 @@ func (q *Queue) Subscription(ctx context.Context, name string) (*Subscription, e
 // give when it may not, and err the error of the database. A named
 // subscription may be used while the queue has it as it was given. The
 // default one may while the queue has no named subscription and is not
-// one without a default subscription.
+// one without a default subscription. Neither may on the queue of a table
+// that package cdc no longer watches (ErrStopped).
 func (s *Subscription) check(ctx context.Context) (gone, err error) {
 	q := s.q
+	if err := q.stopped(ctx, q.db); err != nil {
+		if errors.Is(err, ErrStopped) {
+			return err, nil
+		}
+		return nil, err
+	}
 	if s.name != "" {
 		var there bool
 		if err := q.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3)`,
@@ -156,17 +165,29 @@ func (s *Subscription) usable(ctx context.Context) error {
 func (q *Queue) declare(ctx context.Context, name string) (int64, error) {
 	read := `SELECT (SELECT declared_at FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2)`
 	var at sql.NullInt64
-	if err := q.db.QueryRowContext(ctx, read, q.name, name).Scan(&at); err != nil || at.Valid {
-		return at.Int64, err // nothing to write
+	if err := q.db.QueryRowContext(ctx, read, q.name, name).Scan(&at); err != nil {
+		return 0, err
+	}
+	if at.Valid {
+		// Nothing to write, on a queue still watched.
+		return at.Int64, q.stopped(ctx, q.db)
 	}
 	tx, err := q.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	// declared_at is when it is made, unless that is not after the last
+	// subscription made: then a millisecond after it.
 	n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at, inherits)
-		VALUES (?1, ?2, `+nowMS+`, NOT EXISTS (SELECT 1 FROM `+q.subs+` WHERE queue = ?1)) ON CONFLICT DO NOTHING`, q.name, name))
+		VALUES (?1, ?2, max(`+nowMS+`, (SELECT declared FROM `+q.queues+` WHERE queue = ?1) + 1),
+			NOT EXISTS (SELECT 1 FROM `+q.subs+` WHERE queue = ?1)) ON CONFLICT DO NOTHING`, q.name, name))
 	if err != nil {
+		return 0, err
+	}
+	// With the write lock held: an Unwatch that stopped the watch of the
+	// table, and deletes its subscriptions, committed before or waits.
+	if err := q.stopped(ctx, tx); err != nil {
 		return 0, err
 	}
 	if n > 0 {
@@ -183,10 +204,14 @@ func (q *Queue) declare(ctx context.Context, name string) (int64, error) {
 	return at.Int64, nil
 }
 
-// declared checks, in tx, the subscription name it just made, and when it
-// is the first of the queue hands over the messages of the default
-// subscription that its handlers hold.
+// declared notes, in tx, when the subscription name it just made was
+// made, checks it, and when it is the first of the queue hands over the
+// messages of the default subscription that its handlers hold.
 func (q *Queue) declared(ctx context.Context, tx *sql.Tx, name string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE `+q.queues+` SET declared = (SELECT declared_at FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2)
+		WHERE queue = ?1`, q.name, name); err != nil {
+		return err
+	}
 	// Unsubscribe removes the messages of a subscription with it, so only
 	// a write from outside the queue leaves some: the subscription would
 	// hand out what was published before it was made.

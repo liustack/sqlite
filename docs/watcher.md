@@ -5,7 +5,7 @@ read_when:
   - Running code after each insert, update or delete of a table, whoever wrote it
   - Asked whether a change can be lost, or come twice, or out of order
   - A migration rebuilt or renamed a watched table, or OnError got ErrChangesLost
-  - Changing watcher/ or internal/queuewatch
+  - Changing cdc/ or internal/queuecdc
 audience: users
 ---
 

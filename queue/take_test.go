@@ -8,13 +8,18 @@ package queue
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite"
 )
 
 // The messages a take made dead go to OnError once the connection that read
@@ -294,5 +299,91 @@ func TestOnErrorCancels(t *testing.T) {
 				t.Fatalf("Consume returned %v, want the error of its context", err)
 			}
 		})
+	}
+}
+
+// onTake has f run before the next take of a Consume, between the read of
+// next, which saw a message due on the subscription, and the take.
+func onTake(t *testing.T, f func()) {
+	var once sync.Once
+	h := func() { once.Do(f) }
+	takeHook.Store(&h)
+	t.Cleanup(func() { takeHook.Store(nil) })
+}
+
+// A Consume whose subscription was removed and made again between its read
+// and its take takes nothing of the new one: the take checks, in its own
+// statement, that the subscription is the one Consume was started on.
+func TestTakeOfSubscriptionMadeAgain(t *testing.T) {
+	for _, prefetch := range []int{0, 4} {
+		t.Run(fmt.Sprintf("prefetch %d", prefetch), func(t *testing.T) { testTakeOfSubscriptionMadeAgain(t, prefetch) })
+	}
+}
+
+func testTakeOfSubscriptionMadeAgain(t *testing.T, prefetch int) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	old, err := q.Subscribe(t.Context(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "old")
+	onTake(t, func() {
+		if err := old.Unsubscribe(t.Context()); err != nil {
+			t.Error(err)
+		}
+		if _, err := q.Subscribe(t.Context(), "s"); err != nil {
+			t.Error(err)
+		}
+		publish(t, q, "new")
+	})
+	var got atomic.Int64
+	r := consume(t, old, func(context.Context, *Message) error { got.Add(1); return nil }, Prefetch(prefetch))
+	if err := r.wait(t, 10*time.Second); err == nil || !strings.Contains(err.Error(), "removed") {
+		t.Fatalf("Consume: %v, want the error of a subscription removed", err)
+	}
+	if n := got.Load(); n != 0 {
+		t.Fatalf("the Consume of the subscription removed handled %d messages", n)
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+deliveries+` WHERE queue = 'jobs' AND sub = 's' AND state = 0 AND attempt = 0`); n != 1 {
+		t.Fatal("the message of the new subscription was taken")
+	}
+}
+
+// A subscription made again has another declared_at than the one before,
+// also when SQLite's clock reads the same: what the one before still does
+// never reaches it.
+func TestSubscriptionMadeAgainSameClock(t *testing.T) {
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "q.db"),
+		sqlite.WithFunction("unixepoch", 1, func([]driver.Value) (driver.Value, error) {
+			return 1.8e9, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		waitRounds()
+		db.Close()
+	})
+	q := newQueue(t, db, "jobs")
+	old, err := q.Subscribe(t.Context(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Unsubscribe(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s, err := q.Subscribe(t.Context(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.declared == old.declared {
+		t.Fatalf("both declared at %d", s.declared)
+	}
+	if err := old.Unsubscribe(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+`_subs WHERE queue = 'jobs' AND sub = 's'`); n != 1 {
+		t.Fatal("Unsubscribe of the subscription removed before removed the new one")
 	}
 }

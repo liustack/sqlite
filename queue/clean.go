@@ -248,7 +248,7 @@ func (q *Queue) clean(ctx context.Context) error {
 	for _, sub := range have {
 		for _, state := range []int{stateWaiting, stateTaken} {
 			if q.lim.stale == 0 {
-				break // a queue of package watcher
+				break // a queue of package cdc
 			}
 			if err := q.batches(ctx, s.stale, q.name, sub, state, now.UnixMilli(), why, due, batch, queuehook.Wake{}); err != nil {
 				return err

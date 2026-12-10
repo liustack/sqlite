@@ -183,7 +183,7 @@ func TestSubscribeTakesOver(t *testing.T) {
 	}
 }
 
-// A queue without a default subscription, as those of package watcher will
+// A queue without a default subscription, as those of package cdc will
 // be, refuses the methods of the default subscription.
 func TestNoDefault(t *testing.T) {
 	db := openDB(t)

@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"context"
@@ -108,19 +108,19 @@ func added(ctx context.Context, q querier, with, without deps, what string) erro
 		name, n, _ := strings.Cut(f, "/")
 		args, err := strconv.Atoi(n)
 		if err != nil {
-			return fmt.Errorf("watcher: %s calls %s(%s): %w", what, name, n, err)
+			return fmt.Errorf("cdc: %s calls %s(%s): %w", what, name, n, err)
 		}
 		var own int
 		if err := q.QueryRowContext(ctx, `SELECT count(*) FROM pragma_function_list WHERE builtin = 1 AND name = ?1 COLLATE NOCASE AND narg IN (?2, -1)`, name, args).Scan(&own); err != nil {
 			return err
 		}
 		if own == 0 {
-			return fmt.Errorf("watcher: %s calls %s() with %d arguments, a function of this program: another program that writes the table would not have it, and its writes would fail", what, name, args)
+			return fmt.Errorf("cdc: %s calls %s() with %d arguments, a function of this program: another program that writes the table would not have it, and its writes would fail", what, name, args)
 		}
 	}
 	for _, c := range slices.Sorted(maps.Keys(with.colls)) {
 		if !without.colls[c] && !slices.Contains(sqliteCollations, c) {
-			return fmt.Errorf("watcher: %s compares with collation %s, a collation of this program: another program that writes the table would not have it, and its writes would fail", what, c)
+			return fmt.Errorf("cdc: %s compares with collation %s, a collation of this program: another program that writes the table would not have it, and its writes would fail", what, c)
 		}
 	}
 	var mods map[string]string
@@ -137,9 +137,9 @@ func added(ctx context.Context, q querier, with, without deps, what string) erro
 		m, ok := mods[v]
 		switch {
 		case !ok:
-			return fmt.Errorf("watcher: %s reads a virtual table whose module it cannot name: another program that writes the table may not have it", what)
+			return fmt.Errorf("cdc: %s reads a virtual table whose module it cannot name: another program that writes the table may not have it", what)
 		case !slices.Contains(sqliteModules, m) && !strings.HasPrefix(m, "pragma_"):
-			return fmt.Errorf("watcher: %s reads a virtual table of module %s, a module of this program: another program that writes the table would not have it, and its writes would fail", what, m)
+			return fmt.Errorf("cdc: %s reads a virtual table of module %s, a module of this program: another program that writes the table would not have it, and its writes would fail", what, m)
 		}
 	}
 	return nil

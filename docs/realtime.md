@@ -37,15 +37,15 @@ Each line says which fields of the change and which options to use. All of them 
 
 Server-Sent Events (SSE) is a plain HTTP response that stays open, and the browser reads it with `EventSource`. It reconnects by itself, and needs no extra library on either side.
 
-The server below watches the `orders` table. Each change goes to a hub, and the hub gives it to every connected browser. The imports are `context`, `database/sql`, `encoding/json`, `fmt`, `log`, `net/http`, `sync`, `github.com/liustack/sqlite/watcher`, and the database is one opened with `sqlite.Open("app.db")`.
+The server below watches the `orders` table. Each change goes to a hub, and the hub gives it to every connected browser. The imports are `context`, `database/sql`, `encoding/json`, `errors`, `fmt`, `log`, `net/http`, `sync`, `github.com/liustack/sqlite/cdc`, `github.com/liustack/sqlite/queue`, and the database is one opened with `sqlite.Open("app.db")`.
 
-The hub keeps one buffered channel for each browser. A browser that cannot keep up must not hold the handler of `Run` back, so when its buffer is full it is dropped: its channel is closed and its stream ends. The browser connects again.
+The hub keeps one buffered channel for each browser. A browser that cannot keep up must not hold the handler of `Consume` back, so when its buffer is full it is dropped: its channel is closed and its stream ends. The browser connects again.
 
 ```go
 // A client is one connected browser.
 type client struct {
 	ch   chan []byte
-	keep func(*watcher.Change) bool
+	keep func(*cdc.Change) bool
 }
 
 // A hub sends each change to the clients that want it.
@@ -56,7 +56,7 @@ type hub struct {
 
 func newHub() *hub { return &hub{clients: map[*client]struct{}{}} }
 
-func (h *hub) register(keep func(*watcher.Change) bool) *client {
+func (h *hub) register(keep func(*cdc.Change) bool) *client {
 	c := &client{ch: make(chan []byte, 16), keep: keep}
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
@@ -72,7 +72,7 @@ func (h *hub) unregister(c *client) {
 
 // broadcast never waits for a client. One whose buffer is full is dropped
 // and its channel closed, and its stream ends: the browser connects again.
-func (h *hub) broadcast(change *watcher.Change, msg []byte) {
+func (h *hub) broadcast(change *cdc.Change, msg []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.clients {
@@ -88,8 +88,17 @@ func (h *hub) broadcast(change *watcher.Change, msg []byte) {
 	}
 }
 
-// publish is the handler of Run.
-func (h *hub) publish(ctx context.Context, c *watcher.Change) error {
+// publish is the handler of Consume. A Missed message says changes may be
+// lost: the browsers load the rows again as they connect again.
+func (h *hub) publish(ctx context.Context, m *queue.Message) error {
+	c, err := cdc.Decode(m)
+	if errors.Is(err, cdc.ErrChangesLost) {
+		log.Println(err)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	msg, err := json.Marshal(map[string]any{"op": c.Op.String(), "new": c.New, "old": c.Old})
 	if err != nil {
 		return err
@@ -113,7 +122,7 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 	}
 	// Decide per user here: look at the session, and let a change through
 	// only when the user may see the row.
-	c := h.register(func(*watcher.Change) bool { return true })
+	c := h.register(func(*cdc.Change) bool { return true })
 	defer h.unregister(c)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -137,13 +146,17 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 ```go
 // serve watches the orders table and gives the handler of the app.
 func serve(ctx context.Context, db *sql.DB) (http.Handler, error) {
-	w, err := watcher.New(ctx, db, "orders", watcher.Columns("status", "total"))
+	q, err := cdc.Watch(ctx, db, "orders", cdc.Columns("status", "total"))
+	if err != nil {
+		return nil, err
+	}
+	sub, err := q.Subscribe(ctx, "push")
 	if err != nil {
 		return nil, err
 	}
 	h := newHub()
 	go func() {
-		err := w.Run(ctx, h.publish, watcher.OnError(func(err error) { log.Println("watch orders:", err) }))
+		err := sub.Consume(ctx, h.publish, queue.OnError(func(err error) { log.Println("watch orders:", err) }))
 		if ctx.Err() == nil {
 			log.Println("watch orders ended:", err)
 		}
@@ -166,7 +179,7 @@ es.onmessage = (e) => apply(JSON.parse(e.data));     // {"op":"INSERT","new":{"i
 
 The event is `{"op", "new", "old"}`: the same as the change, with `new` and `old` holding the columns the table was watched with.
 
-This code runs as a test (`watcher/doc_example_test.go`): a client connects, another goroutine inserts a row, and the client gets the event.
+This code runs as a test (`cdc/doc_example_test.go`): a client connects, another goroutine inserts a row, and the client gets the event.
 
 ### When the browser comes back
 
