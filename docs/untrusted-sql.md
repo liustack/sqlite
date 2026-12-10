@@ -5,6 +5,7 @@ read_when:
   - Opening a database file a user uploaded
   - Using WithAuthorizer, WithLimit, WithDefensive or WithInit
   - Asked whether SQL can read other files, change data or run forever through the driver
+  - A write through a database with an authorizer fails on a table watched with cdc, or on the queue tables, or LimitTriggerDepth is set
 audience: users
 ---
 
@@ -135,6 +136,49 @@ func notesOnly(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sq
 ```
 
 Give it to `sqlite.Open("app.db", sqlite.WithAuthorizer(notesOnly), sqlite.WithLimit(sqlite.LimitAttached, 0), sqlite.WithDefensive())`. A trigger on `notes` that writes another table is asked about that write too, with the name of the trigger in `trigger`, and fails under these rules. When the SQL may change data, a copy of it is often the better place: see [What to put around it](#what-to-put-around-it).
+
+### Writes that fire the triggers of the queue and cdc
+
+A table watched with [`cdc.Watch`](cdc.md) has triggers that write a message into the table of the queue, and triggers of the queue then write the rows that give the message to each subscription. SQLite asks the authorizer about all of it, with the name of the trigger in `trigger`. So rules like `notesOnly`, which allow writes to one table, fail every write to a watched table with `not authorized`. The same goes for a trigger of your own that publishes with `INSERT INTO _liustack_queue`.
+
+The simplest rule lets through whatever a trigger of the driver does, by its name. These all start with `_liustack_`:
+
+```go
+// ordersOnly lets the SQL read every table, and change the rows of orders, a
+// table watched with cdc.Watch. The triggers of cdc and of the queue ask
+// about what they write too, and the rules let them through.
+func ordersOnly(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite.AuthResult, error) {
+	if strings.HasPrefix(trigger, "_liustack_") {
+		return sqlite.AuthAllow, nil
+	}
+	switch action {
+	case sqlite.ActionSelect, sqlite.ActionRead, sqlite.ActionFunction:
+		return sqlite.AuthAllow, nil
+	case sqlite.ActionInsert, sqlite.ActionUpdate, sqlite.ActionDelete:
+		if schema == "main" && arg3 == "orders" {
+			return sqlite.AuthAllow, nil
+		}
+	}
+	if sqlite.NeededByDriver(action, arg3, arg4) {
+		return sqlite.AuthAllow, nil
+	}
+	return sqlite.AuthDeny, nil
+}
+```
+
+Rules that name what is allowed need this much, for a write to a watched table, with the default table names (`queue.Table` changes them):
+
+| What | Names |
+| --- | --- |
+| Triggers | `_liustack_cdc_<table in hex>_ins`, `_upd` and `_del` (cdc), and `_liustack_queue_fanout` and `_liustack_queue_logged` (the queue). Three more fire when messages or their rows are deleted: `_liustack_queue_done`, `_liustack_queue_gone` and `_liustack_queue_keyfreed`. |
+| Tables written | `_liustack_queue` (an insert, and an update of `logged` and `nonce`) and `_liustack_queue_deliveries` (an insert). |
+| Tables read | `_liustack_queue` (`id`, `queue`, `run_at`), `_liustack_queue_subs` (`queue`, `sub`) and `_liustack_queue_queues` (`queue`, `retain`, `no_default`), and the watched table. |
+| Functions | `json_object`, `hex`, `typeof`, `julianday` and `round` in the triggers of cdc, and `random` in the trigger `_liustack_queue_logged`. |
+
+Two more things hold for such a database:
+
+- **The triggers fire two levels deep,** so `sqlite.WithLimit(sqlite.LimitTriggerDepth, n)` needs `n` of 2 or more. With 1, a write to a watched table fails with a trigger nested too deep, and `queue.New` refuses the database ([The tables](queue.md#the-tables)).
+- **The queue itself runs on your program's own `*sql.DB`:** `Consume`, `Follow` and the rest stay off the database with the authorizer ([What each option costs](#what-each-option-costs)).
 
 ## What each option costs
 

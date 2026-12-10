@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/cdc"
 )
 
 // The examples of docs/untrusted-sql.md, each run by a test below.
@@ -89,6 +90,27 @@ func notesOnly(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sq
 		return sqlite.AuthAllow, nil
 	case sqlite.ActionInsert, sqlite.ActionUpdate, sqlite.ActionDelete:
 		if schema == "main" && arg3 == "notes" {
+			return sqlite.AuthAllow, nil
+		}
+	}
+	if sqlite.NeededByDriver(action, arg3, arg4) {
+		return sqlite.AuthAllow, nil
+	}
+	return sqlite.AuthDeny, nil
+}
+
+// ordersOnly lets the SQL read every table, and change the rows of orders, a
+// table watched with cdc.Watch. The triggers of cdc and of the queue ask
+// about what they write too, and the rules let them through.
+func ordersOnly(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite.AuthResult, error) {
+	if strings.HasPrefix(trigger, "_liustack_") {
+		return sqlite.AuthAllow, nil
+	}
+	switch action {
+	case sqlite.ActionSelect, sqlite.ActionRead, sqlite.ActionFunction:
+		return sqlite.AuthAllow, nil
+	case sqlite.ActionInsert, sqlite.ActionUpdate, sqlite.ActionDelete:
+		if schema == "main" && arg3 == "orders" {
 			return sqlite.AuthAllow, nil
 		}
 	}
@@ -289,10 +311,51 @@ func TestUntrustedSQLNotes(t *testing.T) {
 	}
 }
 
+// A table watched with cdc.Watch can be written through a database with an
+// authorizer when the rules let the triggers through, and not when they are
+// those of notesOnly.
+func TestUntrustedSQLWatched(t *testing.T) {
+	dir := t.TempDir()
+	app := untrustedApp(t, dir)
+	migExec(t, app, `CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)`)
+	q, err := cdc.Watch(t.Context(), app, "orders", cdc.Columns("status"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Subscribe(t.Context(), "index"); err != nil {
+		t.Fatal(err)
+	}
+	for name, rules := range map[string]sqlite.Authorizer{
+		"ordersOnly": ordersOnly,
+		"orders only, no triggers": func(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite.AuthResult, error) {
+			if trigger == "" {
+				return ordersOnly(action, arg3, arg4, schema, trigger)
+			}
+			return sqlite.AuthDeny, nil
+		},
+	} {
+		db, err := sqlite.Open(filepath.Join(dir, "app.db"), sqlite.WithAuthorizer(rules), sqlite.WithLimit(sqlite.LimitAttached, 0), sqlite.WithDefensive())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(`INSERT INTO orders (status) VALUES ('paid')`)
+		if (err == nil) != (name == "ordersOnly") {
+			t.Errorf("%s: write through the rules: %v", name, err)
+		}
+		db.Close()
+	}
+	if n := migCount(t, app, `SELECT count(*) FROM _liustack_queue WHERE queue = 'cdc:orders'`); n != 1 {
+		t.Fatalf("%d changes of the one row written", n)
+	}
+	if n := migCount(t, app, `SELECT count(*) FROM _liustack_queue_deliveries`); n != 1 {
+		t.Fatalf("%d deliveries of the one change", n)
+	}
+}
+
 func TestUntrustedSQLDocExamples(t *testing.T) {
 	blocks := migGoBlocks(t, filepath.Join("docs", "untrusted-sql.md"))
-	if len(blocks) != 3 {
-		t.Fatalf("docs/untrusted-sql.md has %d Go blocks, want 3", len(blocks))
+	if len(blocks) != 4 {
+		t.Fatalf("docs/untrusted-sql.md has %d Go blocks, want 4", len(blocks))
 	}
 	src, err := os.ReadFile("untrusted_sql_doc_test.go")
 	if err != nil {
