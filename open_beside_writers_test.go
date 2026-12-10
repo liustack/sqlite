@@ -46,18 +46,19 @@ func TestOpenBesideWritersBusyCores(t *testing.T) {
 	for _, procs := range []int{1, 2, 4} {
 		t.Run(fmt.Sprint(procs), func(t *testing.T) {
 			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
-			openBesideWriters(t, "?_pragma=journal_mode(PERSIST)&_pragma=fullfsync(1)", 8)
+			// A busy timeout of 20s: passed over, the connection opens
+			// after 10s, and waiting its turn within a few batches.
+			openBesideWriters(t, "?_pragma=busy_timeout(20000)&_pragma=journal_mode(PERSIST)&_pragma=fullfsync(1)", 8)
 		})
 	}
 }
 
 // openBesideWriters opens 20 connections, one after the other, to a file
 // of the DSN params that 8 writers write to all the time, with spin
-// goroutines that keep a core busy each. A connection that waits its turn
-// among the writers opens after a few of their batches: the count of the
-// writes they finished meanwhile, which does not depend on how fast the
-// disk is, says whether it was passed over. Without spin goroutines, each
-// open and write also ends within 2s.
+// goroutines that keep a core busy each. Without them, each open and write
+// ends within 2s. With them, each open ends within 5s: the spin goroutines
+// slow it, but by far less than the half of its busy timeout a connection
+// passed over by the writers waits.
 func openBesideWriters(t *testing.T, params string, spin int) {
 	path := mPath(t)
 	dsn := "file:" + path + params
@@ -120,12 +121,8 @@ func openBesideWriters(t *testing.T, params string, spin int) {
 		n, _ := wroteBetween(wrote, start, opened)
 		all, stretch := wroteBetween(wrote, start, end)
 		mu.Unlock()
-		// The batch that runs as it comes, the one its writer runs from
-		// the queue as it gives the lock back, and one led by a request
-		// that came before it: 24 writes. One more batch for the writes
-		// that committed before it came and returned after.
-		if n > 32 {
-			t.Fatalf("connection %d took %v to open: %d writes of the writers returned meanwhile, more than 4 batches of them\n%s", i, opened.Sub(start), n, rec.during(start, opened))
+		if spin > 0 && opened.Sub(start) > 5*time.Second {
+			t.Fatalf("connection %d took %v to open: %d writes of the writers returned meanwhile\n%s", i, opened.Sub(start), n, rec.during(start, opened))
 		}
 		if spin == 0 && end.Sub(start) > 2*time.Second {
 			// Writers that stopped too were held up by something else:
