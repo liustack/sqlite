@@ -10,14 +10,14 @@ read_when:
   - 被问到这个驱动跟 PocketBase realtime、Supabase Realtime 或 Firestore 监听比起来怎么样
   - 被问到每个服务进程能不能把所有改动推给自己的浏览器
 audience: users
-translatedFrom: 781e41284619
+translatedFrom: 234c3fb30a0c
 ---
 
 # 用 SQLite 做实时更新和变化通知
 
 [English](realtime.md) · 简体中文
 
-页面是你写的，背后的数据会变：订单付了款，来了一条消息，一个任务跑完了。SQLite 里提交的一行，应该马上到达浏览器，即使是 `sqlite3` 命令行写的（你的程序写的马上到，别的进程写的一秒内到），回滚了的写入永远不会到，程序停着的时候也不丢任何东西。搜索索引、缓存和该发出去的邮件也该跟上，而你不用去找每一处写这张表的代码。不需要 Postgres，不需要消息队列服务，不需要 Redis。
+页面是你写的，背后的数据会变：订单付了款，来了一条消息，一个任务跑完了。SQLite 里提交的一行，应该马上到达浏览器，即使是 `sqlite3` 命令行写的（你的程序写的马上到，别的进程写的大约 0.1 秒内到），回滚了的写入永远不会到，程序停着的时候也不丢任何东西。搜索索引、缓存和该发出去的邮件也该跟上，而你不用去找每一处写这张表的代码。不需要 Postgres，不需要消息队列服务，不需要 Redis。
 
 这就是 PocketBase 那样的 realtime，放在你自己的 Go 程序里。[`watcher`](watcher.zh-CN.md) 包监听一张表的改动，把每个提交了的改动交给你的一个函数，别的进程写的也一样（这也叫变更数据捕获，CDC）。这个函数拿改动做什么由你定：推给浏览器、更新索引、调一个服务。本页讲用它能做什么、一个完整的服务端、为什么 SQLite 的 update hook 不够用、跟别的产品比起来怎么样，以及它到哪里为止。
 
@@ -38,15 +38,15 @@ translatedFrom: 781e41284619
 
 Server-Sent Events（SSE）就是一个一直开着的普通 HTTP 响应，浏览器用 `EventSource` 读它。它会自己重连，两边都不用额外的库。
 
-下面的服务端监视 `orders` 表。每个改动交给一个 hub，hub 再发给每个已连上的浏览器。用到的包有 `context`、`database/sql`、`encoding/json`、`fmt`、`log`、`net/http`、`sync` 和 `github.com/liustack/sqlite/watcher`，数据库是用 `sqlite.Open("app.db")` 打开的那个。
+下面的服务端监视 `orders` 表。每个改动交给一个 hub，hub 再发给每个已连上的浏览器。用到的包有 `context`、`database/sql`、`encoding/json`、`errors`、`fmt`、`log`、`net/http`、`sync`、`github.com/liustack/sqlite/cdc` 和 `github.com/liustack/sqlite/queue`，数据库是用 `sqlite.Open("app.db")` 打开的那个。
 
-hub 给每个浏览器一个带缓冲的 channel。跟不上的浏览器不能拖住 `Run` 的处理函数，所以它的缓冲满了就把它丢掉：关闭它的 channel，它的流随之结束，浏览器会重新连上来。
+hub 给每个浏览器一个带缓冲的 channel。跟不上的浏览器不能拖住 `Consume` 的处理函数，所以它的缓冲满了就把它丢掉：关闭它的 channel，它的流随之结束，浏览器会重新连上来。
 
 ```go
 // client 是一个已连上的浏览器。
 type client struct {
 	ch   chan []byte
-	keep func(*watcher.Change) bool
+	keep func(*cdc.Change) bool
 }
 
 // hub 把每个改动发给想要它的客户端。
@@ -57,7 +57,7 @@ type hub struct {
 
 func newHub() *hub { return &hub{clients: map[*client]struct{}{}} }
 
-func (h *hub) register(keep func(*watcher.Change) bool) *client {
+func (h *hub) register(keep func(*cdc.Change) bool) *client {
 	c := &client{ch: make(chan []byte, 16), keep: keep}
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
@@ -73,7 +73,7 @@ func (h *hub) unregister(c *client) {
 
 // broadcast 从不等客户端。缓冲满了的客户端会被丢掉，
 // 它的 channel 被关闭，流随之结束，浏览器会重新连上来。
-func (h *hub) broadcast(change *watcher.Change, msg []byte) {
+func (h *hub) broadcast(change *cdc.Change, msg []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.clients {
@@ -89,8 +89,17 @@ func (h *hub) broadcast(change *watcher.Change, msg []byte) {
 	}
 }
 
-// publish 是 Run 的处理函数。
-func (h *hub) publish(ctx context.Context, c *watcher.Change) error {
+// publish 是 Consume 的处理函数。Missed 消息说明改动可能丢了：
+// 浏览器重新连上时会重新加载这些行。
+func (h *hub) publish(ctx context.Context, m *queue.Message) error {
+	c, err := cdc.Decode(m)
+	if errors.Is(err, cdc.ErrChangesLost) {
+		log.Println(err)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	msg, err := json.Marshal(map[string]any{"op": c.Op.String(), "new": c.New, "old": c.Old})
 	if err != nil {
 		return err
@@ -114,7 +123,7 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 	}
 	// 在这里按用户决定：看会话，
 	// 只在用户有权看到这一行时才放行这个改动。
-	c := h.register(func(*watcher.Change) bool { return true })
+	c := h.register(func(*cdc.Change) bool { return true })
 	defer h.unregister(c)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -138,13 +147,17 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 ```go
 // serve 监视 orders 表，并给出应用的 handler。
 func serve(ctx context.Context, db *sql.DB) (http.Handler, error) {
-	w, err := watcher.New(ctx, db, "orders", watcher.Columns("status", "total"))
+	q, err := cdc.Watch(ctx, db, "orders", cdc.Columns("status", "total"))
+	if err != nil {
+		return nil, err
+	}
+	sub, err := q.Subscribe(ctx, "push")
 	if err != nil {
 		return nil, err
 	}
 	h := newHub()
 	go func() {
-		err := w.Run(ctx, h.publish, watcher.OnError(func(err error) { log.Println("watch orders:", err) }))
+		err := sub.Consume(ctx, h.publish, queue.OnError(func(err error) { log.Println("watch orders:", err) }))
 		if ctx.Err() == nil {
 			log.Println("watch orders ended:", err)
 		}
@@ -167,7 +180,7 @@ es.onmessage = (e) => apply(JSON.parse(e.data));     // {"op":"INSERT","new":{"i
 
 事件是 `{"op", "new", "old"}`：和改动一样，`new` 和 `old` 里是这张表被监视时带上的列。
 
-这段代码作为测试在跑（`watcher/doc_example_test.go`）：一个客户端连上来，另一个 goroutine 插入一行，客户端收到这个事件。
+这段代码作为测试在跑（`cdc/doc_example_test.go`）：一个客户端连上来，另一个 goroutine 插入一行，客户端收到这个事件。
 
 ### 浏览器回来的时候
 
@@ -205,7 +218,7 @@ es.onmessage = (e) => apply(JSON.parse(e.data));     // {"op":"INSERT","new":{"i
 ## 限制
 
 - **一张表的改动由运行 `Run` 的各个进程共享，每个改动只给其中一个。** 有两个服务进程时，各拿到大约一半的改动，所以谁都没法把所有改动推给自己的浏览器。把推送放在一个进程里，这也是推荐的部署方式（[scaling](scaling.zh-CN.md)）。或者让处理函数自己把每个改动转发给其他进程，比如走消息系统或本机的 socket，每个进程把收到的发给自己的浏览器。发布期间新旧两个服务同时在跑，连在其中一个上的浏览器会错过另一个拿走的改动。重连的浏览器会重新加载，这就补上了。
-- **延迟。** 同一个进程里的写入会马上唤醒 `Run`：在 Apple M4 上，处理函数在提交后大约 0.2 毫秒就拿到了改动（中位数，50 次写入里最多 0.6 毫秒）。别的进程或 `sqlite3` 命令行的写入，由 `Run` 的轮询发现，在 1 秒内。这个轮询间隔不能设置。
+- **延迟。** 同一个进程里的写入会马上唤醒 `Run`：在 Apple M4 上，处理函数在提交后大约 0.2 毫秒就拿到了改动（中位数，50 次写入里最多 0.6 毫秒）。别的进程或 `sqlite3` 命令行的写入，大约 0.1 秒内到达处理函数：`Run` 等着的时候，驱动每秒查 10 次别的进程有没有提交。
 - **至少一次，没有顺序。** 一个改动可能来两次，同一行的两个改动可能以任意顺序到达。按行的主键应用事件，顺序要紧时比较 `At` 或重新读这一行。
 - **客户端没有历史。** 改动在数据库里等着处理函数，hub 不保存它们。错过了一些的客户端重新加载。
 - **大批量更新。** 一条更新一百万行的 `UPDATE`，会在它的事务里写下一百万个改动，并推出一百万个事件。用 `UpdateOf` 和 `When` 收窄被监视的范围，批量任务则自己推一个「重新加载」事件。

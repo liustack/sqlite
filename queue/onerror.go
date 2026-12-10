@@ -24,6 +24,12 @@ import (
 //     gets says how many failed in between and it did not get.
 //   - *StuckError: a handler ran past MaxRun and has not returned 30
 //     seconds after its context was cancelled, and later returned.
+//   - On the queue of a table of package cdc, an error under
+//     cdc.ErrChangesLost: dead messages of the subscription expired. It
+//     comes in a goroutine of its own, and they count as told once f
+//     returned: of a process that dies before, another Consume of the
+//     subscription tells them again, 5 minutes later. An error of the
+//     check of the table comes as a *DatabaseError of Op "cleanup".
 //
 // Without OnError, Consume gives them to no one and writes no log:
 // sqlite.Stats still shows the last error of the database, how many came,

@@ -112,7 +112,7 @@ func (s *Subscription) Dead(ctx context.Context, n int, opts ...DeadOption) ([]M
 	defer rows.Close()
 	var out []Message
 	for rows.Next() {
-		m := Message{Sub: s.name}
+		m := Message{Queue: s.q.name, Sub: s.name}
 		var published, died int64
 		if err := rows.Scan(&m.ID, &m.Body, &m.Attempt, &m.Error, &published, &died); err != nil {
 			return nil, err

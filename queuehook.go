@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"weak"
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
@@ -74,8 +75,12 @@ func signalOfConn(driverConn any) (*queuehook.Signal, error) {
 		return nil, errors.New("sqlite: the database has no file")
 	}
 	writeLocks.Lock()
-	defer writeLocks.Unlock()
-	return signalOfFile(c.wl.file), nil
+	s := signalOfFile(c.wl.file)
+	writeLocks.Unlock()
+	c.connector.closeMu.Lock()
+	c.connector.signal = weak.Make(s)
+	c.connector.closeMu.Unlock()
+	return s, nil
 }
 
 // signalOfFile is the signal of file, made when first asked for and given to
@@ -88,6 +93,7 @@ func signalOfFile(file os.FileInfo) *queuehook.Signal {
 	addSignal(file, s)
 	if l := findWriteLock(file); l != nil {
 		l.signal.Store(s)
+		l.poll = newPoller(l, s)
 	}
 	return s
 }

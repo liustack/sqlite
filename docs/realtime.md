@@ -16,7 +16,7 @@ audience: users
 
 English · [简体中文](realtime.zh-CN.md)
 
-You wrote the page, and the data behind it changes: an order is paid, a message arrives, a job finishes. A row committed in SQLite should reach the browser at once, even when the `sqlite3` shell wrote it (at once when your program wrote it, within a second when another process did), never for a write that rolled back, and with nothing lost while your program is down. The search index, the cache and the mail that goes out should follow too, without you finding every place that writes the table. No Postgres, no message broker, no Redis.
+You wrote the page, and the data behind it changes: an order is paid, a message arrives, a job finishes. A row committed in SQLite should reach the browser at once, even when the `sqlite3` shell wrote it (at once when your program wrote it, within about 0.1 seconds when another process did), never for a write that rolled back, and with nothing lost while your program is down. The search index, the cache and the mail that goes out should follow too, without you finding every place that writes the table. No Postgres, no message broker, no Redis.
 
 This is realtime like PocketBase's, inside your own Go program. The [`watcher`](watcher.md) package listens for changes of a table, and hands each committed one to a function of yours, also when another process wrote it (this is also called change data capture, CDC). What your function does with the change is up to you: push it to browsers, update an index, call a service. This page shows what to build with that, one complete server, why SQLite's update hook is not enough, how it compares with other products, and where it stops.
 
@@ -37,15 +37,15 @@ Each line says which fields of the change and which options to use. All of them 
 
 Server-Sent Events (SSE) is a plain HTTP response that stays open, and the browser reads it with `EventSource`. It reconnects by itself, and needs no extra library on either side.
 
-The server below watches the `orders` table. Each change goes to a hub, and the hub gives it to every connected browser. The imports are `context`, `database/sql`, `encoding/json`, `fmt`, `log`, `net/http`, `sync`, `github.com/liustack/sqlite/watcher`, and the database is one opened with `sqlite.Open("app.db")`.
+The server below watches the `orders` table. Each change goes to a hub, and the hub gives it to every connected browser. The imports are `context`, `database/sql`, `encoding/json`, `errors`, `fmt`, `log`, `net/http`, `sync`, `github.com/liustack/sqlite/cdc`, `github.com/liustack/sqlite/queue`, and the database is one opened with `sqlite.Open("app.db")`.
 
-The hub keeps one buffered channel for each browser. A browser that cannot keep up must not hold the handler of `Run` back, so when its buffer is full it is dropped: its channel is closed and its stream ends. The browser connects again.
+The hub keeps one buffered channel for each browser. A browser that cannot keep up must not hold the handler of `Consume` back, so when its buffer is full it is dropped: its channel is closed and its stream ends. The browser connects again.
 
 ```go
 // A client is one connected browser.
 type client struct {
 	ch   chan []byte
-	keep func(*watcher.Change) bool
+	keep func(*cdc.Change) bool
 }
 
 // A hub sends each change to the clients that want it.
@@ -56,7 +56,7 @@ type hub struct {
 
 func newHub() *hub { return &hub{clients: map[*client]struct{}{}} }
 
-func (h *hub) register(keep func(*watcher.Change) bool) *client {
+func (h *hub) register(keep func(*cdc.Change) bool) *client {
 	c := &client{ch: make(chan []byte, 16), keep: keep}
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
@@ -72,7 +72,7 @@ func (h *hub) unregister(c *client) {
 
 // broadcast never waits for a client. One whose buffer is full is dropped
 // and its channel closed, and its stream ends: the browser connects again.
-func (h *hub) broadcast(change *watcher.Change, msg []byte) {
+func (h *hub) broadcast(change *cdc.Change, msg []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.clients {
@@ -88,8 +88,17 @@ func (h *hub) broadcast(change *watcher.Change, msg []byte) {
 	}
 }
 
-// publish is the handler of Run.
-func (h *hub) publish(ctx context.Context, c *watcher.Change) error {
+// publish is the handler of Consume. A Missed message says changes may be
+// lost: the browsers load the rows again as they connect again.
+func (h *hub) publish(ctx context.Context, m *queue.Message) error {
+	c, err := cdc.Decode(m)
+	if errors.Is(err, cdc.ErrChangesLost) {
+		log.Println(err)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	msg, err := json.Marshal(map[string]any{"op": c.Op.String(), "new": c.New, "old": c.Old})
 	if err != nil {
 		return err
@@ -113,7 +122,7 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 	}
 	// Decide per user here: look at the session, and let a change through
 	// only when the user may see the row.
-	c := h.register(func(*watcher.Change) bool { return true })
+	c := h.register(func(*cdc.Change) bool { return true })
 	defer h.unregister(c)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -137,13 +146,17 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 ```go
 // serve watches the orders table and gives the handler of the app.
 func serve(ctx context.Context, db *sql.DB) (http.Handler, error) {
-	w, err := watcher.New(ctx, db, "orders", watcher.Columns("status", "total"))
+	q, err := cdc.Watch(ctx, db, "orders", cdc.Columns("status", "total"))
+	if err != nil {
+		return nil, err
+	}
+	sub, err := q.Subscribe(ctx, "push")
 	if err != nil {
 		return nil, err
 	}
 	h := newHub()
 	go func() {
-		err := w.Run(ctx, h.publish, watcher.OnError(func(err error) { log.Println("watch orders:", err) }))
+		err := sub.Consume(ctx, h.publish, queue.OnError(func(err error) { log.Println("watch orders:", err) }))
 		if ctx.Err() == nil {
 			log.Println("watch orders ended:", err)
 		}
@@ -166,7 +179,7 @@ es.onmessage = (e) => apply(JSON.parse(e.data));     // {"op":"INSERT","new":{"i
 
 The event is `{"op", "new", "old"}`: the same as the change, with `new` and `old` holding the columns the table was watched with.
 
-This code runs as a test (`watcher/doc_example_test.go`): a client connects, another goroutine inserts a row, and the client gets the event.
+This code runs as a test (`cdc/doc_example_test.go`): a client connects, another goroutine inserts a row, and the client gets the event.
 
 ### When the browser comes back
 
@@ -204,7 +217,7 @@ What this driver does that a hand-made hook does not: the change is written with
 ## Limits
 
 - **The changes of a table are shared among the processes that run `Run`, and each change goes to one of them.** With two server processes, each gets about half of the changes, so neither can push all changes to its own browsers. Run the push in one process, which is the recommended way to deploy ([scaling](scaling.md)). Or have the handler forward each change to the others yourself, such as over a message system or a local socket, and have each process send what it receives to its own browsers. During a deploy, when the old and the new server run together, browsers connected to one of them miss the changes the other took. A reconnecting browser reloads, which covers it.
-- **Latency.** A write made in the same process wakes `Run` at once: on an Apple M4 the handler had the change about 0.2 ms after the commit (median, 0.6 ms at most in 50 writes). A write made by another process, or by the `sqlite3` shell, is found by the poll of `Run`, within 1 second. The poll cannot be set.
+- **Latency.** A write made in the same process wakes `Run` at once: on an Apple M4 the handler had the change about 0.2 ms after the commit (median, 0.6 ms at most in 50 writes). A write made by another process, or by the `sqlite3` shell, reaches the handler within about 0.1 seconds: while `Run` waits, the driver looks for commits of other processes 10 times a second.
 - **At least once and no order.** A change can come twice, and two changes of one row can come in either order. Apply an event by the key of the row, and compare `At` or read the row again when the order matters.
 - **No history for a client.** The changes wait in the database for the handler, and the hub does not keep them. A client that missed some reloads.
 - **Large bulk updates.** An `UPDATE` of a million rows writes a million changes in its transaction and pushes a million events. Narrow what is watched with `UpdateOf` and `When`, and for a bulk job push one event that says "reload" yourself.

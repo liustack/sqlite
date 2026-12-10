@@ -961,7 +961,7 @@ func TestDefaultTakesNothingWithSubscriptions(t *testing.T) {
 			if _, err := c.next(t.Context()); !errors.Is(err, errRemoved) {
 				t.Fatalf("next: %v, want %v", err, errRemoved)
 			}
-			if n, err := changed(db.Exec(c.sql.take, c.errArgs(leaseEnded, "orders", "", 1, 1000, 10, defaultMaxAttempts)...)); err != nil || n != 0 {
+			if n, err := changed(db.Exec(c.sql.take, append(c.errArgs(leaseEnded, "orders", "", 1, 1000, 10, defaultMaxAttempts), c.mine()...)...)); err != nil || n != 0 {
 				t.Fatalf("took %d: %v, want none", n, err)
 			}
 		})

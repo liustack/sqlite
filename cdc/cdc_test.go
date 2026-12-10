@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"bytes"
@@ -18,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/queue"
 )
 
 // Each INSERT, UPDATE and DELETE of a row has a change, with the row after
@@ -25,12 +27,12 @@ import (
 // otherwise.
 func TestChanges(t *testing.T) {
 	db, _ := openDB(t)
-	w := newWatcher(t, db, "orders")
+	q := watch(t, db, "orders")
 	before := time.Now().Add(-time.Second)
 	mustExec(t, db, `INSERT INTO orders (id, status) VALUES (1, 'new')`)
 	mustExec(t, db, `UPDATE orders SET status = 'paid' WHERE id = 1`)
 	mustExec(t, db, `DELETE FROM orders WHERE id = 1`)
-	r := start(t, w, nil)
+	r := start(t, q, nil)
 	got := r.wait(t, 3)
 	want := []struct {
 		op       Op
@@ -62,7 +64,7 @@ func TestChanges(t *testing.T) {
 func TestCommitOrNothing(t *testing.T) {
 	db, _ := openDB(t)
 	mustExec(t, db, `CREATE TABLE nope (id INTEGER PRIMARY KEY)`)
-	w := newWatcher(t, db, "orders")
+	q := watch(t, db, "orders")
 
 	tx, err := db.Begin()
 	if err != nil {
@@ -97,12 +99,12 @@ func TestCommitOrNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Only the changes of committed rows are in the queue, before a Run
+	// Only the changes of committed rows are in the queue, before a Consume
 	// takes any.
 	if n := pending(t, db, "orders"); n != 3 {
 		t.Fatalf("%d changes in the queue, want 3", n)
 	}
-	r := start(t, w, nil)
+	r := start(t, q, nil)
 	if got := r.wait(t, 3); len(got) != 3 || !slices.Equal(ids(t, got), []int64{1, 2, 3}) || got[0].Op != Insert {
 		t.Fatalf("changes of rows %v, want those of 1, 2 and 3", ids(t, got))
 	}
@@ -114,7 +116,7 @@ func TestCommitOrNothing(t *testing.T) {
 // alone, its change with it.
 func TestConcurrentWrites(t *testing.T) {
 	db, _ := openDB(t)
-	w := newWatcher(t, db, "orders")
+	q := watch(t, db, "orders")
 	var wg sync.WaitGroup
 	for g := range 16 {
 		wg.Go(func() {
@@ -135,7 +137,7 @@ func TestConcurrentWrites(t *testing.T) {
 	if n := pending(t, db, "orders"); n != 800 {
 		t.Fatalf("%d changes for 800 rows", n)
 	}
-	r := start(t, w, nil, Workers(8))
+	r := start(t, q, nil, queue.Workers(8))
 	got := ids(t, r.wait(t, 800))
 	slices.Sort(got)
 	if len(slices.Compact(got)) != 800 {
@@ -147,8 +149,8 @@ func TestConcurrentWrites(t *testing.T) {
 // their changes.
 func TestOtherProcess(t *testing.T) {
 	db, path := openDB(t)
-	w := newWatcher(t, db, "orders")
-	r := start(t, w, nil)
+	q := watch(t, db, "orders")
+	r := start(t, q, nil)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -192,12 +194,12 @@ func TestOtherProcess(t *testing.T) {
 func TestValues(t *testing.T) {
 	db, _ := openDB(t)
 	mustExec(t, db, `CREATE TABLE files (k BLOB PRIMARY KEY, data BLOB, n INTEGER, r REAL, s TEXT, j TEXT) WITHOUT ROWID`)
-	w := newWatcher(t, db, "files", Columns("data", "n", "r", "s", "j"))
+	q := watch(t, db, "files", Columns("data", "n", "r", "s", "j"))
 	big := int64(1<<53 + 1)
 	mustExec(t, db, `INSERT INTO files VALUES (x'0001ff', x'', ?, 1e999, '{"$blob":"00"}', '{"a":1}')`, big)
 	mustExec(t, db, `INSERT INTO files VALUES (x'02', NULL, -1, -1e999, 'é', NULL)`)
 	mustExec(t, db, `INSERT INTO files VALUES (x'03', x'7b7d', 0, 1.5, '', '')`)
-	r := start(t, w, nil)
+	r := start(t, q, nil)
 	got := r.wait(t, 3)
 
 	v := values(t, got[0].New)

@@ -52,8 +52,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/liustack/sqlite/internal/queuecdc"
 	"github.com/liustack/sqlite/internal/queuehook"
-	"github.com/liustack/sqlite/internal/queuewatch"
 )
 
 // defaultTable is the table of messages when New is given no Table. Its
@@ -109,9 +109,9 @@ type Queue struct {
 	publish, publishKey string
 
 	lim limits
-	// watch is set for a queue of package watcher (watch.go).
-	watch *queuewatch.Config
-	cl    *cleaner
+	// cdc is set for a queue of package cdc (cdc.go).
+	cdc *queuecdc.Config
+	cl  *cleaner
 	// def is the default subscription, the one the methods of Queue on
 	// messages handle.
 	def *Subscription
@@ -145,9 +145,13 @@ type limits struct {
 	deadFor time.Duration
 	maxDead int
 	// stale is how long a message that came due waits to be taken before
-	// it is dead. stale and maxDead are 0 for a queue of package watcher,
+	// it is dead. stale and maxDead are 0 for a queue of package cdc,
 	// which has neither limit.
 	stale time.Duration
+	// poll is the longest Follow waits before it reads again, and
+	// followBytes about the most bytes of bodies it hands fn at once.
+	poll        time.Duration
+	followBytes int
 	// every is how often a process cleans a queue up, and batch the most
 	// rows one statement of cleanup changes.
 	every time.Duration
@@ -156,20 +160,22 @@ type limits struct {
 
 func defaultLimits() limits {
 	return limits{
-		keepKey: 24 * time.Hour,
-		deadFor: 30 * 24 * time.Hour,
-		maxDead: 10000,
-		stale:   7 * 24 * time.Hour,
-		every:   time.Minute,
-		batch:   1000,
+		keepKey:     24 * time.Hour,
+		deadFor:     30 * 24 * time.Hour,
+		maxDead:     10000,
+		stale:       7 * 24 * time.Hour,
+		every:       time.Minute,
+		batch:       1000,
+		poll:        time.Second,
+		followBytes: 16 << 20,
 	}
 }
 
 type config struct {
 	table string
 	lim   limits
-	// watch, given by package watcher, makes the queue one of its own.
-	watch *queuewatch.Config
+	// cdc, given by package cdc, makes the queue one of its own.
+	cdc *queuecdc.Config
 	// retain, when given, is how long the queue keeps its messages once
 	// handled.
 	retain *time.Duration
@@ -210,7 +216,7 @@ func Table(name string) Option { return func(c *config) { c.table = name } }
 
 // New gives the queue name of the database db, which must be a database
 // file opened with github.com/liustack/sqlite. It makes the tables on first
-// use. Names that start with "watcher:" are kept for package watcher.
+// use. Names that start with "cdc:" are kept for package cdc.
 //
 // A Queue has nothing to close. A round of cleanup that Publish started
 // stops once the program closes the database, and the one a Consume started
@@ -223,20 +229,22 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	switch {
 	case name == "":
 		return nil, errors.New("queue: the queue has no name")
-	case strings.HasPrefix(name, queuewatch.Prefix) && c.watch == nil:
-		return nil, fmt.Errorf("queue: queue %q: names that start with %q are kept for package watcher", name, queuewatch.Prefix)
+	case strings.HasPrefix(name, queuecdc.Prefix) && c.cdc == nil:
+		return nil, fmt.Errorf("queue: queue %q: names that start with %q are kept for package cdc", name, queuecdc.Prefix)
 	case !validTable(c.table):
 		return nil, fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)
 	}
 	if c.retain != nil && *c.retain < 0 {
 		return nil, fmt.Errorf("queue: Retain(%v): want 0 or more", *c.retain)
 	}
-	if c.watch != nil {
-		watchLimits(&c.lim, c.watch)
+	if c.cdc != nil {
+		cdcLimits(&c.lim, c.cdc)
+		r := c.cdc.Retain
+		c.retain = &r
 	}
 	m := "main." + c.table
 	q := &Queue{db: db, name: name, table: m, deliveries: m + "_deliveries", subs: m + "_subs", keys: m + "_keys", queues: m + "_queues", marks: m + "_marks",
-		lim: c.lim, watch: c.watch}
+		lim: c.lim, cdc: c.cdc}
 	q.def = &Subscription{q: q}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
@@ -353,9 +361,9 @@ func (q *Queue) signal(ctx context.Context) error {
 var columnsOf = map[string][]string{
 	"":            {"id", "queue", "dedup_key", "key_freed", "published_at", "run_at", "nonce", "logged", "body"},
 	"_deliveries": {"msg", "sub", "queue", "state", "run_at", "attempt", "token", "error", "dead_at", "dead_attempt"},
-	"_subs":       {"queue", "sub", "declared_at", "inherits"},
+	"_subs":       {"queue", "sub", "declared_at", "inherits", "expired", "telling_until", "telling"},
 	"_keys":       {"queue", "dedup_key", "freed_at"},
-	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from"},
+	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from", "gen", "declared"},
 	"_marks":      {"at", "seq"},
 }
 
@@ -458,6 +466,14 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			-- 1 for the subscription the messages of the default
 			-- subscription go to: the first named one of the queue.
 			inherits    INTEGER NOT NULL DEFAULT 0,
+			-- For a queue of package cdc, how many dead messages of the
+			-- subscription expired and were not told to OnError yet.
+			expired     INTEGER NOT NULL DEFAULT 0,
+			-- Until when a Consume of the subscription holds that count, as
+			-- it tells OnError: the others leave it until then.
+			telling_until INTEGER NOT NULL DEFAULT 0,
+			-- The token of that hold, chosen at random.
+			telling       INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (queue, sub)
 		) STRICT, WITHOUT ROWID`,
 		`CREATE TABLE IF NOT EXISTS main.` + k + ` (
@@ -471,7 +487,14 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			retain     INTEGER NOT NULL DEFAULT 0,
 			no_default INTEGER NOT NULL DEFAULT 0,
 			trimmed_to INTEGER NOT NULL DEFAULT 0,
-			trim_from  INTEGER NOT NULL DEFAULT 0
+			trim_from  INTEGER NOT NULL DEFAULT 0,
+			-- For a queue of package cdc, the generation of the watch of its
+			-- table, 0 while the table is not watched.
+			gen        INTEGER NOT NULL DEFAULT 0,
+			-- The declared_at of the last subscription made: the next is
+			-- later, so that a subscription made again is never the one
+			-- before, also when the clock reads the same or went back.
+			declared   INTEGER NOT NULL DEFAULT 0
 		) STRICT, WITHOUT ROWID`,
 		`CREATE TABLE IF NOT EXISTS main.` + mk + ` (
 			at  INTEGER NOT NULL PRIMARY KEY,
@@ -613,9 +636,10 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 	if err := q.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+q.queues+` WHERE queue = ?1)`, q.name).Scan(&there); err != nil || there {
 		return err
 	}
-	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to)
-		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0))
-		ON CONFLICT DO NOTHING`, q.name, table)
+	// A queue of package cdc has no default subscription.
+	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to, no_default)
+		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0), ?3)
+		ON CONFLICT DO NOTHING`, q.name, table, q.cdc != nil)
 	return err
 }
 
@@ -770,7 +794,8 @@ func (q *Queue) handBatch(ctx context.Context, s handOverSQL, state, n int) (int
 // handover. A round of cleanup may call it in a goroutine of its own.
 var handOverHook atomic.Pointer[func()]
 
-// Message is a message as a handler gets it, or as Dead lists it.
+// Message is a message as a handler gets it, as Dead lists it, or as
+// Follow hands it over.
 type Message struct {
 	// ID is the ID of the message, the same each time it is handed out, and
 	// no other message of the table ever has it. The message is stored once:
@@ -778,15 +803,18 @@ type Message struct {
 	// queue gets its first named subscription and the messages of the
 	// default subscription go to it. So a message is known by Sub and ID.
 	ID int64
+	// Queue is the name of the queue of the message.
+	Queue string
 	// Sub is the name of the subscription the message is handed out for, or
-	// listed in: "" for the default one.
+	// listed in: "" for the default one, and for Follow.
 	Sub  string
 	Body []byte
 	// Attempt is how many times the message was taken for its
 	// subscription, this time with them: 1 the first time. A take that
 	// RetryIn or a shutdown gave back does not count. For ConsumeDead, it
 	// is how many times the message was taken since it died, and for Dead
-	// how many times it was taken before it died.
+	// how many times it was taken before it died. For Follow, it is 0, and
+	// Error is "".
 	Attempt int
 	// PublishedAt is when the message was published, to the millisecond.
 	PublishedAt time.Time
@@ -798,4 +826,9 @@ type Message struct {
 	// DeadAt is when the message died, for ConsumeDead and Dead, to the
 	// millisecond. It is the zero time for the others.
 	DeadAt time.Time
+	// Pos, for a message Follow hands over, is the position right after
+	// it: Follow from it goes on with the next message. It is the zero Pos
+	// for the others: a message a subscription hands out is no place in
+	// the order of the queue, as one published before may still wait.
+	Pos Pos
 }

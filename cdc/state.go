@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"context"
@@ -12,46 +12,48 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/liustack/sqlite/internal/queuecdc"
 )
 
 // record is the row of a table watched in the table of records.
 type record struct {
-	table    string // as New was last given it
+	table    string // as Watch was last given it
 	cfg      config
 	triggers []string
 	since    time.Time
-	expired  int64
-	missedAt time.Time // zero when no gap waits to be told
-	// stopping is the ID of the last change Stop deletes, once it dropped
-	// the triggers.
+	// stopping is the ID of the last change Unwatch deletes, once it
+	// dropped the triggers.
 	stopping sql.NullInt64
-	// gen is drawn at random as the record is made: a record of the table
-	// made after a Stop has another.
+	// gen is the generation of the watch, kept in the row of the queue of
+	// the table in the table of queues (gen): the largest ID the table of
+	// messages gave as the record was made, which the same transaction
+	// moved on by one. So a record of the table made after an Unwatch has
+	// another, and a position of the queue read before has a lower
+	// watermark. Unwatch sets it to 0 as it drops the triggers.
 	gen int64
 }
 
 // recordSQL makes the table of records: one row for each table watched,
-// with what New was last given, the names of the triggers it made, when the
-// table was first watched, how many dead changes of it expired, and when its
-// triggers were found gone, until a Run told OnError. stopping is set
-// once Stop dropped the triggers, to the ID of the last change it deletes,
-// and the record goes once they are deleted. gen, made at random as the
-// record is, tells a record from one made after a Stop.
+// with what Watch was last given, the names of the triggers it made, and
+// when the table was first watched. stopping is set once Unwatch dropped
+// the triggers, to the ID of the last change it deletes, and the record
+// goes once they are deleted.
 const recordSQL = `CREATE TABLE IF NOT EXISTS main.` + recordTable + ` (
 	name       TEXT    NOT NULL PRIMARY KEY,
 	tbl        TEXT    NOT NULL,
 	options    TEXT    NOT NULL,
 	triggers   TEXT    NOT NULL,
 	created_at INTEGER NOT NULL,
-	expired    INTEGER NOT NULL DEFAULT 0,
-	missed_at  INTEGER,
-	stopping   INTEGER,
-	gen        INTEGER NOT NULL
+	stopping   INTEGER
 ) STRICT, WITHOUT ROWID`
+
+// queuesTable is the table of the queues of the table of messages, which
+// has the gen of each queue of a table watched.
+const queuesTable = queuecdc.Table + `_queues`
 
 // hasTable says whether the main database has the table name.
 func hasTable(ctx context.Context, q querier, name string) (bool, error) {
@@ -61,7 +63,8 @@ func hasTable(ctx context.Context, q querier, name string) (bool, error) {
 }
 
 // readRecord reads the record of the table whose name in lower case is
-// low, nil when it has none.
+// low, nil when it has none. A database with a table of records has the
+// tables of the queues: Watch makes them first.
 func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 	if ok, err := hasTable(ctx, q, recordTable); err != nil || !ok {
 		return nil, err
@@ -69,9 +72,10 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 	var r record
 	var opts, trigs string
 	var since int64
-	var missed sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, expired, missed_at, stopping, gen FROM main.`+recordTable+` WHERE name = ?1`, low).
-		Scan(&r.table, &opts, &trigs, &since, &r.expired, &missed, &r.stopping, &r.gen)
+	var gen sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, stopping,
+		(SELECT gen FROM main.`+queuesTable+` WHERE queue = ?2) FROM main.`+recordTable+` WHERE name = ?1`, low, queueName(low)).
+		Scan(&r.table, &opts, &trigs, &since, &r.stopping, &gen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -79,15 +83,13 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 		return nil, err
 	}
 	if err := r.cfg.decode([]byte(opts)); err != nil {
-		return nil, fmt.Errorf("watcher: the options of table %q in %s: %w", r.table, recordTable, err)
+		return nil, fmt.Errorf("cdc: the options of table %q in %s: %w", r.table, recordTable, err)
 	}
 	if err := json.Unmarshal([]byte(trigs), &r.triggers); err != nil {
-		return nil, fmt.Errorf("watcher: the triggers of table %q in %s: %w", r.table, recordTable, err)
+		return nil, fmt.Errorf("cdc: the triggers of table %q in %s: %w", r.table, recordTable, err)
 	}
 	r.since = time.UnixMilli(since)
-	if missed.Valid {
-		r.missedAt = time.UnixMilli(missed.Int64)
-	}
+	r.gen = gen.Int64
 	return &r, nil
 }
 
@@ -200,7 +202,7 @@ func (s *state) missing(low string) []string {
 // renamedError is the error of a table that is not there, whose triggers
 // were found on others.
 func renamedError(name string, to []string) error {
-	return &tableError{fmt.Sprintf("watcher: table %q is not there, and its triggers were on table %s: it may have been renamed. They are dropped: New with the new name watches it, and Stop(%q) removes what is left of the old one",
+	return &tableError{fmt.Sprintf("cdc: table %q is not there, and its triggers were on table %s: it may have been renamed. They are dropped: Watch of the new name watches it, and Unwatch(%q) removes what is left of the old one",
 		name, strings.Join(quoteAll(to), ", "), name)}
 }
 
@@ -235,12 +237,14 @@ func begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 
 // install makes the triggers of the table, whose name in lower case is low,
 // those of cfg in tx, and checks that they compile and call only SQLite's
-// own functions. It writes the record with them when rec is nil, and else
-// keeps it as it is, as when Run makes the triggers of the record again.
-// It drops the triggers of the package that are on the table and not
-// wanted, and those named for it that are on another table. When the
-// record names triggers that the table does not have, it keeps when they
-// were found gone (noteMissed).
+// own functions. Unless keep is set, it writes the record with them, and
+// when the table has none, makes it with a new generation (newGen). With
+// keep it leaves the record as it is, as when the check of the queue makes
+// the triggers of the record again. It drops the triggers of the package
+// that are on the table and not wanted, and those named for it that are
+// on another table. When the record names triggers that the table does not
+// have, the writes made without them have no change: it writes a Missed
+// message to the queue first, which goes where the changes go.
 func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config, keep bool) error {
 	want, err := wanted(low, s.tbl, cfg)
 	if err != nil {
@@ -248,7 +252,8 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 	}
 	names := slices.Sorted(maps.Keys(want))
 	if len(s.missing(low)) > 0 {
-		if err := noteMissed(ctx, tx, low); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+queuecdc.Table+` (queue, body, published_at, run_at)
+			VALUES (?1, CAST(?2 AS BLOB), `+nowMS+`, `+nowMS+`)`, queueName(low), missedBody); err != nil {
 			return err
 		}
 	}
@@ -263,7 +268,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 	}
 	for _, name := range slices.Sorted(maps.Keys(want)) {
 		if _, err := tx.ExecContext(ctx, want[name].sql); err != nil {
-			return fmt.Errorf("watcher: the trigger of table %q: %w", s.tbl.name, err)
+			return fmt.Errorf("cdc: the trigger of table %q: %w", s.tbl.name, err)
 		}
 	}
 	// What SQLite keeps is the statement as it was made: a When that ends
@@ -274,7 +279,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 	}
 	for name, w := range want {
 		if !slices.ContainsFunc(made, func(t trigger) bool { return t.name == name && t.sql == w.sql && t.table == w.table }) {
-			return fmt.Errorf("watcher: the trigger of table %q is not what New made: When must be one expression", s.tbl.name)
+			return fmt.Errorf("cdc: the trigger of table %q is not what Watch made: When must be one expression", s.tbl.name)
 		}
 	}
 	if !keep {
@@ -286,28 +291,42 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+recordTable+` (name, tbl, options, triggers, created_at, gen)
-			VALUES (?1, ?2, ?3, ?4, `+nowMS+`, ?5)
-			ON CONFLICT (name) DO UPDATE SET tbl = ?2, options = ?3, triggers = ?4`, low, s.tbl.name, string(opts), string(names), rand.Int64()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+recordTable+` (name, tbl, options, triggers, created_at)
+			VALUES (?1, ?2, ?3, ?4, `+nowMS+`)
+			ON CONFLICT (name) DO UPDATE SET tbl = ?2, options = ?3, triggers = ?4`, low, s.tbl.name, string(opts), string(names)); err != nil {
 			return err
+		}
+		if s.rec == nil {
+			if err := newGen(ctx, tx, low); err != nil {
+				return err
+			}
 		}
 	}
 	return check(ctx, tx, low, s.tbl, cfg)
 }
 
-// noteMissed keeps in the record of the table, whose name in lower case is
-// low, that its triggers were found gone now, unless a gap not yet told is
-// kept already: a Run with OnError tells it, and clears it.
-func noteMissed(ctx context.Context, ex interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}, low string) error {
-	_, err := ex.ExecContext(ctx, `UPDATE main.`+recordTable+` SET missed_at = coalesce(missed_at, `+nowMS+`) WHERE name = ?1 AND stopping IS NULL`, low)
+// newGen gives the queue of the table, whose name in lower case is low, a
+// new generation, in tx: it moves the largest ID the table of messages
+// gave on by one, with no message, and makes it the gen of the queue. So
+// each generation has a gen of its own, and each position of the queue
+// read after it has a watermark of gen or more, and each read before one
+// below gen: Follow tells them apart.
+func newGen(ctx context.Context, tx *sql.Tx, low string) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.sqlite_sequence (name, seq) SELECT ?1, 0
+		WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE)`, queuecdc.Table); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.sqlite_sequence SET seq = seq + 1 WHERE name = ?1 COLLATE NOCASE`, queuecdc.Table); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE main.`+queuesTable+` SET gen = (SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE) WHERE queue = ?2`,
+		queuecdc.Table, queueName(low))
 	return err
 }
 
 // check makes SQLite compile, in tx, the trigger of each op of cfg on t,
 // whose name in lower case is low, with a statement that writes nothing:
-// an error in When fails New. And it checks that the When adds nothing
+// an error in When fails Watch. And it checks that the When adds nothing
 // that another program writing the table would lack: a function, a
 // collation or a module of virtual tables of this program. What the table
 // needs of them itself, as a generated column or a trigger of the program
@@ -324,17 +343,17 @@ func check(ctx context.Context, tx *sql.Tx, low string, t *table, cfg *config) e
 		}
 		if cfg.When == "" {
 			if _, err := depsOf(ctx, tx, p); err != nil {
-				return fmt.Errorf("watcher: the trigger of %s on table %q does not compile: %w", op, t.name, err)
+				return fmt.Errorf("cdc: the trigger of %s on table %q does not compile: %w", op, t.name, err)
 			}
 			continue
 		}
 		without, err := swap(ctx, tx, low, t, &bare, op, p)
 		if err != nil {
-			return fmt.Errorf("watcher: the trigger of %s on table %q does not compile: %w", op, t.name, err)
+			return fmt.Errorf("cdc: the trigger of %s on table %q does not compile: %w", op, t.name, err)
 		}
 		with, err := swap(ctx, tx, low, t, cfg, op, p)
 		if err != nil {
-			return fmt.Errorf("watcher: the trigger of %s on table %q does not compile (When?): %w", op, t.name, err)
+			return fmt.Errorf("cdc: the trigger of %s on table %q does not compile (When?): %w", op, t.name, err)
 		}
 		if err := added(ctx, tx, with, without, fmt.Sprintf("the When of the trigger of %s on table %q", op, t.name)); err != nil {
 			return err
