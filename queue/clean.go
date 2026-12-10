@@ -337,10 +337,11 @@ func span(d time.Duration) string {
 // The table of marks says by when the table of messages had given which
 // IDs: each mark has the largest ID the table ever gave (seq) at a time
 // (at), written by one statement under the write lock, so that at is when
-// it got the lock, not when it began to wait for it. A message with an ID
-// up to the seq of a mark was committed by the at of the mark, also one a
-// long transaction published. So a message is past its retain once a mark
-// that has it is older than the retain.
+// it got the lock, not when it began to wait for it, and in a transaction
+// of its own (writeMark). A message with an ID up to the seq of a mark was
+// committed by the at of the mark, also one a long transaction published.
+// So a message is past its retain once a mark that has it is older than
+// the retain.
 //
 // A round deletes the logged messages of the queue from trim_from on with
 // an ID below the anchor, the newest message past its retain, which it
@@ -416,7 +417,7 @@ func (q *Queue) trim(ctx context.Context) error {
 	// The messages below upto may be deleted.
 	var upto int64
 	if retain > 0 {
-		if _, err := q.write(ctx, s.mark, table); err != nil {
+		if err := q.writeMark(ctx, s); err != nil {
 			return err
 		}
 		if _, err := q.write(ctx, s.prune); err != nil {
@@ -504,4 +505,35 @@ func (q *Queue) trimBatch(ctx context.Context, s trimSQL, retain, upto int64) (b
 		h.run(s.delete, start, time.Since(start), n)
 	}
 	return last, nil
+}
+
+// writeMark writes a mark (trimSQL) in a transaction of its own, which
+// group commit never merges. Merged, the mark would run in one transaction
+// after the writes of other callers that waited for the write lock before
+// it, and those writes would commit with it, once the rest of the batch
+// ran: messages with IDs up to the seq of the mark would be committed
+// after its at, and deleted that much before their retain passed. A
+// transaction of its own gets the write lock once every write before it
+// committed, so each ID up to the seq it reads was committed before the at
+// it reads.
+func (q *Queue) writeMark(ctx context.Context, s trimSQL) error {
+	wctx, cancel := context.WithTimeout(ctx, q.wait)
+	defer cancel()
+	tx, err := q.db.BeginTx(wctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(wctx, s.mark, strings.TrimPrefix(q.table, "main.")); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) && wctx.Err() != nil {
+			// database/sql rolled the transaction back as wctx ended, and
+			// says only that it is done.
+			return fmt.Errorf("%w: %w", wctx.Err(), err)
+		}
+		return err
+	}
+	return nil
 }

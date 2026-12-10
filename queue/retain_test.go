@@ -425,3 +425,55 @@ func TestRetainChangedInRound(t *testing.T) {
 		t.Fatalf("a batch of the old retain deleted what the new one keeps: left %v, want %v", got, ids)
 	}
 }
+
+// A mark is written after every write that took an ID up to its seq has
+// committed, also when writes of other callers wait for the write lock
+// with it. Group commit would run it in one transaction after those
+// writes and before others, and commit them all once the last ran: the
+// messages would be committed after the at of the mark, and deleted that
+// much before their retain passed. Here a statement that waits in block()
+// after the mark holds the commit of such a batch back.
+func TestMarkAfterCommit(t *testing.T) {
+	db, b := blockingDB(t)
+	q := newQueue(t, db, "kept", Retain(time.Hour))
+	if _, err := db.Exec(`CREATE TABLE slow (x)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	errs := make(chan error, 3)
+	go func() { errs <- q.Publish(context.Background(), []byte("m")) }()
+	time.Sleep(50 * time.Millisecond)
+	go func() { errs <- q.writeMark(context.Background(), q.trimSQL()) }()
+	time.Sleep(50 * time.Millisecond)
+	go func() {
+		_, err := db.Exec(`INSERT INTO slow VALUES (block())`)
+		errs <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	committed := make(chan error, 1)
+	go func() { committed <- tx.Commit() }()
+	recv(t, b.in, "the statement after the mark runs block()")
+	time.Sleep(200 * time.Millisecond)
+	released := time.Now().UnixMilli()
+	close(b.release)
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := messageIDs(t, db, "kept")[0]
+	var at int64
+	if err := db.QueryRow(`SELECT at FROM `+defaultTable+`_marks WHERE seq >= ? ORDER BY at LIMIT 1`, id).Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	if at < released {
+		t.Fatalf("the mark that has message %d is at %d, %d ms before the write that published it could commit", id, at, released-at)
+	}
+}
