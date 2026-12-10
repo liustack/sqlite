@@ -111,6 +111,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
@@ -163,9 +164,14 @@ type Connector struct {
 	// Stats (queuehook.Register).
 	queues queuehook.Queues
 	// closers are run by Close, in order (onClose). closed says Close ran.
+	// signal is the signal of the file of the connector, once a queue asked
+	// for it (queuehook.Of), which Close fires. It is weak, so that the
+	// driver lets go of the signal (addSignal) while the program keeps the
+	// sql.DB.
 	closeMu sync.Mutex
 	closers []*func() error
 	closed  bool
+	signal  weak.Pointer[queuehook.Signal]
 }
 
 // NewConnector parses dsn, for sql.OpenDB. Its connections get what
@@ -679,10 +685,15 @@ func (c *Connector) Close() error {
 	fs := c.closers
 	c.closers = nil
 	c.closed = true
+	sig := c.signal.Value()
 	c.closeMu.Unlock()
 	var errs []error
 	for _, f := range fs {
 		errs = append(errs, (*f)())
+	}
+	// A queue that waits on the database looks again, and finds it closed.
+	if sig != nil {
+		sig.Fire()
 	}
 	return errors.Join(errs...)
 }
