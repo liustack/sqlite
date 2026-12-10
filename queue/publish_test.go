@@ -75,7 +75,7 @@ func TestPublishTx(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 0 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)); n != 0 {
 		t.Fatalf("%d rows after a rollback", n)
 	}
 	tx, err = db.BeginTx(ctx, nil)
@@ -86,7 +86,7 @@ func TestPublishTx(t *testing.T) {
 	if err := q.PublishTx(ctx, tx, []byte("committed")); err != nil {
 		t.Fatal(err)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 0 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)); n != 0 {
 		t.Fatalf("%d rows seen before the commit", n)
 	}
 	if err := tx.Commit(); err != nil {
@@ -216,41 +216,59 @@ func TestDedup(t *testing.T) {
 		t.Fatalf("rows with the key: %+v, want the first only", rs)
 	}
 	publish(t, newQueue(t, db, "other"), "other queue", Dedup("k"))
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE queue = 'other'`); n != 1 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE queue = 'other'`); n != 1 {
 		t.Fatalf("the other queue has %d rows with the key, want 1", n)
 	}
 	if err := q.Publish(t.Context(), []byte("empty key"), Dedup("")); err == nil {
 		t.Fatal("Dedup with an empty key: no error")
 	}
-	// Taken, done and kept for its key, and dead: the key is still taken.
-	for _, state := range []int{stateTaken, stateDone, stateDead} {
-		if _, err := db.Exec(`UPDATE `+defaultTable+` SET state = ?, run_at = ? WHERE dedup_key = 'k' AND queue = 'jobs'`,
+	// Taken and dead: the key is still taken.
+	for _, state := range []int{stateTaken, stateDead} {
+		if _, err := db.Exec(`UPDATE `+deliveries+` SET state = ?, run_at = ? WHERE queue = 'jobs'`,
 			state, ms(time.Now().Add(time.Hour))); err != nil {
 			t.Fatal(err)
 		}
 		publish(t, q, fmt.Sprint("state ", state), Dedup("k"))
 		if rs := keyed("k"); len(rs) != 1 {
-			t.Fatalf("with the row in state %d: %d rows with the key", state, len(rs))
+			t.Fatalf("with the delivery in state %d: %d with the key", state, len(rs))
 		}
 	}
-	// A message handled keeps its key until run_at, also when no cleanup
-	// deleted its row yet.
-	if _, err := db.Exec(`UPDATE `+defaultTable+` SET state = ?, run_at = ? WHERE dedup_key = 'k' AND queue = 'jobs'`,
-		stateDone, ms(time.Now().Add(-time.Millisecond))); err != nil {
+	// Once no subscription has the message, the key is kept until keepKey
+	// has passed since: deleted with no cleanup, it is free.
+	if _, err := db.Exec(`DELETE FROM ` + deliveries + ` WHERE queue = 'jobs'`); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "while the key is kept", Dedup("k"))
+	if rs := keyed("k"); len(rs) != 0 {
+		t.Fatalf("while the key is kept: %+v", rs)
+	}
+	if _, err := db.Exec(`UPDATE `+keysTable+` SET freed_at = ? WHERE queue = 'jobs' AND dedup_key = 'k'`,
+		ms(time.Now().Add(-24*time.Hour-time.Millisecond))); err != nil {
 		t.Fatal(err)
 	}
 	publish(t, q, "after the key was kept", Dedup("k"))
 	if rs := rowsOf(t, db, defaultTable, "queue = 'jobs' AND dedup_key = 'k' AND state = ?", stateWaiting); len(rs) != 1 {
 		t.Fatalf("once the key is no longer kept: %+v, want the message waiting", rs)
 	}
+	if _, err := db.Exec(`DELETE FROM ` + keysTable); err != nil {
+		t.Fatal(err)
+	}
+	// A message deleted by a program's own SQL frees its key, kept as by
+	// the queue.
 	if _, err := db.Exec(`DELETE FROM ` + defaultTable + ` WHERE dedup_key = 'k' AND queue = 'jobs'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := freedAt(t, db, "jobs", "k"); !ok {
+		t.Fatal("a message deleted by SQL of the program did not keep its key")
+	}
+	if _, err := db.Exec(`DELETE FROM ` + keysTable); err != nil {
 		t.Fatal(err)
 	}
 	publish(t, q, "again", Dedup("k"))
 	if rs := keyed("k"); len(rs) != 1 || string(rs[0].body) != "again" {
 		t.Fatalf("once the row is gone: %+v", rs)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE queue = 'jobs'`); n != 1 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE queue = 'jobs'`); n != 1 {
 		t.Fatalf("%d rows in jobs, want 1", n)
 	}
 
@@ -292,7 +310,7 @@ func TestDedup(t *testing.T) {
 func TestDedupFreeAtWrite(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	put(t, db, "jobs", "", stateDone, time.Now().Add(200*time.Millisecond), "k")
+	freeKey(t, db, "jobs", "k", time.Now().Add(-24*time.Hour+200*time.Millisecond))
 	holdLock(t, db, 400*time.Millisecond)
 	publish(t, q, "again", Dedup("k"))
 	if rs := rowsOf(t, db, defaultTable, "state = ?", stateWaiting); len(rs) != 1 {
@@ -305,21 +323,30 @@ func TestDedupFreeAtWrite(t *testing.T) {
 // message again.
 func TestDedupSubscriptions(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b", "c"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b", "c")
 	keyed := func() []row { return rowsOf(t, db, defaultTable, "dedup_key = 'k'") }
 	publish(t, q, "x", Dedup("k"))
 	publish(t, q, "x again", Dedup("k"))
 	if rs := keyed(); len(rs) != 3 {
 		t.Fatalf("%d rows with the key, want one for each subscription", len(rs))
 	}
-	if _, err := db.Exec(`DELETE FROM ` + defaultTable + ` WHERE sub IN ('a', 'b')`); err != nil {
+	if _, err := db.Exec(`DELETE FROM ` + deliveries + ` WHERE sub IN ('a', 'b')`); err != nil {
 		t.Fatal(err)
 	}
 	publish(t, q, "while c has it", Dedup("k"))
 	if rs := keyed(); len(rs) != 1 || rs[0].sub != "c" {
 		t.Fatalf("rows with the key: %+v, want c's only", rs)
 	}
-	if _, err := db.Exec(`DELETE FROM ` + defaultTable); err != nil {
+	// c done too: the key is kept, then no more.
+	if _, err := db.Exec(`DELETE FROM ` + deliveries); err != nil {
+		t.Fatal(err)
+	}
+	publish(t, q, "kept", Dedup("k"))
+	if rs := keyed(); len(rs) != 0 {
+		t.Fatalf("rows with the key while it is kept: %+v", rs)
+	}
+	if _, err := db.Exec(`DELETE FROM ` + keysTable); err != nil {
 		t.Fatal(err)
 	}
 	publish(t, q, "free", Dedup("k"))
@@ -334,7 +361,8 @@ func TestDedupConcurrent(t *testing.T) {
 	db := openDB(t)
 	db.SetMaxOpenConns(64)
 	q := newQueue(t, db, "jobs")
-	b := newQueue(t, db, "broadcast", Subscriptions("x", "y"))
+	b := newQueue(t, db, "broadcast")
+	subscribe(t, b, "x", "y")
 	var wg sync.WaitGroup
 	for i := range 64 {
 		wg.Go(func() {
@@ -358,7 +386,7 @@ func TestDedupConcurrent(t *testing.T) {
 		{"jobs", "dedup_key LIKE 'own %'", 64},
 		{"broadcast", "dedup_key LIKE 'own %'", 128},
 	} {
-		if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE queue = ? AND `+c.key, c.queue); n != c.want {
+		if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE queue = ? AND `+c.key, c.queue); n != c.want {
 			t.Errorf("%s, %s: %d rows, want %d", c.queue, c.key, n, c.want)
 		}
 	}
@@ -368,7 +396,8 @@ func TestDedupConcurrent(t *testing.T) {
 // that says where large data goes.
 func TestBodyLimit(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "jobs", Subscriptions("a", "b"))
+	q := newQueue(t, db, "jobs")
+	subscribe(t, q, "a", "b")
 	ctx := t.Context()
 	body := bytes.Repeat([]byte{7}, 1<<20)
 	if err := q.Publish(ctx, body); err != nil {
@@ -411,20 +440,22 @@ func TestBodyLimit(t *testing.T) {
 	// With a key, the statement reads the table it writes, and SQLite puts
 	// the rows aside before it writes them: 8 MiB here, more than SQLite
 	// keeps in memory for that.
-	wide := newQueue(t, db, "wide", Subscriptions(names("s", 8)...))
+	wide := newQueue(t, db, "wide")
+	subscribe(t, wide, names("s", 8)...)
 	start := time.Now()
 	if err := wide.Publish(ctx, body, Dedup("k")); err != nil {
 		t.Fatalf("1 MiB with a key to 8 subscriptions: %v", err)
 	}
 	t.Logf("1 MiB with a key to 8 subscriptions in %v", time.Since(start))
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE queue = 'wide' AND length(body) = ?`, 1<<20); n != 8 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE queue = 'wide' AND length(body) = ?`, 1<<20); n != 8 {
 		t.Fatalf("%d rows of 1 MiB, want 8", n)
 	}
 }
 
 // A temporary table with the name of a table of the queue, on the
-// connection a message is published with, does not get the message, nor
-// does it give the subscriptions: the queue is in the database file.
+// connection a message is published with, does not get the message or its
+// deliveries, nor does it give the subscriptions or a key kept: the queue
+// is in the database file.
 func TestTempTable(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
@@ -434,8 +465,11 @@ func TestTempTable(t *testing.T) {
 	}
 	defer c.Close()
 	for _, s := range []string{
-		`CREATE TEMP TABLE ` + defaultTable + ` (id INTEGER PRIMARY KEY AUTOINCREMENT, queue, sub, state, run_at,
-			attempt DEFAULT 0, token DEFAULT 0, body, dedup_key, error, published_at, dead_at)`,
+		`CREATE TEMP TABLE ` + defaultTable + ` (id INTEGER PRIMARY KEY AUTOINCREMENT, queue, run_at, body,
+			dedup_key, key_freed DEFAULT 0, nonce, published_at)`,
+		`CREATE TEMP TABLE ` + deliveries + ` (msg, sub, queue, state, run_at, attempt, token, error, dead_at, dead_attempt)`,
+		`CREATE TEMP TABLE ` + keysTable + ` (queue, dedup_key, freed_at)`,
+		`INSERT INTO temp.` + keysTable + ` VALUES ('jobs', 'k', 9e15)`,
 		`CREATE TEMP TABLE ` + defaultTable + `_subs (queue, sub, declared_at)`,
 		`INSERT INTO temp.` + defaultTable + `_subs VALUES ('jobs', 'shadow', 0)`,
 	} {
@@ -460,6 +494,9 @@ func TestTempTable(t *testing.T) {
 	var n int
 	if err := c.QueryRowContext(t.Context(), `SELECT count(*) FROM temp.`+defaultTable).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("the temporary table has %d rows, %v", n, err)
+	}
+	if err := c.QueryRowContext(t.Context(), `SELECT count(*) FROM temp.`+deliveries).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the temporary table of deliveries has %d rows, %v", n, err)
 	}
 }
 
@@ -514,7 +551,7 @@ func TestOthersLeave(t *testing.T) {
 	if cut.Load() == 0 {
 		t.Fatal("no write was cut short: the test tried nothing")
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != publishers*each && !t.Failed() {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)); n != publishers*each && !t.Failed() {
 		t.Fatalf("%d messages, want %d", n, publishers*each)
 	}
 }

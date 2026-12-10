@@ -41,10 +41,6 @@ func TestNew(t *testing.T) {
 		{"q", []Option{Table(`x"; DROP TABLE y; --`)}},
 		{"q", []Option{Table("1abc")}},
 		{"q", []Option{Table("sqlite_q")}},
-		{"q", []Option{Subscriptions("")}},
-		{"q", []Option{Subscriptions("a", "b", "a")}},
-		{"q", []Option{Subscriptions("a"), Subscriptions("a")}},
-		{"q", []Option{Subscriptions(names("s", 65)...)}},
 	} {
 		if _, err := New(ctx, db, c.name, c.opts...); err == nil {
 			t.Errorf("New(%q) with bad options: no error", c.name)
@@ -80,7 +76,8 @@ func TestNew(t *testing.T) {
 	// messages and subscriptions there.
 	newQueue(t, db, "a")
 	a := newQueue(t, db, "a")
-	m := newQueue(t, db, "a", Table("mine"), Subscriptions("x"))
+	m := newQueue(t, db, "a", Table("mine"))
+	subscribe(t, m, "x")
 	publish(t, a, "for a")
 	publish(t, m, "for mine")
 	if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 1 || string(rs[0].body) != "for a" || rs[0].sub != "" {
@@ -100,7 +97,8 @@ func TestNew(t *testing.T) {
 func TestSubscriptions(t *testing.T) {
 	db := openDB(t)
 	before := time.Now()
-	q := newQueue(t, db, "orders", Subscriptions("email", "billing"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "email", "billing")
 	after := time.Now()
 	if s := subsOf(t, db, defaultTable, "orders"); !slices.Equal(s, []string{"billing", "email"}) {
 		t.Fatalf("subscriptions: %q", s)
@@ -119,25 +117,25 @@ func TestSubscriptions(t *testing.T) {
 	}
 	publish(t, q, "first")
 	rs := rowsOf(t, db, defaultTable, "queue = 'orders'")
-	if len(rs) != 2 || rs[0].sub != "billing" || rs[1].sub != "email" || rs[0].id == rs[1].id ||
+	if len(rs) != 2 || rs[0].sub != "billing" || rs[1].sub != "email" || rs[0].id != rs[1].id ||
 		string(rs[0].body) != "first" || string(rs[1].body) != "first" || rs[0].publishedAt != rs[1].publishedAt {
 		t.Fatalf("the rows of the first message: %+v", rs)
 	}
 	// A process that only publishes declares nothing, and its messages go
 	// to the subscriptions in the database.
 	publish(t, newQueue(t, db, "orders"), "second")
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE CAST(body AS TEXT) = 'second' AND sub IN ('email', 'billing')`); n != 2 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE CAST(body AS TEXT) = 'second' AND sub IN ('email', 'billing')`); n != 2 {
 		t.Fatalf("the second message has %d rows, want 2", n)
 	}
 	// Declared again, a subscription stays as it was.
 	time.Sleep(2 * time.Millisecond)
-	newQueue(t, db, "orders", Subscriptions("email"))
+	subscribe(t, newQueue(t, db, "orders"), "email")
 	if declared("email") != at {
 		t.Fatal("declared again, the subscription was declared anew")
 	}
 	// A subscription declared later gets what is published after.
-	newQueue(t, db, "orders", Subscriptions("audit"))
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'audit'`); n != 0 {
+	subscribe(t, newQueue(t, db, "orders"), "audit")
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'audit'`); n != 0 {
 		t.Fatalf("audit has %d messages from before it was declared", n)
 	}
 	publish(t, q, "third")
@@ -151,60 +149,61 @@ func TestSubscriptions(t *testing.T) {
 	}
 }
 
-// A queue has at most 64 subscriptions. A New that would make more fails
-// and declares none of its own.
 // Unsubscribe removes a subscription and its messages at once, those dead
 // too. A message with a key keeps it for 24 hours.
 func TestUnsubscribe(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 2 }))
+	q := newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 2 }))
+	subscribe(t, q, "a", "b")
 	for i := range 5 {
 		publish(t, q, fmt.Sprint(i))
 	}
 	publish(t, q, "keyed", Dedup("k"))
 	put(t, db, "orders", "a", stateDead, time.Now(), "")
 	put(t, db, "orders", "a", stateDead, time.Now(), "dead and keyed")
+	a := subOf(t, q, "a").(*Subscription)
 	start := time.Now()
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := a.Unsubscribe(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if subs := subsOf(t, db, defaultTable, "orders"); fmt.Sprint(subs) != "[b]" {
 		t.Fatalf("subscriptions %v, want [b]", subs)
 	}
-	rs := rowsOf(t, db, defaultTable, "sub = 'a'")
-	if len(rs) != 2 {
-		t.Fatalf("a has %+v, want the two messages with a key kept for it", rs)
+	if rs := rowsOf(t, db, defaultTable, "sub = 'a'"); len(rs) != 0 {
+		t.Fatalf("a has %+v, want nothing", rs)
 	}
-	for _, r := range rs {
-		kept(t, db, start.Add(24*time.Hour), r.id)
+	// The key of a message only a had is kept, and that of one b has
+	// still is b's.
+	kept(t, db, "orders", start, "dead and keyed")
+	if rs := rowsOf(t, db, defaultTable, "dedup_key = 'k'"); len(rs) != 1 || rs[0].sub != "b" {
+		t.Fatalf("deliveries with the key k: %+v, want b's", rs)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'b' AND state = 0`); n != 6 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'b' AND state = 0`); n != 6 {
 		t.Fatalf("b has %d messages waiting, want 6", n)
 	}
 	publish(t, q, "after")
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'a'`); n != 2 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'a'`); n != 0 {
 		t.Fatalf("a got a message once removed: %d rows", n)
 	}
-	if err := q.Consume(t.Context(), func(context.Context, *Message) error { return nil }, Sub("a")); err == nil || !strings.Contains(err.Error(), `"a"`) {
+	if err := a.Consume(t.Context(), func(context.Context, *Message) error { return nil }); err == nil || !strings.Contains(err.Error(), `"a"`) {
 		t.Fatalf("Consume of a removed subscription: %v", err)
 	}
-	// A program may remove an old subscription each time it starts.
-	for _, name := range []string{"a", "c"} {
-		if err := q.Unsubscribe(t.Context(), name); err != nil {
-			t.Errorf("Unsubscribe(%q) of a subscription the queue does not have: %v", name, err)
-		}
+	// Unsubscribe again leaves the queue as it is.
+	if err := a.Unsubscribe(t.Context()); err != nil {
+		t.Errorf("Unsubscribe of a subscription removed: %v", err)
 	}
-	if err := q.Unsubscribe(t.Context(), ""); err == nil {
-		t.Error(`Unsubscribe(""): no error`)
+	if subs := subsOf(t, db, defaultTable, "orders"); fmt.Sprint(subs) != "[b]" {
+		t.Fatalf("subscriptions %v, want [b]", subs)
 	}
 }
 
 // A Consume of a subscription that runs as Unsubscribe removes it ends,
-// with Dead too, and says why: the subscription has nothing to hand out,
+// with ConsumeDead too, and says why: the subscription has nothing to hand out,
 // and gets nothing. A Consume of another subscription goes on.
 func TestUnsubscribeEndsConsume(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b")
 	fast := timed(func(t *timing) { t.poll = 10 * time.Millisecond })
 	got := make(chan string, 10)
 	h := func(sub string) func(context.Context, *Message) error {
@@ -216,19 +215,19 @@ func TestUnsubscribeEndsConsume(t *testing.T) {
 	// Each runs once it handled a message.
 	publish(t, q, "first")
 	put(t, db, "orders", "a", stateDead, time.Now(), "")
-	live := consume(t, q, h("a"), Sub("a"), fast)
-	dead := consume(t, q, h("dead a"), Sub("a"), Dead(), fast)
-	other := consume(t, q, h("b"), Sub("b"), fast)
+	live := consume(t, subOf(t, q, "a"), h("a"), fast)
+	dead := consumeDead(t, subOf(t, q, "a"), h("dead a"), fast)
+	other := consume(t, subOf(t, q, "b"), h("b"), fast)
 	want := map[string]bool{"a first": true, "dead a *": true, "b first": true}
 	for range want {
 		if s := recv(t, got, "a message"); !want[s] {
 			t.Fatalf("handled %q", s)
 		}
 	}
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
 		t.Fatal(err)
 	}
-	for name, r := range map[string]*running{"Consume": live, "Consume with Dead": dead} {
+	for name, r := range map[string]*running{"Consume": live, "ConsumeDead": dead} {
 		if err := r.wait(t, 5*time.Second); err == nil || !strings.Contains(err.Error(), `subscription "a"`) || !strings.Contains(err.Error(), "removed") {
 			t.Errorf("%s of a subscription removed: %v, want why", name, err)
 		}
@@ -247,24 +246,26 @@ func TestUnsubscribeEndsConsume(t *testing.T) {
 // its messages, also when it was busy as it happened.
 func TestRedeclareEndsConsume(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a")
 	fast := timed(func(t *timing) { t.poll = 10 * time.Millisecond })
 	got := make(chan string, 10)
 	running, release := make(chan struct{}), make(chan struct{})
-	r := consume(t, q, func(_ context.Context, m *Message) error {
+	r := consume(t, subOf(t, q, "a"), func(_ context.Context, m *Message) error {
 		got <- string(m.Body)
 		if string(m.Body) == "first" {
 			close(running)
 			<-release
 		}
 		return nil
-	}, Sub("a"), Workers(1), fast)
+	}, Workers(1), fast)
 	publish(t, q, "first")
 	<-running
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
 		t.Fatal(err)
 	}
-	q = newQueue(t, db, "orders", Subscriptions("a"))
+	q = newQueue(t, db, "orders")
+	subscribe(t, q, "a")
 	publish(t, q, "second")
 	close(release)
 	if err := r.wait(t, 5*time.Second); err == nil || !strings.Contains(err.Error(), `subscription "a"`) || !strings.Contains(err.Error(), "removed") {
@@ -290,18 +291,19 @@ func TestUnsubscribeStops(t *testing.T) {
 	for _, c := range []struct {
 		name, trigger string
 	}{
-		{"in a batch", `BEFORE UPDATE ON ` + defaultTable},
+		{"in a batch", `BEFORE DELETE ON ` + deliveries},
 		{"as the declaration goes", `BEFORE DELETE ON ` + defaultTable + `_subs`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db := openDB(t)
-			q := newQueue(t, db, "orders", Subscriptions("a"))
+			q := newQueue(t, db, "orders")
+			subscribe(t, q, "a")
 			publish(t, q, "keyed", Dedup("k"))
 			publish(t, q, "plain")
 			if _, err := db.Exec(`CREATE TRIGGER stop ` + c.trigger + ` BEGIN SELECT RAISE(ABORT, 'stopped'); END`); err != nil {
 				t.Fatal(err)
 			}
-			if err := q.Unsubscribe(t.Context(), "a"); err == nil || !strings.Contains(err.Error(), "stopped") {
+			if err := unsubscribe(t.Context(), q, "a"); err == nil || !strings.Contains(err.Error(), "stopped") {
 				t.Fatalf("Unsubscribe that stops: %v", err)
 			}
 			if subs := subsOf(t, db, defaultTable, "orders"); fmt.Sprint(subs) != "[a]" {
@@ -310,17 +312,16 @@ func TestUnsubscribeStops(t *testing.T) {
 			if _, err := db.Exec(`DROP TRIGGER stop`); err != nil {
 				t.Fatal(err)
 			}
-			if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+			if err := unsubscribe(t.Context(), q, "a"); err != nil {
 				t.Fatal(err)
 			}
 			if subs := subsOf(t, db, defaultTable, "orders"); len(subs) != 0 {
 				t.Fatalf("subscriptions %v, want none", subs)
 			}
-			rs := rowsOf(t, db, defaultTable, "1")
-			if len(rs) != 1 || rs[0].key.String != "k" {
-				t.Fatalf("rows %+v, want what is kept for the key", rs)
+			if rs := rowsOf(t, db, defaultTable, "1"); len(rs) != 0 {
+				t.Fatalf("rows %+v, want none", rs)
 			}
-			kept(t, db, time.Now().Add(24*time.Hour), rs[0].id)
+			kept(t, db, "orders", time.Now(), "k")
 		})
 	}
 }
@@ -330,7 +331,8 @@ func TestUnsubscribeStops(t *testing.T) {
 // transaction.
 func TestUnsubscribePublished(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 2 }))
+	q := newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 2 }))
+	subscribe(t, q, "a", "b")
 	publish(t, q, "x")
 	var calls int
 	undeclareHook = func() {
@@ -344,16 +346,16 @@ func TestUnsubscribePublished(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { undeclareHook = nil })
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 {
 		t.Fatalf("the declaration was removed on try %d, want 3", calls)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'a'`); n != 0 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'a'`); n != 0 {
 		t.Fatalf("a has %d rows left", n)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'b'`); n != 6 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'b'`); n != 6 {
 		t.Fatalf("b has %d messages, want 6", n)
 	}
 }
@@ -363,7 +365,8 @@ func TestUnsubscribePublished(t *testing.T) {
 // its messages alone.
 func TestUnsubscribeTwice(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b")
 	publish(t, q, "old")
 	var calls atomic.Int32
 	paused, goOn := make(chan struct{}), make(chan struct{})
@@ -376,13 +379,14 @@ func TestUnsubscribeTwice(t *testing.T) {
 	}
 	t.Cleanup(func() { undeclareHook = nil })
 	t.Cleanup(resume)
+	a := subOf(t, q, "a").(*Subscription)
 	first := make(chan error, 1)
-	go func() { first <- q.Unsubscribe(t.Context(), "a") }()
+	go func() { first <- a.Unsubscribe(t.Context()) }()
 	recv(t, paused, "the first Unsubscribe removes the messages")
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
 		t.Fatal(err)
 	}
-	newQueue(t, db, "orders", Subscriptions("a"))
+	subscribe(t, newQueue(t, db, "orders"), "a")
 	publish(t, q, "new", Dedup("k"))
 	resume()
 	if err := recv(t, first, "the first Unsubscribe ends"); err != nil {
@@ -396,16 +400,21 @@ func TestUnsubscribeTwice(t *testing.T) {
 	}
 }
 
-// Unsubscribe of a subscription the queue does not have, and that has no
-// messages, writes nothing: it does not wait for the write lock.
-func TestUnsubscribeUnknown(t *testing.T) {
+// Unsubscribe of a subscription removed already writes nothing: it does
+// not wait for the write lock.
+func TestUnsubscribeRemoved(t *testing.T) {
 	db := openDB(t, "_pragma=busy_timeout(50)")
-	q := newQueue(t, db, "orders", Subscriptions("a"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b")
+	a := subOf(t, q, "a").(*Subscription)
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
+		t.Fatal(err)
+	}
 	q.cl.wait()
-	put(t, db, "orders", "gone", stateDone, time.Now().Add(-time.Minute), "k")
+	freeKey(t, db, "orders", "k", time.Now())
 	holdLock(t, db, time.Second)
-	if err := q.Unsubscribe(t.Context(), "gone"); err != nil {
-		t.Fatalf("Unsubscribe of a subscription the queue does not have: %v", err)
+	if err := a.Unsubscribe(t.Context()); err != nil {
+		t.Fatalf("Unsubscribe of a subscription removed: %v", err)
 	}
 }
 
@@ -417,12 +426,12 @@ func TestUnsubscribeAfterDeclared(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "orders")
 	for range 20 {
-		newQueue(t, db, "orders", Subscriptions("a"))
+		subscribe(t, newQueue(t, db, "orders"), "a")
 		var at int64
 		if err := db.QueryRow(`UPDATE ` + defaultTable + `_subs SET declared_at = ` + nowMS + ` RETURNING declared_at`).Scan(&at); err != nil {
 			t.Fatal(err)
 		}
-		if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+		if err := unsubscribe(t.Context(), q, "a"); err != nil {
 			t.Fatal(err)
 		}
 		if now := time.Now().UnixMilli(); now <= at {
@@ -435,18 +444,19 @@ func TestUnsubscribeAfterDeclared(t *testing.T) {
 // published before.
 func TestRedeclare(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b")
 	publish(t, q, "old")
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
 		t.Fatal(err)
 	}
-	newQueue(t, db, "orders", Subscriptions("a"))
+	subscribe(t, newQueue(t, db, "orders"), "a")
 	publish(t, q, "new")
 	got := make(chan string, 2)
-	consume(t, q, func(ctx context.Context, m *Message) error {
+	consume(t, subOf(t, q, "a"), func(ctx context.Context, m *Message) error {
 		got <- string(m.Body)
 		return nil
-	}, Sub("a"))
+	})
 	if b := recv(t, got, "a message of a"); b != "new" {
 		t.Fatalf("a got %q, want new", b)
 	}
@@ -457,54 +467,51 @@ func TestRedeclare(t *testing.T) {
 	}
 }
 
-// Messages of a subscription that is not declared, which only a write from
-// outside the queue leaves, keep New from declaring it: it would hand them
-// out. Unsubscribe removes them.
+// Messages of a subscription the queue does not have, which only a write
+// from outside the queue leaves, keep Subscribe from making it: it would
+// hand them out.
 func TestDeclareLeftRows(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "orders")
 	left := put(t, db, "orders", "a", stateWaiting, time.Now(), "")
-	if _, err := New(t.Context(), db, "orders", Subscriptions("b", "a")); err == nil || !strings.Contains(err.Error(), "Unsubscribe") {
-		t.Fatalf("New with messages left of a: %v", err)
+	if _, err := q.Subscribe(t.Context(), "a"); err == nil || !strings.Contains(err.Error(), "outside the queue") {
+		t.Fatalf("Subscribe with messages left of a: %v", err)
 	}
 	if subs := subsOf(t, db, defaultTable, "orders"); len(subs) != 0 {
 		t.Fatalf("subscriptions %v, want none", subs)
 	}
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if _, err := db.Exec(`DELETE FROM ` + deliveries + ` WHERE sub = 'a'`); err != nil {
 		t.Fatal(err)
 	}
 	gone(t, db, left)
-	newQueue(t, db, "orders", Subscriptions("b", "a"))
+	subscribe(t, q, "a")
 }
 
 func TestSubscriptionLimit(t *testing.T) {
 	db := openDB(t)
-	newQueue(t, db, "full", Subscriptions(names("s", 64)...))
-	if _, err := New(t.Context(), db, "full", Subscriptions("one more")); err == nil || !strings.Contains(err.Error(), "64") {
+	subscribe(t, newQueue(t, db, "full"), names("s", 64)...)
+	if _, err := newQueue(t, db, "full").Subscribe(t.Context(), "one more"); err == nil || !strings.Contains(err.Error(), "64") {
 		t.Fatalf("the 65th subscription: %v", err)
 	}
 	if s := subsOf(t, db, defaultTable, "full"); len(s) != 64 || slices.Contains(s, "one more") {
 		t.Fatalf("%d subscriptions after the 65th was refused", len(s))
 	}
 	// Those that are there already count once.
-	newQueue(t, db, "full", Subscriptions(names("s", 64)...))
+	subscribe(t, newQueue(t, db, "full"), names("s", 64)...)
 
-	newQueue(t, db, "some", Subscriptions(names("s", 60)...))
-	more := append(names("s", 2), names("t", 5)...)
-	if _, err := New(t.Context(), db, "some", Subscriptions(more...)); err == nil {
-		t.Fatal("60 and 5 more: no error")
-	}
-	if s := subsOf(t, db, defaultTable, "some"); len(s) != 60 {
-		t.Fatalf("%d subscriptions after a New that would make 65", len(s))
-	}
-	newQueue(t, db, "some", Subscriptions(names("t", 4)...))
+	subscribe(t, newQueue(t, db, "some"), names("s", 60)...)
+	some := newQueue(t, db, "some")
+	subscribe(t, some, names("t", 4)...)
 	if s := subsOf(t, db, defaultTable, "some"); len(s) != 64 {
 		t.Fatalf("%d subscriptions, want 64", len(s))
 	}
+	if _, err := some.Subscribe(t.Context(), "t4"); err == nil {
+		t.Fatal("the 65th subscription: no error")
+	}
 }
 
-// Processes that declare subscriptions of one queue at once keep to the
-// limit: each New declares all its names or none.
+// Processes that make subscriptions of one queue at once keep to the
+// limit.
 func TestSubscriptionLimitConcurrent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	newQueue(t, openPath(t, path), "q") // the tables
@@ -513,13 +520,19 @@ func TestSubscriptionLimitConcurrent(t *testing.T) {
 	for i := range errs {
 		db := openPath(t, path)
 		wg.Go(func() {
-			_, errs[i] = New(t.Context(), db, "q", Subscriptions(names(fmt.Sprint("g", i, "-"), 10)...))
+			q, err := New(t.Context(), db, "q")
+			for _, n := range names(fmt.Sprint("g", i, "-"), 10) {
+				if err != nil {
+					break
+				}
+				_, err = q.Subscribe(t.Context(), n)
+			}
+			errs[i] = err
 		})
 	}
 	wg.Wait()
 	db := openPath(t, path)
 	subs := subsOf(t, db, defaultTable, "q")
-	ok := 0
 	for i, err := range errs {
 		mine := 0
 		for _, s := range subs {
@@ -529,21 +542,21 @@ func TestSubscriptionLimitConcurrent(t *testing.T) {
 		}
 		switch {
 		case err == nil && mine == 10:
-			ok++
-		case err != nil && mine == 0 && strings.Contains(err.Error(), "64"):
+		case err != nil && mine < 10 && strings.Contains(err.Error(), "64"):
 		default:
-			t.Errorf("New %d: %v, with %d of its subscriptions declared", i, err, mine)
+			t.Errorf("process %d: %v, with %d of its subscriptions made", i, err, mine)
 		}
 	}
-	if ok != 6 || len(subs) != 60 {
-		t.Fatalf("%d of the New calls declared theirs, %d subscriptions: want 6 and 60", ok, len(subs))
+	if len(subs) != 64 {
+		t.Fatalf("%d subscriptions, want 64", len(subs))
 	}
 }
 
-// The first time a queue gets named subscriptions, the messages of its
-// default subscription that are not handled yet go to each of them, the
-// dead ones too: a process that only publishes may start before the one
-// that declares them.
+// The first time a queue gets a named subscription, the messages of its
+// default subscription that are not handled yet go to it, the dead ones
+// too: a process that only publishes may start before the one that makes
+// it. Each keeps its ID: the message is the same. A subscription made after
+// gets none of them.
 func TestSubscriptionsTakeOver(t *testing.T) {
 	db := openDB(t)
 	p := newQueue(t, db, "orders")
@@ -551,51 +564,43 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 	publish(t, p, "b", Delay(time.Hour))
 	publish(t, p, "c", Dedup("k"))
 	// As a handler of the default subscription would leave them: one
-	// taken and tried before, one done and kept for its key, one dead and
-	// tried twice by a handler of dead messages, one dead and held for
-	// one.
-	if _, err := db.Exec(`INSERT INTO ` + defaultTable + ` (queue, sub, state, run_at, attempt, token, body, error, published_at)
-		VALUES ('orders', '', 1, 9999999999999, 3, 42, CAST('taken' AS BLOB), 'failed', 1)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO ` + defaultTable + ` (queue, sub, state, run_at, attempt, body, dedup_key, published_at)
-		VALUES ('orders', '', 2, 9999999999999, 1, x'', 'done', 1)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO ` + defaultTable + ` (queue, sub, state, run_at, attempt, token, body, error, published_at, dead_at, dead_attempt)
-		VALUES ('orders', '', 3, 5000, 20, 43, CAST('dead' AS BLOB), 'boom', 1, 4000, 2),
-			('orders', '', 4, 9999999999999, 20, 44, CAST('held' AS BLOB), 'bad', 1, 3000, 1)`); err != nil {
-		t.Fatal(err)
-	}
+	// taken and tried before, one dead and tried twice by a handler of
+	// dead messages, one dead and held for one. And a key kept after its
+	// message was handled.
+	add(t, db, delivery{queue: "orders", state: stateTaken, runAt: 9999999999999, attempt: 3, token: 42, body: []byte("taken"), err: "failed", publishedAt: 1})
+	freeKey(t, db, "orders", "done", time.Now())
+	add(t, db, delivery{queue: "orders", state: stateDead, runAt: 5000, attempt: 20, token: 43, body: []byte("dead"), err: "boom", publishedAt: 1, deadAt: 4000, deadAttempt: 2})
+	add(t, db, delivery{queue: "orders", state: stateDeadHeld, runAt: 9999999999999, attempt: 20, token: 44, body: []byte("held"), err: "bad", publishedAt: 1, deadAt: 3000, deadAttempt: 1})
 	before := rowsOf(t, db, defaultTable, "sub = '' AND state IN (0, 1)")
 	dead := rowsOf(t, db, defaultTable, "sub = '' AND state IN (3, 4)")
 	deadRows := map[int64]deadRow{}
 	for _, r := range dead {
 		deadRows[r.id] = deadRowOf(t, db, r.id)
 	}
-	newQueue(t, db, "orders", Subscriptions("email", "billing"))
-	if rs := rowsOf(t, db, defaultTable, "sub = ''"); len(rs) != 1 || rs[0].state != stateDone {
-		t.Fatalf("left in the default subscription: %+v, want the done", rs)
+	subscribe(t, newQueue(t, db, "orders"), "email", "billing")
+	if rs := rowsOf(t, db, defaultTable, "sub = 'billing'"); len(rs) != 0 {
+		t.Fatalf("billing, made after the first subscription, has %+v", rs)
 	}
-	// The row of a subscription made from one of before, by its body: the
-	// rows are made in the order they are handed over, not by the IDs of
-	// before.
+	if rs := rowsOf(t, db, defaultTable, "sub = ''"); len(rs) != 0 {
+		t.Fatalf("left in the default subscription: %+v", rs)
+	}
+	// The delivery of a subscription of a message of before, by its ID.
 	from := func(sub string, rs []row, b row) row {
 		t.Helper()
-		i := slices.IndexFunc(rs, func(r row) bool { return slices.Equal(r.body, b.body) })
+		i := slices.IndexFunc(rs, func(r row) bool { return r.id == b.id })
 		if i < 0 {
-			t.Fatalf("%s has no row from %+v: %+v", sub, b, rs)
+			t.Fatalf("%s has no delivery of %+v: %+v", sub, b, rs)
 		}
 		return rs[i]
 	}
-	for _, sub := range []string{"billing", "email"} {
+	for _, sub := range []string{"email"} {
 		rs := rowsOf(t, db, defaultTable, "sub = ? AND state = 0", sub)
 		if len(rs) != len(before) {
 			t.Fatalf("%s has %d rows waiting, want %d", sub, len(rs), len(before))
 		}
 		for _, b := range before {
 			r := from(sub, rs, b)
-			if r.id <= b.id || r.queue != "orders" || r.state != stateWaiting || r.attempt != 0 || r.err.Valid ||
+			if r.queue != "orders" || r.state != stateWaiting || r.attempt != 0 || r.err.Valid ||
 				!slices.Equal(r.body, b.body) || r.key != b.key || r.publishedAt != b.publishedAt {
 				t.Fatalf("%s: %+v, from %+v", sub, r, b)
 			}
@@ -611,13 +616,17 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 		}
 		for _, b := range dead {
 			r := from(sub, rs, b)
-			if r.id <= b.id || r.state != stateDead || r.attempt != b.attempt || r.err != b.err || !slices.Equal(r.body, b.body) || r.publishedAt != b.publishedAt {
+			if r.state != stateDead || r.attempt != b.attempt || r.err != b.err || !slices.Equal(r.body, b.body) || r.publishedAt != b.publishedAt {
 				t.Fatalf("%s: %+v, from %+v", sub, r, b)
 			}
 			// It keeps when it died and its takes as a dead message, and
 			// one held comes due as its hold ends.
-			d, bd := deadRowOf(t, db, r.id), deadRows[b.id]
-			if d.deadAt != bd.deadAt || d.deadAttempt != bd.deadAttempt {
+			var d deadRow
+			if err := db.QueryRow(`SELECT state, attempt, dead_attempt, run_at, dead_at, coalesce(error, '') FROM `+deliveries+` WHERE msg = ? AND sub = ?`, r.id, sub).
+				Scan(&d.state, &d.attempt, &d.deadAttempt, &d.runAt, &d.deadAt, &d.err); err != nil {
+				t.Fatal(err)
+			}
+			if bd := deadRows[b.id]; d.deadAt != bd.deadAt || d.deadAttempt != bd.deadAttempt {
 				t.Fatalf("%s: %+v, from %+v", sub, d, bd)
 			}
 			if r.runAt != b.runAt {
@@ -625,20 +634,21 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 			}
 		}
 	}
-	// The key goes with the message.
+	// The key goes with the message, and the one kept stays kept.
 	publish(t, p, "c again", Dedup("k"))
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dedup_key = 'k'`); n != 2 {
-		t.Fatalf("%d rows with the key, want 2", n)
+	publish(t, p, "done again", Dedup("done"))
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dedup_key IN ('k', 'done')`); n != 1 {
+		t.Fatalf("%d deliveries with the keys, want that of c", n)
 	}
 	// Only the first time: a subscription declared later gets nothing of
 	// before, and the default subscription gets nothing new.
-	newQueue(t, db, "orders", Subscriptions("audit"))
+	subscribe(t, newQueue(t, db, "orders"), "audit")
 	publish(t, p, "d")
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'audit'`); n != 1 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'audit'`); n != 1 {
 		t.Fatalf("audit has %d rows, want 1", n)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = ''`); n != 1 {
-		t.Fatalf("the default subscription has %d rows, want 1", n)
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = ''`); n != 0 {
+		t.Fatalf("the default subscription has %d rows, want none", n)
 	}
 }
 
@@ -649,10 +659,10 @@ func TestSubscriptionsTakeOverHeld(t *testing.T) {
 		t.Run(fmt.Sprint("dead=", dead), func(t *testing.T) {
 			db := openDB(t)
 			q := newQueue(t, db, "orders")
-			var opts []ConsumeOption
+			run := consume
 			if dead {
 				insertDead(t, db, "orders", "", time.Now(), "x", "")
-				opts = append(opts, Dead())
+				run = consumeDead
 			} else {
 				publish(t, q, "x")
 			}
@@ -663,11 +673,11 @@ func TestSubscriptionsTakeOverHeld(t *testing.T) {
 				<-end
 				return nil
 			}
-			consume(t, q, h, opts...)
+			run(t, q, h)
 			t.Cleanup(free) // before Consume is stopped
 			recv(t, started, "the handler of the default subscription runs")
-			newQueue(t, db, "orders", Subscriptions("a"))
-			consume(t, q, h, append(opts, Sub("a"))...)
+			subscribe(t, newQueue(t, db, "orders"), "a")
+			run(t, subOf(t, q, "a"), h)
 			t.Cleanup(free)
 			select {
 			case id := <-started:
@@ -690,7 +700,7 @@ func onHandOver(t *testing.T, f func()) {
 // orders that are not handled.
 func leftToHandOver(t *testing.T, db *sql.DB) int {
 	t.Helper()
-	return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE queue = 'orders' AND sub = '' AND state IN (0, 1, 3, 4)`)
+	return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE queue = 'orders' AND sub = '' AND state IN (0, 1, 3, 4)`)
 }
 
 // bodiesOf gives the bodies of the messages of a subscription of queue
@@ -723,10 +733,10 @@ func TestSubscriptionsHandOverBatches(t *testing.T) {
 		publish(t, p, b)
 		live = append(live, b)
 	}
-	named := func() int { return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub <> ''`) }
+	named := func() int { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub <> ''`) }
 	var writes []int
 	onHandOver(t, func() { writes = append(writes, named()) })
-	newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 4 }))
+	subscribe(t, newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 4 })), "a", "b")
 	handOverHook.Store(nil)
 	writes = append(writes, named())
 	if writes[0] != 0 {
@@ -737,13 +747,16 @@ func TestSubscriptionsHandOverBatches(t *testing.T) {
 			t.Fatalf("a write handed over %d rows, more than a batch of 4: %v", d, writes)
 		}
 	}
-	if n, want := writes[len(writes)-1], 2*(len(live)+len(dead)); n != want {
+	if n, want := writes[len(writes)-1], len(live)+len(dead); n != want {
 		t.Fatalf("handed over %d rows, want %d", n, want)
 	}
 	if n := leftToHandOver(t, db); n != 0 {
 		t.Fatalf("%d left in the default subscription", n)
 	}
-	for _, sub := range []string{"a", "b"} {
+	if rs := rowsOf(t, db, defaultTable, "sub = 'b'"); len(rs) != 0 {
+		t.Fatalf("b, made after the first subscription, has %+v", rs)
+	}
+	for _, sub := range []string{"a"} {
 		var gotLive, gotDead []string
 		for _, r := range rowsOf(t, db, defaultTable, "sub = ?", sub) {
 			if r.state == stateDead {
@@ -773,12 +786,12 @@ func TestSubscriptionsHandOverStopped(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	onHandOver(t, func() {
-		if count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub <> ''`) > 0 {
+		if count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub <> ''`) > 0 {
 			cancel()
 		}
 	})
-	if _, err := New(ctx, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 4 })); !errors.Is(err, context.Canceled) {
-		t.Fatalf("New: %v, want it stopped", err)
+	if _, err := newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 4 })).Subscribe(ctx, "a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Subscribe: %v, want it stopped", err)
 	}
 	handOverHook.Store(nil)
 	if n := leftToHandOver(t, db); n == 0 || n == len(want) {
@@ -796,10 +809,50 @@ func TestSubscriptionsHandOverStopped(t *testing.T) {
 	if n := leftToHandOver(t, db); n != 0 {
 		t.Fatalf("%d left in the default subscription after a round", n)
 	}
-	for _, sub := range []string{"a", "b"} {
-		if got := bodiesOf(t, db, sub); !slices.Equal(got, want) {
-			t.Fatalf("%s has %q, want %q", sub, got, want)
+	if got := bodiesOf(t, db, "a"); !slices.Equal(got, want) {
+		t.Fatalf("a has %q, want %q", got, want)
+	}
+}
+
+// The messages of the default subscription go to the first named
+// subscription only, also when another is made while the handover is not
+// done: the later one gets what is published after it, none of them.
+func TestLaterSubscriptionGetsNoHandOver(t *testing.T) {
+	db := openDB(t)
+	p := newQueue(t, db, "orders")
+	var want []string
+	for i := range 9 {
+		b := fmt.Sprint(i)
+		publish(t, p, b)
+		want = append(want, b)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	onHandOver(t, func() {
+		if count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub <> ''`) > 0 {
+			cancel()
 		}
+	})
+	q := newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 4 }))
+	if _, err := q.Subscribe(ctx, "a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Subscribe: %v, want it stopped", err)
+	}
+	handOverHook.Store(nil)
+	if n := leftToHandOver(t, db); n == 0 || n == len(want) {
+		t.Fatalf("%d of %d messages left in the default subscription, want some", n, len(want))
+	}
+	subscribe(t, q, "b")
+	publish(t, p, "after")
+	want = append(want, "after")
+	slices.Sort(want)
+	if n := leftToHandOver(t, db); n != 0 {
+		t.Fatalf("%d left in the default subscription", n)
+	}
+	if got := bodiesOf(t, db, "a"); !slices.Equal(got, want) {
+		t.Fatalf("a has %q, want %q", got, want)
+	}
+	if got := bodiesOf(t, db, "b"); !slices.Equal(got, []string{"after"}) {
+		t.Fatalf("b has %q, want only what was published after it", got)
 	}
 }
 
@@ -821,7 +874,7 @@ func TestSubscriptionsHandOverPublish(t *testing.T) {
 		publish(t, p, b)
 		want = append(want, b)
 	})
-	newQueue(t, db, "orders", Subscriptions("a", "b"), limited(func(l *limits) { l.batch = 4 }))
+	subscribe(t, newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 4 })), "a")
 	handOverHook.Store(nil)
 	if n < 3 {
 		t.Fatalf("published during %d batches, want more", n)
@@ -830,10 +883,8 @@ func TestSubscriptionsHandOverPublish(t *testing.T) {
 		t.Fatalf("%d left in the default subscription", n)
 	}
 	slices.Sort(want)
-	for _, sub := range []string{"a", "b"} {
-		if got := bodiesOf(t, db, sub); !slices.Equal(got, want) {
-			t.Fatalf("%s has %q, want %q", sub, got, want)
-		}
+	if got := bodiesOf(t, db, "a"); !slices.Equal(got, want) {
+		t.Fatalf("a has %q, want %q", got, want)
 	}
 }
 
@@ -868,7 +919,7 @@ func TestSubscriptionsHandOverConsume(t *testing.T) {
 			time.Sleep(300 * time.Millisecond)
 		})
 	})
-	newQueue(t, db, "orders", Subscriptions("a"))
+	subscribe(t, newQueue(t, db, "orders"), "a")
 	select {
 	case b := <-ran:
 		t.Fatalf("the default subscription ran %q once the queue had subscriptions", b)
@@ -898,7 +949,7 @@ func TestDefaultTakesNothingWithSubscriptions(t *testing.T) {
 			} else {
 				publish(t, q, "x")
 			}
-			c := &consumer{q: q, cfg: consumeConfig{dead: dead, maxAttempts: defaultMaxAttempts, t: defaultTiming()}, sql: q.consumeSQL(dead), notes: newNotifier(nil, errorEvery)}
+			c := &consumer{q: q, s: q.def, cfg: consumeConfig{dead: dead, maxAttempts: defaultMaxAttempts, t: defaultTiming()}, sql: q.consumeSQL(dead), notes: newNotifier(nil, errorEvery)}
 			if until, err := c.next(t.Context()); err != nil || !until.IsZero() {
 				t.Fatalf("next: %v, %v, want a message due", until, err)
 			}
@@ -939,13 +990,13 @@ func TestDefaultConsumeEndsWithSubscriptions(t *testing.T) {
 			// returns the error of its start, not that of its end.
 			publish(t, q, "first")
 			eventually(t, 5*time.Second, "the first message is handled", func() bool {
-				return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+				return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 			})
 			if busy {
 				publish(t, q, "m")
 				recv(t, b.started, "the handler runs")
 			}
-			newQueue(t, db, "orders", Subscriptions("a"))
+			subscribe(t, newQueue(t, db, "orders"), "a")
 			err := r.wait(t, 5*time.Second)
 			if b.running.Load() {
 				t.Fatal("Consume returned while its handler ran")
@@ -967,26 +1018,27 @@ func TestDefaultConsumeEndsWithSubscriptions(t *testing.T) {
 // still sees its subscription removed, and returns.
 func TestUnsubscribeEndsConsumeWritingResult(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a")
 	publish(t, q, "m")
 	started, release := make(chan struct{}), make(chan struct{})
-	r := consume(t, q, func(context.Context, *Message) error {
+	r := consume(t, subOf(t, q, "a"), func(context.Context, *Message) error {
 		close(started)
 		<-release
 		return RetryIn(time.Hour)
-	}, Sub("a"), Workers(1), timed(func(t *timing) {
+	}, Workers(1), timed(func(t *timing) {
 		t.poll, t.shutdown, t.cancelled = 20*time.Millisecond, 50*time.Millisecond, 50*time.Millisecond
 		shortRetry(t)
 	}))
 	recv(t, started, "the handler runs")
 	// The result of RetryIn gives the take back, and changes attempt: this
 	// makes that write fail as long as it is tried, and no other.
-	if _, err := db.Exec(`CREATE TRIGGER no_again BEFORE UPDATE OF attempt ON ` + defaultTable + ` BEGIN SELECT * FROM missing; END`); err != nil {
+	if _, err := db.Exec(`CREATE TRIGGER no_again BEFORE UPDATE OF attempt ON ` + deliveries + ` BEGIN SELECT * FROM missing; END`); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
 	time.Sleep(100 * time.Millisecond) // the result fails
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.wait(t, 5*time.Second); !errors.Is(err, errRemoved) {

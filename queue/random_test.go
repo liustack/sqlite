@@ -377,19 +377,17 @@ func (r *randomRun) notWrittenOf(rn *runner) func(error) {
 
 // start starts a Consume of sub with the handler h.
 func (r *randomRun) start(sub string, dead bool, h func(context.Context, *Message, *runner) error, opts ...ConsumeOption) *runner {
-	if sub != "" {
-		opts = append(opts, Sub(sub))
-	}
+	s := subOf(r.t, r.q, sub)
+	consume := s.Consume
 	if dead {
-		opts = append(opts, Dead())
+		consume = s.ConsumeDead
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	rn := &runner{sub: sub, dead: dead, op: r.op, cancel: cancel, ended: make(chan struct{})}
 	opts = append(opts, OnError(r.notWrittenOf(rn)))
-	q := r.q
 	go func() {
 		defer close(rn.ended)
-		rn.err = q.Consume(ctx, func(ctx context.Context, m *Message) error {
+		rn.err = consume(ctx, func(ctx context.Context, m *Message) error {
 			rn.running.Add(1)
 			defer rn.running.Add(-1)
 			return h(ctx, m, rn)
@@ -468,7 +466,7 @@ func (r *randomRun) ended(rn *runner) {
 		if !rn.closed {
 			r.t.Errorf("op %d: a Consume of %q returned %v, and the database was not closed", r.op, rn.sub, err)
 		}
-	case rn.sub != "" && strings.Contains(err.Error(), "has no subscription") && removed,
+	case rn.sub != "" && strings.Contains(err.Error(), "was removed (Unsubscribe)") && removed,
 		rn.sub == "" && strings.Contains(err.Error(), "has named subscriptions") && removed:
 	default:
 		r.t.Errorf("op %d: a Consume of %q returned %v", r.op, rn.sub, err)
@@ -499,7 +497,7 @@ func (r *randomRun) settle(rn *runner) {
 	}
 	r.mu.Unlock()
 	for _, tk := range takes {
-		if count(r.t, r.db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ? AND state = ? AND `+attempt+` = ?`, tk.id, held, tk.attempt) > 0 {
+		if count(r.t, r.db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ? AND sub = ? AND state = ? AND `+attempt+` = ?`, tk.id, rn.sub, held, tk.attempt) > 0 {
 			r.mu.Lock()
 			r.notWritten[tk] = true
 			r.mu.Unlock()
@@ -525,7 +523,9 @@ func (r *randomRun) reap() {
 	}
 }
 
-// declare declares one or two subscriptions, of five names.
+// declare makes one or two subscriptions, of five names, one after the
+// other: only the first of a queue with none gets the messages of the
+// default subscription.
 func (r *randomRun) declare() {
 	var names []string
 	for range 1 + r.rng.IntN(2) {
@@ -533,11 +533,17 @@ func (r *randomRun) declare() {
 			names = append(names, s)
 		}
 	}
-	if _, err := New(r.t.Context(), r.db, "jobs", append(slices.Clone(r.newOpts), Subscriptions(names...))...); err != nil {
-		r.t.Fatalf("op %d: New with %v: %v", r.op, names, err)
+	q, err := New(r.t.Context(), r.db, "jobs", r.newOpts...)
+	if err != nil {
+		r.t.Fatalf("op %d: New: %v", r.op, err)
+	}
+	for _, s := range names {
+		if _, err := q.Subscribe(r.t.Context(), s); err != nil {
+			r.t.Fatalf("op %d: Subscribe(%q): %v", r.op, s, err)
+		}
 	}
 	if len(r.subs) == 0 {
-		r.firsts = append(r.firsts, declared{r.op, names})
+		r.firsts = append(r.firsts, declared{r.op, names[:1]})
 	}
 	for _, s := range names {
 		if !slices.Contains(r.subs, s) {
@@ -555,12 +561,12 @@ func (r *randomRun) unsubscribe() {
 		return
 	}
 	name := r.subs[r.rng.IntN(len(r.subs))]
-	notKept := `FROM ` + defaultTable + ` WHERE queue = 'jobs' AND sub = ? AND state <> ` + strconv.Itoa(stateDone)
-	had := column(r.t, r.db, `SELECT CAST(body AS TEXT) `+notKept, name)
-	if err := r.q.Unsubscribe(r.t.Context(), name); err != nil {
+	ofSub := `FROM ` + view(defaultTable) + ` WHERE queue = 'jobs' AND sub = ?`
+	had := column(r.t, r.db, `SELECT CAST(body AS TEXT) `+ofSub, name)
+	if err := unsubscribe(r.t.Context(), r.q, name); err != nil {
 		r.t.Fatalf("op %d: Unsubscribe(%q): %v", r.op, name, err)
 	}
-	if n := count(r.t, r.db, `SELECT count(*) `+notKept, name); n > 0 {
+	if n := count(r.t, r.db, `SELECT count(*) `+ofSub, name); n > 0 {
 		r.t.Errorf("op %d: Unsubscribe(%q) left %d messages of it", r.op, name, n)
 	}
 	r.mu.Lock()
@@ -573,14 +579,10 @@ func (r *randomRun) unsubscribe() {
 }
 
 // someDead lists up to 10 dead messages of a subscription, and picks some.
-func (r *randomRun) someDead() (sub string, picked []DeadMessage) {
+func (r *randomRun) someDead() (sub string, picked []Message) {
 	subs := r.current()
 	sub = subs[r.rng.IntN(len(subs))]
-	var opts []DeadOption
-	if sub != "" {
-		opts = append(opts, Sub(sub))
-	}
-	dead, err := r.q.Dead(r.t.Context(), 10, opts...)
+	dead, err := subOf(r.t, r.q, sub).Dead(r.t.Context(), 10)
 	if err != nil {
 		r.t.Fatalf("op %d: Dead: %v", r.op, err)
 	}
@@ -592,7 +594,7 @@ func (r *randomRun) someDead() (sub string, picked []DeadMessage) {
 	return sub, picked
 }
 
-func ids(dead []DeadMessage) []int64 {
+func ids(dead []Message) []int64 {
 	var out []int64
 	for _, d := range dead {
 		out = append(out, d.ID)
@@ -601,28 +603,37 @@ func ids(dead []DeadMessage) []int64 {
 }
 
 func (r *randomRun) requeue() {
-	if _, dead := r.someDead(); len(dead) > 0 {
-		if _, err := r.q.Requeue(r.t.Context(), ids(dead)...); err != nil {
+	if sub, dead := r.someDead(); len(dead) > 0 {
+		if _, err := subOf(r.t, r.q, sub).Requeue(r.t.Context(), ids(dead)); err != nil {
 			r.t.Fatalf("op %d: Requeue: %v", r.op, err)
 		}
 	}
 }
 
-// delete deletes some dead messages, each with a Delete of its own, which
-// says whether it deleted it: a handler of dead messages may have taken it
-// since.
+// delete deletes some dead messages of one subscription, each with a Delete
+// of its own. A message counts as deleted in the subscription when it had it
+// before the Delete and has it no more after: a handler of dead messages may
+// end it in the meantime, which counts as handled as well.
 func (r *randomRun) delete() {
 	sub, dead := r.someDead()
+	has := func(id int64) bool {
+		return slices.Contains(column(r.t, r.db, `SELECT sub FROM `+deliveries+` WHERE msg = ?`, id), sub)
+	}
 	for _, d := range dead {
-		n, err := r.q.Delete(r.t.Context(), d.ID)
+		before := has(d.ID)
+		n, err := subOf(r.t, r.q, sub).Delete(r.t.Context(), []int64{d.ID})
 		if err != nil {
 			r.t.Fatalf("op %d: Delete: %v", r.op, err)
 		}
-		if n == 1 {
-			r.mu.Lock()
-			r.deleted[pair{string(d.Body), sub}] = true
-			r.mu.Unlock()
+		if n == 0 {
+			continue
 		}
+		if !before || has(d.ID) {
+			r.t.Fatalf("op %d: Delete(%d) says %d deleted in %q, it had it before: %v, has it after: %v", r.op, d.ID, n, sub, before, has(d.ID))
+		}
+		r.mu.Lock()
+		r.deleted[pair{string(d.Body), sub}] = true
+		r.mu.Unlock()
 	}
 }
 
@@ -667,7 +678,7 @@ func (r *randomRun) drain() {
 	}
 	// Also the messages of the default subscription that cleanup is still
 	// to hand to the named ones.
-	left := `SELECT count(*) FROM ` + defaultTable + ` WHERE queue = 'jobs' AND (state IN (0, 1) OR sub = '' AND state IN (3, 4) AND EXISTS (SELECT 1 FROM ` + defaultTable + `_subs WHERE queue = 'jobs'))`
+	left := `SELECT count(*) FROM ` + view(defaultTable) + ` WHERE queue = 'jobs' AND (state IN (0, 1) OR sub = '' AND state IN (3, 4) AND EXISTS (SELECT 1 FROM ` + defaultTable + `_subs WHERE queue = 'jobs'))`
 	end := time.Now().Add(time.Minute)
 	for count(r.t, r.db, left) > 0 {
 		if time.Now().After(end) {
@@ -687,7 +698,7 @@ func (r *randomRun) check() {
 	// A handler that ignored its context may still run.
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	rows, err := r.db.Query(`SELECT sub, state, CAST(body AS TEXT), dead_at IS NOT NULL FROM ` + defaultTable + ` WHERE queue = 'jobs'`)
+	rows, err := r.db.Query(`SELECT sub, state, CAST(body AS TEXT), dead_at IS NOT NULL FROM ` + view(defaultTable) + ` WHERE queue = 'jobs'`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,7 +713,7 @@ func (r *randomRun) check() {
 		switch {
 		case isDead:
 			dead[pair{body, sub}]++
-		case state != stateDone:
+		default:
 			t.Errorf("%s of %q is in state %d at the end", body, sub, state)
 		}
 	}
@@ -747,8 +758,7 @@ func (r *randomRun) check() {
 				continue
 			}
 			// A message of the default subscription not handled by the next
-			// New that gave the queue named subscriptions went to each of
-			// those.
+			// Subscribe that gave the queue a named subscription went to it.
 			if ended(body, "") {
 				continue
 			}

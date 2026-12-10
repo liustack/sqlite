@@ -50,17 +50,17 @@ func sized(short, long int) int {
 	return short
 }
 
-// backlog adds n messages of size random bytes to subscription sub of
-// queue, waiting, as Publish leaves them.
-func backlog(t *testing.T, db *sql.DB, queue, sub string, n, size int) {
+// backlog adds n messages of size random bytes to queue, waiting in each
+// of its subscriptions, as Publish leaves them.
+func backlog(t *testing.T, db *sql.DB, queue string, n, size int) {
 	t.Helper()
 	now := ms(time.Now())
 	each := max(1, min(10_000, (64<<20)/size))
 	for n > 0 {
 		k := min(n, each)
-		_, err := db.Exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?4)
-			INSERT INTO `+defaultTable+` (queue, sub, state, run_at, body, published_at)
-			SELECT ?1, ?2, 0, ?3, randomblob(?5), ?3 FROM c`, queue, sub, now, k, size)
+		_, err := db.Exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?3)
+			INSERT INTO `+defaultTable+` (queue, run_at, body, published_at)
+			SELECT ?1, ?2, randomblob(?4), ?2 FROM c`, queue, now, k, size)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,7 +195,7 @@ func TestBacklog(t *testing.T) {
 		emptyTake, _, _ := timeTakes(t, q, 200)
 		heap0 := liveHeap()
 
-		backlog(t, db, "jobs", "", n, 100)
+		backlog(t, db, "jobs", n, 100)
 		full, starts := timePublishAt(t, q, 300, body)
 		fullPub := full.at(0.5)
 		fullTake, from, to := timeTakes(t, q, 200)
@@ -232,7 +232,7 @@ func TestConsumerMemory(t *testing.T) {
 	const workers = 4
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	backlog(t, db, "jobs", "", n, maxBody)
+	backlog(t, db, "jobs", n, maxBody)
 	base := liveHeap()
 
 	var peak, held atomic.Int64
@@ -240,7 +240,7 @@ func TestConsumerMemory(t *testing.T) {
 		if h := liveHeap() - base; h > peak.Load() {
 			peak.Store(h)
 		}
-		if h := int64(look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`)); h > held.Load() {
+		if h := int64(look(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 1`)); h > held.Load() {
 			held.Store(h)
 		}
 	})
@@ -282,9 +282,9 @@ func TestConsumerMemory(t *testing.T) {
 	}
 }
 
-// Cleanup keeps up with the messages handled with a key: 300,000 rows
-// whose keys are no longer kept (a million with QUEUE_STRESS) are deleted
-// a batch at a time, and a Publish waits for no more than a few statements
+// Cleanup keeps up with the messages handled with a key: 300,000 keys
+// no longer kept (a million with QUEUE_STRESS) are deleted a batch at a
+// time, and a Publish waits for no more than a few statements
 // of cleanup. Each Publish, before and during the round, has a key of its
 // own and writes a row. The bound on a Publish follows the longest
 // statement of cleanup, so that a slow disk does not fail the test, and a
@@ -319,11 +319,12 @@ func TestCleanupKeepsUp(t *testing.T) {
 		// which would delete the rows meant for the timed one while the
 		// Publishes before it are timed.
 		q.cl.next.Store(math.MaxInt64)
-		now := ms(time.Now())
+		// Keys freed just over the time a key is kept.
+		freed := ms(time.Now()) - q.lim.keepKey.Milliseconds() - 1
 		for left := n; left > 0; left -= 10_000 {
 			_, err := db.Exec(`WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ?3)
-			INSERT INTO `+defaultTable+` (queue, sub, state, run_at, body, published_at, dedup_key)
-			SELECT 'jobs', '', 2, ?1, x'', ?1, 'k' || (?2 + i) FROM c`, now-1, n-left, min(left, 10_000))
+			INSERT INTO `+keysTable+` (queue, dedup_key, freed_at)
+			SELECT 'jobs', 'k' || (?2 + i), ?1 FROM c`, freed, n-left, min(left, 10_000))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -441,14 +442,14 @@ func TestCleanupKeepsUp(t *testing.T) {
 			}
 			t.Fatal(roundErr)
 		}
-		if left := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`); left != 0 {
-			t.Fatalf("%d rows kept for keys left after a round", left)
+		if left := count(t, db, `SELECT count(*) FROM `+keysTable); left != 0 {
+			t.Fatalf("%d keys kept left after a round", left)
 		}
-		if got, want := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0`), len(before)+len(during); got != want {
+		if got, want := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 0`), len(before)+len(during); got != want {
 			t.Fatalf("%d messages waiting, want the %d published", got, want)
 		}
 		if deleted != int64(n) {
-			t.Fatalf("the round deleted %d rows, want the %d kept for keys: another round deleted the others", deleted, n)
+			t.Fatalf("the round deleted %d rows, want the %d keys kept: another round deleted the others", deleted, n)
 		}
 		for _, r := range runs {
 			if r.rows > int64(q.lim.batch) {
@@ -548,7 +549,7 @@ func TestFileStopsGrowing(t *testing.T) {
 		if err := r.stop(t, 10*time.Second); err != nil {
 			t.Fatal(err)
 		}
-		if left := count(t, db, `SELECT count(*) FROM `+defaultTable); left != 0 {
+		if left := count(t, db, `SELECT count(*) FROM `+view(defaultTable)); left != 0 {
 			t.Fatalf("%d rows left", left)
 		}
 		checkpoint(t, db)
@@ -800,7 +801,7 @@ func TestKeysSteady(t *testing.T) {
 	var points []point
 	stopSample := sample(t, 20*time.Millisecond, func() {
 		p := point{at: time.Now(), came: published.Load()}
-		p.rows = look(t, db, `SELECT count(*) FROM `+defaultTable)
+		p.rows = look(t, db, `SELECT count(*) FROM `+view(defaultTable))
 		mu.Lock()
 		points = append(points, p)
 		mu.Unlock()
@@ -860,16 +861,17 @@ func TestKeysSteady(t *testing.T) {
 		mu.Lock()
 		got := again[b]
 		mu.Unlock()
-		if got || count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE CAST(body AS TEXT) = ?`, b) != 0 {
+		if got || count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE CAST(body AS TEXT) = ?`, b) != 0 {
 			t.Fatalf("%s, published with the key of a message handled less than %v before, was let in", b, keep)
 		}
 	}
 	t.Logf("%d keys published again in time, none let in", len(mustDrop))
 }
 
-// A queue of 64 subscriptions keeps a copy of each message for each: the
-// file grows by 64 bodies for a message. Publish is still one statement,
-// and its time grows with the 64 rows it writes, not with the commit.
+// A queue of 64 subscriptions keeps each message once, with a small row
+// for each subscription: the file grows by one body and 64 of those rows
+// for a message, not 64 bodies. Publish is still one statement, and its
+// time grows with the 64 rows it writes, not with the commit.
 func TestManySubscriptions(t *testing.T) {
 	n := sized(200, 2000)
 	db := openDB(t)
@@ -878,7 +880,8 @@ func TestManySubscriptions(t *testing.T) {
 		names = append(names, fmt.Sprintf("s%02d", i))
 	}
 	one := newQueue(t, db, "one")
-	many := newQueue(t, db, "many", Subscriptions(names...))
+	many := newQueue(t, db, "many")
+	subscribe(t, many, names...)
 	body := make([]byte, 1024)
 	checkpoint(t, db)
 	p0 := pages(t, db)
@@ -890,8 +893,8 @@ func TestManySubscriptions(t *testing.T) {
 	p2 := pages(t, db)
 	t.Logf("%d messages of 1 KiB. One subscription: Publish %v median, %v at 99%%, %d pages. 64: %v, %v, %d pages",
 		n, oneTook.at(0.5), oneTook.at(0.99), p1-p0, manyTook.at(0.5), manyTook.at(0.99), p2-p1)
-	// Each subscription has a copy of each message.
-	rows, err := db.Query(`SELECT sub, count(*), count(DISTINCT body) FROM ` + defaultTable + `
+	// Each subscription has each message.
+	rows, err := db.Query(`SELECT sub, count(*), count(DISTINCT body) FROM ` + view(defaultTable) + `
 		WHERE queue = 'many' AND length(body) = 1024 GROUP BY sub ORDER BY sub`)
 	if err != nil {
 		t.Fatal(err)
@@ -914,11 +917,16 @@ func TestManySubscriptions(t *testing.T) {
 	if !slices.Equal(subs, names) {
 		t.Errorf("the messages are in subscriptions %v, want %v", subs, names)
 	}
-	if got := count(t, db, `SELECT count(DISTINCT body) FROM `+defaultTable+` WHERE queue = 'many'`); got != n {
+	if got := count(t, db, `SELECT count(DISTINCT body) FROM `+view(defaultTable)+` WHERE queue = 'many'`); got != n {
 		t.Errorf("%d messages in the queue, want %d", got, n)
 	}
-	if grew := float64(p2-p1) / float64(p1-p0); grew < 40 || grew > 80 {
-		t.Errorf("64 subscriptions took %.1f times the pages of one, want about 64", grew)
+	if got := count(t, db, `SELECT count(*) FROM main.`+defaultTable+` WHERE queue = 'many'`); got != n {
+		t.Errorf("%d bodies kept for the %d messages, want one each", got, n)
+	}
+	// A body of 1 KiB and 64 rows of some 50 bytes: about 4 times the pages
+	// of one subscription, 64 with a body for each.
+	if grew := float64(p2-p1) / float64(p1-p0); grew > 8 {
+		t.Errorf("64 subscriptions took %.1f times the pages of one, want under 8: the body once", grew)
 	}
 	if manyTook.at(0.5) > 4*oneTook.at(0.5)+10*time.Millisecond {
 		t.Errorf("Publish to 64 subscriptions took %v, to one %v", manyTook.at(0.5), oneTook.at(0.5))
@@ -956,9 +964,10 @@ func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 	run := time.Duration(sized(1500, 20_000)) * time.Millisecond
 	stale, deadFor, every := 100*time.Millisecond, 300*time.Millisecond, 25*time.Millisecond
 	db := openDB(t)
-	q := newQueue(t, db, "jobs", Subscriptions("live", "stopped"), limited(func(l *limits) {
+	q := newQueue(t, db, "jobs", limited(func(l *limits) {
 		l.stale, l.deadFor, l.every = stale, deadFor, every
 	}))
+	subscribe(t, q, "live", "stopped")
 	for _, s := range []string{
 		`CREATE TABLE counts (name TEXT PRIMARY KEY, n INTEGER NOT NULL) STRICT`,
 		`INSERT INTO counts VALUES ('probe', 0)`,
@@ -969,7 +978,7 @@ func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 	}
 	commit := commitTime(t, db)
 	rt := traceRounds(t, db, q)
-	r := consume(t, q, func(context.Context, *Message) error { return nil }, Sub("live"))
+	r := consume(t, subOf(t, q, "live"), func(context.Context, *Message) error { return nil })
 	published, stopPub := publishFor(t, q, 2*time.Millisecond, func(int64) []PublishOption { return nil })
 	const gone = -1
 	type trace struct {
@@ -983,7 +992,7 @@ func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 	stopSample := sample(t, 20*time.Millisecond, func() {
 		p := point{at: time.Now(), came: published.Load()}
 		now := map[string]int{}
-		rows, err := db.Query(`SELECT CAST(body AS TEXT), state FROM ` + defaultTable + ` WHERE sub = 'stopped' AND body <> x''`)
+		rows, err := db.Query(`SELECT CAST(body AS TEXT), state FROM ` + view(defaultTable) + ` WHERE sub = 'stopped'`)
 		if err != nil {
 			t.Error(err)
 			return
@@ -999,7 +1008,7 @@ func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 		if err := rows.Close(); err != nil {
 			t.Error(err)
 		}
-		p.rows = look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'stopped'`)
+		p.rows = look(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'stopped'`)
 		size := look(t, db, `PRAGMA page_count`)
 		mu.Lock()
 		defer mu.Unlock()
@@ -1140,7 +1149,9 @@ func TestDeadCapped(t *testing.T) {
 	commit := commitTime(t, db)
 	rt := traceRounds(t, db, q)
 	consume(t, q, func(context.Context, *Message) error { return errors.New("always fails") }, MaxAttempts(1), Workers(8))
-	dead := func() int { return look(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dead_at IS NOT NULL`) }
+	dead := func() int {
+		return look(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dead_at IS NOT NULL`)
+	}
 	var mu sync.Mutex
 	var points []point
 	// Each message dies: those that died by now are those published and
@@ -1155,7 +1166,7 @@ func TestDeadCapped(t *testing.T) {
 		p := point{at: time.Now()}
 		var alive int
 		pubMu.Lock()
-		err := db.QueryRow(`SELECT count(*) FILTER (WHERE state IN (0, 1)), count(*) FILTER (WHERE dead_at IS NOT NULL) FROM `+defaultTable).Scan(&alive, &p.rows)
+		err := db.QueryRow(`SELECT count(*) FILTER (WHERE state IN (0, 1)), count(*) FILTER (WHERE dead_at IS NOT NULL) FROM `+view(defaultTable)).Scan(&alive, &p.rows)
 		p.came = int64(published - alive)
 		pubMu.Unlock()
 		if err != nil {
@@ -1190,13 +1201,13 @@ func TestDeadCapped(t *testing.T) {
 		time.Sleep(pause)
 	}
 	eventually(t, time.Minute, "every message is dead or dropped", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state IN (0, 1)`) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state IN (0, 1)`) == 0
 	})
 	eventually(t, 10*time.Second, fmt.Sprintf("%d dead messages are left", maxDead), func() bool { return dead() == maxDead })
 	stopSample()
 	// The dead messages over maxDead are those that died since a round of
 	// cleanup last dropped them. One that dies just after the over
-	// statement of a round waits for the rest of that round (sweep), for
+	// statement of a round waits for the rest of that round (keys), for
 	// the next round, which starts up to every later, and for its
 	// statements up to over (stale twice, and expired): 5 writes. Each
 	// waits for the write lock behind at most one batch of the handlers'
@@ -1477,7 +1488,7 @@ func TestProcessWait(t *testing.T) {
 func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 	s := q.cleanSQL()
 	rt := &roundTrace{every: q.lim.every, names: map[string]string{
-		s.stale: "stale", s.expired: "expired", s.over: "over", s.sweep: "sweep",
+		s.stale: "stale", s.expired: "expired", s.over: "over", s.keys: "keys",
 	}}
 	rt.beat(t)
 	var path string
@@ -1510,7 +1521,7 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 		},
 		begin: func(by string) {
 			r := &roundRec{by: by, start: time.Now(), dead: -1}
-			db.QueryRow(`SELECT count(*) FROM ` + defaultTable + ` WHERE dead_at IS NOT NULL`).Scan(&r.dead)
+			db.QueryRow(`SELECT count(*) FROM ` + view(defaultTable) + ` WHERE dead_at IS NOT NULL`).Scan(&r.dead)
 			rt.mu.Lock()
 			rt.cur = r
 			rt.mu.Unlock()
@@ -1663,7 +1674,7 @@ func TestConsumeDiskFull(t *testing.T) {
 		t.Fatalf("handled %q", b)
 	}
 	eventually(t, 5*time.Second, "the message is gone", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 	for _, e := range databaseErrors(t, rs) {
 		if !strings.Contains(e.Err.Error(), "full") {

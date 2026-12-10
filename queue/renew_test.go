@@ -56,7 +56,7 @@ func watchRenewals(t *testing.T, db *sql.DB, lease time.Duration, refuse func() 
 	// rows of one get the same run_at: SQLite reads the clock once for
 	// each run of a statement.
 	if _, err := db.Exec(`CREATE TABLE renewals (at INTEGER NOT NULL);
-		CREATE TRIGGER renewals AFTER UPDATE OF run_at ON ` + defaultTable + `
+		CREATE TRIGGER renewals AFTER UPDATE OF run_at ON ` + deliveries + `
 		WHEN OLD.state = 1 AND NEW.state = 1 AND OLD.token = NEW.token
 		BEGIN INSERT INTO renewals VALUES (NEW.run_at); END`); err != nil {
 		t.Fatal(err)
@@ -428,7 +428,7 @@ func TestRenewTryBeforeCancel(t *testing.T) {
 			t.lease, t.renew, t.retryWait = lease, renew, [2]time.Duration{150 * time.Millisecond, 5 * time.Second}
 		}))
 		recv(t, u.started, "the handler runs")
-		runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`)))
+		runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+view(defaultTable)+` WHERE state = 1`)))
 		if e := recv(t, u.ended, "the handler ends"); !errors.Is(e.cause, errHoldNotRenewed) {
 			t.Fatalf("the context of the handler ended with %v, want %v", e.cause, errHoldNotRenewed)
 		}
@@ -454,7 +454,7 @@ func TestRenewTryBeforeEachCancel(t *testing.T) {
 			t.lease, t.renew, t.retryWait = lease, renew, [2]time.Duration{150 * time.Millisecond, 5 * time.Second}
 		}))
 		runAt := func(body string) time.Time {
-			return time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1 AND body = CAST(? AS BLOB)`, body)))
+			return time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+view(defaultTable)+` WHERE state = 1 AND body = CAST(? AS BLOB)`, body)))
 		}
 		publish(t, q, "a")
 		recv(t, u.started, "the first handler runs")

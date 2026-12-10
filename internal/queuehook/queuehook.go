@@ -162,13 +162,21 @@ func (s *Signal) Fire() {
 
 // Of gives the Signal of the main database file of a connection of the
 // driver, as sql.Conn.Raw hands it over. It fails for anything else, for a
-// database that has no file, and with ErrRuled under its error for a
-// connection with an authorizer of the program (sqlite.WithAuthorizer).
+// database that has no file, with ErrRuled under its error for a
+// connection with an authorizer of the program (sqlite.WithAuthorizer), and
+// with ErrTriggerDepth under it for one whose triggers may not fire
+// triggers 2 deep.
 var Of func(driverConn any) (*Signal, error)
 
 // ErrRuled is under the error of Of for a connection with an authorizer of
 // the program, which the SQL of a queue would meet.
 var ErrRuled = errors.New("a queue needs a *sql.DB without an authorizer (WithAuthorizer): give it the program's own *sql.DB of the file")
+
+// ErrTriggerDepth is under the error of Of for a connection whose triggers
+// may not fire triggers 2 deep (sqlite.WithLimit with LimitTriggerDepth
+// below 2): the triggers of a queue do, and SQLite would fail each result
+// of a handler there.
+var ErrTriggerDepth = errors.New("a queue needs a *sql.DB whose triggers may fire triggers 2 deep (WithLimit(LimitTriggerDepth, n) with n of 2 or more): give it the program's own *sql.DB of the file")
 
 // Register gives the Queue of the queue name in table, of the main database
 // file of a connection of the driver, as sql.Conn.Raw hands it over: in the

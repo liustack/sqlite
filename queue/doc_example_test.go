@@ -97,9 +97,14 @@ func until(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// consumer is a Queue or a Subscription: either has Consume.
+type consumer interface {
+	Consume(ctx context.Context, h func(context.Context, *queue.Message) error, opts ...queue.ConsumeOption) error
+}
+
 // consumeUntil runs q.Consume with h and opts until cond holds, and then
 // stops it.
-func consumeUntil(t *testing.T, q *queue.Queue, h func(context.Context, *queue.Message) error, what string, cond func() bool, opts ...queue.ConsumeOption) {
+func consumeUntil(t *testing.T, q consumer, h func(context.Context, *queue.Message) error, what string, cond func() bool, opts ...queue.ConsumeOption) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -421,7 +426,7 @@ func requeueAll(ctx context.Context, q *queue.Queue) (int, error) {
 		for i, m := range dead {
 			ids[i] = m.ID
 		}
-		n, err := q.Requeue(ctx, ids...)
+		n, err := q.Requeue(ctx, ids)
 		total += n
 		if err != nil {
 			return total, err
@@ -471,11 +476,11 @@ func TestDocConsumeDead(t *testing.T) {
 			var err error
 			// Keep each dead message in a table of the program, where people look at
 			// them, and let the queue delete it.
-			err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
+			err = q.ConsumeDead(ctx, func(ctx context.Context, m *queue.Message) error {
 				_, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO failed_emails(id, body, error, died_at) VALUES (?, ?, ?, ?)`,
 					m.ID, m.Body, m.Error, m.DeadAt)
 				return err
-			}, queue.Dead())
+			})
 			return err
 		}()
 	}()
@@ -508,19 +513,28 @@ func TestDocSubscriptions(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var orders *queue.Queue
+	var stockSub *queue.Subscription
 	var consumed chan error
 	err := func() error {
-		q, err := queue.New(ctx, db, "orders", queue.Subscriptions("receipt", "stock"))
+		q, err := queue.New(ctx, db, "orders")
+		if err != nil {
+			return err
+		}
+		receipt, err := q.Subscribe(ctx, "receipt")
+		if err != nil {
+			return err
+		}
+		stock, err := q.Subscribe(ctx, "stock")
 		if err != nil {
 			return err
 		}
 		errs := make(chan error, 2)
-		go func() { errs <- q.Consume(ctx, sendReceipt, queue.Sub("receipt")) }()
-		go func() { errs <- q.Consume(ctx, updateStock, queue.Sub("stock")) }()
+		go func() { errs <- receipt.Consume(ctx, sendReceipt) }()
+		go func() { errs <- stock.Consume(ctx, updateStock) }()
 
 		// Each order goes to both: a receipt is sent, and the stock is updated.
 		err = q.Publish(ctx, order)
-		orders, consumed = q, errs
+		orders, stockSub, consumed = q, stock, errs
 		return err
 	}()
 	if err != nil {
@@ -531,7 +545,7 @@ func TestDocSubscriptions(t *testing.T) {
 			t.Fatalf("handled %q, want %q", got, order)
 		}
 	}
-	if err := orders.Unsubscribe(t.Context(), "stock"); err != nil {
+	if err := stockSub.Unsubscribe(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	stats, err := orders.Stats(t.Context())

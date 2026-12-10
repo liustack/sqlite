@@ -108,7 +108,6 @@ func backoff(n int, r float64) time.Duration {
 
 type consumeConfig struct {
 	sub         string
-	named       bool
 	dead        bool
 	workers     int
 	prefetch    int
@@ -142,31 +141,6 @@ type ConsumeOption interface{ consumeOption(*consumeConfig) }
 type consumeFunc func(*consumeConfig)
 
 func (f consumeFunc) consumeOption(c *consumeConfig) { f(c) }
-
-// SubOption names a named subscription of the queue. Sub gives it.
-type SubOption struct{ name string }
-
-func (o SubOption) consumeOption(c *consumeConfig) { c.sub, c.named = o.name, true }
-
-// Sub names the subscription to handle, one declared with Subscriptions.
-// Without it, Consume handles the default subscription, that of a queue with
-// no named subscription.
-func Sub(name string) SubOption { return SubOption{name} }
-
-// Dead has Consume hand h the dead messages of the subscription instead of
-// the live ones: to handle them with a program, say one that reports them
-// or keeps them elsewhere. When h returns nil, the dead message is deleted,
-// and one with a key is kept for it as a message handled. When h fails,
-// the message comes again as a live one does, its takes counted from 0
-// again. A dead message taken MaxAttempts times and not handled, or whose
-// handler returns NoRetry, is given up: it stays dead and listed by Dead,
-// and no Consume hands it out again. Requeue makes it live, and Delete or
-// the limits on dead messages delete it.
-//
-// A dead message keeps why it died as its error, the Error that Dead lists
-// and that h gets: the errors of h go to OnError, if one is given, and
-// not to the table.
-func Dead() ConsumeOption { return consumeFunc(func(c *consumeConfig) { c.dead = true }) }
 
 // Workers is how many messages Consume handles at once, each in a goroutine
 // of its own: 10 if not given. Without Prefetch, Consume takes a message
@@ -263,7 +237,23 @@ var errNotHeld = errors.New("queue: the message is no longer held for this handl
 // before its handler had a result.
 const leaseEnded = "queue: taken and not handled before the hold ended: the process stopped or died, or the handler ran past MaxRun"
 
-// Consume hands the messages of a subscription of the queue to h, until ctx
+// Consume is Subscription.Consume on the default subscription of the
+// queue, that of a queue with no named subscription. It fails once the
+// queue has one: the messages go to the named subscriptions then
+// (Subscribe).
+func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
+	return q.def.Consume(ctx, h, opts...)
+}
+
+// ConsumeDead is Subscription.ConsumeDead on the default subscription of
+// the queue, that of a queue with no named subscription. It fails once the
+// queue has one: the messages go to the named subscriptions then
+// (Subscribe).
+func (q *Queue) ConsumeDead(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
+	return q.def.ConsumeDead(ctx, h, opts...)
+}
+
+// Consume hands the messages of the subscription to h, until ctx
 // ends: up to Workers at once, each in a goroutine of its own, the oldest
 // first. When h returns nil, the message is handled. When h returns an
 // error or panics, the message comes again after n⁴ seconds, n the number
@@ -307,12 +297,13 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // Consume returns only when it cannot go on, and never nil:
 //
 //   - ctx.Err(), once ctx ended.
-//   - An error at once, when its options are wrong or the subscription is
-//     not declared.
+//   - An error at once, when its options are wrong, or the subscription
+//     was removed (Unsubscribe), or is the default one of a queue with a
+//     named one.
 //   - The error of database/sql, once the program closed the database.
 //   - An error once Unsubscribe removed its subscription, also when it was
-//     declared again since, and once the queue of the default subscription
-//     got named ones, with the error a Consume started then gets. Then it
+//     made again since, and once the queue of the default subscription got
+//     a named one, with the error a Consume started then gets. Then it
 //     ends as when ctx ends, and the contexts of the handlers that run end
 //     as their messages are no longer held for them.
 //
@@ -324,8 +315,31 @@ const leaseEnded = "queue: taken and not handled before the hold ended: the proc
 // While each worker is held by a handler stuck past MaxRun, Consume takes
 // no message and gives back those taken ahead, the take not counted, until
 // one returns.
-func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
-	cfg := consumeConfig{workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming(), aheadBytes: defaultAheadBytes}
+func (s *Subscription) Consume(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
+	return s.consume(ctx, h, false, opts)
+}
+
+// ConsumeDead hands the dead messages of the subscription to h, as Consume
+// hands out the live ones: to handle them with a program, say one that
+// reports them or keeps them elsewhere. When h returns nil, the dead
+// message is deleted, and one with a key is kept for it as a message
+// handled. When h fails, the message comes again as a live one does, its
+// takes counted from 0 again. A dead message taken MaxAttempts times and
+// not handled, or whose handler returns NoRetry, is given up: it stays dead
+// and listed by Dead, and no ConsumeDead hands it out again. Requeue makes
+// it live, and Delete or the limits on dead messages delete it.
+//
+// A dead message keeps why it died as its error, the Error that Dead lists
+// and that h gets: the errors of h go to OnError, if one is given, and
+// not to the table.
+func (s *Subscription) ConsumeDead(ctx context.Context, h func(context.Context, *Message) error, opts ...ConsumeOption) error {
+	return s.consume(ctx, h, true, opts)
+}
+
+// consume runs Consume, of the dead messages when dead is set.
+func (s *Subscription) consume(ctx context.Context, h func(context.Context, *Message) error, dead bool, opts []ConsumeOption) error {
+	q := s.q
+	cfg := consumeConfig{sub: s.name, dead: dead, workers: defaultWorkers, maxAttempts: defaultMaxAttempts, maxRun: defaultMaxRun, t: defaultTiming(), aheadBytes: defaultAheadBytes}
 	for _, o := range opts {
 		o.consumeOption(&cfg)
 	}
@@ -340,11 +354,9 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 		return fmt.Errorf("queue: MaxAttempts(%d): want 1 or more", cfg.maxAttempts)
 	case cfg.maxRun <= 0:
 		return fmt.Errorf("queue: MaxRun(%v): want more than 0", cfg.maxRun)
-	case cfg.named && cfg.sub == "":
-		return errors.New("queue: Sub with no name")
 	}
 	c := &consumer{
-		q: q, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
+		q: q, s: s, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
 		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}),
 		notes: newNotifier(cfg.onError, cfg.t.errorEvery),
 	}
@@ -356,15 +368,8 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 		removed()
 		c.traceStep("end", start)
 	}()
-	subs, declared, err := c.readSubs(ctx)
-	if err != nil {
+	if err := c.usable(ctx); err != nil {
 		return err
-	}
-	if err := q.checkSub(subs, cfg.named, cfg.sub); err != nil {
-		return err
-	}
-	if cfg.named {
-		c.declared = declared[slices.Index(subs, cfg.sub)]
 	}
 	renewed := make(chan struct{})
 	go func() {
@@ -377,7 +382,7 @@ func (q *Queue) Consume(ctx context.Context, h func(context.Context, *Message) e
 		defer close(cleaned)
 		c.cleanLoop(cctx)
 	}()
-	err = c.run(ctx)
+	err := c.run(ctx)
 	ran := time.Now()
 	endClean()
 	<-cleaned
@@ -417,47 +422,28 @@ func (c *consumer) cleanLoop(ctx context.Context) {
 	}
 }
 
-// readSubs reads the named subscriptions of the queue as Consume starts,
-// and when each was declared. While the database fails, it tries again as
-// run does. It gives the error of a database closed, and ctx.Err() once ctx
-// ends.
-func (c *consumer) readSubs(ctx context.Context) (subs []string, declared []int64, err error) {
+// usable checks as Consume starts that its subscription may be used
+// (Subscription.check), and fails when it may not. While the database
+// fails, it tries again as run does. It gives the error of a database
+// closed, and ctx.Err() once ctx ends.
+func (c *consumer) usable(ctx context.Context) error {
 	wait := c.cfg.t.retryWait[0]
 	for {
 		sctx, cancel := context.WithTimeout(ctx, c.q.wait)
-		subs, declared, err = c.q.declarations(sctx)
+		gone, err := c.s.check(sctx)
 		cancel()
 		switch {
 		case err == nil:
-			return subs, declared, nil
+			return gone
 		case ctx.Err() != nil:
-			return nil, nil, ctx.Err()
+			return ctx.Err()
 		case c.closedDB(err):
-			return nil, nil, err
+			return err
 		}
 		c.failed(err, readStmt)
 		sleep(wait, ctx.Done(), nil, nil)
 		wait = min(2*wait, c.cfg.t.retryWait[1])
 	}
-}
-
-// declarations gives the named subscriptions of the queue, by name, and
-// when each was declared.
-func (q *Queue) declarations(ctx context.Context) (subs []string, declared []int64, err error) {
-	rows, err := q.db.QueryContext(ctx, `SELECT sub, declared_at FROM `+q.subs+` WHERE queue = ?1 ORDER BY sub`, q.name)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var s string
-		var at int64
-		if err := rows.Scan(&s, &at); err != nil {
-			return nil, nil, err
-		}
-		subs, declared = append(subs, s), append(declared, at)
-	}
-	return subs, declared, rows.Err()
 }
 
 // nowMS is the time a statement runs at, in milliseconds since 1970.
@@ -467,46 +453,46 @@ const nowMS = `CAST(round(unixepoch('subsec') * 1000) AS INTEGER)`
 
 // consumeSQL is the statements of Consume.
 type consumeSQL struct {
-	next, take, takeAhead, fetch, release, taken, giveBack, died, renew, done, keep, retry, again, dead string
+	next, take, takeAhead, fetch, release, taken, giveBack, died, renew, done, retry, again, dead string
 }
 
 // consumeSQL gives the statements of a Consume of the live messages, or of
 // the dead ones when dead is set. Both go the same way, with these:
 //
-//   - waiting is the state of a message to hand out from run_at on, and
+//   - waiting is the state of a delivery to hand out from run_at on, and
 //     held that of one handed out, until run_at.
 //   - attempt is the column that counts the takes.
 //   - goneRunAt and goneDeadAt are the run_at and dead_at of a message
 //     taken as many times as it may be, or whose handler returned NoRetry:
 //     a live one is dead now, and a dead one is given up.
-//   - keep makes a message handled what is kept for its key.
+//
+// They change only the deliveries of the subscription, by message (msg),
+// and read the message for its body and when it was published.
 func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	waiting, held, attempt := "0", "1", "attempt"
 	goneRunAt, goneDeadAt := nowMS, nowMS
-	keep := `state = 2, run_at = ` + nowMS + ` + ?3, body = x'', error = NULL`
 	// The errors of a hold that ended (take, ?7, and takeAhead, ?9), of a
 	// handler that failed (retry) and of one that failed for the last time
 	// (dead).
-	takeErr, retryErr, deadErr := `, error = CASE WHEN state = 1 THEN ?%d ELSE error END`, `, error = ?4`, `, error = ?3`
+	takeErr, retryErr, deadErr := `, error = CASE WHEN state = 1 THEN ?%d ELSE error END`, `, error = ?5`, `, error = ?4`
 	// What tells a message gone from one given back, of the same token.
 	givenUp := ""
 	if dead {
 		waiting, held, attempt = "3", "4", "dead_attempt"
 		goneRunAt, goneDeadAt = strconv.FormatInt(never, 10), "dead_at"
-		keep = keepRow
 		// A dead message keeps why it died as its error (errArgs).
 		takeErr, retryErr, deadErr = "", "", ""
 		// A dead message given back keeps its token and is in state 3,
 		// as one given up is: only that one is due never.
 		givenUp = ` AND run_at = ` + goneRunAt
 	}
-	t := q.table
+	t := q.deliveries
 	in := ` FROM ` + t + ` WHERE queue = ?1 AND sub = ?2 AND state = `
 	// A message of subscription ?2 of queue ?1 taken is held for the take
 	// until run_at. Each take has a token, chosen at random, so that a
 	// result is written only while the message is held for the take that
-	// handed it out.
-	byToken := ` WHERE id = ?1 AND token = ?2 AND state = ` + held
+	// handed it out: message ?1 of subscription ?2 held for token ?3.
+	byToken := ` WHERE msg = ?1 AND sub = ?2 AND token = ?3 AND state = ` + held
 	last := attempt + ` >= ?6`
 	// Whether subscription ?2 may take messages: a named one, or the
 	// default one of a queue with no named subscription. Once a queue has
@@ -532,9 +518,13 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	// The messages that came due and those whose hold ended, up to ?5 of
 	// each, the oldest first, with the columns cols, named as.
 	due := func(cols, as string) string {
-		return `SELECT ` + as + ` FROM (SELECT ` + cols + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT +?5)
+		return `SELECT ` + as + ` FROM (SELECT ` + cols + in + waiting + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, msg LIMIT +?5)
 				UNION ALL
-				SELECT ` + as + ` FROM (SELECT ` + cols + in + held + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, id LIMIT +?5)`
+				SELECT ` + as + ` FROM (SELECT ` + cols + in + held + ` AND run_at <= ` + nowMS + ` ORDER BY run_at, msg LIMIT +?5)`
+	}
+	// The messages of a JSON array of [msg, token] in parameter p.
+	pairs := func(p string) string {
+		return `(msg, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(` + p + `))`
 	}
 	return consumeSQL{
 		// When the first waiting message comes due, when the first hold
@@ -553,9 +543,9 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// value bound and compiles the statement again for each new value,
 		// which would double what a take costs.
 		take: set(7, nowMS+` + ?4`) + `
-			WHERE id IN (SELECT id FROM (
-				` + due(`id, run_at`, `id, run_at`) + `
-				) WHERE ` + open + ` ORDER BY run_at, id LIMIT +?5)`,
+			WHERE sub = ?2 AND msg IN (SELECT msg FROM (
+				` + due(`msg, run_at`, `msg, run_at`) + `
+				) WHERE ` + open + ` ORDER BY run_at, msg LIMIT +?5)`,
 		// The take of a Consume with Prefetch. Of the messages take would
 		// take, it takes the first ?7, for the free workers, and those after
 		// them while the bodies of all the messages up to them hold ?8 bytes
@@ -568,39 +558,44 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// statement runs, as those of take, and those after them up to ?5 -
 		// ?7 ms later: no hold is shorter than without Prefetch.
 		takeAhead: set(9, nowMS+` + ?4 + max(s.k, ?7) - ?7`) + `
-			FROM (SELECT id AS sid, k FROM (
-				SELECT id, row_number() OVER w AS k, sum(size) OVER w AS upto FROM (
-					` + due(`id, run_at, length(body) AS size`, `id, run_at, size`) + `
+			FROM (SELECT msg AS sid, k FROM (
+				SELECT msg, row_number() OVER w AS k, sum(size) OVER w AS upto FROM (
+					` + due(`msg, run_at, (SELECT length(body) FROM `+q.table+` WHERE id = msg) AS size`, `msg, run_at, size`) + `
 					) WHERE ` + open + `
-				WINDOW w AS (ORDER BY run_at, id ROWS UNBOUNDED PRECEDING)
+				WINDOW w AS (ORDER BY run_at, msg ROWS UNBOUNDED PRECEDING)
 				) WHERE k <= ?5 AND (k <= ?7 OR upto <= ?8)) AS s
-			WHERE id = s.sid`,
+			WHERE sub = ?2 AND msg = s.sid`,
 		// The messages still held for token ?3, in the order of the end of
-		// their holds, then of id: takeAhead ends them in the order it picked
-		// the messages, and take all at the same time.
-		fetch: `SELECT id, body, ` + attempt + `, published_at, dedup_key IS NOT NULL, coalesce(error, ''), dead_at` + in + held + ` AND token = ?3 ORDER BY run_at, id`,
+		// their holds, then of ID: takeAhead ends them in the order it picked
+		// the messages, and take all at the same time. The body and when the
+		// message was published are the message's.
+		fetch: `SELECT d.msg, m.body, d.` + attempt + `, m.published_at, coalesce(d.error, ''), d.dead_at
+			FROM ` + t + ` AS d JOIN ` + q.table + ` AS m ON m.id = d.msg
+			WHERE d.queue = ?1 AND d.sub = ?2 AND d.state = ` + held + ` AND d.token = ?3 ORDER BY d.run_at, d.msg`,
 		// Gives back the messages still held for token ?3, as if they were
 		// not taken.
 		release: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
 			WHERE queue = ?1 AND sub = ?2 AND state = ` + held + ` AND token = ?3`,
 		// The messages still held for token ?3, as release left them when it
 		// failed.
-		taken: `SELECT id, ` + attempt + in + held + ` AND token = ?3 ORDER BY run_at, id`,
-		// Gives back the messages of ?1, a JSON array of [id, token], still
-		// held for their tokens, as if they were not taken.
+		taken: `SELECT msg, ` + attempt + in + held + ` AND token = ?3 ORDER BY run_at, msg`,
+		// Gives back the messages of subscription ?2 of ?1, a JSON array of
+		// [msg, token], still held for their tokens, as if they were not
+		// taken.
 		giveBack: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ` + nowMS + `, ` + attempt + ` = ` + attempt + ` - 1
-			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?1))`,
+			WHERE sub = ?2 AND state = ` + held + ` AND ` + pairs("?1"),
 		// The messages the take with token ?3 made gone.
-		died: `SELECT id, ` + attempt + `, error` + in + `3 AND token = ?3` + givenUp + ` ORDER BY run_at, id`,
-		// Holds for ?1 ms from when it runs the messages of ?2, a JSON
-		// array of [id, token], and gives those still held.
+		died: `SELECT msg, ` + attempt + `, error` + in + `3 AND token = ?3` + givenUp + ` ORDER BY run_at, msg`,
+		// Holds for ?1 ms from when it runs the messages of subscription ?3
+		// of ?2, a JSON array of [msg, token], and gives those still held.
 		renew: `UPDATE ` + t + ` SET run_at = ` + nowMS + ` + ?1
-			WHERE state = ` + held + ` AND (id, token) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))
-			RETURNING id, token`,
+			WHERE sub = ?3 AND state = ` + held + ` AND ` + pairs("?2") + `
+			RETURNING msg, token`,
+		// The triggers delete the message once no subscription has it to
+		// handle, and keep its key.
 		done:  `DELETE FROM ` + t + byToken,
-		keep:  `UPDATE ` + t + ` SET ` + keep + byToken,
-		retry: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3` + retryErr + byToken,
-		again: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?3, ` + attempt + ` = ` + attempt + ` - 1` + byToken,
+		retry: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?4` + retryErr + byToken,
+		again: `UPDATE ` + t + ` SET state = ` + waiting + `, run_at = ?4, ` + attempt + ` = ` + attempt + ` - 1` + byToken,
 		dead:  `UPDATE ` + t + ` SET state = 3, run_at = ` + goneRunAt + `, dead_at = ` + goneDeadAt + deadErr + byToken,
 	}
 }
@@ -611,9 +606,9 @@ type consumer struct {
 	h   func(context.Context, *Message) error
 	cfg consumeConfig
 	sql consumeSQL
-	// declared is when the named subscription was declared, as Consume
-	// started: one removed and declared again is another.
-	declared int64
+	// s is the subscription the Consume handles: one removed and made
+	// again is another.
+	s *Subscription
 	// bg is the caller's context without its end: the parent of the
 	// contexts of the handlers, and of the writes, which must land after
 	// ctx ended.
@@ -674,7 +669,6 @@ type holdKey struct{ id, token int64 }
 type job struct {
 	m      Message
 	token  int64
-	keyed  bool
 	start  time.Time
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -1019,7 +1013,7 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	defer cancel()
 	var waiting, held *int64
 	var there, open bool
-	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub, c.declared).Scan(&waiting, &held, &there, &open); err != nil {
+	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub, c.s.declared).Scan(&waiting, &held, &there, &open); err != nil {
 		return time.Time{}, err
 	}
 	if !there {
@@ -1030,12 +1024,12 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	if !open {
 		// The default subscription of a queue that got named ones: it ends
 		// with the error of a Consume of it started now.
-		subs, err := c.q.subscriptions(sctx)
+		gone, err := c.s.check(sctx)
 		if err != nil {
 			return time.Time{}, err
 		}
-		if err := c.q.checkSub(subs, false, ""); err != nil {
-			return time.Time{}, fmt.Errorf("%w: %w", errRemoved, err)
+		if gone != nil {
+			return time.Time{}, fmt.Errorf("%w: %w", errRemoved, gone)
 		}
 		return until, nil // they were all removed since
 	}
@@ -1271,10 +1265,10 @@ func (c *consumer) fetch(ctx context.Context, conn *sql.Conn, token int64) ([]*j
 	defer rows.Close()
 	var jobs []*job
 	for rows.Next() {
-		j := &job{token: token}
+		j := &job{token: token, m: Message{Sub: c.cfg.sub}}
 		var published int64
 		var died sql.NullInt64
-		if err := rows.Scan(&j.m.ID, &j.m.Body, &j.m.Attempt, &published, &j.keyed, &j.m.Error, &died); err != nil {
+		if err := rows.Scan(&j.m.ID, &j.m.Body, &j.m.Attempt, &published, &j.m.Error, &died); err != nil {
 			return nil, err
 		}
 		j.m.PublishedAt = time.UnixMilli(published)
@@ -1481,7 +1475,7 @@ func (c *consumer) giveBack(js []*job) {
 	list, err := json.Marshal(pairs)
 	if err == nil {
 		start := time.Now()
-		_, err = c.q.write(c.bg, c.sql.giveBack, string(list), queuehook.Wake{})
+		_, err = c.q.write(c.bg, c.sql.giveBack, string(list), c.cfg.sub, queuehook.Wake{})
 		if c.cfg.trace != nil {
 			c.cfg.trace("give back", start, time.Since(start))
 		}
@@ -1695,17 +1689,14 @@ func (c *consumer) write(j *job, r result) (sql.Result, error) {
 	now := time.Now()
 	switch r.kind {
 	case done:
-		if j.keyed {
-			return q.write(c.bg, c.sql.keep, j.m.ID, j.token, q.lim.keepKey.Milliseconds())
-		}
-		return q.write(c.bg, c.sql.done, j.m.ID, j.token)
+		return q.write(c.bg, c.sql.done, j.m.ID, c.cfg.sub, j.token)
 	case retry:
-		return q.write(c.bg, c.sql.retry, append(c.errArgs(r.err, j.m.ID, j.token, runAt(now, r.at)), queuehook.Wake{})...)
+		return q.write(c.bg, c.sql.retry, append(c.errArgs(r.err, j.m.ID, c.cfg.sub, j.token, runAt(now, r.at)), queuehook.Wake{})...)
 	case dead:
 		// A Consume of the dead messages waits for one that died.
-		return q.write(c.bg, c.sql.dead, append(c.errArgs(r.err, j.m.ID, j.token), queuehook.Wake{})...)
+		return q.write(c.bg, c.sql.dead, append(c.errArgs(r.err, j.m.ID, c.cfg.sub, j.token), queuehook.Wake{})...)
 	default: // again
-		return q.write(c.bg, c.sql.again, j.m.ID, j.token, runAt(now, r.at), queuehook.Wake{})
+		return q.write(c.bg, c.sql.again, j.m.ID, c.cfg.sub, j.token, runAt(now, r.at), queuehook.Wake{})
 	}
 }
 
@@ -1875,7 +1866,7 @@ func (c *consumer) renew() (err error) {
 		// Read to the end: the renewal commits as its rows are done. A
 		// query is in no batch of group commit, so no other caller can end
 		// it.
-		rows, err := conn.QueryContext(ctx, c.sql.renew, c.leaseMS(), string(list))
+		rows, err := conn.QueryContext(ctx, c.sql.renew, c.leaseMS(), string(list), c.cfg.sub)
 		if err != nil {
 			return err
 		}

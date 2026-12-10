@@ -18,56 +18,61 @@ import (
 	"github.com/liustack/sqlite/internal/queuehook"
 )
 
-// dropRow, set by an UPDATE, makes a row what is left of a message no
-// subscription has to handle any more: with a key, kept for it for ?3 ms
-// from when the statement runs, and else deleted by the next sweep.
-const dropRow = `state = 2, body = x'', error = NULL, dead_at = NULL, token = 0,
-	run_at = CASE WHEN dedup_key IS NULL THEN 0 ELSE ` + nowMS + ` + ?3 END`
-
-// cleanSQL is the statements of cleanup, on subscription ?2 of queue ?1.
-// Those that change rows change up to a batch of them.
+// cleanSQL is the statements of cleanup, on the deliveries of subscription
+// ?2 of queue ?1. Those that change rows change up to a batch of them. A
+// delivery deleted is no more for its subscription to handle: the triggers
+// delete its message once no subscription has it to handle, and keep its
+// key.
 type cleanSQL struct {
-	subs, stale, expired, over, drop, left, sweep string
+	subs, stale, expired, over, drop, inherited, left, keys string
 }
 
 func (q *Queue) cleanSQL() cleanSQL {
-	t := q.table
-	in := ` FROM ` + t + ` WHERE queue = ?1 AND sub = ?2`
+	d := q.deliveries
+	in := ` FROM ` + d + ` WHERE queue = ?1 AND sub = ?2`
 	return cleanSQL{
-		// The subscriptions with rows in the queue, each found in the index
-		// after the one before it, so that the rows are not read.
+		// The subscriptions with deliveries in the queue, each found in the
+		// index after the one before it, so that the rows are not read.
 		subs: `WITH RECURSIVE s(sub) AS (
-				SELECT (SELECT min(sub) FROM ` + t + ` WHERE queue = ?1)
+				SELECT (SELECT min(sub) FROM ` + d + ` WHERE queue = ?1)
 				UNION ALL
-				SELECT (SELECT min(sub) FROM ` + t + ` WHERE queue = ?1 AND sub > s.sub) FROM s WHERE s.sub IS NOT NULL)
+				SELECT (SELECT min(sub) FROM ` + d + ` WHERE queue = ?1 AND sub > s.sub) FROM s WHERE s.sub IS NOT NULL)
 			SELECT sub FROM s WHERE sub IS NOT NULL`,
 		// Makes dead at ?4, with error ?5, the messages in state ?3 (0, or
 		// 1 for a hold that ended) that came due by ?6. Up to ?7.
-		stale: `UPDATE ` + t + ` SET state = 3, run_at = ?4, dead_at = ?4, token = 0, error = ?5
-			WHERE id IN (SELECT id` + in + ` AND state = ?3 AND run_at <= ?6 ORDER BY run_at, id LIMIT ?7)`,
-		// Drops the dead messages that died by ?4. Up to ?5 (expire).
-		expired: `UPDATE ` + t + ` SET ` + dropRow + `
-			WHERE id IN (SELECT id` + in + ` AND dead_at <= ?4 LIMIT ?5)`,
-		// Drops the dead messages past the newest ?4 of them, the oldest
-		// first, by when they died and then by ID. Up to ?5. The ?4th
-		// newest is found first, and those older than it are dropped: a run
-		// reads up to ?4 and ?5 entries of the index, however many dead
-		// messages there are, and keeps the newest ?4 that are there as it
+		stale: `UPDATE ` + d + ` SET state = 3, run_at = ?4, dead_at = ?4, token = 0, error = ?5
+			WHERE sub = ?2 AND msg IN (SELECT msg` + in + ` AND state = ?3 AND run_at <= ?6 ORDER BY run_at, msg LIMIT ?7)`,
+		// Deletes the dead messages that died by ?3. Up to ?4 (expire).
+		expired: `DELETE FROM ` + d + `
+			WHERE sub = ?2 AND msg IN (SELECT msg` + in + ` AND dead_at <= ?3 LIMIT ?4)`,
+		// Deletes the dead messages past the newest ?3 of them, the oldest
+		// first, by when they died and then by ID. Up to ?4. The ?3th
+		// newest is found first, and those older than it are deleted: a run
+		// reads up to ?3 and ?4 entries of the index, however many dead
+		// messages there are, and keeps the newest ?3 that are there as it
 		// runs.
-		over: `UPDATE ` + t + ` SET ` + dropRow + `
-			WHERE id IN (SELECT id` + in + ` AND dead_at IS NOT NULL
-				AND (dead_at, id) < (SELECT dead_at, id` + in + ` AND dead_at IS NOT NULL ORDER BY dead_at DESC, id DESC LIMIT 1 OFFSET ?4 - 1)
-				ORDER BY dead_at, id LIMIT ?5)`,
-		// Drops the messages of the subscription, for Unsubscribe, while
-		// its declaration is the one made at ?5 (NULL: while it has none).
-		// Up to ?4.
-		drop: `UPDATE ` + t + ` SET ` + dropRow + `
-			WHERE id IN (SELECT id` + in + ` AND state IN (0, 1, 3, 4)
-				AND (SELECT declared_at FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2) IS ?5 LIMIT ?4)`,
+		over: `DELETE FROM ` + d + `
+			WHERE sub = ?2 AND msg IN (SELECT msg` + in + ` AND dead_at IS NOT NULL
+				AND (dead_at, msg) < (SELECT dead_at, msg` + in + ` AND dead_at IS NOT NULL ORDER BY dead_at DESC, msg DESC LIMIT 1 OFFSET ?3 - 1)
+				ORDER BY dead_at, msg LIMIT ?4)`,
+		// Deletes the messages of the subscription, for Unsubscribe, while
+		// it is the one made at ?4.
+		// Up to ?3.
+		drop: `DELETE FROM ` + d + `
+			WHERE sub = ?2 AND msg IN (SELECT msg` + in + `
+				AND (SELECT declared_at FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2) IS ?4 LIMIT ?3)`,
+		// Deletes the messages of the default subscription not handed over
+		// yet, for Unsubscribe, while subscription ?2 made at ?4 is the one
+		// they go to: they are its messages, and no other subscription gets
+		// them. Up to ?3.
+		inherited: `DELETE FROM ` + d + `
+			WHERE sub = '' AND msg IN (SELECT msg FROM ` + d + ` WHERE queue = ?1 AND sub = '' LIMIT ?3)
+				AND EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?4 AND inherits <> 0)`,
 		// Whether the subscription has messages to handle, dead or not.
-		left: `SELECT EXISTS (SELECT 1` + in + ` AND state IN (0, 1, 3, 4))`,
-		// Deletes the rows kept for a key until ?3 or before. Up to ?4.
-		sweep: `DELETE FROM ` + t + ` WHERE id IN (SELECT id` + in + ` AND state = 2 AND run_at <= ?3 LIMIT ?4)`,
+		left: `SELECT EXISTS (SELECT 1` + in + `)`,
+		// Deletes the keys of queue ?1 freed by ?2, no longer kept. Up to ?3.
+		keys: `DELETE FROM ` + q.keys + ` WHERE queue = ?1 AND dedup_key IN (
+			SELECT dedup_key FROM ` + q.keys + ` WHERE queue = ?1 AND freed_at <= ?2 LIMIT ?3)`,
 	}
 }
 
@@ -215,11 +220,11 @@ func (q *Queue) count(ctx context.Context) error {
 	return nil
 }
 
-// clean runs a round of cleanup of the queue. On each subscription
-// with rows: a message that came due and is not taken for a
-// while is dead, a dead message is dropped once it is old or its
-// subscription has too many, and the rows kept for a key are deleted once
-// the key is no longer kept. A message dropped with a key is kept for it.
+// clean runs a round of cleanup of the queue. On each subscription with
+// deliveries: a message that came due and is not taken for a while is
+// dead, and a dead message is deleted once it is old or its subscription
+// has too many. Then the keys of the queue no longer kept are deleted. A
+// message deleted with a key keeps it for keepKey (the triggers).
 // Each statement changes up to a batch of rows, so that other writes go
 // on in between.
 func (q *Queue) clean(ctx context.Context) error {
@@ -234,7 +239,7 @@ func (q *Queue) clean(ctx context.Context) error {
 		return err
 	}
 	now := time.Now()
-	keep, batch := q.lim.keepKey.Milliseconds(), q.lim.batch
+	batch := q.lim.batch
 	why := fmt.Sprintf("queue: due for %s and not taken: no Consume handles the subscription, or not as fast as messages come", span(q.lim.stale))
 	due := now.Add(-q.lim.stale).UnixMilli()
 	for _, sub := range have {
@@ -246,19 +251,16 @@ func (q *Queue) clean(ctx context.Context) error {
 				return err
 			}
 		}
-		if err := q.expire(ctx, s.expired, sub, keep, now.Add(-q.lim.deadFor).UnixMilli()); err != nil {
+		if err := q.expire(ctx, s.expired, sub, now.Add(-q.lim.deadFor).UnixMilli()); err != nil {
 			return err
 		}
 		if q.lim.maxDead > 0 {
-			if err := q.batches(ctx, s.over, q.name, sub, keep, q.lim.maxDead, batch); err != nil {
+			if err := q.batches(ctx, s.over, q.name, sub, q.lim.maxDead, batch); err != nil {
 				return err
 			}
 		}
-		if err := q.batches(ctx, s.sweep, q.name, sub, now.UnixMilli(), batch); err != nil {
-			return err
-		}
 	}
-	return nil
+	return q.batches(ctx, s.keys, q.name, now.Add(-q.lim.keepKey).UnixMilli(), batch)
 }
 
 // batches runs a statement of cleanup again until it changes less than a

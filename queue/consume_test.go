@@ -45,13 +45,25 @@ type running struct {
 	at time.Time
 }
 
-// consume runs q.Consume until the test stops it, or ends.
-func consume(t *testing.T, q *Queue, h func(context.Context, *Message) error, opts ...ConsumeOption) *running {
+// consume runs s.Consume until the test stops it, or ends.
+func consume(t *testing.T, s subscriber, h func(context.Context, *Message) error, opts ...ConsumeOption) *running {
+	t.Helper()
+	return runConsume(t, func(ctx context.Context) error { return s.Consume(ctx, h, opts...) })
+}
+
+// consumeDead runs s.ConsumeDead until the test stops it, or ends.
+func consumeDead(t *testing.T, s subscriber, h func(context.Context, *Message) error, opts ...ConsumeOption) *running {
+	t.Helper()
+	return runConsume(t, func(ctx context.Context) error { return s.ConsumeDead(ctx, h, opts...) })
+}
+
+// runConsume runs f, a Consume, until the test stops it, or ends.
+func runConsume(t *testing.T, f func(ctx context.Context) error) *running {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{ctx: ctx, cancel: cancel, ended: make(chan struct{})}
 	go func() {
-		r.err = q.Consume(ctx, h, opts...)
+		r.err = f(ctx)
 		r.at = time.Now()
 		close(r.ended)
 	}()
@@ -193,22 +205,14 @@ func recv[T any](t *testing.T, ch <-chan T, what string) T {
 	}
 }
 
-// insert adds a row to the table of messages, as a process may leave it.
+// insert adds a message of the default subscription, as a process may
+// leave it.
 func insert(t *testing.T, db *sql.DB, queue string, state, attempt int, runAt time.Time, body string) int64 {
 	t.Helper()
-	res, err := db.Exec(`INSERT INTO `+defaultTable+` (queue, sub, state, attempt, run_at, token, body, published_at)
-		VALUES (?, '', ?, ?, ?, 7, CAST(? AS BLOB), ?)`, queue, state, attempt, ms(runAt), body, ms(time.Now()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
+	return add(t, db, delivery{queue: queue, state: state, attempt: attempt, runAt: ms(runAt), publishedAt: ms(time.Now()), token: 7, body: []byte(body)})
 }
 
-// rowOf gives the row of id.
+// rowOf gives the delivery of message id, which has one, with the message.
 func rowOf(t *testing.T, db *sql.DB, id int64) row {
 	t.Helper()
 	rs := rowsOf(t, db, defaultTable, "id = ?", id)
@@ -279,11 +283,12 @@ func TestConsumeDefaults(t *testing.T) {
 func TestConsumeOptions(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	named := newQueue(t, db, "orders", Subscriptions("email", "billing"))
+	named := newQueue(t, db, "orders")
+	subscribe(t, named, "email", "billing")
 	h := func(context.Context, *Message) error { return nil }
 	for _, c := range []struct {
 		name string
-		q    *Queue
+		q    subscriber
 		h    func(context.Context, *Message) error
 		opts []ConsumeOption
 		want string
@@ -294,10 +299,7 @@ func TestConsumeOptions(t *testing.T) {
 		{"too much prefetch", q, h, []ConsumeOption{Prefetch(maxPrefetch + 1)}, "Prefetch(1001)"},
 		{"no attempt", q, h, []ConsumeOption{MaxAttempts(0)}, "MaxAttempts(0)"},
 		{"no run", q, h, []ConsumeOption{MaxRun(0)}, "MaxRun(0s)"},
-		{"no name", named, h, []ConsumeOption{Sub("")}, "Sub with no name"},
-		{"a subscription not declared", named, h, []ConsumeOption{Sub("sms")}, `queue "orders" has no subscription "sms": it has billing, email`},
-		{"a subscription of a queue with none", q, h, []ConsumeOption{Sub("email")}, `queue "jobs" has no subscription "email": it has none`},
-		{"no subscription named", named, h, nil, `queue "orders" has named subscriptions, give one with Sub: billing, email`},
+		{"the default subscription of a queue with named ones", named, h, nil, `queue "orders" has named subscriptions, and its messages go to them: Subscribe or Subscription gives one to handle, of billing, email`},
 	} {
 		done := make(chan error, 1)
 		go func() { done <- c.q.Consume(context.Background(), c.h, c.opts...) }()
@@ -308,6 +310,18 @@ func TestConsumeOptions(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatalf("%s: Consume runs, want an error at once", c.name)
+		}
+	}
+	for _, c := range []struct {
+		q          *Queue
+		name, want string
+	}{
+		{named, "sms", `queue "orders" has no subscription "sms", Subscribe makes it: it has billing, email`},
+		{q, "email", `queue "jobs" has no subscription "email", Subscribe makes it: it has none`},
+		{named, "", "Subscription with no name"},
+	} {
+		if _, err := c.q.Subscription(t.Context(), c.name); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("Subscription(%q): %v, want an error with %q", c.name, err, c.want)
 		}
 	}
 }
@@ -333,7 +347,7 @@ func TestConsume(t *testing.T) {
 			mu.Unlock()
 			return nil
 		})
-		eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+		eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 		start := time.Now()
 		if err := r.stop(t, 5*time.Second); err != nil {
 			t.Fatalf("Consume after its context ended: %v", err)
@@ -404,18 +418,18 @@ func TestConsumeWorkers(t *testing.T) {
 	}, Workers(2))
 	eventually(t, 5*time.Second, "two handlers run", func() bool { return running.Load() == 2 })
 	time.Sleep(100 * time.Millisecond)
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`); n != 2 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 1`); n != 2 {
 		t.Fatalf("%d messages held with two workers busy, want 2", n)
 	}
 	close(release)
-	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 	if most.Load() != 2 {
 		t.Fatalf("%d handlers ran at once, want 2", most.Load())
 	}
 }
 
-// A handled message with a key keeps the key, with no body, for 24 hours:
-// the same key publishes nothing until then.
+// A handled message with a key keeps the key for 24 hours after it is
+// gone: the same key publishes nothing until then.
 // A time past its bound is explained by the disk or a stall (trials).
 func TestConsumeKeyed(t *testing.T) {
 	trials(t, func(t *testing.T, tr *trial) {
@@ -429,20 +443,17 @@ func TestConsumeKeyed(t *testing.T) {
 			return nil
 		})
 		at := recv(t, handled, "the message is handled")
-		eventually(t, 5*time.Second, "the message is handled", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 2`) == 1
+		var freed int64
+		eventually(t, 5*time.Second, "the key is kept", func() bool {
+			var ok bool
+			freed, ok = freedAt(t, db, "jobs", "k")
+			return ok
 		})
-		r := rowsOf(t, db, defaultTable, "1")[0]
-		if len(r.body) != 0 || r.key.String != "k" || r.err.Valid {
-			t.Fatalf("the row of a handled message with a key: %+v", r)
+		if n := count(t, db, `SELECT count(*) FROM main.`+defaultTable); n != 0 {
+			t.Fatalf("%d messages left once the message was handled", n)
 		}
-		// 24h from the write of the result, which follows the call.
-		tr.late(fmt.Sprintf("the key is kept %v after the message was handled, want 24h. The end of the key came", time.UnixMilli(r.runAt).Sub(at)), at.Add(24*time.Hour), time.UnixMilli(r.runAt), -time.Second, time.Second)
-		publish(t, q, "x again", Dedup("k"))
-		time.Sleep(100 * time.Millisecond)
-		if n := count(t, db, `SELECT count(*) FROM `+defaultTable); n != 1 || len(handled) != 0 {
-			t.Fatalf("%d rows and %d more handled after the key was published again, want 1 and none", n, len(handled))
-		}
+		// Kept from the write of the result, which follows the call.
+		tr.late("the key was freed", at, time.UnixMilli(freed), -time.Second, time.Second)
 	})
 }
 
@@ -474,7 +485,7 @@ func TestConsumeRetry(t *testing.T) {
 			}
 		}))
 		eventually(t, 5*time.Second, "the first failure is written", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 1`) == 1
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 0 AND attempt = 1`) == 1
 		})
 		r := rowsOf(t, db, defaultTable, "1")[0]
 		mu.Lock()
@@ -484,7 +495,7 @@ func TestConsumeRetry(t *testing.T) {
 			t.Fatalf("after the first failure: %+v, want error boom 1 and run_at 200ms after", r)
 		}
 		eventually(t, 5*time.Second, "the message is dead", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 3`) == 1
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 3`) == 1
 		})
 		time.Sleep(300 * time.Millisecond)
 		mu.Lock()
@@ -498,7 +509,7 @@ func TestConsumeRetry(t *testing.T) {
 		}
 		r = rowsOf(t, db, defaultTable, "1")[0]
 		var deadAt sql.NullInt64
-		if err := db.QueryRow(`SELECT dead_at FROM `+defaultTable+` WHERE id = ?`, r.id).Scan(&deadAt); err != nil {
+		if err := db.QueryRow(`SELECT dead_at FROM `+view(defaultTable)+` WHERE id = ?`, r.id).Scan(&deadAt); err != nil {
 			t.Fatal(err)
 		}
 		if r.attempt != 3 || r.err.String != "boom 3" || !deadAt.Valid || deadAt.Int64 < ms(calls[2]) {
@@ -526,7 +537,7 @@ func TestNoRetry(t *testing.T) {
 		return NoRetry(nil)
 	})
 	eventually(t, 5*time.Second, "three messages are dead", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 3 AND attempt = 1 AND dead_at IS NOT NULL`) == 3
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 3 AND attempt = 1 AND dead_at IS NOT NULL`) == 3
 	})
 	time.Sleep(100 * time.Millisecond)
 	if calls.Load() != 3 {
@@ -560,7 +571,7 @@ func TestRetryIn(t *testing.T) {
 			}
 			return nil
 		}, MaxAttempts(1))
-		eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+		eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 		mu.Lock()
 		defer mu.Unlock()
 		if !slices.Equal(attempts, []int{1, 1, 1}) {
@@ -590,17 +601,17 @@ func TestConsumePanic(t *testing.T) {
 		return nil
 	}, MaxAttempts(2), timed(func(t *timing) { t.backoff = func(int) time.Duration { return 300 * time.Millisecond } }))
 	eventually(t, 5*time.Second, "the panic is written", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = 1 AND state = 0 AND attempt = 1`) == 1
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = 1 AND state = 0 AND attempt = 1`) == 1
 	})
 	r := rowOf(t, db, 1)
 	if !strings.HasPrefix(r.err.String, "panic: boom\n\n") || !strings.Contains(r.err.String, "TestConsumePanic") {
 		t.Fatalf("the error of a panic: %q, want the panic and its stack", r.err.String)
 	}
 	eventually(t, 5*time.Second, "the message that panicked is handled", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = 1`) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = 1`) == 0
 	})
 	eventually(t, 5*time.Second, "the big panic is dead", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = 2 AND state = 3`) == 1
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = 2 AND state = 3`) == 1
 	})
 	if e := rowOf(t, db, 2).err.String; len(e) > 4096 || len(e) < 4090 || !utf8.ValidString(e) || !strings.HasPrefix(e, "panic: éé") {
 		t.Fatalf("the error of a big panic: %d bytes, valid UTF-8 %v, want 4 KiB at most", len(e), utf8.ValidString(e))
@@ -715,7 +726,7 @@ func TestConsumeOnError(t *testing.T) {
 			return errors.New("failed")
 		}, opts...)
 		eventually(t, 5*time.Second, "both messages are dead", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 3`) == 2
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 3`) == 2
 		})
 		if err := r.stop(t, 5*time.Second); err != nil {
 			t.Fatal(err)
@@ -900,12 +911,12 @@ func renewTrial(slowSync time.Duration) func(t *testing.T, tr *trial) {
 			t.Cleanup(func() { vfs.SetFault(nil) })
 		}
 		// One statement took them.
-		if n := count(t, db, `SELECT count(DISTINCT token) FROM `+defaultTable+` WHERE state = 1`); n != 1 {
+		if n := count(t, db, `SELECT count(DISTINCT token) FROM `+view(defaultTable)+` WHERE state = 1`); n != 1 {
 			t.Fatalf("the three messages were taken by %d takes, want 1", n)
 		}
 		second := consume(t, q, h, short)
 		var failed string
-		for end := time.Now().Add(5 * time.Second); count(t, db, `SELECT count(*) FROM `+defaultTable) != 0; time.Sleep(5 * time.Millisecond) {
+		for end := time.Now().Add(5 * time.Second); count(t, db, `SELECT count(*) FROM `+view(defaultTable)) != 0; time.Sleep(5 * time.Millisecond) {
 			if time.Now().After(end) {
 				failed = fmt.Sprintf("not within 5s: the table is empty, %d calls", calls.Load())
 				break
@@ -984,26 +995,27 @@ func TestHandOverCancels(t *testing.T) {
 				db := openDB(t)
 				tr.watch(t, db)
 				q := newQueue(t, db, "orders")
-				opts := []ConsumeOption{shortHold}
+				run := consume
 				if dead {
 					insertDead(t, db, "orders", "", time.Now(), "m", "")
-					opts = append(opts, Dead())
+					run = consumeDead
 				} else {
 					publish(t, q, "m")
 				}
 				b := newBlocking()
-				consume(t, q, b.h, append(opts, Workers(1))...)
+				run(t, q, b.h, shortHold, Workers(1))
 				recv(t, b.started, "the handler of the default subscription runs")
 				time.Sleep(1200 * time.Millisecond) // past its first hold
-				a := newQueue(t, db, "orders", Subscriptions("a"))
+				a := newQueue(t, db, "orders")
+				subscribe(t, a, "a")
 				overlap := make(chan bool, 1)
-				consume(t, a, func(ctx context.Context, m *Message) error {
+				run(t, subOf(t, a, "a"), func(ctx context.Context, m *Message) error {
 					select {
 					case overlap <- b.running.Load():
 					default:
 					}
 					return nil
-				}, append(opts, Sub("a"))...)
+				}, shortHold)
 				switch err := recv(t, b.cause, "the handler of the default subscription ends"); {
 				case errors.Is(err, errHoldNotRenewed):
 					tr.holdEnded("the handler of the default subscription was cancelled", b.end, time.Second, 100*time.Millisecond)
@@ -1022,12 +1034,13 @@ func TestHandOverCancels(t *testing.T) {
 // their contexts are cancelled, with a cause that says so.
 func TestUnsubscribeCancels(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a")
 	publish(t, q, "m")
 	b := newBlocking()
-	r := consume(t, q, b.h, Sub("a"), shortHold)
+	r := consume(t, subOf(t, q, "a"), b.h, shortHold)
 	recv(t, b.started, "the handler runs")
-	if err := q.Unsubscribe(t.Context(), "a"); err != nil {
+	if err := unsubscribe(t.Context(), q, "a"); err != nil {
 		t.Fatal(err)
 	}
 	if err := recv(t, b.cause, "the handler ends"); !errors.Is(err, errNotHeld) {
@@ -1048,9 +1061,9 @@ func TestDeleteCancels(t *testing.T) {
 			q := newQueue(t, db, "orders")
 			id := insertDead(t, db, "orders", "", time.Now(), "m", key)
 			b := newBlocking()
-			consume(t, q, b.h, Dead(), shortHold)
+			consumeDead(t, q, b.h, shortHold)
 			recv(t, b.started, "the handler runs")
-			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
+			if n, err := q.Delete(t.Context(), []int64{id}); err != nil || n != 1 {
 				t.Fatalf("deleted %d: %v, want 1", n, err)
 			}
 			if err := recv(t, b.cause, "the handler ends"); !errors.Is(err, errNotHeld) {
@@ -1096,7 +1109,7 @@ func TestHoldNotRenewed(t *testing.T) {
 		recv(t, started, "the handler runs")
 		refuseRenewals(t)
 		time.Sleep(200 * time.Millisecond) // a renewal that ran as they began to fail is done
-		runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`)))
+		runAt := time.UnixMilli(int64(count(t, db, `SELECT run_at FROM `+view(defaultTable)+` WHERE state = 1`)))
 		e := recv(t, ended, "the handler ends")
 		if !errors.Is(e.cause, errHoldNotRenewed) {
 			t.Fatalf("the context of the handler ended with %v, want %v", e.cause, errHoldNotRenewed)
@@ -1117,15 +1130,16 @@ func TestHandOverHoldNotRenewed(t *testing.T) {
 	consume(t, q, b.h, Workers(1), shortHold)
 	recv(t, b.started, "the handler of the default subscription runs")
 	refuseRenewals(t)
-	a := newQueue(t, db, "orders", Subscriptions("a"))
+	a := newQueue(t, db, "orders")
+	subscribe(t, a, "a")
 	overlap := make(chan bool, 1)
-	consume(t, a, func(ctx context.Context, m *Message) error {
+	consume(t, subOf(t, a, "a"), func(ctx context.Context, m *Message) error {
 		select {
 		case overlap <- b.running.Load():
 		default:
 		}
 		return nil
-	}, Sub("a"), shortHold)
+	}, shortHold)
 	if err := recv(t, b.cause, "the handler of the default subscription ends"); !errors.Is(err, errHoldNotRenewed) {
 		t.Fatalf("the context of the handler ended with %v, want %v", err, errHoldNotRenewed)
 	}
@@ -1145,14 +1159,14 @@ func TestNotHeldRecord(t *testing.T) {
 			id := insertDead(t, db, "orders", "", time.Now(), "m", "")
 			b := newBlocking()
 			rs := &reports{}
-			r := consume(t, q, func(ctx context.Context, m *Message) error {
+			r := consumeDead(t, q, func(ctx context.Context, m *Message) error {
 				if err := b.h(ctx, m); fail {
 					return err
 				}
 				return nil
-			}, Dead(), shortHold, rs.option())
+			}, shortHold, rs.option())
 			recv(t, b.started, "the handler runs")
-			if n, err := q.Delete(t.Context(), id); err != nil || n != 1 {
+			if n, err := q.Delete(t.Context(), []int64{id}); err != nil || n != 1 {
 				t.Fatalf("deleted %d: %v, want 1", n, err)
 			}
 			recv(t, b.cause, "the handler ends")
@@ -1204,7 +1218,7 @@ func TestRenewRecovers(t *testing.T) {
 	}))
 	recv(t, started, "the handler runs")
 	eventually(t, 5*time.Second, "the message is handled", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 	r.alive(t)
 	if n := renewals.Load(); n < 3 {
@@ -1262,7 +1276,7 @@ func TestStopDoesNotInterruptTake(t *testing.T) {
 	db, b := blockingDB(t)
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "m")
-	if _, err := db.Exec(`CREATE TRIGGER taking AFTER UPDATE ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER taking AFTER UPDATE ON ` + deliveries + `
 		WHEN OLD.state = 0 AND NEW.state = 1 BEGIN SELECT block(); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -1284,7 +1298,7 @@ func TestStopDoesNotInterruptTake(t *testing.T) {
 		t.Fatal(err)
 	}
 	var state, attempt int
-	if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
+	if err := db.QueryRow(`SELECT state, attempt FROM `+view(defaultTable)).Scan(&state, &attempt); err != nil {
 		t.Fatal(err)
 	}
 	if state != stateWaiting || attempt != 0 {
@@ -1335,7 +1349,7 @@ func TestTakeWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 	recv(t, handled, "the message is handled")
-	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 	select {
 	case <-handled:
 		t.Fatal("the message was handled twice")
@@ -1364,7 +1378,7 @@ func TestRenewWaits(t *testing.T) {
 	}
 	defer tx.Rollback()
 	runAt := func() int64 {
-		return int64(count(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = 1`))
+		return int64(count(t, db, `SELECT run_at FROM `+view(defaultTable)+` WHERE state = 1`))
 	}
 	held := runAt()
 	time.Sleep(500 * time.Millisecond) // longer than a renewal, shorter than the hold less one
@@ -1485,7 +1499,7 @@ func TestMaxRun(t *testing.T) {
 			return ctx.Err()
 		}, MaxRun(100*time.Millisecond), MaxAttempts(2), long, takes.option())
 		eventually(t, 5*time.Second, "the message is dead", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 3 AND attempt = 2`) == 1
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 3 AND attempt = 2`) == 1
 		})
 		if e := rowsOf(t, db, defaultTable, "1")[0].err.String; e != "queue: the handler ran past MaxRun (100ms): context deadline exceeded" {
 			t.Fatalf("the error: %q. Takes: %v", e, takes)
@@ -1536,7 +1550,7 @@ func TestMaxRun(t *testing.T) {
 			t.Fatalf("taken again at attempt %d, want 2. Takes: %v", second.m.Attempt, takes)
 		}
 		tr.late(fmt.Sprintf("taken again after the first take started (takes: %v)", takes), taken, second.at, 300*time.Millisecond, 800*time.Millisecond)
-		eventually(t, 5*time.Second, "the message is handled", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+		eventually(t, 5*time.Second, "the message is handled", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 		if running.Load() != 1 || most.Load() != 2 {
 			t.Fatalf("%d handlers run, %d at most, want 1 and 2", running.Load(), most.Load())
 		}
@@ -1709,7 +1723,7 @@ func shutdownTrial(slow, ahead time.Duration) func(t *testing.T, tr *trial) {
 			}
 			tr.add(trialFail{fmt.Sprintf("%s, as a hold could not be renewed: in the %v from a lease before the context of Consume ended to its return, the disk held the database or the process could not run for %v: %s", msg, returned.Sub(from), lost.Round(time.Millisecond), seen), true})
 		}
-		if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, ids["done"]); n != 0 {
+		if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ?`, ids["done"]); n != 0 {
 			wrong("the message handled at shutdown is still there")
 			return
 		}
@@ -1806,7 +1820,7 @@ func TestConsumeClosed(t *testing.T) {
 			return ctx.Err()
 		})
 		eventually(t, 5*time.Second, "the message is taken", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 1
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 1`) == 1
 		})
 		start := time.Now()
 		if err := db.Close(); err != nil {
@@ -1836,7 +1850,7 @@ func TestConsumeClosed(t *testing.T) {
 func failWrites(t *testing.T, db *sql.DB) (works func()) {
 	t.Helper()
 	for _, w := range []string{"UPDATE", "DELETE"} {
-		if _, err := db.Exec(`CREATE TRIGGER fail_` + w + ` BEFORE ` + w + ` ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		if _, err := db.Exec(`CREATE TRIGGER fail_` + w + ` BEFORE ` + w + ` ON ` + deliveries + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1919,7 +1933,7 @@ func TestConsumeFails(t *testing.T) {
 		}
 		works()
 		eventually(t, 5*time.Second, "each message is handled", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 		})
 		r.alive(t)
 		mu.Lock()
@@ -1958,21 +1972,22 @@ func TestConsumeFails(t *testing.T) {
 // Consume handles its own subscription only.
 func TestConsumeSub(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("email", "billing"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "email", "billing")
 	other := newQueue(t, db, "other")
 	publish(t, q, "1")
 	publish(t, q, "2")
 	publish(t, other, "x")
 	var mu sync.Mutex
 	var got []string
-	consume(t, q, func(ctx context.Context, m *Message) error {
+	consume(t, subOf(t, q, "email"), func(ctx context.Context, m *Message) error {
 		mu.Lock()
 		got = append(got, string(m.Body))
 		mu.Unlock()
 		return nil
-	}, Sub("email"))
+	})
 	eventually(t, 5*time.Second, "the messages of email are handled", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE sub = 'email'`) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub = 'email'`) == 0
 	})
 	time.Sleep(100 * time.Millisecond)
 	mu.Lock()
@@ -1981,7 +1996,7 @@ func TestConsumeSub(t *testing.T) {
 	if !slices.Equal(got, []string{"1", "2"}) {
 		t.Fatalf("handled %v, want 1 and 2", got)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 0`); n != 3 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 0 AND attempt = 0`); n != 3 {
 		t.Fatalf("%d messages of the others waiting, want 3", n)
 	}
 }
@@ -2048,7 +2063,7 @@ func TestCancelledResults(t *testing.T) {
 			eventually(t, 5*time.Second, "each handler runs", func() bool { return int(started.Load()) == len(names) })
 			if c.maxRun {
 				eventually(t, 5*time.Second, "each message has a result", func() bool {
-					return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 0
+					return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 1`) == 0
 				})
 			} else if err := r.stop(t, 5*time.Second); err != nil {
 				t.Fatal(err)
@@ -2143,7 +2158,7 @@ func TestConsumeEndsTaking(t *testing.T) {
 			t.Fatal(err)
 		}
 		var state, attempt int
-		if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
+		if err := db.QueryRow(`SELECT state, attempt FROM `+view(defaultTable)).Scan(&state, &attempt); err != nil {
 			t.Fatal(err)
 		}
 		if state != stateWaiting || attempt != 0 {
@@ -2196,7 +2211,7 @@ func TestStopLeavesTakeInBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		var state, attempt int
-		if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable).Scan(&state, &attempt); err != nil {
+		if err := db.QueryRow(`SELECT state, attempt FROM `+view(defaultTable)).Scan(&state, &attempt); err != nil {
 			t.Fatal(err)
 		}
 		if state != stateWaiting || attempt != 0 {
@@ -2248,7 +2263,7 @@ func TestWriteWaitsForConnection(t *testing.T) {
 		c.Close()
 	}
 	eventually(t, 10*time.Second, "the result is written", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 }
 
@@ -2311,7 +2326,7 @@ func TestStuckAfterPing(t *testing.T) {
 		case <-r.ended:
 			return true
 		default:
-			return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 		}
 	})
 	if err := r.stop(t, 5*time.Second); err != nil {
@@ -2353,7 +2368,7 @@ func TestConsumeClosedBusy(t *testing.T) {
 					return nil
 				}, opts...)
 				eventually(t, 5*time.Second, "the message is taken", func() bool {
-					return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1`) == 1
+					return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 1`) == 1
 				})
 				time.Sleep(100 * time.Millisecond) // past MaxRun
 				start := time.Now()
@@ -2395,7 +2410,7 @@ func TestResultNotWritten(t *testing.T) {
 		db := openDB(t)
 		tr.watch(t, db)
 		q := newQueue(t, db, "jobs")
-		if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + deliveries + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
 			t.Fatal(err)
 		}
 		publish(t, q, "x")
@@ -2423,7 +2438,7 @@ func TestResultNotWritten(t *testing.T) {
 		}
 		time.Sleep(time.Second) // more than three holds
 		r.alive(t)
-		if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 1 AND attempt = 1`); n != 1 {
+		if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 1 AND attempt = 1`); n != 1 {
 			// The take of a second attempt commits before its handler runs.
 			select {
 			case c := <-calls:
@@ -2437,7 +2452,7 @@ func TestResultNotWritten(t *testing.T) {
 			t.Fatal(err)
 		}
 		eventually(t, 5*time.Second, "the result is written", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 		})
 		select {
 		case c := <-calls:
@@ -2476,7 +2491,7 @@ func TestConsumeGoexit(t *testing.T) {
 		t.Fatalf("attempt %d, want 1", a)
 	}
 	eventually(t, 5*time.Second, "the failure is written", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 0 AND attempt = 1`) == 1
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 0 AND attempt = 1`) == 1
 	})
 	if e := rowsOf(t, db, defaultTable, "1")[0].err.String; !strings.HasPrefix(e, "queue: the handler called runtime.Goexit\n\n") || !strings.Contains(e, "TestConsumeGoexit") {
 		t.Fatalf("the error: %q, want runtime.Goexit and the stack", e)
@@ -2484,7 +2499,7 @@ func TestConsumeGoexit(t *testing.T) {
 	if a := recv(t, attempts, "the second attempt"); a != 2 {
 		t.Fatalf("attempt %d, want 2", a)
 	}
-	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 }
 
 // A MaxRun as long as a Duration goes does not make a worker that is busy
@@ -2546,7 +2561,7 @@ func TestResultNotWrittenAtStop(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "m")
-	if _, err := db.Exec(`CREATE TRIGGER no_dead BEFORE UPDATE ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER no_dead BEFORE UPDATE ON ` + deliveries + `
 		WHEN NEW.state = 3 BEGIN SELECT RAISE(ABORT, 'no death'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -2587,17 +2602,17 @@ func TestNotGivenBackReadCut(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "a")
 	publish(t, q, "b")
-	if _, err := db.Exec(`UPDATE ` + defaultTable + ` SET state = 1, attempt = 1, token = 123`); err != nil {
+	if _, err := db.Exec(`UPDATE ` + deliveries + ` SET state = 1, attempt = 1, token = 123`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`CREATE TRIGGER no_give_back BEFORE UPDATE OF attempt ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER no_give_back BEFORE UPDATE OF attempt ON ` + deliveries + `
 		BEGIN SELECT RAISE(ABORT, 'no give back'); END`); err != nil {
 		t.Fatal(err)
 	}
 	rs := &reports{}
 	c := &consumer{q: q, bg: t.Context(), cfg: consumeConfig{onError: rs.add}, sql: q.consumeSQL(false)}
 	// The read fails on its second row.
-	c.sql.taken = `SELECT id, CASE WHEN id = 2 THEN json_extract('broken', '$') ELSE attempt END FROM (` + c.sql.taken + `)`
+	c.sql.taken = `SELECT msg, CASE WHEN msg = 2 THEN json_extract('broken', '$') ELSE attempt END FROM (` + c.sql.taken + `)`
 	conn, err := db.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -2633,19 +2648,19 @@ func TestNotGivenBackDeleted(t *testing.T) {
 	}
 	rs := &reports{}
 	started := make(chan struct{})
-	r := consume(t, q, func(ctx context.Context, _ *Message) error {
+	r := consumeDead(t, q, func(ctx context.Context, _ *Message) error {
 		close(started)
 		<-ctx.Done()
 		return nil
-	}, Dead(), Workers(1), Prefetch(2), rs.option(), timed(func(t *timing) { t.shutdown = 30 * time.Millisecond }))
+	}, Workers(1), Prefetch(2), rs.option(), timed(func(t *timing) { t.shutdown = 30 * time.Millisecond }))
 	recv(t, started, "the handler of a starts")
 	eventually(t, 5*time.Second, "b and c are taken ahead", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = 4`) == 3
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = 4`) == 3
 	})
-	if n, err := q.Delete(t.Context(), 2); n != 1 || err != nil {
+	if n, err := q.Delete(t.Context(), []int64{2}); n != 1 || err != nil {
 		t.Fatalf("Delete: %d, %v", n, err)
 	}
-	if _, err := db.Exec(`CREATE TRIGGER no_give_back BEFORE UPDATE OF dead_attempt ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER no_give_back BEFORE UPDATE OF dead_attempt ON ` + deliveries + `
 		WHEN NEW.dead_attempt < OLD.dead_attempt BEGIN SELECT RAISE(ABORT, 'no give back'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -2688,7 +2703,7 @@ func notGivenBackOf(t *testing.T, rs *reports, want string) []int64 {
 func TestClosedLookalike(t *testing.T) {
 	db := openDB(t)
 	q := newQueue(t, db, "jobs")
-	if _, err := db.Exec(`CREATE TRIGGER lookalike BEFORE UPDATE ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER lookalike BEFORE UPDATE ON ` + deliveries + `
 		WHEN NEW.state = 1 BEGIN SELECT RAISE(ABORT, 'upstream sql: database is closed'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -2716,7 +2731,7 @@ func TestConsumeErrorsLimited(t *testing.T) {
 		db := openDB(t)
 		tr.watch(t, db)
 		q := newQueue(t, db, "jobs")
-		if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + defaultTable + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+		if _, err := db.Exec(`CREATE TRIGGER fail BEFORE DELETE ON ` + deliveries + ` BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
 			t.Fatal(err)
 		}
 		publish(t, q, "x")
@@ -2758,7 +2773,7 @@ func TestConsumeErrorsLimited(t *testing.T) {
 			t.Fatal(err)
 		}
 		eventually(t, 5*time.Second, "the result is written", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 		})
 		if err := r.stop(t, 5*time.Second); err != nil {
 			t.Fatal(err)
@@ -2780,7 +2795,7 @@ func TestBusyWorkerNoExtraLook(t *testing.T) {
 		return nil
 	}, Workers(1), traced)
 	eventually(t, 10*time.Second, "every message handled", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 	r.cancel()
 	if err := r.wait(t, 5*time.Second); err != nil {

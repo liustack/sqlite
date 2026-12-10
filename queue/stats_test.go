@@ -23,7 +23,7 @@ func TestStats(t *testing.T) {
 	insert(t, db, "jobs", stateTaken, 1, now.Add(-2*time.Minute), "its hold ended two minutes ago")
 	insert(t, db, "jobs", stateWaiting, 0, now.Add(time.Hour), "delayed")
 	insert(t, db, "jobs", stateTaken, 1, now.Add(time.Minute), "held")
-	insert(t, db, "jobs", stateDone, 1, now.Add(time.Hour), "handled, kept for its key")
+	freeKey(t, db, "jobs", "handled, kept for its key", now)
 	insertDead(t, db, "jobs", "", now, "dead", "")
 	insertDead(t, db, "jobs", "", now, "dead too", "")
 	insert(t, db, "other", stateWaiting, 0, now.Add(-time.Hour), "of another queue")
@@ -42,7 +42,9 @@ func TestStats(t *testing.T) {
 		t.Fatalf("%+v, want 3 waiting, 1 delayed, 1 held, 2 dead, the oldest waiting 2 minutes", s)
 	}
 
-	o := newQueue(t, db, "orders", Subscriptions("b", "a"))
+	o := newQueue(t, db, "orders")
+
+	subscribe(t, o, "b", "a")
 	insert(t, db, "orders", stateWaiting, 0, now.Add(time.Hour), "not for a subscription")
 	publish(t, o, "x")
 	st, err = o.Stats(t.Context())
@@ -92,7 +94,8 @@ func TestStatsWaited(t *testing.T) {
 // to each in one write, so each has as many waiting while no Consume runs.
 func TestStatsAtOnce(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b")
 	stop, ended := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(ended)

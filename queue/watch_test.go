@@ -72,7 +72,7 @@ func TestWatcherClean(t *testing.T) {
 	if err := q.clean(t.Context()); err == nil || !strings.Contains(err.Error(), "no count") {
 		t.Fatalf("clean with a count that fails: %v", err)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dead_at IS NOT NULL`); n != 7 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dead_at IS NOT NULL`); n != 7 {
 		t.Fatalf("%d dead messages after a count that failed, want the 7 there", n)
 	}
 
@@ -82,7 +82,7 @@ func TestWatcherClean(t *testing.T) {
 	in(t, db, stateTaken, held)
 	in(t, db, stateDead, dead...)
 	for _, id := range old {
-		if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id); n != 0 {
+		if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ?`, id); n != 0 {
 			t.Fatalf("dead message %d, expired, is still there", id)
 		}
 	}

@@ -19,25 +19,16 @@ import (
 // 20 times, with its last error, published an hour before it died.
 func insertDead(t *testing.T, db *sql.DB, queue, sub string, deadAt time.Time, body, key string) int64 {
 	t.Helper()
-	var k any
+	d := delivery{queue: queue, sub: sub, state: stateDead, attempt: 20, runAt: ms(deadAt), publishedAt: ms(deadAt.Add(-time.Hour)),
+		token: 7, body: []byte(body), err: "failed", deadAt: ms(deadAt)}
 	if key != "" {
-		k = key
+		d.key = key
 	}
-	res, err := db.Exec(`INSERT INTO `+defaultTable+` (queue, sub, state, attempt, run_at, token, body, published_at, dedup_key, error, dead_at)
-		VALUES (?, ?, 3, 20, ?, 7, CAST(? AS BLOB), ?, ?, 'failed', ?)`,
-		queue, sub, ms(deadAt), body, ms(deadAt.Add(-time.Hour)), k, ms(deadAt))
-	if err != nil {
-		t.Fatal(err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
+	return add(t, db, d)
 }
 
 // idsOf gives the IDs of dead messages.
-func idsOf(ms []DeadMessage) []int64 {
+func idsOf(ms []Message) []int64 {
 	var out []int64
 	for _, m := range ms {
 		out = append(out, m.ID)
@@ -91,16 +82,14 @@ func TestDead(t *testing.T) {
 // Consume takes them.
 func TestDeadSub(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "orders", Subscriptions("a", "b"))
+	q := newQueue(t, db, "orders")
+	subscribe(t, q, "a", "b")
 	a := insertDead(t, db, "orders", "a", time.Now(), "x", "")
 	insertDead(t, db, "orders", "b", time.Now(), "x", "")
-	if _, err := q.Dead(t.Context(), 10); err == nil || !strings.Contains(err.Error(), "Sub") {
-		t.Fatalf("Dead with no Sub of a queue with named subscriptions: %v", err)
+	if _, err := q.Dead(t.Context(), 10); err == nil || !strings.Contains(err.Error(), "Subscribe") {
+		t.Fatalf("Dead of the default subscription of a queue with named ones: %v", err)
 	}
-	if _, err := q.Dead(t.Context(), 10, Sub("c")); err == nil || !strings.Contains(err.Error(), `"c"`) {
-		t.Fatalf("Dead of a subscription not declared: %v", err)
-	}
-	page, err := q.Dead(t.Context(), 10, Sub("a"))
+	page, err := subOf(t, q, "a").Dead(t.Context(), 10)
 	if err != nil || fmt.Sprint(idsOf(page)) != fmt.Sprint([]int64{a}) {
 		t.Fatalf("dead of a: %v, %v", idsOf(page), err)
 	}
@@ -126,7 +115,7 @@ func TestRequeue(t *testing.T) {
 		}, timed(func(t *timing) { t.poll = time.Hour }))
 		time.Sleep(50 * time.Millisecond) // Consume waits
 		start := time.Now()
-		if n, err := q.Requeue(t.Context(), a, other, 1<<40); err != nil || n != 1 {
+		if n, err := q.Requeue(t.Context(), []int64{a, other, 1 << 40}); err != nil || n != 1 {
 			t.Fatalf("changed %d, want 1: %v", n, err)
 		}
 		m := recv(t, got, "the message requeued is handled")
@@ -139,7 +128,7 @@ func TestRequeue(t *testing.T) {
 				t.Errorf("message %d in state %d, want %d", id, r.state, state)
 			}
 		}
-		if n, err := q.Requeue(t.Context()); err != nil || n != 0 {
+		if n, err := q.Requeue(t.Context(), nil); err != nil || n != 0 {
 			t.Fatalf("changed %d, want 0: %v", n, err)
 		}
 	})
@@ -153,14 +142,14 @@ func TestRequeueHeld(t *testing.T) {
 	id := insertDead(t, db, "jobs", "", time.Now(), "dead", "")
 	started, end := make(chan struct{}), make(chan struct{})
 	free := sync.OnceFunc(func() { close(end) })
-	consume(t, q, func(context.Context, *Message) error {
+	consumeDead(t, q, func(context.Context, *Message) error {
 		close(started)
 		<-end
 		return nil
-	}, Dead())
+	})
 	t.Cleanup(free) // before Consume is stopped
 	recv(t, started, "the handler of dead messages runs")
-	if n, err := q.Requeue(t.Context(), id); err != nil || n != 0 {
+	if n, err := q.Requeue(t.Context(), []int64{id}); err != nil || n != 0 {
 		t.Fatalf("changed %d, want 0: %v", n, err)
 	}
 	if r := rowOf(t, db, id); r.state != stateDeadHeld {
@@ -168,7 +157,7 @@ func TestRequeueHeld(t *testing.T) {
 	}
 	free()
 	eventually(t, 5*time.Second, "the handler of dead messages handles it", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, id) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ?`, id) == 0
 	})
 }
 
@@ -180,7 +169,7 @@ func TestRequeueHoldEnded(t *testing.T) {
 	id := insertDead(t, db, "jobs", "", time.Now(), "dead", "")
 	holdDead(t, db, id, 1, time.Now().Add(-time.Second))
 	before := time.Now()
-	if n, err := q.Requeue(t.Context(), id); err != nil || n != 1 {
+	if n, err := q.Requeue(t.Context(), []int64{id}); err != nil || n != 1 {
 		t.Fatalf("changed %d, want 1: %v", n, err)
 	}
 	if r := deadRowOf(t, db, id); r.state != stateWaiting || r.deadAttempt != 0 || r.deadAt.Valid || r.runAt < ms(before) {
@@ -199,22 +188,19 @@ func TestDelete(t *testing.T) {
 	other := insertDead(t, db, "other", "", now, "of another queue", "")
 	waiting := insert(t, db, "jobs", stateWaiting, 0, now, "waiting")
 	start := time.Now()
-	if n, err := q.Delete(t.Context(), plain, keyed, other, waiting); err != nil || n != 2 {
+	if n, err := q.Delete(t.Context(), []int64{plain, keyed, other, waiting}); err != nil || n != 2 {
 		t.Fatalf("changed %d, want 2: %v", n, err)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ?`, plain); n != 0 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = ?`, plain); n != 0 {
 		t.Fatal("the message with no key is still there")
 	}
-	r := rowOf(t, db, keyed)
-	if r.state != stateDone || len(r.body) != 0 || r.err.Valid || r.runAt < ms(start.Add(24*time.Hour)) || r.runAt > ms(time.Now().Add(24*time.Hour)) {
-		t.Fatalf("the message with a key: %+v, want it kept for its key for 24 hours", r)
-	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = ? AND dead_at IS NULL`, keyed); n != 1 {
-		t.Fatal("the message with a key is still dead")
+	gone(t, db, plain, keyed)
+	if at, ok := freedAt(t, db, "jobs", "k"); !ok || at < ms(start) || at > ms(time.Now()) {
+		t.Fatalf("the key freed at %d (%v), want it kept from Delete on", at, ok)
 	}
 	publish(t, q, "again", Dedup("k"))
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE dedup_key = 'k'`); n != 1 {
-		t.Fatalf("%d rows with the key, want the key kept", n)
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dedup_key = 'k'`); n != 0 {
+		t.Fatalf("%d messages with the key, want the key kept", n)
 	}
 	if rowOf(t, db, other).state != stateDead || rowOf(t, db, waiting).state != stateWaiting {
 		t.Fatal("Delete changed what is not a dead message of the queue")

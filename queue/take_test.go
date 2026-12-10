@@ -65,7 +65,7 @@ func TestOnErrorPanics(t *testing.T) {
 // holding the write lock as it runs.
 func takingBlocks(t *testing.T, db *sql.DB) {
 	t.Helper()
-	if _, err := db.Exec(`CREATE TRIGGER taking AFTER UPDATE ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER taking AFTER UPDATE ON ` + deliveries + `
 		WHEN OLD.state = 0 AND NEW.state = 1 BEGIN SELECT block(); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func noRound(t *testing.T, q *Queue) {
 // stateOf gives the state and the attempt of the message id.
 func stateOf(t *testing.T, db *sql.DB, id int64) (state, attempt int) {
 	t.Helper()
-	if err := db.QueryRow(`SELECT state, attempt FROM `+defaultTable+` WHERE id = ?`, id).Scan(&state, &attempt); err != nil {
+	if err := db.QueryRow(`SELECT state, attempt FROM `+view(defaultTable)+` WHERE id = ?`, id).Scan(&state, &attempt); err != nil {
 		t.Fatal(err)
 	}
 	return state, attempt
@@ -138,7 +138,7 @@ func TestStopGiveBackFails(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "m")
 	takingBlocks(t, db)
-	if _, err := db.Exec(`CREATE TRIGGER noback BEFORE UPDATE ON ` + defaultTable + `
+	if _, err := db.Exec(`CREATE TRIGGER noback BEFORE UPDATE ON ` + deliveries + `
 		WHEN OLD.state = 1 AND NEW.state = 0 BEGIN SELECT RAISE(ABORT, 'cannot give back'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestNoStartOnHoldEnding(t *testing.T) {
 		t.Fatalf("the handler ran at attempt %d, its context ended by %v, want attempt 1 run to its end", c.attempt, c.cause)
 	}
 	eventually(t, 5*time.Second, "the message is done", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 }
 

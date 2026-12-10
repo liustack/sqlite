@@ -78,7 +78,7 @@ func (q *Queue) statement(body []byte, opts []PublishOption) (query string, args
 	query = q.publish
 	if c.keyed {
 		query = q.publishKey
-		args = append(args, c.key)
+		args = append(args, c.key, q.lim.keepKey.Milliseconds())
 	}
 	return query, append(args, queuehook.Wake{}), nil
 }
@@ -100,8 +100,8 @@ func runAt(now, at time.Time) int64 {
 // transaction.
 const whyWait = "another writer, of this process or another, was writing, or Publish was called inside a transaction: there use PublishTx, as Publish runs outside the transaction and waits for it to end"
 
-// Publish adds a message to the queue: one for each of its subscriptions,
-// or for the default subscription when it has none. When Publish returns
+// Publish adds a message to the queue, for each of its subscriptions, or
+// for the default subscription when it has none. When Publish returns
 // nil, the message is committed, as durable as any write of the database.
 //
 // Publish writes outside any transaction, so that the driver can commit it

@@ -26,7 +26,7 @@ import (
 // heldBodies gives the bodies of the messages held, by id.
 func heldBodies(t *testing.T, q *Queue) []string {
 	t.Helper()
-	return column(t, q.db, `SELECT CAST(body AS TEXT) FROM `+defaultTable+` WHERE state = ? ORDER BY id`, stateTaken)
+	return column(t, q.db, `SELECT CAST(body AS TEXT) FROM `+view(defaultTable)+` WHERE state = ? ORDER BY id`, stateTaken)
 }
 
 // With Prefetch, Consume holds up to Prefetch messages more than its
@@ -57,11 +57,11 @@ func TestPrefetchHolds(t *testing.T) {
 	if got := heldBodies(t, q); !slices.Equal(got, []string{"0", "1", "2", "3", "4"}) {
 		t.Fatalf("held with two workers busy and Prefetch(3): %q, want the oldest 5", got)
 	}
-	if n := count(t, db, `SELECT count(DISTINCT token) FROM `+defaultTable+` WHERE state = ?`, stateTaken); n != 1 {
+	if n := count(t, db, `SELECT count(DISTINCT token) FROM `+view(defaultTable)+` WHERE state = ?`, stateTaken); n != 1 {
 		t.Fatalf("the 5 messages were taken by %d takes, want 1", n)
 	}
 	close(release)
-	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 	if most.Load() != 2 {
 		t.Fatalf("%d handlers ran at once, want 2", most.Load())
 	}
@@ -87,7 +87,7 @@ func TestPrefetchOrder(t *testing.T) {
 		mu.Unlock()
 		return nil
 	}, Workers(1), Prefetch(3))
-	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 	mu.Lock()
 	defer mu.Unlock()
 	if !slices.Equal(order, want) {
@@ -108,7 +108,7 @@ func TestPrefetchOrderDue(t *testing.T) {
 			publish(t, q, "early1")
 			publish(t, q, "early2")
 			eventually(t, 5*time.Second, "all four due", func() bool {
-				return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE run_at <= ?`, time.Now().UnixMilli()) == 4
+				return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE run_at <= ?`, time.Now().UnixMilli()) == 4
 			})
 			order := make(chan string, 4)
 			consume(t, q, func(ctx context.Context, m *Message) error {
@@ -233,7 +233,7 @@ func TestPrefetchShutdown(t *testing.T) {
 	eventually(t, 5*time.Second, "4 messages held", func() bool { return len(heldBodies(t, q)) == 4 })
 	r.cancel()
 	eventually(t, 5*time.Second, "the messages taken ahead back, not counted", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 5
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ? AND attempt = 0`, stateWaiting) == 5
 	})
 	if got := heldBodies(t, q); !slices.Equal(got, []string{"0"}) {
 		t.Fatalf("held as the handler runs: %q, want only its message", got)
@@ -242,7 +242,7 @@ func TestPrefetchShutdown(t *testing.T) {
 	if err := r.wait(t, 5*time.Second); err != nil {
 		t.Fatalf("Consume: %v", err)
 	}
-	if got := column(t, db, `SELECT CAST(body AS TEXT) FROM `+defaultTable+` WHERE state = ? AND attempt = 0 ORDER BY id`, stateWaiting); !slices.Equal(got, []string{"1", "2", "3", "4", "5"}) {
+	if got := column(t, db, `SELECT CAST(body AS TEXT) FROM `+view(defaultTable)+` WHERE state = ? AND attempt = 0 ORDER BY id`, stateWaiting); !slices.Equal(got, []string{"1", "2", "3", "4", "5"}) {
 		t.Fatalf("waiting once Consume returned: %q, want 1 to 5, never taken", got)
 	}
 	if len(started) != 0 {
@@ -270,7 +270,7 @@ func TestPrefetchShutdownMany(t *testing.T) {
 	eventually(t, 5*time.Second, "1001 messages held", func() bool { return len(heldBodies(t, q)) == 1+maxPrefetch })
 	r.cancel()
 	eventually(t, 5*time.Second, "the messages taken ahead back", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 1099
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ? AND attempt = 0`, stateWaiting) == 1099
 	})
 	if n := settled(t, giveBacks.Load); n != 1 {
 		t.Fatalf("%d writes gave back the messages taken ahead, want 1", n)
@@ -343,7 +343,7 @@ func TestPrefetchShutdownNotGivenBack(t *testing.T) {
 	// A give-back takes the attempt back: this refuses it.
 	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER no_give_back BEFORE UPDATE OF state ON %s
 		WHEN OLD.state = %d AND NEW.state = %d AND NEW.attempt = OLD.attempt - 1
-		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, defaultTable, stateTaken, stateWaiting)); err != nil {
+		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, deliveries, stateTaken, stateWaiting)); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.stop(t, 5*time.Second); err != nil {
@@ -380,7 +380,7 @@ func TestPrefetchBackWhileRenewalsFail(t *testing.T) {
 		shortRetry(t)
 	}))
 	eventually(t, 5*time.Second, "b and c go back", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 2
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ? AND attempt = 0`, stateWaiting) == 2
 	})
 	time.Sleep(500 * time.Millisecond)
 	r.alive(t)
@@ -513,7 +513,7 @@ func TestPrefetchHoldNotRenewed(t *testing.T) {
 		t.Fatalf("the context of a ended with %v, want %v", err, errHoldNotRenewed)
 	}
 	back := func() bool {
-		return slices.Equal(column(t, db, `SELECT CAST(body AS TEXT) FROM `+defaultTable+` WHERE state = ? AND attempt = 0 ORDER BY id`, stateWaiting), []string{"b", "c"})
+		return slices.Equal(column(t, db, `SELECT CAST(body AS TEXT) FROM `+view(defaultTable)+` WHERE state = ? AND attempt = 0 ORDER BY id`, stateWaiting), []string{"b", "c"})
 	}
 	eventually(t, 5*time.Second, "b and c back, not counted, as a still runs", back)
 	before := takes.Load()
@@ -560,7 +560,7 @@ func TestPrefetchHoldLength(t *testing.T) {
 	}))
 	defer close(release)
 	eventually(t, 5*time.Second, "102 messages held", func() bool { return len(heldBodies(t, q)) == 102 })
-	ends := column(t, db, `SELECT run_at FROM `+defaultTable+` WHERE state = ? ORDER BY id`, stateTaken)
+	ends := column(t, db, `SELECT run_at FROM `+view(defaultTable)+` WHERE state = ? ORDER BY id`, stateTaken)
 	// The take tells the trace once its statement returned, after the commit
 	// that the test may see first.
 	eventually(t, 5*time.Second, "the take is traced", func() bool {
@@ -645,7 +645,7 @@ func TestPrefetchBackBeforeHoldEnds(t *testing.T) {
 		eventually(t, 5*time.Second, "101 messages held", func() bool { return len(heldBodies(t, q)) == 101 })
 		// The earliest end of a hold taken ahead.
 		var first int64
-		if err := db.QueryRow(`SELECT min(run_at) FROM `+defaultTable+` WHERE state = ? AND id > 1`, stateTaken).Scan(&first); err != nil {
+		if err := db.QueryRow(`SELECT min(run_at) FROM `+view(defaultTable)+` WHERE state = ? AND id > 1`, stateTaken).Scan(&first); err != nil {
 			t.Fatal(err)
 		}
 		q.cl.wait() // a round of cleanup writes too
@@ -695,7 +695,7 @@ func TestPrefetchHoldNotRenewedMany(t *testing.T) {
 	eventually(t, 5*time.Second, "101 messages held", func() bool { return len(heldBodies(t, q)) == 101 })
 	refuseRenewals(t)
 	eventually(t, 5*time.Second, "the messages taken ahead back", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ? AND attempt = 0`, stateWaiting) == 100
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ? AND attempt = 0`, stateWaiting) == 100
 	})
 	if n := settled(t, writes.Load); n != 1 {
 		t.Fatalf("%d writes gave back the messages taken ahead, want 1", n)
@@ -851,7 +851,7 @@ func TestPrefetchTwoTakesGoBack(t *testing.T) {
 		ends := map[string]int64{}
 		for _, b := range []string{"b", "c", "d"} {
 			var e int64
-			if err := db.QueryRow(`SELECT run_at FROM `+defaultTable+` WHERE CAST(body AS TEXT) = ? AND state = ?`, b, stateTaken).Scan(&e); err != nil {
+			if err := db.QueryRow(`SELECT run_at FROM `+view(defaultTable)+` WHERE CAST(body AS TEXT) = ? AND state = ?`, b, stateTaken).Scan(&e); err != nil {
 				t.Fatalf("the hold of %s: %v", b, err)
 			}
 			ends[b] = e
@@ -860,7 +860,7 @@ func TestPrefetchTwoTakesGoBack(t *testing.T) {
 			t.Fatalf("the hold of c ends %v after that of b, want about a quarter of a renewal: b was taken again with c and d, the machine is too slow for this test", d)
 		}
 		eventually(t, 10*time.Second, "b, c and d given back", func() bool {
-			return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id > 1 AND state = ?`, stateWaiting) == 3
+			return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id > 1 AND state = ?`, stateWaiting) == 3
 		})
 		settled(t, func() int { return len(backs()) })
 		got := backs()
@@ -1030,7 +1030,7 @@ func prefetchRenewRetryTrial(takeSync, trySync time.Duration) func(t *testing.T,
 		recv(t, started, "a runs")
 		taken := time.Now()
 		holds := func() []string {
-			return column(t, db, `SELECT CAST(body AS TEXT) || ' ' || token || ' ' || attempt FROM `+defaultTable+` WHERE state = ? ORDER BY id`, stateTaken)
+			return column(t, db, `SELECT CAST(body AS TEXT) || ' ' || token || ' ' || attempt FROM `+view(defaultTable)+` WHERE state = ? ORDER BY id`, stateTaken)
 		}
 		before := holds()
 		if len(before) != 3 {
@@ -1204,14 +1204,14 @@ func TestPrefetchBytes(t *testing.T) {
 		return nil
 	}, Workers(1), Prefetch(100))
 	eventually(t, 10*time.Second, "17 messages held", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ?`, stateTaken) == 17
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ?`, stateTaken) == 17
 	})
 	time.Sleep(300 * time.Millisecond)
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ?`, stateTaken); n != 17 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ?`, stateTaken); n != 17 {
 		t.Fatalf("%d messages of 1 MiB held, want 17: one handled and 16 MiB ahead", n)
 	}
 	close(release)
-	eventually(t, 10*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0 })
+	eventually(t, 10*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 	if handled.Load() != 20 {
 		t.Fatalf("%d handled, want 20", handled.Load())
 	}
@@ -1233,15 +1233,15 @@ func TestPrefetchBytesFree(t *testing.T) {
 		return nil
 	}, Workers(2), Prefetch(10), consumeFunc(func(c *consumeConfig) { c.aheadBytes = maxBody / 2 }))
 	eventually(t, 5*time.Second, "2 messages held", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ?`, stateTaken) == 2
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ?`, stateTaken) == 2
 	})
 	time.Sleep(300 * time.Millisecond)
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ?`, stateTaken); n != 2 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ?`, stateTaken); n != 2 {
 		t.Fatalf("%d messages held, want 2, one for each worker", n)
 	}
 }
 
-// A dead message taken ahead by a Consume with Dead and deleted while it
+// A dead message taken ahead by a ConsumeDead and deleted while it
 // waits for a worker is not handed out once a renewal found it gone.
 func TestPrefetchDeleted(t *testing.T) {
 	db := openDB(t)
@@ -1251,20 +1251,20 @@ func TestPrefetchDeleted(t *testing.T) {
 	b := insertDead(t, db, "orders", "", now, "b", "")
 	started := make(chan string, 2)
 	release := make(chan struct{})
-	consume(t, q, func(ctx context.Context, m *Message) error {
+	consumeDead(t, q, func(ctx context.Context, m *Message) error {
 		started <- string(m.Body)
 		if string(m.Body) == "a" {
 			<-release
 		}
 		return nil
-	}, Dead(), Workers(1), Prefetch(1), shortHold)
+	}, Workers(1), Prefetch(1), shortHold)
 	if got := recv(t, started, "a runs"); got != "a" {
 		t.Fatalf("%s runs, want a", got)
 	}
-	if n := count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE state = ?`, stateDeadHeld); n != 2 {
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE state = ?`, stateDeadHeld); n != 2 {
 		t.Fatalf("%d dead messages held, want a and b", n)
 	}
-	if n, err := q.Delete(t.Context(), b); err != nil || n != 1 {
+	if n, err := q.Delete(t.Context(), []int64{b}); err != nil || n != 1 {
 		t.Fatalf("deleted %d: %v, want 1", n, err)
 	}
 	// The hook runs as a renewal starts: the second after the Delete starts
@@ -1282,7 +1282,7 @@ func TestPrefetchDeleted(t *testing.T) {
 	}
 	// a is deleted once its handler returned, which the test does not see.
 	eventually(t, 5*time.Second, "no rows left", func() bool {
-		return count(t, db, `SELECT count(*) FROM `+defaultTable) == 0
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 	select {
 	case got := <-started:
@@ -1353,7 +1353,7 @@ func TestNotGivenBackTold(t *testing.T) {
 	eventually(t, 5*time.Second, "OnError hears the database fails", func() bool { return len(rs.errors()) > 0 })
 	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER no_give_back BEFORE UPDATE OF state ON %s
 		WHEN OLD.state = %d AND NEW.state = %d AND NEW.attempt = OLD.attempt - 1
-		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, defaultTable, stateTaken, stateWaiting)); err != nil {
+		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, deliveries, stateTaken, stateWaiting)); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.stop(t, 5*time.Second); err != nil {
@@ -1405,7 +1405,7 @@ func TestNotGivenBackCounted(t *testing.T) {
 	eventually(t, 5*time.Second, "a and b held", func() bool { return len(heldBodies(t, q)) == 2 })
 	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER no_give_back BEFORE UPDATE OF state ON %s
 		WHEN OLD.state = %d AND NEW.state = %d AND NEW.attempt = OLD.attempt - 1
-		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, defaultTable, stateTaken, stateWaiting)); err != nil {
+		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, deliveries, stateTaken, stateWaiting)); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.stop(t, 5*time.Second); err != nil {
@@ -1434,7 +1434,7 @@ func TestReleaseFailsCounted(t *testing.T) {
 	publish(t, q, "a")
 	if _, err := db.Exec(fmt.Sprintf(`CREATE TRIGGER no_give_back BEFORE UPDATE OF state ON %s
 		WHEN OLD.state = %d AND NEW.state = %d AND NEW.attempt = OLD.attempt - 1
-		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, defaultTable, stateTaken, stateWaiting)); err != nil {
+		BEGIN SELECT RAISE(ABORT, 'no give-back'); END`, deliveries, stateTaken, stateWaiting)); err != nil {
 		t.Fatal(err)
 	}
 	ran := make(chan struct{}, 1)

@@ -70,7 +70,7 @@ type MessageError struct {
 	Err error
 	// Dead says that the message is dead now: it failed for the last
 	// time, the handler returned NoRetry, or it was taken MaxAttempts
-	// times and not handled. With Dead(), it says that the dead message is
+	// times and not handled. With ConsumeDead, it says that the dead message is
 	// given up.
 	Dead bool
 	// NotWritten says that the result was not written, and Dead and

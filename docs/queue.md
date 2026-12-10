@@ -279,7 +279,7 @@ func requeueAll(ctx context.Context, q *queue.Queue) (int, error) {
 		for i, m := range dead {
 			ids[i] = m.ID
 		}
-		n, err := q.Requeue(ctx, ids...)
+		n, err := q.Requeue(ctx, ids)
 		total += n
 		if err != nil {
 			return total, err
@@ -302,11 +302,11 @@ func requeueAll(ctx context.Context, q *queue.Queue) (int, error) {
 ```go
 // Keep each dead message in a table of the program, where people look at
 // them, and let the queue delete it.
-err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
+err = q.ConsumeDead(ctx, func(ctx context.Context, m *queue.Message) error {
 	_, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO failed_emails(id, body, error, died_at) VALUES (?, ?, ?, ?)`,
 		m.ID, m.Body, m.Error, m.DeadAt)
 	return err
-}, queue.Dead())
+})
 ```
 
 - When the handler returns nil, the dead message is deleted. A message with a key keeps its key for 24 hours.
@@ -321,13 +321,21 @@ Nothing tells you that a message died unless you look. Give `Consume` an `OnErro
 A queue with named subscriptions gives each message to every subscription, and each handles it on its own: one event, several kinds of work.
 
 ```go
-q, err := queue.New(ctx, db, "orders", queue.Subscriptions("receipt", "stock"))
+q, err := queue.New(ctx, db, "orders")
+if err != nil {
+	return err
+}
+receipt, err := q.Subscribe(ctx, "receipt")
+if err != nil {
+	return err
+}
+stock, err := q.Subscribe(ctx, "stock")
 if err != nil {
 	return err
 }
 errs := make(chan error, 2)
-go func() { errs <- q.Consume(ctx, sendReceipt, queue.Sub("receipt")) }()
-go func() { errs <- q.Consume(ctx, updateStock, queue.Sub("stock")) }()
+go func() { errs <- receipt.Consume(ctx, sendReceipt) }()
+go func() { errs <- stock.Consume(ctx, updateStock) }()
 
 // Each order goes to both: a receipt is sent, and the stock is updated.
 err = q.Publish(ctx, order)

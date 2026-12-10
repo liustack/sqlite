@@ -138,7 +138,7 @@ func perSecond(b *testing.B, q *Queue, want int) {
 	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "msg/s")
 	b.StopTimer()
 	var n int
-	if err := q.db.QueryRow(`SELECT count(*) FROM ` + q.table + ` WHERE state <> 2`).Scan(&n); err != nil {
+	if err := q.db.QueryRow(`SELECT count(*) FROM ` + q.table).Scan(&n); err != nil {
 		b.Fatal(err)
 	}
 	if n != want && !b.Failed() {
