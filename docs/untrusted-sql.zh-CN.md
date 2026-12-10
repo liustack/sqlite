@@ -5,8 +5,9 @@ read_when:
   - 要打开用户上传的数据库文件
   - 要用 WithAuthorizer、WithLimit、WithDefensive 或 WithInit
   - 被问到经过这个驱动的 SQL 能不能读别的文件、改数据或者一直跑下去
+  - 经过带 authorizer 的数据库写一张用 cdc 监视的表或队列的表失败了，或者设了 LimitTriggerDepth
 audience: users
-translatedFrom: ad541ef7c00a
+translatedFrom: 2754f50ac94a
 ---
 
 # 运行 LLM 或用户写的 SQL
@@ -136,6 +137,48 @@ func notesOnly(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sq
 ```
 
 把它交给 `sqlite.Open("app.db", sqlite.WithAuthorizer(notesOnly), sqlite.WithLimit(sqlite.LimitAttached, 0), sqlite.WithDefensive())`。`notes` 上的触发器要是写了别的表，这次写也要问，`trigger` 里是触发器的名字，按这套规则会失败。SQL 可以改数据的时候，让它改一份副本往往更合适：见[外面还要加什么](#外面还要加什么)。
+
+### 会触发队列和 cdc 触发器的写入
+
+用 [`cdc.Watch`](cdc.zh-CN.md) 监视的表带着触发器，它们往队列的表里写一条消息，队列的触发器再写出把消息交给各个订阅的那些行。SQLite 会就这一切问 authorizer，`trigger` 里是触发器的名字。所以像 `notesOnly` 这样只允许写一张表的规则，会让对被监视的表的每次写入都以 `not authorized` 失败。你自己写的、用 `INSERT INTO _liustack_queue` 发布消息的触发器也一样。
+
+最省事的规则，是按名字放行驱动的触发器做的一切。这些名字都以 `_liustack_` 开头：
+
+```go
+// ordersOnly 让 SQL 读每张表，只能改 orders 的行，orders 是用 cdc.Watch
+// 监视的表。cdc 和队列的触发器写的东西也会被问到，规则让它们通过。
+func ordersOnly(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite.AuthResult, error) {
+	if strings.HasPrefix(trigger, "_liustack_") {
+		return sqlite.AuthAllow, nil
+	}
+	switch action {
+	case sqlite.ActionSelect, sqlite.ActionRead, sqlite.ActionFunction:
+		return sqlite.AuthAllow, nil
+	case sqlite.ActionInsert, sqlite.ActionUpdate, sqlite.ActionDelete:
+		if schema == "main" && arg3 == "orders" {
+			return sqlite.AuthAllow, nil
+		}
+	}
+	if sqlite.NeededByDriver(action, arg3, arg4) {
+		return sqlite.AuthAllow, nil
+	}
+	return sqlite.AuthDeny, nil
+}
+```
+
+规则要把放行的东西一样样点名时，对被监视的表的一次写入，用默认表名（`queue.Table` 会改它们）需要这些：
+
+| 什么 | 名字 |
+| --- | --- |
+| 触发器 | cdc 的 `_liustack_cdc_<表名的 hex>_ins`、`_upd` 和 `_del`，队列的 `_liustack_queue_fanout` 和 `_liustack_queue_logged`。删消息或删它们的行时，还会触发 `_liustack_queue_done`、`_liustack_queue_gone` 和 `_liustack_queue_keyfreed`。 |
+| 写的表 | `_liustack_queue`（插入，以及更新 `logged` 和 `nonce`）和 `_liustack_queue_deliveries`（插入）。 |
+| 读的表 | `_liustack_queue`（`id`、`queue`、`run_at`）、`_liustack_queue_subs`（`queue`、`sub`）、`_liustack_queue_queues`（`queue`、`retain`、`no_default`），以及被监视的表。 |
+| 函数 | cdc 的触发器里的 `json_object`、`hex`、`typeof`、`julianday` 和 `round`，以及触发器 `_liustack_queue_logged` 里的 `random`。 |
+
+这样的数据库还有两点：
+
+- **触发器嵌套两层，** 所以 `sqlite.WithLimit(sqlite.LimitTriggerDepth, n)` 的 `n` 要 2 或更大。是 1 的话，对被监视的表的写入会因为触发器嵌套太深而失败，`queue.New` 也会拒绝这个数据库（见[这几张表](queue.zh-CN.md#这几张表)）。
+- **队列本身跑在你程序自己的 `*sql.DB` 上：** `Consume`、`Follow` 等等都不用带 authorizer 的数据库（见[每个 option 的代价](#每个-option-的代价)）。
 
 ## 每个 option 的代价
 

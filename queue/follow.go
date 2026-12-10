@@ -231,7 +231,7 @@ func (q *Queue) Follow(ctx context.Context, pos Pos, fn func(ms []*Message, pos 
 // position too (Message.Pos). pos is a position of the same queues, in any
 // order, as Last or Follow gave it. Follow waits for messages published
 // after, and is woken as one is published in the process: a message from
-// another process is read within a second.
+// another process is read in about 0.1 seconds.
 //
 // Every process that follows gets every message: Follow does not take
 // messages from the subscriptions of the queue, and none of them waits for
