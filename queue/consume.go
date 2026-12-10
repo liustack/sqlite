@@ -1265,7 +1265,7 @@ func (c *consumer) fetch(ctx context.Context, conn *sql.Conn, token int64) ([]*j
 	defer rows.Close()
 	var jobs []*job
 	for rows.Next() {
-		j := &job{token: token, m: Message{Sub: c.cfg.sub}}
+		j := &job{token: token, m: Message{Queue: c.q.name, Sub: c.cfg.sub}}
 		var published int64
 		var died sql.NullInt64
 		if err := rows.Scan(&j.m.ID, &j.m.Body, &j.m.Attempt, &published, &j.m.Error, &died); err != nil {

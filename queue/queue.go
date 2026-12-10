@@ -148,6 +148,10 @@ type limits struct {
 	// it is dead. stale and maxDead are 0 for a queue of package watcher,
 	// which has neither limit.
 	stale time.Duration
+	// poll is the longest Follow waits before it reads again, and
+	// followBytes about the most bytes of bodies it hands fn at once.
+	poll        time.Duration
+	followBytes int
 	// every is how often a process cleans a queue up, and batch the most
 	// rows one statement of cleanup changes.
 	every time.Duration
@@ -156,12 +160,14 @@ type limits struct {
 
 func defaultLimits() limits {
 	return limits{
-		keepKey: 24 * time.Hour,
-		deadFor: 30 * 24 * time.Hour,
-		maxDead: 10000,
-		stale:   7 * 24 * time.Hour,
-		every:   time.Minute,
-		batch:   1000,
+		keepKey:     24 * time.Hour,
+		deadFor:     30 * 24 * time.Hour,
+		maxDead:     10000,
+		stale:       7 * 24 * time.Hour,
+		every:       time.Minute,
+		batch:       1000,
+		poll:        time.Second,
+		followBytes: 16 << 20,
 	}
 }
 
@@ -770,7 +776,8 @@ func (q *Queue) handBatch(ctx context.Context, s handOverSQL, state, n int) (int
 // handover. A round of cleanup may call it in a goroutine of its own.
 var handOverHook atomic.Pointer[func()]
 
-// Message is a message as a handler gets it, or as Dead lists it.
+// Message is a message as a handler gets it, as Dead lists it, or as
+// Follow hands it over.
 type Message struct {
 	// ID is the ID of the message, the same each time it is handed out, and
 	// no other message of the table ever has it. The message is stored once:
@@ -778,15 +785,18 @@ type Message struct {
 	// queue gets its first named subscription and the messages of the
 	// default subscription go to it. So a message is known by Sub and ID.
 	ID int64
+	// Queue is the name of the queue of the message.
+	Queue string
 	// Sub is the name of the subscription the message is handed out for, or
-	// listed in: "" for the default one.
+	// listed in: "" for the default one, and for Follow.
 	Sub  string
 	Body []byte
 	// Attempt is how many times the message was taken for its
 	// subscription, this time with them: 1 the first time. A take that
 	// RetryIn or a shutdown gave back does not count. For ConsumeDead, it
 	// is how many times the message was taken since it died, and for Dead
-	// how many times it was taken before it died.
+	// how many times it was taken before it died. For Follow, it is 0, and
+	// Error is "".
 	Attempt int
 	// PublishedAt is when the message was published, to the millisecond.
 	PublishedAt time.Time
@@ -798,4 +808,9 @@ type Message struct {
 	// DeadAt is when the message died, for ConsumeDead and Dead, to the
 	// millisecond. It is the zero time for the others.
 	DeadAt time.Time
+	// Pos, for a message Follow hands over, is the position right after
+	// it: Follow from it goes on with the next message. It is the zero Pos
+	// for the others: a message a subscription hands out is no place in
+	// the order of the queue, as one published before may still wait.
+	Pos Pos
 }
