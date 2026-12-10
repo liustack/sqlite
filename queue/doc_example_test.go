@@ -341,7 +341,7 @@ func notify(ctx context.Context, m *queue.Message) error {
 	if err != nil {
 		return queue.NoRetry(err)
 	}
-	req.Header.Set("Idempotency-Key", strconv.FormatInt(m.ID, 10)) // the same each time m comes
+	req.Header.Set("Idempotency-Key", m.Sub+"/"+strconv.FormatInt(m.ID, 10)) // the same each time m comes
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err // again after a wait
@@ -407,8 +407,8 @@ func TestDocNotify(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if _, err := strconv.ParseInt(keys["/ok"], 10, 64); err != nil {
-		t.Errorf("Idempotency-Key %q, want the ID of the message", keys["/ok"])
+	if _, err := strconv.ParseInt(strings.TrimPrefix(keys["/ok"], "/"), 10, 64); err != nil {
+		t.Errorf("Idempotency-Key %q, want the subscription and the ID of the message", keys["/ok"])
 	}
 }
 
@@ -618,6 +618,118 @@ func publishEvery(ctx context.Context, q *queue.Queue, name string, period time.
 			return
 		case <-tick.C:
 		}
+	}
+}
+
+// Retain: a message handled is still in the table, and Last and Follow read
+// it.
+func TestDocRetain(t *testing.T) {
+	db := openApp(t)
+	ctx := t.Context()
+	q, err := queue.New(ctx, db, "orders", queue.Retain(24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := q.Last(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Publish(ctx, []byte("order 1")); err != nil {
+		t.Fatal(err)
+	}
+	consumeUntil(t, q, func(context.Context, *queue.Message) error { return nil }, "the message is handled",
+		func() bool { s := statsOf(t, q); return s.Waiting+s.Held+s.Delayed == 0 })
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM _liustack_queue WHERE queue = 'orders'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("%d messages kept, %v, want the one handled", n, err)
+	}
+	got := make(chan string, 1)
+	fctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go q.Follow(fctx, pos, func(ms []*queue.Message, _ queue.Pos) error {
+		got <- string(ms[0].Body)
+		return nil
+	})
+	if g := within(t, got, "Follow reads the handled message"); g != "order 1" {
+		t.Fatalf("Follow read %q", g)
+	}
+}
+
+// keepInStep keeps a copy of your data in step with the messages of q until
+// ctx ends. load reads the data from your tables, and apply applies one
+// message to the copy, by the key of its row.
+func keepInStep(ctx context.Context, q *queue.Queue, load func(context.Context) error, apply func(*queue.Message)) error {
+	for {
+		pos, err := q.Last(ctx) // 1. the position
+		if err != nil {
+			return err
+		}
+		if err := load(ctx); err != nil { // 2. your data
+			return err
+		}
+		err = q.Follow(ctx, pos, func(ms []*queue.Message, _ queue.Pos) error { // 3. the messages after the position
+			for _, m := range ms {
+				apply(m)
+			}
+			return nil
+		})
+		if !errors.Is(err, queue.ErrGap) {
+			return err // ctx ended, or an error that starting again does not mend
+		}
+	}
+}
+
+// Last, then the data, then Follow: a message committed while the data is
+// read is applied, one after is too, and ResetPositions makes it start
+// again from Last.
+func TestDocKeepInStep(t *testing.T) {
+	db := openApp(t)
+	q := newApp(t, db, "orders", queue.Retain(time.Hour))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var mu sync.Mutex
+	var loads int
+	var applied []string
+	load := func(ctx context.Context) error {
+		mu.Lock()
+		loads++
+		first := loads == 1
+		mu.Unlock()
+		if first {
+			// Committed after Last and before the read of the data ends.
+			return q.Publish(ctx, []byte("during load"))
+		}
+		return nil
+	}
+	apply := func(m *queue.Message) {
+		mu.Lock()
+		applied = append(applied, string(m.Body))
+		mu.Unlock()
+	}
+	count := func() (int, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return loads, len(applied)
+	}
+	done := make(chan error, 1)
+	go func() { done <- keepInStep(ctx, q, load, apply) }()
+	until(t, "the message of the load is applied", func() bool { _, n := count(); return n == 1 })
+	if err := q.Publish(ctx, []byte("after")); err != nil {
+		t.Fatal(err)
+	}
+	until(t, "the next message is applied", func() bool { _, n := count(); return n == 2 })
+	if err := queue.ResetPositions(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	until(t, "the data is loaded again", func() bool { l, _ := count(); return l == 2 })
+	cancel()
+	if err := within(t, done, "keepInStep returns"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if applied[0] != "during load" || applied[1] != "after" {
+		t.Fatalf("applied %q", applied)
 	}
 }
 
