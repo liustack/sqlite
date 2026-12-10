@@ -179,13 +179,20 @@ type config struct {
 type Option func(*config)
 
 // Retain keeps each message of the queue in the database once every
-// subscription of the queue handled it, until d passed from when it was
+// subscription of the queue handled it, for at least d from when it was
 // committed: a message a long transaction published is kept from when
-// the transaction committed. The cleanup of the queue then deletes it, in
-// the first round after d passed, but keeps the newest of the messages it
-// may delete until a newer one may be deleted too. A message is kept
-// whatever its subscriptions did with it: handled, or deleted while dead.
-// Its key is free once no subscription has it to handle, as in any queue.
+// the transaction committed. The cleanup of the queue then deletes it.
+// Each round notes when it ran and which messages were committed by then,
+// and a round deletes a message once a note that has it is older than d:
+// so a message goes from d to about d plus two rounds of cleanup after
+// its commit. The cleanup keeps the newest of the messages it may delete
+// until a newer one may be deleted too. A message is kept whatever its
+// subscriptions did with it: handled, or deleted while dead. Its key is
+// free once no subscription has it to handle, as in any queue. On a queue
+// with no default subscription (the queues of the change capture of this
+// module, which programs do not publish to), a message published while the
+// queue has no subscription never has one to handle: its key stays taken
+// until the cleanup deletes it.
 //
 // The setting is in the database, for every process: New without Retain
 // leaves it as it is, Retain(0) stops keeping messages, and the cleanup
@@ -365,14 +372,17 @@ var columnsOf = map[string][]string{
 //   - _fanout gives a message published a delivery for each named
 //     subscription of its queue, or for the default one when it has none.
 //   - _logged marks a message logged, and gives it its nonce, when its
-//     queue keeps messages (retain) or has no default subscription: only
-//     such a queue may be read by position, from the index _log, and a
-//     reader by position knows the message again by its ID and nonce. A
-//     message of any other queue is not in _log and has nonce 0, so that
-//     it costs nothing for reading by position. A message published before
-//     its queue began to keep messages stays not logged, and its ID is not
-//     above trimmed_to, which the statement that began to keep them moved
-//     to the last ID given: a reader by position never reads it.
+//     queue keeps messages (retain) or has no default subscription: a
+//     reader by position reads the index _log, and knows a message again
+//     by its ID and nonce. Only a queue with retain above 0 may be read by
+//     position: a queue with no default subscription and retain 0 has its
+//     messages logged, but deletes them without moving trimmed_to, as
+//     every queue that keeps none. A message of any other queue is not in
+//     _log and has nonce 0, so that it costs nothing for reading by
+//     position. A message published before its queue began to keep
+//     messages stays not logged, and its ID is not above trimmed_to, which
+//     the statement that began to keep them moved to the last ID given: a
+//     reader by position never reads it.
 //   - _done deletes a message once its last delivery is deleted, unless it
 //     is logged and its queue keeps messages and has not passed it in
 //     cleanup (trim_from), and then marks the key of a message it kept
