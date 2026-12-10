@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/liustack/sqlite/internal/queuecdc"
 	"github.com/liustack/sqlite/internal/queuehook"
 )
 
@@ -291,6 +292,9 @@ func Follow(ctx context.Context, pos Pos, fn func(ms []*Message, pos Pos) error,
 				return ctx.Err()
 			case fatal != nil:
 				return fatal
+			case errors.As(err, new(*queuecdc.Absent)):
+				// The table is not there for now: checked again after
+				// every.
 			case err != nil:
 				return err
 			}

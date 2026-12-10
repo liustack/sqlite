@@ -195,10 +195,18 @@ func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error)
 // gone gives the error of a table that is not there, s being how it
 // stands. The triggers named for it on another table, which was renamed
 // from it, are dropped: they would write changes of that table under this
-// name, for ever.
+// name, for ever. With none, the table is only not there for now, as in
+// a migration between its DROP TABLE and its CREATE TABLE (absent).
+// absent is the error of a table that is not there and was not renamed:
+// Consume and Follow wait for it, and make its triggers again once it is
+// back, with a Missed message before them.
+func (w *watcher) absent() error {
+	return &queuecdc.Absent{Err: fmt.Errorf("cdc: table %q: %w in the main database: changes are watched again once it is made again", w.table, errNoTable)}
+}
+
 func (w *watcher) gone(ctx context.Context, s *state) error {
 	if len(s.elsewhere(w.low)) == 0 {
-		return &tableError{fmt.Sprintf("cdc: table %q: %v in the main database", w.table, errNoTable)}
+		return w.absent()
 	}
 	var to []string
 	err := w.write(ctx, func(tx *sql.Tx, s *state) error {
@@ -216,7 +224,7 @@ func (w *watcher) gone(ctx context.Context, s *state) error {
 		return err
 	}
 	if len(to) == 0 {
-		return &tableError{fmt.Sprintf("cdc: table %q: %v in the main database", w.table, errNoTable)}
+		return w.absent()
 	}
 	return renamedError(w.table, to)
 }
@@ -244,8 +252,8 @@ func (w *watcher) write(ctx context.Context, f func(tx *sql.Tx, s *state) error)
 // triggers of the record. When they are gone, it makes them again, with a
 // Missed message before them. An error that ends Consume and Follow is
 // under a *queuecdc.Fatal: the table is no longer watched
-// (queue.ErrStopped), is not there, may have been renamed, or cannot be
-// watched as the record says.
+// (queue.ErrStopped), may have been renamed, or cannot be watched as the
+// record says. One that is not there for now is under a *queuecdc.Absent.
 func (w *watcher) check(ctx context.Context) error {
 	err := w.repair(ctx)
 	var te *tableError
