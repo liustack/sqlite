@@ -814,6 +814,48 @@ func TestSubscriptionsHandOverStopped(t *testing.T) {
 	}
 }
 
+// The messages of the default subscription go to the first named
+// subscription only, also when another is made while the handover is not
+// done: the later one gets what is published after it, none of them.
+func TestLaterSubscriptionGetsNoHandOver(t *testing.T) {
+	db := openDB(t)
+	p := newQueue(t, db, "orders")
+	var want []string
+	for i := range 9 {
+		b := fmt.Sprint(i)
+		publish(t, p, b)
+		want = append(want, b)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	onHandOver(t, func() {
+		if count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE sub <> ''`) > 0 {
+			cancel()
+		}
+	})
+	q := newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 4 }))
+	if _, err := q.Subscribe(ctx, "a"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Subscribe: %v, want it stopped", err)
+	}
+	handOverHook.Store(nil)
+	if n := leftToHandOver(t, db); n == 0 || n == len(want) {
+		t.Fatalf("%d of %d messages left in the default subscription, want some", n, len(want))
+	}
+	subscribe(t, q, "b")
+	publish(t, p, "after")
+	want = append(want, "after")
+	slices.Sort(want)
+	if n := leftToHandOver(t, db); n != 0 {
+		t.Fatalf("%d left in the default subscription", n)
+	}
+	if got := bodiesOf(t, db, "a"); !slices.Equal(got, want) {
+		t.Fatalf("a has %q, want %q", got, want)
+	}
+	if got := bodiesOf(t, db, "b"); !slices.Equal(got, []string{"after"}) {
+		t.Fatalf("b has %q, want only what was published after it", got)
+	}
+}
+
 // What is published while the messages of the default subscription are
 // handed over goes to each subscription once, as each of those does.
 func TestSubscriptionsHandOverPublish(t *testing.T) {

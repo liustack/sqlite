@@ -289,61 +289,60 @@ func TestFirstSubscriptionsGetEveryMessage(t *testing.T) {
 	}
 }
 
-// When the last named subscription is removed while the first declaration
-// still hands messages over, those not handed over stay with the default
-// subscription: none is lost, and none is there twice.
+// When the first named subscription is removed before the messages of the
+// default subscription are all handed over to it, those not handed over go
+// with it, as its messages: the default subscription and a subscription
+// made after it get none of them. Once the queue has no named subscription,
+// what is published goes to the default subscription again.
 func TestUnsubscribeDuringHandOver(t *testing.T) {
-	db := openDB(t)
-	p := newQueue(t, db, "orders")
-	const n = 30
-	for i := range n {
-		publish(t, p, fmt.Sprint("m ", i))
-	}
-	var handed int
-	onHandOver(t, func() {
-		if handed > 0 {
-			return
-		}
-		// Once a batch went to a.
-		if handed = statsOf(t, p)["a"].Waiting; handed == 0 {
-			return
-		}
-		if err := unsubscribe(t.Context(), p, "a"); err != nil {
-			t.Error(err)
-		}
-	})
-	subscribe(t, newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 4 })), "a")
-	handOverHook.Store(nil)
-	if handed == 0 || handed >= n {
-		t.Fatalf("a had %d messages as it was removed, want some of %d", handed, n)
-	}
-	st := statsOf(t, p)
-	if _, ok := st["a"]; ok {
-		t.Fatalf("a is still there: %v", st)
-	}
-	if w := st[""].Waiting; w != n-handed {
-		t.Fatalf("the default subscription has %d messages, want %d: %d of %d went to a", w, n-handed, handed, n)
-	}
-	got := &bodies{}
-	r := consume(t, p, func(ctx context.Context, m *Message) error {
-		got.add(string(m.Body))
-		return nil
-	})
-	eventually(t, 10*time.Second, "the default subscription handles its messages", func() bool {
-		return len(got.all()) == n-handed && empty(t, p)
-	})
-	if err := r.stop(t, 10*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	for b, k := range got.all() {
-		if k != 1 {
-			t.Fatalf("%q came %d times", b, k)
-		}
-	}
-	// Published from now on, messages go to the default subscription.
-	publish(t, p, "after")
-	if w := statsOf(t, p)[""].Waiting; w != 1 {
-		t.Fatalf("after the last named subscription went: %d waiting", w)
+	for _, other := range []bool{false, true} {
+		t.Run(fmt.Sprint("other=", other), func(t *testing.T) {
+			db := openDB(t)
+			p := newQueue(t, db, "orders")
+			const n = 30
+			for i := range n {
+				publish(t, p, fmt.Sprint("m ", i))
+			}
+			var handed int
+			onHandOver(t, func() {
+				if handed > 0 {
+					return
+				}
+				// Once a batch went to a.
+				if handed = statsOf(t, p)["a"].Waiting; handed == 0 {
+					return
+				}
+				if other {
+					subscribe(t, p, "b")
+				}
+				if err := unsubscribe(t.Context(), p, "a"); err != nil {
+					t.Error(err)
+				}
+			})
+			subscribe(t, newQueue(t, db, "orders", limited(func(l *limits) { l.batch = 4 })), "a")
+			handOverHook.Store(nil)
+			if handed == 0 || handed >= n {
+				t.Fatalf("a had %d messages as it was removed, want some of %d", handed, n)
+			}
+			st := statsOf(t, p)
+			if _, ok := st["a"]; ok {
+				t.Fatalf("a is still there: %v", st)
+			}
+			if n := leftToHandOver(t, db); n != 0 {
+				t.Fatalf("%d messages left in the default subscription after a went", n)
+			}
+			if !empty(t, p) {
+				t.Fatalf("after a went: %v, want no message", st)
+			}
+			publish(t, p, "after")
+			want := ""
+			if other {
+				want = "b"
+			}
+			if w := statsOf(t, p)[want].Waiting; w != 1 {
+				t.Fatalf("published after a went: %v", statsOf(t, p))
+			}
+		})
 	}
 }
 

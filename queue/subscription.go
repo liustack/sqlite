@@ -49,10 +49,10 @@ func (s *Subscription) at() any {
 // subscriptions.
 //
 // The first time a queue gets a named subscription, the messages of its
-// default subscription that are not handled yet go to it, the dead ones
-// too, so that what a process published before is not left behind. A
-// message that a handler of the default subscription holds goes once the
-// hold ends, and the context of the handler is cancelled before
+// default subscription that are not handled yet go to it, and to it only,
+// the dead ones too, so that what a process published before is not left
+// behind. A message that a handler of the default subscription holds goes
+// once the hold ends, and the context of the handler is cancelled before
 // (Subscription.Consume): the message may then be handled twice, but not
 // at once by a handler that stops when its context is cancelled, as at
 // MaxRun. From then on the default subscription gets no message, and a
@@ -61,8 +61,9 @@ func (s *Subscription) at() any {
 // so that other writes go on in between, and returns once it is done. A
 // Subscribe that stops before, as when its ctx ends, leaves the rest to the
 // next Subscribe, New or round of cleanup of the queue. A subscription made
-// later gets only what is published after it, and what is left to hand
-// over then.
+// later gets only what is published after it, also while the messages are
+// not all handed over, so what it gets does not depend on when it was made.
+// Unsubscribe of the first removes those it was not handed yet with it.
 //
 // Processes that call Subscribe at once make the subscription once, and
 // hand over each message once.
@@ -163,7 +164,8 @@ func (q *Queue) declare(ctx context.Context, name string) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at) VALUES (?1, ?2, `+nowMS+`) ON CONFLICT DO NOTHING`, q.name, name))
+	n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at, inherits)
+		VALUES (?1, ?2, `+nowMS+`, NOT EXISTS (SELECT 1 FROM `+q.subs+` WHERE queue = ?1)) ON CONFLICT DO NOTHING`, q.name, name))
 	if err != nil {
 		return 0, err
 	}
@@ -220,7 +222,9 @@ func (q *Queue) declared(ctx context.Context, tx *sql.Tx, name string) error {
 }
 
 // Unsubscribe removes the subscription, and its messages at once, those
-// dead too. A message with a key keeps it for 24 hours (Dedup). A message
+// dead too, and when it is the one the messages of the default
+// subscription went to (Subscribe) those not handed over to it yet. A
+// message with a key keeps it for 24 hours (Dedup). A message
 // published from then on does not go to the subscription. A Consume of it
 // fails, and one that runs returns an error that says so the next time it
 // looks for messages, also when the subscription is made again by then.
@@ -246,10 +250,12 @@ func (s *Subscription) Unsubscribe(ctx context.Context) error {
 	if err != nil || gone != nil {
 		return err
 	}
-	drop := q.cleanSQL().drop
+	c := q.cleanSQL()
 	for {
-		if err := q.batches(ctx, drop, q.name, s.name, q.lim.batch, s.declared); err != nil {
-			return q.unsubscribeError(ctx, err)
+		for _, drop := range []string{c.drop, c.inherited} {
+			if err := q.batches(ctx, drop, q.name, s.name, q.lim.batch, s.declared); err != nil {
+				return q.unsubscribeError(ctx, err)
+			}
 		}
 		done, err := q.undeclare(ctx, s.name, s.declared)
 		if err != nil {
@@ -303,9 +309,12 @@ func (q *Queue) undeclare(ctx context.Context, name string, at int64) (done bool
 	defer tx.Rollback()
 	// The first statement writes: a deferred transaction takes the write
 	// lock with it, and reads what is there then.
-	n, err := changed(tx.ExecContext(wctx, q.cleanSQL().drop, q.name, name, q.lim.batch, at))
-	if err != nil || n >= int64(q.lim.batch) {
-		return false, err
+	c := q.cleanSQL()
+	for _, drop := range []string{c.drop, c.inherited} {
+		n, err := changed(tx.ExecContext(wctx, drop, q.name, name, q.lim.batch, at))
+		if err != nil || n >= int64(q.lim.batch) {
+			return false, err
+		}
 	}
 	m, err := changed(tx.ExecContext(wctx, `DELETE FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3`, q.name, name, at))
 	if err != nil || m == 0 {

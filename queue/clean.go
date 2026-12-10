@@ -24,7 +24,7 @@ import (
 // delete its message once no subscription has it to handle, and keep its
 // key.
 type cleanSQL struct {
-	subs, stale, expired, over, drop, left, keys string
+	subs, stale, expired, over, drop, inherited, left, keys string
 }
 
 func (q *Queue) cleanSQL() cleanSQL {
@@ -61,6 +61,13 @@ func (q *Queue) cleanSQL() cleanSQL {
 		drop: `DELETE FROM ` + d + `
 			WHERE sub = ?2 AND msg IN (SELECT msg` + in + `
 				AND (SELECT declared_at FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2) IS ?4 LIMIT ?3)`,
+		// Deletes the messages of the default subscription not handed over
+		// yet, for Unsubscribe, while subscription ?2 made at ?4 is the one
+		// they go to: they are its messages, and no other subscription gets
+		// them. Up to ?3.
+		inherited: `DELETE FROM ` + d + `
+			WHERE sub = '' AND msg IN (SELECT msg FROM ` + d + ` WHERE queue = ?1 AND sub = '' LIMIT ?3)
+				AND EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?4 AND inherits <> 0)`,
 		// Whether the subscription has messages to handle, dead or not.
 		left: `SELECT EXISTS (SELECT 1` + in + `)`,
 		// Deletes the keys of queue ?1 freed by ?2, no longer kept. Up to ?3.

@@ -317,7 +317,7 @@ func (q *Queue) signal(ctx context.Context) error {
 var columnsOf = map[string][]string{
 	"":            {"id", "queue", "dedup_key", "key_freed", "published_at", "run_at", "nonce", "body"},
 	"_deliveries": {"msg", "sub", "queue", "state", "run_at", "attempt", "token", "error", "dead_at", "dead_attempt"},
-	"_subs":       {"queue", "sub", "declared_at"},
+	"_subs":       {"queue", "sub", "declared_at", "inherits"},
 	"_keys":       {"queue", "dedup_key", "freed_at"},
 	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from"},
 }
@@ -399,6 +399,9 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			queue       TEXT    NOT NULL,
 			sub         TEXT    NOT NULL,
 			declared_at INTEGER NOT NULL,
+			-- 1 for the subscription the messages of the default
+			-- subscription go to: the first named one of the queue.
+			inherits    INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (queue, sub)
 		) STRICT, WITHOUT ROWID`,
 		`CREATE TABLE IF NOT EXISTS main.` + k + ` (
@@ -553,30 +556,33 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 }
 
 // handOverSQL is the statements that hand the messages of the default
-// subscription of queue ?1 in state ?2 to its named subscriptions, up to ?3
-// of them (all with -1), in the order they would be handed out. copy gives
-// each named subscription a delivery of each, of the same message: the body
-// stays where it is, once. One that waits or is held waits, due when it
-// would have been. One held comes due as its hold ends, so that a
-// subscription does not run it while a handler of the default subscription
-// may still run it: the next renewal of that handler's Consume, before the
-// hold ends, finds the delivery gone and cancels its context, what it then
-// writes finds no row, and the subscriptions run the message again. One
-// dead stays dead as it is: when it died, how many times it was taken, its
-// error. A subscription that has a delivery of the message already, as one
-// a write from outside the queue made, keeps it. drop deletes the
-// deliveries of the default subscription, unless the queue has no named
-// subscription, which copy then gave none of them to: their messages stay,
-// as the named deliveries are there. left gives how many named
-// subscriptions queue ?1 has, and whether its default subscription has
+// subscription of queue ?1 in state ?2 to the subscription that inherits
+// them, the first named one of the queue, up to ?3 of them (all with -1), in
+// the order they would be handed out. A named subscription made after it
+// gets none of them, also while they are not all handed over: what it gets
+// does not depend on when it was made. copy gives that subscription a
+// delivery of each, of the same message: the body stays where it is, once.
+// One that waits or is held waits, due when it would have been. One held
+// comes due as its hold ends, so that the subscription does not run it while
+// a handler of the default subscription may still run it: the next renewal
+// of that handler's Consume, before the hold ends, finds the delivery gone
+// and cancels its context, what it then writes finds no row, and the
+// subscription runs the message again. One dead stays dead as it is: when it
+// died, how many times it was taken, its error. A subscription that has a
+// delivery of the message already, as one a write from outside the queue
+// made, keeps it. drop deletes the deliveries of the default subscription,
+// unless the queue has no subscription that inherits them, which copy then
+// gave none of them to: their messages stay. left gives whether queue ?1 has
+// a subscription that inherits, and whether its default subscription has
 // messages to hand over.
 type handOverSQL struct{ left, copy, drop string }
 
 func (q *Queue) handOverSQL() handOverSQL {
 	d := q.deliveries
 	pick := `SELECT msg FROM ` + d + ` WHERE queue = ?1 AND sub = '' AND state = ?2 ORDER BY run_at, msg LIMIT ?3`
+	heir := `SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND inherits <> 0`
 	return handOverSQL{
-		left: `SELECT (SELECT count(*) FROM ` + q.subs + ` WHERE queue = ?1),
+		left: `SELECT EXISTS (` + heir + `),
 			EXISTS (SELECT 1 FROM ` + d + ` WHERE queue = ?1 AND sub = '')`,
 		// The WHERE is there also so that SQLite reads ON CONFLICT as the
 		// clause of the INSERT, not of the join.
@@ -587,11 +593,11 @@ func (q *Queue) handOverSQL() handOverSQL {
 				CASE WHEN m.state IN (0, 1) THEN 0 ELSE m.attempt END,
 				CASE WHEN m.state IN (0, 1) THEN NULL ELSE m.error END,
 				m.dead_at, m.dead_attempt
-			FROM ` + d + ` AS m JOIN ` + q.subs + ` AS s ON s.queue = m.queue
+			FROM ` + d + ` AS m JOIN ` + q.subs + ` AS s ON s.queue = m.queue AND s.inherits <> 0
 			WHERE m.sub = '' AND m.msg IN (` + pick + `)
-			ORDER BY m.run_at, m.msg, s.sub
+			ORDER BY m.run_at, m.msg
 			ON CONFLICT DO NOTHING`,
-		drop: `DELETE FROM ` + d + ` WHERE sub = '' AND msg IN (` + pick + `) AND EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`,
+		drop: `DELETE FROM ` + d + ` WHERE sub = '' AND msg IN (` + pick + `) AND EXISTS (` + heir + `)`,
 	}
 }
 
@@ -605,9 +611,10 @@ func (s handOverSQL) run(ctx context.Context, tx *sql.Tx, queue string, state, n
 }
 
 // handOver hands the messages of the default subscription that are not
-// handled to the named subscriptions of the queue, when it has some: once
-// the queue got its first named subscriptions, New does it before it
-// returns, and a round of cleanup when a New stopped before it was done.
+// handled to the subscription that inherits them, when the queue has one:
+// once the queue got its first named subscription, Subscribe does it before
+// it returns, and New or a round of cleanup when a Subscribe stopped before
+// it was done.
 // It hands over a batch at a time, each batch copied and deleted in one
 // transaction: so other writes go on in between, and each message is
 // handed over once, also when processes do it at once. The dead go first:
@@ -615,17 +622,13 @@ func (s handOverSQL) run(ctx context.Context, tx *sql.Tx, queue string, state, n
 func (q *Queue) handOver(ctx context.Context) error {
 	s := q.handOverSQL()
 	rctx, cancel := context.WithTimeout(ctx, q.wait)
-	var subs int
-	var left bool
-	err := q.db.QueryRowContext(rctx, s.left, q.name).Scan(&subs, &left)
+	var heir, left bool
+	err := q.db.QueryRowContext(rctx, s.left, q.name).Scan(&heir, &left)
 	cancel()
-	if err != nil || subs == 0 || !left {
+	if err != nil || !heir || !left {
 		return err
 	}
-	// A batch copies a message for each subscription: so that it writes
-	// about a batch of rows, it hands over fewer messages when there are
-	// more.
-	n := max(1, q.lim.batch/subs)
+	n := q.lim.batch
 	for _, state := range []int{stateDead, stateDeadHeld, stateWaiting, stateTaken} {
 		for {
 			if h := handOverHook.Load(); h != nil {
