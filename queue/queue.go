@@ -90,10 +90,11 @@ type Queue struct {
 	// table is the table of messages, each once, deliveries the table of
 	// the deliveries, a row for each message and subscription that has it
 	// to handle, subs the table of subscriptions, keys the table of the
-	// keys kept after their messages, and queues the table of the queues,
-	// each named with their database: a temporary table of the same name on
-	// a connection would be found first.
-	table, deliveries, subs, keys, queues string
+	// keys kept after their messages, queues the table of the queues, and
+	// marks the table of the marks of cleanup (trimSQL), each named with
+	// their database: a temporary table of the same name on a connection
+	// would be found first.
+	table, deliveries, subs, keys, queues, marks string
 
 	sig *queuehook.Signal
 	// reg is the queue as the driver holds it for sqlite.Stats: each round
@@ -195,8 +196,9 @@ func Retain(d time.Duration) Option { return func(c *config) { c.retain = &d } }
 
 // Table names the table the queue keeps its messages in: letters, digits
 // and underscores. The queue also keeps tables of that name with
-// "_deliveries", "_subs", "_keys" and "_queues" after it. The queues of one
-// table share them. If not given, the table is _liustack_queue.
+// "_deliveries", "_subs", "_keys", "_queues" and "_marks" after it. The
+// queues of one table share them. If not given, the table is
+// _liustack_queue.
 func Table(name string) Option { return func(c *config) { c.table = name } }
 
 // New gives the queue name of the database db, which must be a database
@@ -226,7 +228,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 		watchLimits(&c.lim, c.watch)
 	}
 	m := "main." + c.table
-	q := &Queue{db: db, name: name, table: m, deliveries: m + "_deliveries", subs: m + "_subs", keys: m + "_keys", queues: m + "_queues",
+	q := &Queue{db: db, name: name, table: m, deliveries: m + "_deliveries", subs: m + "_subs", keys: m + "_keys", queues: m + "_queues", marks: m + "_marks",
 		lim: c.lim, watch: c.watch}
 	q.def = &Subscription{q: q}
 	if err := q.signal(ctx); err != nil {
@@ -347,6 +349,7 @@ var columnsOf = map[string][]string{
 	"_subs":       {"queue", "sub", "declared_at", "inherits"},
 	"_keys":       {"queue", "dedup_key", "freed_at"},
 	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from"},
+	"_marks":      {"at", "seq"},
 }
 
 // schema gives the statements that make the tables of the queues of table,
@@ -407,9 +410,9 @@ var columnsOf = map[string][]string{
 //   - _freed finds the keys of a queue by when they were freed, for cleanup
 //     to delete those kept long enough.
 func schema(table string) (stmts []string, names map[string][]string) {
-	d, s, k, qs := table+"_deliveries", table+"_subs", table+"_keys", table+"_queues"
+	d, s, k, qs, mk := table+"_deliveries", table+"_subs", table+"_keys", table+"_queues", table+"_marks"
 	names = map[string][]string{
-		"table":   {table, d, s, k, qs},
+		"table":   {table, d, s, k, qs, mk},
 		"index":   {table + "_log", table + "_key", table + "_due", table + "_dead", table + "_freed"},
 		"trigger": {table + "_fanout", table + "_logged", table + "_done", table + "_gone", table + "_keyfreed"},
 	}
@@ -460,6 +463,10 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			trimmed_to INTEGER NOT NULL DEFAULT 0,
 			trim_from  INTEGER NOT NULL DEFAULT 0
 		) STRICT, WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS main.` + mk + ` (
+			at  INTEGER NOT NULL PRIMARY KEY,
+			seq INTEGER NOT NULL
+		) STRICT`,
 		// The tables first: setUp checks their columns before it adds the
 		// rest.
 		`CREATE INDEX IF NOT EXISTS main.` + table + `_log ON ` + table + `(queue, id) WHERE logged`,

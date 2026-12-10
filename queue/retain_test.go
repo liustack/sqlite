@@ -103,7 +103,7 @@ func seqOf(t *testing.T, db *sql.DB) int64 {
 }
 
 // handleAll consumes the messages of q until none is left to take.
-func handleAll(t *testing.T, q *Queue, n int) {
+func handleAll(t *testing.T, q subscriber, n int) {
 	t.Helper()
 	got := make(chan struct{}, n)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -215,5 +215,154 @@ func TestRetainSetting(t *testing.T) {
 	slices.Sort(logged)
 	if !slices.Equal(logged, []int64{0, 0, 1}) {
 		t.Fatalf("the messages of jobs: %v, want the one published while it kept messages logged", got)
+	}
+}
+
+// messageIDs gives the IDs of the messages of queue, in order.
+func messageIDs(t *testing.T, db *sql.DB, queue string) []int64 {
+	t.Helper()
+	var out []int64
+	for id := range loggedOf(t, db, queue) {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// pastRetain waits until d passed, and a little more, so that the marks
+// written before are past d.
+func pastRetain(d time.Duration) { time.Sleep(d + d/2) }
+
+// The cleanup deletes a message kept once handled after its retain, in the
+// first round after that, but keeps the newest of those it may delete
+// until a newer one may go too. A message a subscription still has to
+// handle is not deleted, and once handled after cleanup passed it, it is
+// deleted at once.
+func TestRetainDeletes(t *testing.T) {
+	const d = 200 * time.Millisecond
+	db := openDB(t)
+	q := newQueue(t, db, "kept", Retain(d))
+	s, err := q.Subscribe(t.Context(), "slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []string{"1", "2", "3"} {
+		publish(t, q, b)
+	}
+	all := messageIDs(t, db, "kept")
+	// The first message stays with the subscription slow, the others are
+	// handled.
+	if _, err := db.Exec(`DELETE FROM `+deliveries+` WHERE queue = 'kept' AND msg <> ?`, all[0]); err != nil {
+		t.Fatal(err)
+	}
+	clean(t, q)
+	if got := messageIDs(t, db, "kept"); !slices.Equal(got, all) {
+		t.Fatalf("a round before their retain passed left %v, want %v", got, all)
+	}
+	pastRetain(d)
+	clean(t, q)
+	if got := messageIDs(t, db, "kept"); !slices.Equal(got, []int64{all[0], all[2]}) {
+		t.Fatalf("a round after their retain passed left %v, want %v: the one slow has, and the newest", got, []int64{all[0], all[2]})
+	}
+	if _, _, from := queueRow(t, db, "kept"); from != all[2] {
+		t.Fatalf("trim_from %d, want the newest kept, %d", from, all[2])
+	}
+	// Handled once cleanup passed it, the message of slow goes at once.
+	handleAll(t, s, 1)
+	if got := messageIDs(t, db, "kept"); !slices.Equal(got, all[2:]) {
+		t.Fatalf("once slow handled its message: %v, want %v", got, all[2:])
+	}
+	publish(t, q, "4")
+	handleAll(t, s, 1)
+	clean(t, q)
+	pastRetain(d)
+	clean(t, q)
+	if got := messageIDs(t, db, "kept"); len(got) != 1 || got[0] <= all[2] {
+		t.Fatalf("after the fourth passed its retain: %v, want it alone", got)
+	}
+}
+
+// A message is kept from when it was committed: a transaction that
+// published while it ran longer than the retain does not have its
+// messages deleted as it commits, also by a round of cleanup that waited
+// for it.
+func TestRetainFromCommit(t *testing.T) {
+	// Long enough that the handling and the round right after the commit
+	// take less, also on a slow machine.
+	const d = time.Second
+	db := openDB(t)
+	q := newQueue(t, db, "kept", Retain(d))
+	clean(t, q)
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, b := range []string{"1", "2"} {
+		if err := q.PublishTx(t.Context(), tx, []byte(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A round that waits for the write lock of the transaction, longer
+	// than the retain: the time of its mark is when it got the lock.
+	waited := make(chan error, 1)
+	go func() { waited <- q.clean(context.Background()) }()
+	pastRetain(d)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-waited; err != nil {
+		t.Fatal(err)
+	}
+	handleAll(t, q, 2)
+	clean(t, q)
+	if got := messageIDs(t, db, "kept"); len(got) != 2 {
+		t.Fatalf("right after the commit, cleanup left %v, want both: they were published over their retain ago, but committed now", got)
+	}
+	pastRetain(d)
+	clean(t, q)
+	if got := messageIDs(t, db, "kept"); len(got) != 1 {
+		t.Fatalf("once past their retain from the commit: %v, want the newest", got)
+	}
+}
+
+// Retain(0) stops keeping messages, and the cleanup deletes those kept. A
+// queue that keeps messages again keeps those it kept before until their
+// retain passes, and then deletes them: none is left for ever.
+func TestRetainOffAndOn(t *testing.T) {
+	const d = 200 * time.Millisecond
+	db := openDB(t)
+	q := newQueue(t, db, "kept", Retain(d))
+	publish(t, q, "1")
+	handleAll(t, q, 1)
+	newQueue(t, db, "kept", Retain(0))
+	clean(t, q)
+	if got := messageIDs(t, db, "kept"); len(got) != 0 {
+		t.Fatalf("after Retain(0), cleanup left %v", got)
+	}
+
+	publish(t, q, "plain")
+	handleAll(t, q, 1)
+	newQueue(t, db, "kept", Retain(d))
+	publish(t, q, "2")
+	handleAll(t, q, 1)
+	old := messageIDs(t, db, "kept")
+	// Off and on again before any round: the message kept before stays
+	// logged, below the ID trimmed_to moved to.
+	newQueue(t, db, "kept", Retain(0))
+	publish(t, q, "plain again")
+	handleAll(t, q, 1)
+	newQueue(t, db, "kept", Retain(d))
+	if got := messageIDs(t, db, "kept"); !slices.Equal(got, old) {
+		t.Fatalf("the queue has %v, want %v: only the message kept, not those published while it kept none", got, old)
+	}
+	publish(t, q, "3")
+	publish(t, q, "4")
+	handleAll(t, q, 2)
+	clean(t, q)
+	pastRetain(d)
+	clean(t, q)
+	if got := messageIDs(t, db, "kept"); len(got) != 1 || got[0] == old[0] {
+		t.Fatalf("after their retain passed: %v, want the newest only, not %d kept before", got, old[0])
 	}
 }
