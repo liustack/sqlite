@@ -41,8 +41,9 @@ type Config struct {
 	Gen int64
 	// Check checks that the table is still watched with Gen, and makes its
 	// triggers again when they are gone. Consume and Follow run it as they
-	// start and each Every. An error under a *Fatal ends them with its Err,
-	// and Consume gives the others to OnError.
+	// start and each Every. An error under a *Fatal ends them with its Err.
+	// Consume gives the others to OnError, and Follow returns them, except
+	// one under an *Absent, which it goes on after.
 	Check func(ctx context.Context) error
 	// Retain is how long the queue keeps its messages (queue.Retain).
 	Retain time.Duration
@@ -57,6 +58,14 @@ type Fatal struct{ Err error }
 
 func (f *Fatal) Error() string { return f.Err.Error() }
 func (f *Fatal) Unwrap() error { return f.Err }
+
+// Absent is an error of Config.Check while the table is not there, as
+// between the DROP TABLE and the CREATE TABLE of a migration: Consume gives
+// Err to OnError, Follow goes on, and both check again after Every.
+type Absent struct{ Err error }
+
+func (a *Absent) Error() string { return a.Err.Error() }
+func (a *Absent) Unwrap() error { return a.Err }
 
 // Option gives the queue.Option that makes a queue one of package cdc, with
 // c, which the queue keeps.

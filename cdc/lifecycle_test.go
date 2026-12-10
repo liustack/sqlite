@@ -179,6 +179,42 @@ func TestMigration(t *testing.T) {
 	}
 }
 
+// A migration that drops the table and makes it again in transactions of
+// their own leaves a time when the table is not there. A check then must
+// not end Consume or Follow: they wait for the table, and once it is back
+// make the triggers again with a Missed message before them. Consume tells
+// OnError meanwhile.
+func TestMigrationInSteps(t *testing.T) {
+	db, _ := openDB(t)
+	q := watch(t, db, "orders", Columns("status"))
+	pos, err := q.Last(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := follow(t, q, pos)
+	r := start(t, q, nil)
+	mustExec(t, db, `INSERT INTO orders (id, status) VALUES (1, 'a')`)
+	r.wait(t, 1)
+	f.wait(t, 1)
+	mustExec(t, db, `DROP TABLE orders`)
+	time.Sleep(5 * checkEvery)
+	mustExec(t, db, `CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)`)
+	if err := r.waitLost(t, 1); !strings.Contains(err.Error(), "triggers") {
+		t.Fatalf("Decode of the Missed message: %v", err)
+	}
+	if _, err := Decode(f.wait(t, 2)[1]); !errors.Is(err, ErrChangesLost) {
+		t.Fatalf("Decode of the message Follow got: %v", err)
+	}
+	if len(r.errors()) == 0 {
+		t.Fatal("OnError got nothing while the table was not there")
+	}
+	mustExec(t, db, `INSERT INTO orders (id, status) VALUES (2, 'b')`)
+	if got := r.wait(t, 2); string(got[1].New) != `{"id":2,"status":"b"}` {
+		t.Fatalf("change after the migration: %s", got[1].New)
+	}
+	f.wait(t, 3)
+}
+
 // A table renamed takes its triggers with it, which would write changes of
 // it under the old name. The package drops them: Consume ends with an
 // error, and Watch of the old name says the table may have been renamed.
