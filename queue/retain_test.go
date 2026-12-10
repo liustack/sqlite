@@ -409,15 +409,19 @@ func TestRetainNotLogged(t *testing.T) {
 // changed it deletes nothing: the next round goes by the new retain.
 func TestRetainChangedInRound(t *testing.T) {
 	db := openDB(t)
-	q := newQueue(t, db, "kept", Retain(time.Millisecond))
+	// The queue keeps them an hour from the start, so that no round of
+	// cleanup deletes one before the batch below.
+	q := newQueue(t, db, "kept", Retain(time.Hour))
 	for _, b := range []string{"1", "2", "3"} {
 		publish(t, q, b)
 	}
 	handleAll(t, q, 3)
 	ids := messageIDs(t, db, "kept")
-	// The round read retain 1 ms and found the anchor, then a New raises
-	// the retain.
-	newQueue(t, db, "kept", Retain(time.Hour))
+	if len(ids) != 3 {
+		t.Fatalf("kept %v, want 3 messages", ids)
+	}
+	// A round that read retain 1 ms, before a New raised it to an hour,
+	// found the anchor and runs a batch.
 	if _, err := q.trimBatch(t.Context(), q.trimSQL(), 1, ids[2]); err != nil {
 		t.Fatal(err)
 	}
