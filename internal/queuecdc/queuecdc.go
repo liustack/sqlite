@@ -3,38 +3,61 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-// Package queuecdc gives package cdc what it needs of package queue
-// and queue does not offer its users. Package queue fills it in as it is
+// Package queuecdc gives package cdc what it needs of package queue and
+// queue does not offer its users. Package queue fills it in as it is
 // initialized.
 package queuecdc
 
 import (
 	"context"
-	"database/sql"
+	"errors"
 	"time"
 )
 
-// Prefix starts the names of the queues of package cdc. queue.New
-// refuses such a name, unless given Option.
+// Prefix starts the names of the queues of package cdc. queue.New refuses
+// such a name, unless given Option.
 const Prefix = "cdc:"
 
-// Table is the table of messages of the queues of package cdc: the
-// default one of queue.New. Its triggers write to it.
+// Table is the table of messages of the queues of package cdc: the default
+// one of queue.New. Its triggers write to it.
 const Table = "_liustack_queue"
 
-// Config is how a queue of package cdc differs from the others. Its
-// cleanup keeps a message that waits however long it waits, and keeps
-// every dead message until it expires.
+// ErrChangesLost is cdc.ErrChangesLost, here so that package queue can give
+// it to OnError.
+var ErrChangesLost = errors.New("cdc: changes of the table may be lost")
+
+// Config is how a queue of package cdc differs from the others. It has no
+// default subscription, keeps its messages for Retain, keeps a message that
+// waits however long it waits and every dead message until it expires, and
+// counts those that expire for each subscription, which a Consume of the
+// subscription gives to OnError. A program does not publish to it.
 type Config struct {
-	// Expired runs in the transaction that drops n dead messages that
-	// expired, before it commits, to count them: its error rolls the
-	// transaction back.
-	Expired func(ctx context.Context, tx *sql.Tx, n int64) error
+	// Gen is the generation of the watch of the table the queue is of, as
+	// the column gen of the table of queues has it: the largest ID the
+	// table of messages gave as the watch began. A queue whose gen is no
+	// longer Gen is no longer watched for this Config: Consume, Follow and
+	// Last of it return queue.ErrStopped. Package cdc sets it before it
+	// gives the queue to the program.
+	Gen int64
+	// Check checks that the table is still watched with Gen, and makes its
+	// triggers again when they are gone. Consume and Follow run it as they
+	// start and each Every. An error under a *Fatal ends them with its Err,
+	// and Consume gives the others to OnError.
+	Check func(ctx context.Context) error
+	// Retain is how long the queue keeps its messages (queue.Retain).
+	Retain time.Duration
 	// DeadFor is how long a dead message is kept from when it died, 30
-	// days when 0. Tests make it short.
-	DeadFor time.Duration
+	// days when 0. Every is how often a process cleans the queue up and
+	// checks its table, a minute when 0. Tests make them short.
+	DeadFor, Every time.Duration
 }
 
-// Option gives the queue.Option that makes a queue one of package cdc,
-// with c.
-var Option func(c Config) any
+// Fatal is an error of Config.Check that ends Consume and Follow with Err.
+type Fatal struct{ Err error }
+
+func (f *Fatal) Error() string { return f.Err.Error() }
+func (f *Fatal) Unwrap() error { return f.Err }
+
+// Option gives the queue.Option that makes a queue one of package cdc, with
+// c, which the queue keeps.
+var Option func(c *Config) any

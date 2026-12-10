@@ -33,12 +33,13 @@ type reader struct {
 	//
 	//   - state gives, for each queue in JSON array ?4, how long it keeps
 	//     messages, trimmed_to, the largest ID the table of messages, named
-	//     ?1, ever gave, and whether it has a logged message with an ID above
-	//     ?2 and up to ?3.
+	//     ?1, ever gave, its gen, and whether it has a logged message with an ID
+	//     above ?2 and up to ?3.
 	//   - anchor gives the queue, nonce and logged of message ?1.
 	//   - last gives, for each queue in JSON array ?2, how long it keeps
 	//     messages, trimmed_to, the largest ID the table of messages, named
-	//     ?1, ever gave, and the ID and nonce of its newest logged message.
+	//     ?1, ever gave, its gen, and the ID and nonce of its newest logged
+	//     message.
 	//   - messages gives the logged messages of the queues, ?3 and after,
 	//     with IDs above ?1, up to ?2 of them, by ID. Each queue is read
 	//     in its index in the order of IDs, and SQLite merges them as it
@@ -87,10 +88,10 @@ func readerOf(qs []*Queue) (*reader, error) {
 	}
 	return &reader{
 		qs: qs, q: q, table: table, names: string(list), group: groupOf(strings.ToLower(table), names),
-		state: `SELECT s.queue, s.retain, s.trimmed_to, ` + seq + `,
+		state: `SELECT s.queue, s.retain, s.trimmed_to, ` + seq + `, s.gen,
 			EXISTS (SELECT 1 FROM ` + m + ` WHERE queue = s.queue AND logged AND id > ?2 AND id <= ?3)` + in + `?4))`,
 		anchor: `SELECT queue, nonce, logged FROM ` + m + ` WHERE id = ?1`,
-		last: `SELECT s.queue, s.retain, s.trimmed_to, ` + seq + `,
+		last: `SELECT s.queue, s.retain, s.trimmed_to, ` + seq + `, s.gen,
 			(SELECT id FROM ` + m + ` WHERE queue = s.queue AND logged ORDER BY id DESC LIMIT 1),
 			(SELECT nonce FROM ` + m + ` WHERE queue = s.queue AND logged ORDER BY id DESC LIMIT 1)` + in + `?2))`,
 		messages: strings.Join(arms, ` UNION ALL `) + ` ORDER BY id LIMIT ?2`,
@@ -106,6 +107,9 @@ func errNotKept(name string) error {
 // queueState is how a queue stands in the read of a batch.
 type queueState struct {
 	retain, trimmedTo, seq int64
+	// gen is the generation of the watch of the table of a queue of
+	// package cdc, 0 for the others.
+	gen int64
 	// below says the queue has a logged message after the message of the
 	// position and up to its watermark (state).
 	below bool
@@ -115,7 +119,9 @@ type queueState struct {
 }
 
 // states runs query, state or last, in tx, and gives how each queue
-// stands, by name. It fails when a queue keeps no message or has no row.
+// stands, by name. It fails when a queue keeps no message or has no row,
+// and with ErrStopped when a queue of package cdc is no longer watched
+// with the generation it was given.
 func (r *reader) states(ctx context.Context, tx *sql.Tx, query string, args ...any) (map[string]queueState, error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -127,7 +133,7 @@ func (r *reader) states(ctx context.Context, tx *sql.Tx, query string, args ...a
 		var name string
 		var s queueState
 		var id, nonce sql.NullInt64
-		dest := []any{&name, &s.retain, &s.trimmedTo, &s.seq}
+		dest := []any{&name, &s.retain, &s.trimmedTo, &s.seq, &s.gen}
 		if query == r.state {
 			dest = append(dest, &s.below)
 		} else {
@@ -147,6 +153,8 @@ func (r *reader) states(ctx context.Context, tx *sql.Tx, query string, args ...a
 		switch {
 		case !ok:
 			return nil, fmt.Errorf("queue: queue %q has no row in %s", q.name, q.queues)
+		case s.gen != q.gen():
+			return nil, q.stoppedError()
 		case s.retain <= 0:
 			return nil, errNotKept(q.name)
 		}
@@ -181,6 +189,9 @@ func (q *Queue) Last(ctx context.Context) (Pos, error) { return Last(ctx, q) }
 // Last would be missing. The read must begin after Last returned: a read
 // transaction of SQLite takes its snapshot with its first read, so a
 // transaction that read anything before Last reads the state before it.
+//
+// On the queue of a table of package cdc, Last fails with ErrStopped once
+// the table is no longer watched as it was when cdc.Watch gave the queue.
 func Last(ctx context.Context, qs ...*Queue) (Pos, error) {
 	r, err := readerOf(qs)
 	if err != nil {
@@ -241,6 +252,11 @@ func (q *Queue) Follow(ctx context.Context, pos Pos, fn func(ms []*Message, pos 
 // error that is not ErrGap when the queues may not be read together (Last),
 // when one of them keeps no message, and with the zero Pos or a position of
 // other queues.
+//
+// On the queue of a table of package cdc, Follow checks the table as it
+// starts and each minute, as Consume does. It returns ErrStopped once the
+// table is no longer watched as it was when cdc.Watch gave the queue, and
+// for a position read before the table was watched again.
 func Follow(ctx context.Context, pos Pos, fn func(ms []*Message, pos Pos) error, qs ...*Queue) error {
 	r, err := readerOf(qs)
 	if err != nil {
@@ -258,12 +274,27 @@ func Follow(ctx context.Context, pos Pos, fn func(ms []*Message, pos Pos) error,
 	}
 	poll := time.NewTimer(r.q.lim.poll)
 	defer poll.Stop()
+	// When each queue of package cdc last had its table checked.
+	checked := make([]time.Time, len(r.qs))
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for _, q := range r.qs {
+		for i, q := range r.qs {
 			q.startClean()
+			if q.cdc == nil || time.Since(checked[i]) < q.lim.every {
+				continue
+			}
+			fatal, err := q.check(ctx)
+			switch {
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case fatal != nil:
+				return fatal
+			case err != nil:
+				return err
+			}
+			checked[i] = time.Now()
 		}
 		// The signal is read before the table, so that a commit after the
 		// read ends the wait.
@@ -318,6 +349,10 @@ func (r *reader) batch(ctx context.Context, pos Pos) (ms []*Message, next Pos, f
 	for name, s := range states {
 		seq = s.seq
 		switch {
+		case pos.w < s.gen:
+			// Read before the table of the queue was watched again: the
+			// writes made while it was not have no change.
+			return nil, Pos{}, false, fmt.Errorf("%w: the position of queue %q was read before the table was watched again", ErrStopped, name)
 		case s.trimmedTo > pos.w:
 			return nil, Pos{}, false, fmt.Errorf("%w: messages of queue %q up to ID %d were deleted, and the position is at %d", ErrGap, name, s.trimmedTo, pos.w)
 		case pos.w > s.seq:
@@ -416,7 +451,7 @@ func ResetPositions(ctx context.Context, db *sql.DB, opts ...Option) error {
 		o(&c)
 	}
 	switch {
-	case c.retain != nil || c.watch != nil:
+	case c.retain != nil || c.cdc != nil:
 		return errors.New("queue: ResetPositions takes no option but Table")
 	case !validTable(c.table):
 		return fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)

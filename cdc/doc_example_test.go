@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/cdc"
+	"github.com/liustack/sqlite/queue"
 )
 
 // The example of docs/realtime.md: the blocks below are the Go blocks of the
@@ -77,8 +79,17 @@ func (h *hub) broadcast(change *cdc.Change, msg []byte) {
 	}
 }
 
-// publish is the handler of Run.
-func (h *hub) publish(ctx context.Context, c *cdc.Change) error {
+// publish is the handler of Consume. A Missed message says changes may be
+// lost: the browsers load the rows again as they connect again.
+func (h *hub) publish(ctx context.Context, m *queue.Message) error {
+	c, err := cdc.Decode(m)
+	if errors.Is(err, cdc.ErrChangesLost) {
+		log.Println(err)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	msg, err := json.Marshal(map[string]any{"op": c.Op.String(), "new": c.New, "old": c.Old})
 	if err != nil {
 		return err
@@ -118,13 +129,17 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 
 // serve watches the orders table and gives the handler of the app.
 func serve(ctx context.Context, db *sql.DB) (http.Handler, error) {
-	w, err := cdc.New(ctx, db, "orders", cdc.Columns("status", "total"))
+	q, err := cdc.Watch(ctx, db, "orders", cdc.Columns("status", "total"))
+	if err != nil {
+		return nil, err
+	}
+	sub, err := q.Subscribe(ctx, "push")
 	if err != nil {
 		return nil, err
 	}
 	h := newHub()
 	go func() {
-		err := w.Run(ctx, h.publish, cdc.OnError(func(err error) { log.Println("watch orders:", err) }))
+		err := sub.Consume(ctx, h.publish, queue.OnError(func(err error) { log.Println("watch orders:", err) }))
 		if ctx.Err() == nil {
 			log.Println("watch orders ended:", err)
 		}

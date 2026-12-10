@@ -306,6 +306,11 @@ func (q *Queue) ConsumeDead(ctx context.Context, h func(context.Context, *Messag
 //     a named one, with the error a Consume started then gets. Then it
 //     ends as when ctx ends, and the contexts of the handlers that run end
 //     as their messages are no longer held for them.
+//   - On the queue of a table of package cdc, ErrStopped once the table
+//     is no longer watched as it was when cdc.Watch gave the queue, and
+//     an error once the table is not there or may have been renamed:
+//     Consume checks the table as it starts and each minute, and makes its
+//     triggers again when they are gone (cdc.Watch).
 //
 // Any other error it gives to OnError, and goes on. While the database
 // fails, as it starts too, Consume tries again, 100 ms later and then twice
@@ -371,6 +376,24 @@ func (s *Subscription) consume(ctx context.Context, h func(context.Context, *Mes
 	if err := c.usable(ctx); err != nil {
 		return err
 	}
+	// On the queue of a table of package cdc, the check of the table runs
+	// as Consume starts and each every after (cdcLoop): an error that ends
+	// Consume ends run as its context would, and Consume returns it.
+	runCtx, stopRun := context.WithCancelCause(ctx)
+	defer stopRun(nil)
+	if q.cdc != nil {
+		fatal, err := q.check(ctx)
+		switch {
+		case fatal != nil:
+			return fatal
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case c.closedDB(err):
+			return err
+		case err != nil:
+			c.failed(err, cleanStmt)
+		}
+	}
 	renewed := make(chan struct{})
 	go func() {
 		defer close(renewed)
@@ -382,10 +405,21 @@ func (s *Subscription) consume(ctx context.Context, h func(context.Context, *Mes
 		defer close(cleaned)
 		c.cleanLoop(cctx)
 	}()
-	err := c.run(ctx)
+	checked := make(chan struct{})
+	go func() {
+		defer close(checked)
+		if q.cdc != nil {
+			c.cdcLoop(cctx, stopRun)
+		}
+	}()
+	err := c.run(runCtx)
+	if ctx.Err() == nil && runCtx.Err() != nil {
+		err = context.Cause(runCtx)
+	}
 	ran := time.Now()
 	endClean()
 	<-cleaned
+	<-checked
 	<-renewed
 	c.traceStep("loops", ran)
 	return err
@@ -1024,6 +1058,14 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 		return time.Time{}, err
 	}
 	if !there {
+		// Unwatch of package cdc removes the subscriptions of the queue of
+		// its table too.
+		if err := c.q.stopped(sctx, c.q.db); err != nil {
+			if errors.Is(err, ErrStopped) {
+				return time.Time{}, fmt.Errorf("%w: %w", errRemoved, err)
+			}
+			return time.Time{}, err
+		}
 		return time.Time{}, fmt.Errorf("%w: subscription %q of queue %q was removed (Unsubscribe), and gets no message", errRemoved, c.cfg.sub, c.q.name)
 	}
 	now := time.Now()

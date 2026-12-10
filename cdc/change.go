@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/liustack/sqlite/internal/queuecdc"
 	"github.com/liustack/sqlite/queue"
 )
 
@@ -43,7 +45,7 @@ func (o Op) String() string {
 	return fmt.Sprintf("Op(%d)", uint8(o))
 }
 
-// Change is a change of a row of a watched table, as a handler gets it.
+// Change is a change of a row of a watched table, as Decode gives it.
 //
 // New and Old are JSON objects with a member for each column the change
 // carries: the primary key, and the columns given with Columns. A value is
@@ -53,10 +55,11 @@ func (o Op) String() string {
 // as fields of a struct. An integer is written in full, but past 2^53
 // decoding it into a float64 (an any, say) loses digits: decode it into an
 // int64, or with Values. A NaN is NULL in SQLite, and null here.
+//
+// The message of the change has the rest: its ID, the same each time it is
+// handed out and for each subscription, and PublishedAt, when the row was
+// written, to the millisecond.
 type Change struct {
-	// ID is the same each time the change is handed to a handler, and no
-	// other change of the table has it: a key to handle it once.
-	ID int64
 	Op Op
 	// New is the row after an INSERT or an UPDATE, nil for a DELETE: as
 	// it was right after the statement wrote it, which a later statement
@@ -64,15 +67,6 @@ type Change struct {
 	New json.RawMessage
 	// Old is the row before an UPDATE or a DELETE, nil for an INSERT.
 	Old json.RawMessage
-	// At is when the row was written, to the millisecond.
-	At time.Time
-	// Attempt is how many times the change was handed out, this time with
-	// them: 1 the first time. For a change listed by Dead, how many times
-	// it was handed out before it died.
-	Attempt int
-	// Error is the error of the attempt before, "" the first time. For a
-	// change listed by Dead, why it died.
-	Error string
 }
 
 // body is a change as its trigger writes it.
@@ -82,22 +76,37 @@ type body struct {
 	Old json.RawMessage `json:"old"`
 }
 
-// changeOf decodes the body of a change.
-func changeOf(id int64, b []byte, at time.Time, attempt int, why string) (*Change, error) {
+// missedOp is the op of a Missed message, which says that the triggers of
+// the table were found gone, and made again: written in their place in the
+// queue, before the changes of the triggers made again.
+const missedOp = "MISSED"
+
+// missedBody is the body of a Missed message.
+const missedBody = `{"op":"` + missedOp + `"}`
+
+// Decode reads a message of the queue Watch gave: the change of a row, or,
+// for a message that says changes may be lost, an error under
+// ErrChangesLost. That message comes where the triggers of the table were
+// found gone and made again, as after a migration that dropped the table
+// and made it again: the writes made in between have no change.
+func Decode(m *queue.Message) (*Change, error) {
+	low, ok := strings.CutPrefix(m.Queue, queuecdc.Prefix)
+	if !ok {
+		return nil, fmt.Errorf("cdc: message %d of queue %q is not a change: Decode reads the messages of the queue Watch gives", m.ID, m.Queue)
+	}
 	var d body
-	if err := json.Unmarshal(b, &d); err != nil {
-		return nil, fmt.Errorf("cdc: change %d: %w", id, err)
+	if err := json.Unmarshal(m.Body, &d); err != nil {
+		return nil, fmt.Errorf("cdc: change %d: %w", m.ID, err)
+	}
+	if d.Op == missedOp {
+		return nil, fmt.Errorf("%w: table %q lost its triggers while it was watched, as when a migration drops the table and makes it again, and they were found gone at %s: they are made again, and the writes made without them have no change",
+			ErrChangesLost, low, m.PublishedAt.Format(time.RFC3339))
 	}
 	op, ok := ops[d.Op]
 	if !ok {
-		return nil, fmt.Errorf("cdc: change %d: no op %q", id, d.Op)
+		return nil, fmt.Errorf("cdc: change %d: no op %q", m.ID, d.Op)
 	}
-	return &Change{ID: id, Op: op, New: d.New, Old: d.Old, At: at, Attempt: attempt, Error: why}, nil
-}
-
-// changeOfMessage decodes a message of the queue of a table.
-func changeOfMessage(m *queue.Message) (*Change, error) {
-	return changeOf(m.ID, m.Body, m.PublishedAt, m.Attempt, m.Error)
+	return &Change{Op: op, New: d.New, Old: d.Old}, nil
 }
 
 // Values decodes a row of a change, New or Old, into a map from the name of

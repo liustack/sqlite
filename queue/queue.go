@@ -109,9 +109,9 @@ type Queue struct {
 	publish, publishKey string
 
 	lim limits
-	// watch is set for a queue of package cdc (watch.go).
-	watch *queuecdc.Config
-	cl    *cleaner
+	// cdc is set for a queue of package cdc (cdc.go).
+	cdc *queuecdc.Config
+	cl  *cleaner
 	// def is the default subscription, the one the methods of Queue on
 	// messages handle.
 	def *Subscription
@@ -174,8 +174,8 @@ func defaultLimits() limits {
 type config struct {
 	table string
 	lim   limits
-	// watch, given by package cdc, makes the queue one of its own.
-	watch *queuecdc.Config
+	// cdc, given by package cdc, makes the queue one of its own.
+	cdc *queuecdc.Config
 	// retain, when given, is how long the queue keeps its messages once
 	// handled.
 	retain *time.Duration
@@ -229,7 +229,7 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	switch {
 	case name == "":
 		return nil, errors.New("queue: the queue has no name")
-	case strings.HasPrefix(name, queuecdc.Prefix) && c.watch == nil:
+	case strings.HasPrefix(name, queuecdc.Prefix) && c.cdc == nil:
 		return nil, fmt.Errorf("queue: queue %q: names that start with %q are kept for package cdc", name, queuecdc.Prefix)
 	case !validTable(c.table):
 		return nil, fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)
@@ -237,12 +237,14 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	if c.retain != nil && *c.retain < 0 {
 		return nil, fmt.Errorf("queue: Retain(%v): want 0 or more", *c.retain)
 	}
-	if c.watch != nil {
-		watchLimits(&c.lim, c.watch)
+	if c.cdc != nil {
+		cdcLimits(&c.lim, c.cdc)
+		r := c.cdc.Retain
+		c.retain = &r
 	}
 	m := "main." + c.table
 	q := &Queue{db: db, name: name, table: m, deliveries: m + "_deliveries", subs: m + "_subs", keys: m + "_keys", queues: m + "_queues", marks: m + "_marks",
-		lim: c.lim, watch: c.watch}
+		lim: c.lim, cdc: c.cdc}
 	q.def = &Subscription{q: q}
 	if err := q.signal(ctx); err != nil {
 		return nil, err
@@ -359,9 +361,9 @@ func (q *Queue) signal(ctx context.Context) error {
 var columnsOf = map[string][]string{
 	"":            {"id", "queue", "dedup_key", "key_freed", "published_at", "run_at", "nonce", "logged", "body"},
 	"_deliveries": {"msg", "sub", "queue", "state", "run_at", "attempt", "token", "error", "dead_at", "dead_attempt"},
-	"_subs":       {"queue", "sub", "declared_at", "inherits"},
+	"_subs":       {"queue", "sub", "declared_at", "inherits", "expired"},
 	"_keys":       {"queue", "dedup_key", "freed_at"},
-	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from"},
+	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from", "gen"},
 	"_marks":      {"at", "seq"},
 }
 
@@ -464,6 +466,9 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			-- 1 for the subscription the messages of the default
 			-- subscription go to: the first named one of the queue.
 			inherits    INTEGER NOT NULL DEFAULT 0,
+			-- For a queue of package cdc, how many dead messages of the
+			-- subscription expired and were not told to OnError yet.
+			expired     INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (queue, sub)
 		) STRICT, WITHOUT ROWID`,
 		`CREATE TABLE IF NOT EXISTS main.` + k + ` (
@@ -477,7 +482,10 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			retain     INTEGER NOT NULL DEFAULT 0,
 			no_default INTEGER NOT NULL DEFAULT 0,
 			trimmed_to INTEGER NOT NULL DEFAULT 0,
-			trim_from  INTEGER NOT NULL DEFAULT 0
+			trim_from  INTEGER NOT NULL DEFAULT 0,
+			-- For a queue of package cdc, the generation of the watch of its
+			-- table, 0 while the table is not watched.
+			gen        INTEGER NOT NULL DEFAULT 0
 		) STRICT, WITHOUT ROWID`,
 		`CREATE TABLE IF NOT EXISTS main.` + mk + ` (
 			at  INTEGER NOT NULL PRIMARY KEY,
@@ -619,9 +627,10 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 	if err := q.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+q.queues+` WHERE queue = ?1)`, q.name).Scan(&there); err != nil || there {
 		return err
 	}
-	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to)
-		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0))
-		ON CONFLICT DO NOTHING`, q.name, table)
+	// A queue of package cdc has no default subscription.
+	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to, no_default)
+		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0), ?3)
+		ON CONFLICT DO NOTHING`, q.name, table, q.cdc != nil)
 	return err
 }
 

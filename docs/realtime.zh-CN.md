@@ -10,7 +10,7 @@ read_when:
   - 被问到这个驱动跟 PocketBase realtime、Supabase Realtime 或 Firestore 监听比起来怎么样
   - 被问到每个服务进程能不能把所有改动推给自己的浏览器
 audience: users
-translatedFrom: 78400418d529
+translatedFrom: 234c3fb30a0c
 ---
 
 # 用 SQLite 做实时更新和变化通知
@@ -38,9 +38,9 @@ translatedFrom: 78400418d529
 
 Server-Sent Events（SSE）就是一个一直开着的普通 HTTP 响应，浏览器用 `EventSource` 读它。它会自己重连，两边都不用额外的库。
 
-下面的服务端监视 `orders` 表。每个改动交给一个 hub，hub 再发给每个已连上的浏览器。用到的包有 `context`、`database/sql`、`encoding/json`、`fmt`、`log`、`net/http`、`sync` 和 `github.com/liustack/sqlite/cdc`，数据库是用 `sqlite.Open("app.db")` 打开的那个。
+下面的服务端监视 `orders` 表。每个改动交给一个 hub，hub 再发给每个已连上的浏览器。用到的包有 `context`、`database/sql`、`encoding/json`、`errors`、`fmt`、`log`、`net/http`、`sync`、`github.com/liustack/sqlite/cdc` 和 `github.com/liustack/sqlite/queue`，数据库是用 `sqlite.Open("app.db")` 打开的那个。
 
-hub 给每个浏览器一个带缓冲的 channel。跟不上的浏览器不能拖住 `Run` 的处理函数，所以它的缓冲满了就把它丢掉：关闭它的 channel，它的流随之结束，浏览器会重新连上来。
+hub 给每个浏览器一个带缓冲的 channel。跟不上的浏览器不能拖住 `Consume` 的处理函数，所以它的缓冲满了就把它丢掉：关闭它的 channel，它的流随之结束，浏览器会重新连上来。
 
 ```go
 // client 是一个已连上的浏览器。
@@ -89,8 +89,17 @@ func (h *hub) broadcast(change *cdc.Change, msg []byte) {
 	}
 }
 
-// publish 是 Run 的处理函数。
-func (h *hub) publish(ctx context.Context, c *cdc.Change) error {
+// publish 是 Consume 的处理函数。Missed 消息说明改动可能丢了：
+// 浏览器重新连上时会重新加载这些行。
+func (h *hub) publish(ctx context.Context, m *queue.Message) error {
+	c, err := cdc.Decode(m)
+	if errors.Is(err, cdc.ErrChangesLost) {
+		log.Println(err)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	msg, err := json.Marshal(map[string]any{"op": c.Op.String(), "new": c.New, "old": c.Old})
 	if err != nil {
 		return err
@@ -138,13 +147,17 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 ```go
 // serve 监视 orders 表，并给出应用的 handler。
 func serve(ctx context.Context, db *sql.DB) (http.Handler, error) {
-	w, err := cdc.New(ctx, db, "orders", cdc.Columns("status", "total"))
+	q, err := cdc.Watch(ctx, db, "orders", cdc.Columns("status", "total"))
+	if err != nil {
+		return nil, err
+	}
+	sub, err := q.Subscribe(ctx, "push")
 	if err != nil {
 		return nil, err
 	}
 	h := newHub()
 	go func() {
-		err := w.Run(ctx, h.publish, cdc.OnError(func(err error) { log.Println("watch orders:", err) }))
+		err := sub.Consume(ctx, h.publish, queue.OnError(func(err error) { log.Println("watch orders:", err) }))
 		if ctx.Err() == nil {
 			log.Println("watch orders ended:", err)
 		}

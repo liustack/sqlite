@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/queue"
 )
 
 // The tests that write from another process run this test binary with
@@ -108,45 +109,79 @@ func count(t *testing.T, db *sql.DB, query string, args ...any) int {
 	return n
 }
 
-func newWatcher(t *testing.T, db *sql.DB, table string, opts ...Option) *Watcher {
+// watch watches table with opts, and gives its queue with the subscription
+// "s", which start consumes: a change goes only to the subscriptions there
+// as it is written.
+func watch(t *testing.T, db *sql.DB, table string, opts ...Option) *queue.Queue {
 	t.Helper()
-	w, err := New(t.Context(), db, table, opts...)
+	q, err := Watch(t.Context(), db, table, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return w
+	if _, err := q.Subscribe(t.Context(), "s"); err != nil {
+		t.Fatal(err)
+	}
+	return q
 }
 
-// A run is a Run in a goroutine of its own, whose handler records each
-// change it gets.
+// A change is a change as a handler of start gets it, with what its
+// message says of it.
+type change struct {
+	*Change
+	ID      int64
+	Attempt int
+	Error   string
+	At      time.Time
+}
+
+// A run is a Consume of the subscription "s" in a goroutine of its own,
+// whose handler records each change it gets, and each Missed message
+// (lost).
 type run struct {
 	cancel context.CancelFunc
 	done   chan error
 	mu     sync.Mutex
-	got    []*Change
+	got    []*change
+	lost   []error
 	errs   []error
 }
 
-// start runs w with a handler that records each change and returns nil,
-// unless h is given.
-func start(t *testing.T, w *Watcher, h func(context.Context, *Change) error, opts ...RunOption) *run {
+// start consumes the subscription "s" of q with a handler that records each
+// change and returns nil, unless h is given.
+func start(t *testing.T, q *queue.Queue, h func(context.Context, *change) error, opts ...queue.ConsumeOption) *run {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &run{cancel: cancel, done: make(chan error, 1)}
-	opts = append([]RunOption{OnError(func(err error) {
+	opts = append([]queue.ConsumeOption{queue.OnError(func(err error) {
 		r.mu.Lock()
 		r.errs = append(r.errs, err)
 		r.mu.Unlock()
 	})}, opts...)
 	go func() {
-		r.done <- w.Run(ctx, func(ctx context.Context, c *Change) error {
+		s, err := q.Subscribe(ctx, "s")
+		if err != nil {
+			r.done <- err
+			return
+		}
+		r.done <- s.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
+			c, err := Decode(m)
+			if errors.Is(err, ErrChangesLost) {
+				r.mu.Lock()
+				r.lost = append(r.lost, err)
+				r.mu.Unlock()
+				return nil
+			}
+			if err != nil {
+				return queue.NoRetry(err)
+			}
+			ch := &change{Change: c, ID: m.ID, Attempt: m.Attempt, Error: m.Error, At: m.PublishedAt}
 			if h != nil {
-				if err := h(ctx, c); err != nil {
+				if err := h(ctx, ch); err != nil {
 					return err
 				}
 			}
 			r.mu.Lock()
-			r.got = append(r.got, c)
+			r.got = append(r.got, ch)
 			r.mu.Unlock()
 			return nil
 		}, opts...)
@@ -155,7 +190,7 @@ func start(t *testing.T, w *Watcher, h func(context.Context, *Change) error, opt
 	return r
 }
 
-// stop ends the Run, once, and gives what it returned.
+// stop ends the Consume, once, and gives what it returned.
 func (r *run) stop(t *testing.T) error {
 	t.Helper()
 	r.cancel()
@@ -167,12 +202,12 @@ func (r *run) stop(t *testing.T) error {
 		close(r.done)
 		return err
 	case <-time.After(30 * time.Second):
-		t.Fatal("Run did not return within 30 s of the end of its context")
+		t.Fatal("Consume did not return within 30 s of the end of its context")
 	}
 	return nil
 }
 
-// returned waits for the Run to return by itself, and gives what it
+// returned waits for the Consume to return by itself, and gives what it
 // returned.
 func (r *run) returned(t *testing.T) error {
 	t.Helper()
@@ -181,16 +216,23 @@ func (r *run) returned(t *testing.T) error {
 		close(r.done)
 		return err
 	case <-time.After(20 * time.Second):
-		t.Fatal("Run did not return within 20 s")
+		t.Fatal("Consume did not return within 20 s")
 	}
 	return nil
 }
 
 // changes gives the changes the handler got.
-func (r *run) changes() []*Change {
+func (r *run) changes() []*change {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.got)
+}
+
+// losts gives the errors of the Missed messages the handler got.
+func (r *run) losts() []error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.lost)
 }
 
 // errors gives the errors OnError got.
@@ -201,12 +243,20 @@ func (r *run) errors() []error {
 }
 
 // wait waits until the handler got n changes, and gives them by ID.
-func (r *run) wait(t *testing.T, n int) []*Change {
+func (r *run) wait(t *testing.T, n int) []*change {
 	t.Helper()
 	eventually(t, 20*time.Second, fmt.Sprintf("%d changes", n), func() bool { return len(r.changes()) >= n })
 	got := r.changes()
 	sort.Slice(got, func(i, j int) bool { return got[i].ID < got[j].ID })
 	return got
+}
+
+// waitLost waits until the handler got n Missed messages, and gives the
+// first error of Decode.
+func (r *run) waitLost(t *testing.T, n int) error {
+	t.Helper()
+	eventually(t, 20*time.Second, fmt.Sprintf("%d Missed messages", n), func() bool { return len(r.losts()) >= n })
+	return r.losts()[0]
 }
 
 // waitErr waits until OnError got an error that is target.
@@ -247,7 +297,7 @@ func values(t *testing.T, row json.RawMessage) map[string]any {
 }
 
 // ids gives the id of New, or else Old, of each change.
-func ids(t *testing.T, cs []*Change) []int64 {
+func ids(t *testing.T, cs []*change) []int64 {
 	t.Helper()
 	var out []int64
 	for _, c := range cs {
@@ -260,8 +310,16 @@ func ids(t *testing.T, cs []*Change) []int64 {
 	return out
 }
 
-// pending is how many changes of table wait in the queue.
+// pending is how many changes of table wait for the subscriptions of its
+// queue, or are dead.
 func pending(t *testing.T, db *sql.DB, table string) int {
+	t.Helper()
+	return count(t, db, `SELECT count(*) FROM _liustack_queue_deliveries WHERE queue = ?`, queueName(lower(table)))
+}
+
+// kept is how many messages of table its queue keeps: changes and Missed,
+// handled or not.
+func kept(t *testing.T, db *sql.DB, table string) int {
 	t.Helper()
 	return count(t, db, `SELECT count(*) FROM _liustack_queue WHERE queue = ?`, queueName(lower(table)))
 }

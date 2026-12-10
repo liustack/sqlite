@@ -91,8 +91,8 @@ func (t *table) col(name string) (string, bool) {
 // errNoTable is under the error of a table that is not there.
 var errNoTable = errors.New("no such table")
 
-// tableError says why a table cannot be watched, or is not there: Run
-// stops with it.
+// tableError says why a table cannot be watched, or is not there:
+// Consume and Follow of the queue end with it.
 type tableError struct{ msg string }
 
 func (e *tableError) Error() string { return e.msg }

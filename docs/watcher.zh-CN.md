@@ -5,9 +5,9 @@ read_when:
   - 想在一张表每次插入、更新、删除之后跑代码，不管是谁写的
   - 被问到改动会不会丢、会不会来两次、会不会乱序
   - 迁移重建了或改名了一张被监视的表，或者 OnError 收到了 ErrChangesLost
-  - 改 watcher/ 或 internal/queuewatch
+  - 改 cdc/ 或 internal/queuecdc
 audience: users
-translatedFrom: 48d64ef3715f
+translatedFrom: ac934da3dfa3
 ---
 
 # 监视一张表的改动

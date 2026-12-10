@@ -8,7 +8,6 @@ package cdc
 import (
 	"database/sql"
 	"database/sql/driver"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -72,7 +71,7 @@ func TestWhenAddsNothing(t *testing.T) {
 		"EXISTS (SELECT 1 FROM json_each('[1]'))",
 		"cents(NEW.total) > 0 OR 1", // cents is called anyway, by the table
 	} {
-		if _, err := New(t.Context(), db, "orders", On(Insert, Update), When(when)); err != nil {
+		if _, err := Watch(t.Context(), db, "orders", On(Insert, Update), When(when)); err != nil {
 			t.Errorf("When(%q): %v", when, err)
 		}
 	}
@@ -83,7 +82,7 @@ func TestWhenAddsNothing(t *testing.T) {
 		"EXISTS (SELECT 1 FROM goeach)",    // the program's table-valued function
 		"(SELECT max(v) FROM gov) IS NULL", // again, in another place
 	} {
-		_, err := New(t.Context(), db, "orders", On(Insert, Update), When(when))
+		_, err := Watch(t.Context(), db, "orders", On(Insert, Update), When(when))
 		if err == nil || !strings.Contains(err.Error(), "another program") {
 			t.Errorf("When(%q): %v, want an error that says another program would lack it", when, err)
 		}
@@ -91,12 +90,12 @@ func TestWhenAddsNothing(t *testing.T) {
 	mustExec(t, db, `INSERT INTO orders (id, total) VALUES (1, 5)`)
 }
 
-// A migration of a table whose own SQL calls a Go function: Run makes the
-// triggers again, and tells OnError that changes may be lost.
+// A migration of a table whose own SQL calls a Go function: a Consume makes
+// the triggers again, with a Missed message before them.
 func TestMigrationGoFunction(t *testing.T) {
 	db := openGo(t)
-	w := newWatcher(t, db, "orders", When("1"))
-	r := start(t, w, nil)
+	q := watch(t, db, "orders", When("1"))
+	r := start(t, q, nil)
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -113,13 +112,11 @@ func TestMigrationGoFunction(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	r.waitErr(t, ErrChangesLost)
+	r.waitLost(t, 1)
 	mustExec(t, db, `INSERT INTO orders (id, total) VALUES (1, 5)`)
 	r.wait(t, 1)
-	for _, err := range r.errors() {
-		if !errors.Is(err, ErrChangesLost) {
-			t.Errorf("OnError got %v", err)
-		}
+	if errs := r.errors(); len(errs) != 0 {
+		t.Errorf("OnError got %v", errs)
 	}
 }
 

@@ -10,34 +10,94 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync/atomic"
+	"time"
 
 	"github.com/liustack/sqlite/internal/queuecdc"
 )
 
 func init() {
-	queuecdc.Option = func(w queuecdc.Config) any {
-		return Option(func(c *config) { c.watch = &w })
+	queuecdc.Option = func(c *queuecdc.Config) any {
+		return Option(func(cfg *config) { cfg.cdc = c })
 	}
 }
 
-// watchLimits makes lim those of a queue of package cdc, as w says.
-// Its messages are changes of a table, which a program reads to keep
-// something else in step: a change dropped is lost without a word. So a
-// message that came due waits however long no Consume takes it, and a dead
-// one is kept until it expires, however many there are.
-func watchLimits(lim *limits, w *queuecdc.Config) {
+// ErrStopped is under the error of Consume, Follow, Last and Subscribe of
+// the queue of a table that package cdc no longer watches: cdc.Unwatch
+// stopped watching it, or it was watched again since cdc.Watch gave the
+// queue, which is another queue then. It is also under the error of Follow
+// from a position read before the table was watched again.
+var ErrStopped = errors.New("queue: the table of the queue is no longer watched (cdc.Unwatch), or watched again since cdc.Watch gave the queue")
+
+// cdcLimits makes lim those of a queue of package cdc, as c says. Its
+// messages are changes of a table, which a program reads to keep something
+// else in step: a change dropped is lost without a word. So a message that
+// came due waits however long no Consume takes it, and a dead one is kept
+// until it expires, however many there are.
+func cdcLimits(lim *limits, c *queuecdc.Config) {
 	lim.stale = 0
 	lim.maxDead = 0
-	if w.DeadFor > 0 {
-		lim.deadFor = w.DeadFor
+	if c.DeadFor > 0 {
+		lim.deadFor = c.DeadFor
 	}
+	if c.Every > 0 {
+		lim.every = c.Every
+	}
+}
+
+// gen is the generation of the watch the queue is of, 0 for a queue that is
+// not of package cdc, as the column gen of the table of queues has it while
+// the queue is watched.
+func (q *Queue) gen() int64 {
+	if q.cdc == nil {
+		return 0
+	}
+	return q.cdc.Gen
+}
+
+// stoppedError is the error of a queue of package cdc no longer watched
+// with the generation it was given.
+func (q *Queue) stoppedError() error {
+	return fmt.Errorf("%w (queue %q)", ErrStopped, q.name)
+}
+
+// stopped gives the error of a queue of package cdc no longer watched with
+// the generation it was given, nil for one still watched and for the other
+// queues, read with db, the database or a transaction.
+func (q *Queue) stopped(ctx context.Context, db interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}) error {
+	if q.cdc == nil {
+		return nil
+	}
+	var gen int64
+	err := db.QueryRowContext(ctx, `SELECT coalesce((SELECT gen FROM `+q.queues+` WHERE queue = ?1), 0)`, q.name).Scan(&gen)
+	switch {
+	case err != nil:
+		return err
+	case gen != q.cdc.Gen:
+		return q.stoppedError()
+	}
+	return nil
+}
+
+// check runs the Check of a queue of package cdc. It gives the error that
+// ends Consume or Follow as fatal, and the others as err.
+func (q *Queue) check(ctx context.Context) (fatal, err error) {
+	err = q.cdc.Check(ctx)
+	var f *queuecdc.Fatal
+	if errors.As(err, &f) {
+		return f.Err, nil
+	}
+	return nil, err
 }
 
 // expire deletes the dead messages of sub that died by before, up to a
-// batch with each statement. For a queue of package cdc, each runs in
-// a transaction of its own with the count of watch.Expired.
+// batch with each statement. For a queue of package cdc, each runs in a
+// transaction of its own that counts them in the row of sub, for a Consume
+// of sub to give to OnError (cdcLoop).
 func (q *Queue) expire(ctx context.Context, query, sub string, before int64) error {
-	if q.watch == nil || q.watch.Expired == nil {
+	if q.cdc == nil {
 		return q.batches(ctx, query, q.name, sub, before, q.lim.batch)
 	}
 	for {
@@ -68,7 +128,7 @@ func (q *Queue) expireBatch(ctx context.Context, query, sub string, before int64
 	if err != nil || n == 0 {
 		return 0, err
 	}
-	if err := q.watch.Expired(wctx, tx, n); err != nil {
+	if _, err := tx.ExecContext(wctx, `UPDATE `+q.subs+` SET expired = expired + ?3 WHERE queue = ?1 AND sub = ?2`, q.name, sub, n); err != nil {
 		return 0, fmt.Errorf("queue: counting %d dead messages that expired: %w", n, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -78,4 +138,68 @@ func (q *Queue) expireBatch(ctx context.Context, query, sub string, before int64
 		return 0, err
 	}
 	return n, nil
+}
+
+// cdcLoop runs the Check of a queue of package cdc each every, until ctx
+// ends or Consume returns. An error that ends Consume ends it with stop,
+// the others go to OnError. Then it tells OnError of the dead messages of
+// the subscription that expired (lost).
+func (c *consumer) cdcLoop(ctx context.Context, stop context.CancelCauseFunc) {
+	t := time.NewTicker(c.q.lim.every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.quit:
+			return
+		case <-t.C:
+		}
+		fatal, err := c.q.check(ctx)
+		switch {
+		case fatal != nil:
+			stop(fatal)
+			return
+		case err != nil && ctx.Err() == nil:
+			c.failed(err, cleanStmt)
+		}
+		if err := c.lost(ctx); err != nil && ctx.Err() == nil {
+			c.failed(err, cleanStmt)
+		}
+	}
+}
+
+// lostHook, when set by a test, is called by lost between its read of the
+// count and its write.
+var lostHook atomic.Pointer[func()]
+
+// lost tells OnError of the dead messages of the subscription that expired
+// since it was last told, under queuecdc.ErrChangesLost, and takes them off
+// the count of the subscription. Of the Consumes of the subscription that
+// see the count at once, one tells it. Without OnError, the count stays
+// for one that has it.
+func (c *consumer) lost(ctx context.Context) error {
+	s := c.s
+	if c.cfg.onError == nil || s.name == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.q.wait)
+	defer cancel()
+	var n int64
+	err := c.q.db.QueryRowContext(ctx, `SELECT coalesce((SELECT expired FROM `+c.q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3), 0)`,
+		c.q.name, s.name, s.declared).Scan(&n)
+	if err != nil || n == 0 {
+		return err
+	}
+	if h := lostHook.Load(); h != nil {
+		(*h)()
+	}
+	took, err := changed(c.q.write(ctx, `UPDATE `+c.q.subs+` SET expired = expired - ?4
+		WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3 AND expired >= ?4`, c.q.name, s.name, s.declared, n))
+	if err != nil || took == 0 {
+		return err
+	}
+	c.notes.other(fmt.Errorf("%w: queue %q subscription %q: %d dead changes expired %s after they died, and were deleted",
+		queuecdc.ErrChangesLost, c.q.name, s.name, n, span(c.q.lim.deadFor)))
+	return nil
 }

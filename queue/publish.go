@@ -56,6 +56,9 @@ func Dedup(key string) PublishOption {
 // statement gives the statement that publishes body, and its arguments,
 // the last of which tells the driver that a queue waits for the write.
 func (q *Queue) statement(body []byte, opts []PublishOption) (query string, args []any, err error) {
+	if q.cdc != nil {
+		return "", nil, fmt.Errorf("queue: queue %q has the changes of a table, which its triggers write (package cdc): a program does not publish to it", q.name)
+	}
 	if len(body) > maxBody {
 		return "", nil, fmt.Errorf("queue: the body is %d bytes, and the limit is 1 MiB: keep large data in a table of your own, written in the transaction you publish with PublishTx, and put the ID of its row in the message", len(body))
 	}

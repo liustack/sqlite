@@ -49,7 +49,7 @@ func TestPowerLoss(t *testing.T) {
 	func() {
 		db := openPath(t, dsn)
 		mustExec(t, db, `CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)`)
-		newWatcher(t, db, "orders", Columns("status"))
+		watch(t, db, "orders", Columns("status"))
 		db.Close()
 	}()
 	start, err := powerloss.Start(dir)
