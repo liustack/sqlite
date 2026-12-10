@@ -73,3 +73,24 @@ func TestPragmaSetsWAL(t *testing.T) {
 		}
 	}
 }
+
+// Which _pragma values set the journal mode and nothing else. One that
+// runs another statement after it is not one: that statement may write,
+// so execPragma must judge it as any other PRAGMA (pragmaWrites).
+func TestPragmaSetsJournalMode(t *testing.T) {
+	for p, want := range map[string]string{
+		"journal_mode(PERSIST)":                        "PERSIST",
+		"main.journal_mode = 'delete'":                 "delete",
+		" journal_mode ( \"truncate\" ) ; ":            "truncate",
+		"journal_mode=DELETE;PRAGMA user_version=5":    "",
+		"journal_mode=delete; PRAGMA journal_mode=wal": "",
+		"journal_mode(persist); ;":                     "",
+		"journal_mode":                                 "",
+		"aux.journal_mode(delete)":                     "",
+	} {
+		mode, ok := pragmaSetsJournalMode(p)
+		if ok != (want != "") || mode != want {
+			t.Errorf("pragmaSetsJournalMode(%q) = %q, %v, want %q", p, mode, ok, want)
+		}
+	}
+}
