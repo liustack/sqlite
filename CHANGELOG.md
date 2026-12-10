@@ -5,6 +5,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 ## Unreleased
 
 - **Opening a connection with `_pragma=journal_mode(persist)`, or another rollback journal mode, no longer fails with `database is locked` while a write transaction is open.** Since v0.4.1 such an open took the write lock of the file, as for a PRAGMA that writes: beside a transaction of the program that had written and not committed yet, it waited for it, and failed after `busy_timeout`. A rollback journal mode is kept by each connection, not in the file, and setting it writes nothing: the open now takes the write lock only to leave WAL mode.
+- **Opening a connection with a rollback journal mode beside goroutines that write all the time no longer waits seconds when every core is busy.** The open reads the file, which a writer keeps out while it commits. The open waited for the gap after that commit, raced the next writer for it, and with every core busy lost each time, until half of `busy_timeout` had passed: 2 to 3 seconds. It now waits in turn with the writers when one is committing, a batch or two of them.
 
 ## v0.7.0 (2026-12-09)
 

@@ -520,7 +520,19 @@ func (c *conn) execPragma(stmt string) error {
 		// it would have kept, when no other connection writes). Only
 		// leaving WAL mode writes the file. So the mode of the file is
 		// read, as in setWAL, and the write lock taken only for WAL.
+		//
+		// That read is the first of the file, which with a rollback
+		// journal a writer of the process keeps out while it commits.
+		// Waiting for the gap after that commit, the connection would race
+		// the next writer, and with every core busy the writers win each
+		// time: it would wait half its busy timeout (gapWait) before it
+		// opened. So then it waits for the write lock, in turn with the
+		// writers, and runs the PRAGMA under it. A write transaction that
+		// has not started to commit does not keep the read out, and the
+		// connection does not wait for it.
+		c.toQueue = true
 		mode, err := c.journalMode()
+		c.toQueue = false
 		if err == nil && !strings.EqualFold(mode, "wal") {
 			return c.c.Exec(stmt)
 		}
