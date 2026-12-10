@@ -366,3 +366,62 @@ func TestRetainOffAndOn(t *testing.T) {
 		t.Fatalf("after their retain passed: %v, want the newest only, not %d kept before", got, old[0])
 	}
 }
+
+// Cleanup that deletes messages a queue kept moves trimmed_to to the
+// largest ID it deleted, as any delete of a logged message of a queue that
+// keeps messages does (_gone): a reader by position then knows they are
+// gone.
+func TestRetainTrimmedTo(t *testing.T) {
+	const d = 100 * time.Millisecond
+	db := openDB(t)
+	q := newQueue(t, db, "kept", Retain(d))
+	for _, b := range []string{"1", "2", "3"} {
+		publish(t, q, b)
+	}
+	handleAll(t, q, 3)
+	ids := messageIDs(t, db, "kept")
+	clean(t, q)
+	pastRetain(d)
+	clean(t, q)
+	if got := messageIDs(t, db, "kept"); !slices.Equal(got, ids[2:]) {
+		t.Fatalf("cleanup left %v, want %v", got, ids[2:])
+	}
+	if _, to, _ := queueRow(t, db, "kept"); to != ids[1] {
+		t.Fatalf("trimmed_to %d after cleanup deleted %v, want %d", to, ids[:2], ids[1])
+	}
+}
+
+// A message published while its queue kept none is not logged, and is not
+// kept once handled after the queue began to keep messages: cleanup finds
+// the messages it keeps in _log only, and would never delete it.
+func TestRetainNotLogged(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "before")
+	newQueue(t, db, "jobs", Retain(time.Hour))
+	handleAll(t, q, 1)
+	if got := messageIDs(t, db, "jobs"); len(got) != 0 {
+		t.Fatalf("a message not logged is kept once handled: %v", got)
+	}
+}
+
+// A batch of a round that read the retain of the queue before a New
+// changed it deletes nothing: the next round goes by the new retain.
+func TestRetainChangedInRound(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "kept", Retain(time.Millisecond))
+	for _, b := range []string{"1", "2", "3"} {
+		publish(t, q, b)
+	}
+	handleAll(t, q, 3)
+	ids := messageIDs(t, db, "kept")
+	// The round read retain 1 ms and found the anchor, then a New raises
+	// the retain.
+	newQueue(t, db, "kept", Retain(time.Hour))
+	if _, err := q.trimBatch(t.Context(), q.trimSQL(), 1, ids[2]); err != nil {
+		t.Fatal(err)
+	}
+	if got := messageIDs(t, db, "kept"); !slices.Equal(got, ids) {
+		t.Fatalf("a batch of the old retain deleted what the new one keeps: left %v, want %v", got, ids)
+	}
+}
