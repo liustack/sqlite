@@ -513,18 +513,25 @@ func (c *conn) execPragma(stmt string) error {
 		strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), ";")) == "" {
 		return c.c.Exec(stmt)
 	}
-	if want, ok := pragmaSetsJournalMode(strings.TrimPrefix(stmt, "PRAGMA ")); ok {
-		// The mode the file has already is only read, as in setWAL.
-		if mode, err := c.journalMode(); err == nil && strings.EqualFold(mode, want) {
+	if _, ok := pragmaSetsJournalMode(strings.TrimPrefix(stmt, "PRAGMA ")); ok {
+		// It sets a rollback journal mode. SQLite keeps only WAL mode in
+		// the file: a rollback mode is the connection's own, and to change
+		// from one to another writes nothing (it may delete a journal file
+		// it would have kept, when no other connection writes). Only
+		// leaving WAL mode writes the file. So the mode of the file is
+		// read, as in setWAL, and the write lock taken only for WAL.
+		mode, err := c.journalMode()
+		if err == nil && !strings.EqualFold(mode, "wal") {
 			return c.c.Exec(stmt)
 		}
-	}
-	writes, err := c.pragmaWrites(stmt)
-	if err != nil {
-		return err
-	}
-	if !writes {
-		return c.c.Exec(stmt)
+	} else {
+		writes, err := c.pragmaWrites(stmt)
+		if err != nil {
+			return err
+		}
+		if !writes {
+			return c.c.Exec(stmt)
+		}
 	}
 	// The driver's checkpoints, not SQLite's, as the lock is given back.
 	c.takeCheckpoints()
@@ -533,7 +540,7 @@ func (c *conn) execPragma(stmt string) error {
 		return err
 	}
 	c.hold()
-	err = c.c.Exec(stmt)
+	err := c.c.Exec(stmt)
 	c.endWrite()
 	return err
 }

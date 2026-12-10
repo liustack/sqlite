@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **Opening a connection with `_pragma=journal_mode(persist)`, or another rollback journal mode, no longer fails with `database is locked` while a write transaction is open.** Since v0.4.1 such an open took the write lock of the file, as for a PRAGMA that writes: beside a transaction of the program that had written and not committed yet, it waited for it, and failed after `busy_timeout`. A rollback journal mode is kept by each connection, not in the file, and setting it writes nothing: the open now takes the write lock only to leave WAL mode.
+
 ## v0.7.0 (2026-12-09)
 
 - **On macOS, a database in rollback journal mode no longer says `database disk image is malformed` after its process was killed.** When a process was killed just as a write transaction began (`journal_mode=delete`), macOS could leave the new journal holding the header of an earlier journal of the same database. The next open played that journal back and cut the database to its earlier size. It was rare: in our tests about once in tens of thousands of kills, with the machine fully loaded. A write into an empty file now makes the file long enough first, so a write cut short there leaves zeros.

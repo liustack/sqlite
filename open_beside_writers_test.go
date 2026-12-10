@@ -95,3 +95,37 @@ func wroteBetween(wrote []time.Time, start, end time.Time) (n int, stretch time.
 	}
 	return n, max(stretch, end.Sub(last))
 }
+
+// A write transaction that has not started to commit keeps no reader out of
+// a file in a rollback journal mode: a connection opens beside it, and
+// reads, without waiting for it to end.
+func TestOpenBesideOpenWrite(t *testing.T) {
+	dsn := "file:" + mPath(t) + "?_pragma=journal_mode(PERSIST)"
+	db := mOpen(t, dsn)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	mExec(t, db, `INSERT INTO t VALUES (1)`)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO t VALUES (2)`); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := sql.Open("sqlite", dsn+"&_pragma=busy_timeout(3000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	start := time.Now()
+	var n int
+	if err := fresh.QueryRow(`SELECT count(*) FROM t`).Scan(&n); err != nil {
+		t.Fatalf("after %v: %v", time.Since(start), err)
+	}
+	if n != 1 {
+		t.Fatalf("read %d rows, want 1", n)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("took %v to open and read beside an open write transaction", d)
+	}
+}
