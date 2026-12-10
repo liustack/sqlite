@@ -363,7 +363,7 @@ var columnsOf = map[string][]string{
 	"_deliveries": {"msg", "sub", "queue", "state", "run_at", "attempt", "token", "error", "dead_at", "dead_attempt"},
 	"_subs":       {"queue", "sub", "declared_at", "inherits", "expired", "telling_until", "telling"},
 	"_keys":       {"queue", "dedup_key", "freed_at"},
-	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from", "gen"},
+	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from", "gen", "declared"},
 	"_marks":      {"at", "seq"},
 }
 
@@ -490,7 +490,11 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			trim_from  INTEGER NOT NULL DEFAULT 0,
 			-- For a queue of package cdc, the generation of the watch of its
 			-- table, 0 while the table is not watched.
-			gen        INTEGER NOT NULL DEFAULT 0
+			gen        INTEGER NOT NULL DEFAULT 0,
+			-- The declared_at of the last subscription made: the next is
+			-- later, so that a subscription made again is never the one
+			-- before, also when the clock reads the same or went back.
+			declared   INTEGER NOT NULL DEFAULT 0
 		) STRICT, WITHOUT ROWID`,
 		`CREATE TABLE IF NOT EXISTS main.` + mk + ` (
 			at  INTEGER NOT NULL PRIMARY KEY,

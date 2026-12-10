@@ -91,10 +91,12 @@ func consumeStmts(q *Queue, dead bool) []stmt {
 		return args
 	}
 	held := []any{1, "", 3, 4, "error"}
+	// The subscription and the generation of the queue (Consume.mine).
+	mine := []any{1, 2}
 	return []stmt{
-		{"next", s.next, []any{"jobs", "a", 1}},
-		{"take", s.take, errs([]any{"jobs", "", 1, 2, 10, 20, "error"})},
-		{"takeAhead", s.takeAhead, errs([]any{"jobs", "", 1, 2, 10, 20, 1, 1000, "error"})},
+		{"next", s.next, append([]any{"jobs", "a"}, mine...)},
+		{"take", s.take, append(errs([]any{"jobs", "", 1, 2, 10, 20, "error"}), mine...)},
+		{"takeAhead", s.takeAhead, append(errs([]any{"jobs", "", 1, 2, 10, 20, 1, 1000, "error"}), mine...)},
 		{"fetch", s.fetch, []any{"jobs", "", 1}},
 		{"release", s.release, []any{"jobs", "", 1}},
 		{"taken", s.taken, []any{"jobs", "", 1}},

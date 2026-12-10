@@ -515,6 +515,8 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	// handler that failed (retry) and of one that failed for the last time
 	// (dead).
 	takeErr, retryErr, deadErr := `, error = CASE WHEN state = 1 THEN ?%d ELSE error END`, `, error = ?5`, `, error = ?4`
+	// The parameters of take and takeAhead, but those of mine.
+	takeParams, aheadParams := 7, 9
 	// What tells a message gone from one given back, of the same token.
 	givenUp := ""
 	if dead {
@@ -522,6 +524,7 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		goneRunAt, goneDeadAt = strconv.FormatInt(never, 10), "dead_at"
 		// A dead message keeps why it died as its error (errArgs).
 		takeErr, retryErr, deadErr = "", "", ""
+		takeParams, aheadParams = 6, 8
 		// A dead message given back keeps its token and is in state 3,
 		// as one given up is: only that one is due never.
 		givenUp = ` AND run_at = ` + goneRunAt
@@ -540,6 +543,18 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	// a batch at a time: one that a Consume of the default subscription took
 	// and handled in between, they would never get.
 	open := `?2 <> '' OR NOT EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1)`
+	// Whether subscription ?2 is the one Consume was started on, declared
+	// at parameter p, and, on the queue of a table of package cdc, whether
+	// the table is still watched as it was then, of the generation in
+	// parameter p+1, 0 for the other queues (Consume.mine). A take checks it
+	// in its own statement, which may run after the subscription was removed
+	// and made again, or the table watched again, since next looked. No
+	// subscription is declared at the time of another of the queue
+	// (declare), and no generation is that of another (package cdc).
+	mine := func(p int) string {
+		return fmt.Sprintf(`(?2 = '' OR EXISTS (SELECT 1 FROM %[1]s WHERE queue = ?1 AND sub = ?2 AND declared_at = ?%[3]d))
+			AND (?%[4]d = 0 OR EXISTS (SELECT 1 FROM %[2]s WHERE queue = ?1 AND gen = ?%[4]d))`, q.subs, q.queues, p, p+1)
+	}
 	// What a take does to the messages it picks, with the error of a hold
 	// that ended in parameter errAt: holds them until holdEnds, for token
 	// ?3, or makes those taken ?6 times gone.
@@ -569,9 +584,10 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 	return consumeSQL{
 		// When the first waiting message comes due, when the first hold
 		// ends, whether the subscription is still there: the default one,
-		// or one declared at ?3, and whether it may take them.
+		// or one declared at ?3, on a queue of generation ?4 (mine), and
+		// whether it may take them.
 		next: `SELECT (SELECT min(run_at)` + in + waiting + `), (SELECT min(run_at)` + in + held + `),
-			?2 = '' OR EXISTS (SELECT 1 FROM ` + q.subs + ` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3),
+			` + mine(3) + `,
 			` + open,
 		// Holds for ?4 ms from when it runs, for token ?3, up to ?5
 		// messages that came due or whose hold ended, the oldest first. A
@@ -581,11 +597,12 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 		// unless the subscription may take them, checked on the few it
 		// picked. The limit is +?5, not ?5: SQLite plans a LIMIT ? for the
 		// value bound and compiles the statement again for each new value,
-		// which would double what a take costs.
+		// which would double what a take costs. It checks the subscription
+		// as next does (mine).
 		take: set(7, nowMS+` + ?4`) + `
 			WHERE sub = ?2 AND msg IN (SELECT msg FROM (
 				` + due(`msg, run_at`, `msg, run_at`) + `
-				) WHERE ` + open + ` ORDER BY run_at, msg LIMIT +?5)`,
+				) WHERE (` + open + `) AND ` + mine(takeParams+1) + ` ORDER BY run_at, msg LIMIT +?5)`,
 		// The take of a Consume with Prefetch. Of the messages take would
 		// take, it takes the first ?7, for the free workers, and those after
 		// them while the bodies of all the messages up to them hold ?8 bytes
@@ -601,7 +618,7 @@ func (q *Queue) consumeSQL(dead bool) consumeSQL {
 			FROM (SELECT msg AS sid, k FROM (
 				SELECT msg, row_number() OVER w AS k, sum(size) OVER w AS upto FROM (
 					` + due(`msg, run_at, (SELECT length(body) FROM `+q.table+` WHERE id = msg) AS size`, `msg, run_at, size`) + `
-					) WHERE ` + open + `
+					) WHERE (` + open + `) AND ` + mine(aheadParams+1) + `
 				WINDOW w AS (ORDER BY run_at, msg ROWS UNBOUNDED PRECEDING)
 				) WHERE k <= ?5 AND (k <= ?7 OR upto <= ?8)) AS s
 			WHERE sub = ?2 AND msg = s.sid`,
@@ -1063,7 +1080,7 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	defer cancel()
 	var waiting, held *int64
 	var there, open bool
-	if err := c.q.db.QueryRowContext(sctx, c.sql.next, c.q.name, c.cfg.sub, c.s.declared).Scan(&waiting, &held, &there, &open); err != nil {
+	if err := c.q.db.QueryRowContext(sctx, c.sql.next, append([]any{c.q.name, c.cfg.sub}, c.mine()...)...).Scan(&waiting, &held, &there, &open); err != nil {
 		return time.Time{}, err
 	}
 	if !there {
@@ -1106,6 +1123,9 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 	return until, nil
 }
 
+// takeHook, when set by a test, is called by take before its statement.
+var takeHook atomic.Pointer[func()]
+
 // take takes with one statement up to free messages for the free workers
 // and up to ahead more to wait for one, and starts the handlers of those
 // it can. A message taken MaxAttempts times is made dead instead. It says
@@ -1115,15 +1135,18 @@ func (c *consumer) next(ctx context.Context) (time.Time, error) {
 // keep it from giving back what it took, and a database closed meanwhile
 // does not keep it from reading what it took.
 func (c *consumer) take(ctx context.Context, free, ahead int) (int64, error) {
+	if h := takeHook.Load(); h != nil {
+		(*h)()
+	}
 	token := rand.Int64N(math.MaxInt64) + 1
-	query, args := c.sql.take, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free, c.cfg.maxAttempts)
+	query, args := c.sql.take, append(c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free, c.cfg.maxAttempts), c.mine()...)
 	if c.cfg.prefetch > 0 {
 		// The messages taken ahead hold at most aheadBytes of bodies. Only
 		// this take adds to them, and until it ends they only go.
 		c.mu.Lock()
 		left := c.cfg.aheadBytes - c.aheadBytes
 		c.mu.Unlock()
-		query, args = c.sql.takeAhead, c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free+ahead, c.cfg.maxAttempts, free, left)
+		query, args = c.sql.takeAhead, append(c.errArgs(leaseEnded, c.q.name, c.cfg.sub, token, c.leaseMS(), free+ahead, c.cfg.maxAttempts, free, left), c.mine()...)
 	}
 	// The hold counts from when the statement runs, after this. That of a
 	// message taken ahead ends up to ahead milliseconds later (takeAhead):
@@ -1440,6 +1463,12 @@ func (c *consumer) died(ctx context.Context, conn *sql.Conn, token int64) ([]gon
 // taken says: most often the hold of its last take ended, but it may also
 // be that a Consume before had a higher MaxAttempts.
 const deadTakenOut = "queue: taken MaxAttempts times as a dead message and not handled"
+
+// mine gives the arguments that tell the subscription of Consume and the
+// generation of its queue to next, take and takeAhead, after the others.
+func (c *consumer) mine() []any {
+	return []any{c.s.declared, c.q.gen()}
+}
 
 // errArgs gives args, and then e for the statements of Consume that write
 // the error of a message: not for a dead message, which keeps why it died

@@ -26,7 +26,8 @@ import (
 type Subscription struct {
 	q    *Queue
 	name string
-	// declared is when the subscription was made (declared_at), which
+	// declared is when the subscription was made (declared_at), later
+	// than any subscription of the queue made before (declare), which
 	// tells it from one of the same name made again after it was removed.
 	// 0 for the default subscription.
 	declared int64
@@ -176,8 +177,11 @@ func (q *Queue) declare(ctx context.Context, name string) (int64, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
+	// declared_at is when it is made, unless that is not after the last
+	// subscription made: then a millisecond after it.
 	n, err := changed(tx.ExecContext(ctx, `INSERT INTO `+q.subs+` (queue, sub, declared_at, inherits)
-		VALUES (?1, ?2, `+nowMS+`, NOT EXISTS (SELECT 1 FROM `+q.subs+` WHERE queue = ?1)) ON CONFLICT DO NOTHING`, q.name, name))
+		VALUES (?1, ?2, max(`+nowMS+`, (SELECT declared FROM `+q.queues+` WHERE queue = ?1) + 1),
+			NOT EXISTS (SELECT 1 FROM `+q.subs+` WHERE queue = ?1)) ON CONFLICT DO NOTHING`, q.name, name))
 	if err != nil {
 		return 0, err
 	}
@@ -200,10 +204,14 @@ func (q *Queue) declare(ctx context.Context, name string) (int64, error) {
 	return at.Int64, nil
 }
 
-// declared checks, in tx, the subscription name it just made, and when it
-// is the first of the queue hands over the messages of the default
-// subscription that its handlers hold.
+// declared notes, in tx, when the subscription name it just made was
+// made, checks it, and when it is the first of the queue hands over the
+// messages of the default subscription that its handlers hold.
 func (q *Queue) declared(ctx context.Context, tx *sql.Tx, name string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE `+q.queues+` SET declared = (SELECT declared_at FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2)
+		WHERE queue = ?1`, q.name, name); err != nil {
+		return err
+	}
 	// Unsubscribe removes the messages of a subscription with it, so only
 	// a write from outside the queue leaves some: the subscription would
 	// hand out what was published before it was made.

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -346,4 +347,41 @@ func TestCDCLostAtStart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A Consume of a queue of package cdc watched again between its read and
+// its take takes nothing: the take checks, in its own statement, that the
+// queue is of the watch Consume was started on, also while the
+// subscription is still there, as Unwatch leaves it until its end.
+func TestCDCTakeOfAnotherWatch(t *testing.T) {
+	for _, prefetch := range []int{0, 4} {
+		t.Run(fmt.Sprintf("prefetch %d", prefetch), func(t *testing.T) { testCDCTakeOfAnotherWatch(t, prefetch) })
+	}
+}
+
+func testCDCTakeOfAnotherWatch(t *testing.T, prefetch int) {
+	db := openDB(t)
+	q := newQueue(t, db, "cdc:orders", cdcOpt(&queuecdc.Config{Gen: 5, Retain: time.Hour, Every: time.Hour,
+		Check: func(context.Context) error { return nil }}))
+	gen := func(n int) {
+		if _, err := db.Exec(`UPDATE `+defaultTable+`_queues SET gen = ? WHERE queue = ?`, n, q.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gen(5)
+	s, err := q.Subscribe(t.Context(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := put(t, db, q.name, "s", stateWaiting, time.Now().Add(-time.Second), "")
+	onTake(t, func() { gen(6) })
+	var got atomic.Int64
+	r := consume(t, s, func(context.Context, *Message) error { got.Add(1); return nil }, Prefetch(prefetch))
+	if err := r.wait(t, 10*time.Second); !errors.Is(err, ErrStopped) {
+		t.Fatalf("Consume: %v, want ErrStopped", err)
+	}
+	if n := got.Load(); n != 0 {
+		t.Fatalf("the Consume of the watch before handled %d changes", n)
+	}
+	in(t, db, stateWaiting, id)
 }
