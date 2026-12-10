@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/liustack/sqlite/internal/queuewatch"
+	"github.com/liustack/sqlite/internal/queuecdc"
 )
 
 // A querier reads the database: a *sql.DB, or a transaction.
@@ -24,10 +24,10 @@ type querier interface {
 }
 
 // triggerPrefix starts the name of each trigger of the package.
-const triggerPrefix = "_liustack_watch_"
+const triggerPrefix = "_liustack_cdc_"
 
 // recordTable is the table of the tables watched, one row each.
-const recordTable = "_liustack_watch"
+const recordTable = "_liustack_cdc"
 
 // lower is name in lower case, its ASCII letters only: SQLite tells apart no
 // two names of tables that differ only in the case of ASCII letters, and
@@ -44,7 +44,7 @@ func lower(name string) string {
 
 // queueName is the name of the queue of the table whose name in lower case
 // is low.
-func queueName(low string) string { return queuewatch.Prefix + low }
+func queueName(low string) string { return queuecdc.Prefix + low }
 
 // suffixes are the ends of the names of the triggers, by Op.
 var suffixes = map[Op]string{Insert: "_ins", Update: "_upd", Delete: "_del"}
@@ -103,7 +103,7 @@ func readTable(ctx context.Context, q querier, name string) (*table, error) {
 	var real, typ string
 	err := q.QueryRowContext(ctx, `SELECT name, type FROM pragma_table_list WHERE schema = 'main' AND name = ?1 COLLATE NOCASE`, name).Scan(&real, &typ)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("watcher: table %q: %w in the main database", name, errNoTable)
+		return nil, fmt.Errorf("cdc: table %q: %w in the main database", name, errNoTable)
 	}
 	if err != nil {
 		return nil, err
@@ -111,17 +111,17 @@ func readTable(ctx context.Context, q querier, name string) (*table, error) {
 	low := lower(real)
 	switch {
 	case strings.HasPrefix(low, "sqlite_"):
-		return nil, &tableError{fmt.Sprintf("watcher: table %q is SQLite's own", real)}
+		return nil, &tableError{fmt.Sprintf("cdc: table %q is SQLite's own", real)}
 	case strings.HasPrefix(low, "_liustack_"):
-		return nil, &tableError{fmt.Sprintf("watcher: table %q is one of the tables of the driver (a queue, or the list of tables watched)", real)}
+		return nil, &tableError{fmt.Sprintf("cdc: table %q is one of the tables of the driver (a queue, or the list of tables watched)", real)}
 	case typ == "view":
-		return nil, &tableError{fmt.Sprintf("watcher: %q is a view: watch the tables it reads", real)}
+		return nil, &tableError{fmt.Sprintf("cdc: %q is a view: watch the tables it reads", real)}
 	case typ == "virtual":
-		return nil, &tableError{fmt.Sprintf("watcher: %q is a virtual table, which has no triggers", real)}
+		return nil, &tableError{fmt.Sprintf("cdc: %q is a virtual table, which has no triggers", real)}
 	case typ == "shadow":
-		return nil, &tableError{fmt.Sprintf("watcher: %q is a table of a virtual table, which writes it itself", real)}
+		return nil, &tableError{fmt.Sprintf("cdc: %q is a table of a virtual table, which writes it itself", real)}
 	case typ != "table":
-		return nil, &tableError{fmt.Sprintf("watcher: %q is a %s, not a table", real, typ)}
+		return nil, &tableError{fmt.Sprintf("cdc: %q is a %s, not a table", real, typ)}
 	}
 	rows, err := q.QueryContext(ctx, `SELECT name, pk, hidden FROM pragma_table_xinfo(?1, 'main') ORDER BY cid`, real)
 	if err != nil {
@@ -154,7 +154,7 @@ func readTable(ctx context.Context, q querier, name string) (*table, error) {
 	if len(key) == 0 {
 		// The rowid of a row is no key for it: VACUUM may give rows other
 		// rowids, and a change would name another row.
-		return nil, &tableError{fmt.Sprintf("watcher: table %q has no declared primary key, which a change needs to name its row", real)}
+		return nil, &tableError{fmt.Sprintf("cdc: table %q has no declared primary key, which a change needs to name its row", real)}
 	}
 	slices.SortFunc(key, func(a, b keyCol) int { return a.at - b.at })
 	for _, k := range key {
@@ -170,7 +170,7 @@ func columns(t *table, cfg *config) ([]string, error) {
 	for _, c := range cfg.Columns {
 		have, ok := t.col(c)
 		if !ok {
-			return nil, &tableError{fmt.Sprintf("watcher: Columns: table %q has no column %q", t.name, c)}
+			return nil, &tableError{fmt.Sprintf("cdc: Columns: table %q has no column %q", t.name, c)}
 		}
 		if !slices.Contains(out, have) {
 			out = append(out, have)
@@ -185,7 +185,7 @@ func updateOf(t *table, cfg *config) ([]string, error) {
 	for _, c := range cfg.UpdateOf {
 		have, ok := t.col(c)
 		if !ok {
-			return nil, &tableError{fmt.Sprintf("watcher: UpdateOf: table %q has no column %q", t.name, c)}
+			return nil, &tableError{fmt.Sprintf("cdc: UpdateOf: table %q has no column %q", t.name, c)}
 		}
 		if !slices.Contains(out, have) {
 			out = append(out, have)
@@ -266,7 +266,7 @@ func triggerSQL(low string, t *table, cfg *config, op Op) (string, error) {
 	if op != Insert {
 		body += ", 'old', " + row("OLD", cols)
 	}
-	b.WriteString(" BEGIN INSERT INTO " + queuewatch.Table + " (queue, body, published_at, run_at) VALUES (" +
+	b.WriteString(" BEGIN INSERT INTO " + queuecdc.Table + " (queue, body, published_at, run_at) VALUES (" +
 		literal(queueName(low)) + ", CAST(json_object(" + body + ") AS BLOB), " + nowMS + ", " + nowMS + "); END")
 	return b.String(), nil
 }
@@ -308,7 +308,7 @@ func probe(t *table, cfg *config, op Op) (string, error) {
 				}
 			}
 			if len(set) == 0 {
-				return "", &tableError{fmt.Sprintf("watcher: UpdateOf: the columns %s of table %q are generated, and no UPDATE sets them", strings.Join(of, ", "), t.name)}
+				return "", &tableError{fmt.Sprintf("cdc: UpdateOf: the columns %s of table %q are generated, and no UPDATE sets them", strings.Join(of, ", "), t.name)}
 			}
 		}
 		for i, c := range set {

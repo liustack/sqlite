@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"context"
@@ -26,8 +26,8 @@ import (
 // The tests that write from another process run this test binary with
 // helperEnv naming one of helpers, and dbEnv the database file.
 const (
-	helperEnv = "WATCHER_TEST_HELPER"
-	dbEnv     = "WATCHER_TEST_DB"
+	helperEnv = "CDC_TEST_HELPER"
+	dbEnv     = "CDC_TEST_DB"
 )
 
 func TestMain(m *testing.M) {

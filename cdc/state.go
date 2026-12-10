@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"context"
@@ -79,10 +79,10 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 		return nil, err
 	}
 	if err := r.cfg.decode([]byte(opts)); err != nil {
-		return nil, fmt.Errorf("watcher: the options of table %q in %s: %w", r.table, recordTable, err)
+		return nil, fmt.Errorf("cdc: the options of table %q in %s: %w", r.table, recordTable, err)
 	}
 	if err := json.Unmarshal([]byte(trigs), &r.triggers); err != nil {
-		return nil, fmt.Errorf("watcher: the triggers of table %q in %s: %w", r.table, recordTable, err)
+		return nil, fmt.Errorf("cdc: the triggers of table %q in %s: %w", r.table, recordTable, err)
 	}
 	r.since = time.UnixMilli(since)
 	if missed.Valid {
@@ -200,7 +200,7 @@ func (s *state) missing(low string) []string {
 // renamedError is the error of a table that is not there, whose triggers
 // were found on others.
 func renamedError(name string, to []string) error {
-	return &tableError{fmt.Sprintf("watcher: table %q is not there, and its triggers were on table %s: it may have been renamed. They are dropped: New with the new name watches it, and Stop(%q) removes what is left of the old one",
+	return &tableError{fmt.Sprintf("cdc: table %q is not there, and its triggers were on table %s: it may have been renamed. They are dropped: New with the new name watches it, and Stop(%q) removes what is left of the old one",
 		name, strings.Join(quoteAll(to), ", "), name)}
 }
 
@@ -263,7 +263,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 	}
 	for _, name := range slices.Sorted(maps.Keys(want)) {
 		if _, err := tx.ExecContext(ctx, want[name].sql); err != nil {
-			return fmt.Errorf("watcher: the trigger of table %q: %w", s.tbl.name, err)
+			return fmt.Errorf("cdc: the trigger of table %q: %w", s.tbl.name, err)
 		}
 	}
 	// What SQLite keeps is the statement as it was made: a When that ends
@@ -274,7 +274,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 	}
 	for name, w := range want {
 		if !slices.ContainsFunc(made, func(t trigger) bool { return t.name == name && t.sql == w.sql && t.table == w.table }) {
-			return fmt.Errorf("watcher: the trigger of table %q is not what New made: When must be one expression", s.tbl.name)
+			return fmt.Errorf("cdc: the trigger of table %q is not what New made: When must be one expression", s.tbl.name)
 		}
 	}
 	if !keep {
@@ -324,17 +324,17 @@ func check(ctx context.Context, tx *sql.Tx, low string, t *table, cfg *config) e
 		}
 		if cfg.When == "" {
 			if _, err := depsOf(ctx, tx, p); err != nil {
-				return fmt.Errorf("watcher: the trigger of %s on table %q does not compile: %w", op, t.name, err)
+				return fmt.Errorf("cdc: the trigger of %s on table %q does not compile: %w", op, t.name, err)
 			}
 			continue
 		}
 		without, err := swap(ctx, tx, low, t, &bare, op, p)
 		if err != nil {
-			return fmt.Errorf("watcher: the trigger of %s on table %q does not compile: %w", op, t.name, err)
+			return fmt.Errorf("cdc: the trigger of %s on table %q does not compile: %w", op, t.name, err)
 		}
 		with, err := swap(ctx, tx, low, t, cfg, op, p)
 		if err != nil {
-			return fmt.Errorf("watcher: the trigger of %s on table %q does not compile (When?): %w", op, t.name, err)
+			return fmt.Errorf("cdc: the trigger of %s on table %q does not compile (When?): %w", op, t.name, err)
 		}
 		if err := added(ctx, tx, with, without, fmt.Sprintf("the When of the trigger of %s on table %q", op, t.name)); err != nil {
 			return err

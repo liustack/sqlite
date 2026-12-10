@@ -3,13 +3,13 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-// Package watcher hands the changes of a table of a SQLite database opened
+// Package cdc hands the changes of a table of a SQLite database opened
 // with github.com/liustack/sqlite to a function of the program: each row
 // inserted, updated or deleted, by any writer, this process, another one or
 // the sqlite3 shell.
 //
-//	w, err := watcher.New(ctx, db, "orders")
-//	err = w.Run(ctx, func(ctx context.Context, c *watcher.Change) error {
+//	w, err := cdc.New(ctx, db, "orders")
+//	err = w.Run(ctx, func(ctx context.Context, c *cdc.Change) error {
 //		return index(ctx, c.Op, c.New, c.Old) // nil: handled, an error: again later
 //	})
 //
@@ -19,7 +19,7 @@
 // hands them to its handler, also those of writes made while no Run runs,
 // until Stop. A change may be handed out more than once, and in no set
 // order.
-package watcher
+package cdc
 
 import (
 	"bytes"
@@ -33,7 +33,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/liustack/sqlite/internal/queuewatch"
+	"github.com/liustack/sqlite/internal/queuecdc"
 	"github.com/liustack/sqlite/queue"
 )
 
@@ -129,14 +129,14 @@ type Watcher struct {
 
 // ErrStopped is what Run returns once Stop stopped watching its table, in
 // this process or another.
-var ErrStopped = errors.New("watcher: the table is no longer watched: Stop was called")
+var ErrStopped = errors.New("cdc: the table is no longer watched: Stop was called")
 
 // ErrChangesLost is under the error OnError gets when changes of the table
 // may be lost: its triggers were gone for a while, as when a migration
 // dropped the table and made it again, or dead changes expired 30 days after
 // they died. What keeps a copy of the table in step should build it again
 // from the table.
-var ErrChangesLost = errors.New("watcher: changes of the table may be lost")
+var ErrChangesLost = errors.New("cdc: changes of the table may be lost")
 
 // New watches the table of the database db, which must be a database file
 // opened with github.com/liustack/sqlite: it puts triggers on the table,
@@ -164,7 +164,7 @@ func New(ctx context.Context, db *sql.DB, table string, opts ...Option) (*Watche
 		return nil, err
 	}
 	if table == "" {
-		return nil, errors.New("watcher: New with no table")
+		return nil, errors.New("cdc: New with no table")
 	}
 	w := &Watcher{db: db, table: table, low: lower(table)}
 	for try := 0; ; try++ {
@@ -178,7 +178,7 @@ func New(ctx context.Context, db *sql.DB, table string, opts ...Option) (*Watche
 		}
 		// What a Stop left: its changes are not this New's.
 		if err := finishStop(ctx, db, w.low, st.last); err != nil {
-			return nil, fmt.Errorf("watcher: New(%q): ending a Stop: %w", table, err)
+			return nil, fmt.Errorf("cdc: New(%q): ending a Stop: %w", table, err)
 		}
 	}
 }
@@ -186,7 +186,7 @@ func New(ctx context.Context, db *sql.DB, table string, opts ...Option) (*Watche
 // stoppingError is the error of a table Stop did not end.
 type stoppingError struct{ last int64 }
 
-func (e *stoppingError) Error() string { return "watcher: the table is stopping" }
+func (e *stoppingError) Error() string { return "cdc: the table is stopping" }
 
 // install does the work of New with cfg.
 func (w *Watcher) install(ctx context.Context, cfg config) error {
@@ -260,17 +260,17 @@ func (c *config) normalize() error {
 	}
 	for _, op := range c.Ops {
 		if op < Insert || op > Delete {
-			return fmt.Errorf("watcher: On(%v): want Insert, Update or Delete", op)
+			return fmt.Errorf("cdc: On(%v): want Insert, Update or Delete", op)
 		}
 	}
 	slices.Sort(c.Ops)
 	c.Ops = slices.Compact(c.Ops)
 	if len(c.UpdateOf) > 0 && !slices.Contains(c.Ops, Update) {
-		return errors.New("watcher: UpdateOf without Update in On")
+		return errors.New("cdc: UpdateOf without Update in On")
 	}
 	for _, s := range append(slices.Clone(c.UpdateOf), c.Columns...) {
 		if s == "" {
-			return errors.New("watcher: a column with no name")
+			return errors.New("cdc: a column with no name")
 		}
 	}
 	if strings.TrimSpace(c.When) == "" {
@@ -310,7 +310,7 @@ func (w *Watcher) gapError(at time.Time) error {
 // name, for ever.
 func (w *Watcher) gone(ctx context.Context, s *state) error {
 	if len(s.elsewhere(w.low)) == 0 {
-		return &tableError{fmt.Sprintf("watcher: table %q: %v in the main database", w.table, errNoTable)}
+		return &tableError{fmt.Sprintf("cdc: table %q: %v in the main database", w.table, errNoTable)}
 	}
 	var to []string
 	err := w.write(ctx, func(tx *sql.Tx, s *state) error {
@@ -328,7 +328,7 @@ func (w *Watcher) gone(ctx context.Context, s *state) error {
 		return err
 	}
 	if len(to) == 0 {
-		return &tableError{fmt.Sprintf("watcher: table %q: %v in the main database", w.table, errNoTable)}
+		return &tableError{fmt.Sprintf("cdc: table %q: %v in the main database", w.table, errNoTable)}
 	}
 	return renamedError(w.table, to)
 }
@@ -354,7 +354,7 @@ func (w *Watcher) write(ctx context.Context, f func(tx *sql.Tx, s *state) error)
 // openQueue gives the queue of the table whose name in lower case is low,
 // and makes the tables of the queues when they are not there.
 func openQueue(ctx context.Context, db *sql.DB, low string) (*queue.Queue, error) {
-	opt := queuewatch.Option(queuewatch.Config{
+	opt := queuecdc.Option(queuecdc.Config{
 		Expired: func(ctx context.Context, tx *sql.Tx, n int64) error {
 			_, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET expired = expired + ?2 WHERE name = ?1`, low, n)
 			return err
@@ -363,7 +363,7 @@ func openQueue(ctx context.Context, db *sql.DB, low string) (*queue.Queue, error
 	}).(queue.Option)
 	q, err := queue.New(ctx, db, queueName(low), opt)
 	if err != nil {
-		return nil, fmt.Errorf("watcher: %w", err)
+		return nil, fmt.Errorf("cdc: %w", err)
 	}
 	return q, nil
 }
@@ -443,13 +443,13 @@ func (w *Watcher) Run(ctx context.Context, h func(context.Context, *Change) erro
 	}
 	switch {
 	case h == nil:
-		return errors.New("watcher: Run with no handler")
+		return errors.New("cdc: Run with no handler")
 	case cfg.workers < 1:
-		return fmt.Errorf("watcher: Workers(%d): want 1 or more", cfg.workers)
+		return fmt.Errorf("cdc: Workers(%d): want 1 or more", cfg.workers)
 	case cfg.maxAttempts < 1:
-		return fmt.Errorf("watcher: MaxAttempts(%d): want 1 or more", cfg.maxAttempts)
+		return fmt.Errorf("cdc: MaxAttempts(%d): want 1 or more", cfg.maxAttempts)
 	case cfg.maxRun <= 0:
-		return fmt.Errorf("watcher: MaxRun(%v): want more than 0", cfg.maxRun)
+		return fmt.Errorf("cdc: MaxRun(%v): want more than 0", cfg.maxRun)
 	}
 	r := &runner{w: w, report: &reporter{f: cfg.onError}}
 	if err := r.round(ctx); err != nil {

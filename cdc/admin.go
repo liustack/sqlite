@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/liustack/sqlite/internal/queuewatch"
+	"github.com/liustack/sqlite/internal/queuecdc"
 	"github.com/liustack/sqlite/queue"
 )
 
@@ -38,7 +38,7 @@ const stopBatch = 1000
 // it finds the triggers by their names.
 func Stop(ctx context.Context, db *sql.DB, table string) error {
 	if table == "" {
-		return errors.New("watcher: Stop with no table")
+		return errors.New("cdc: Stop with no table")
 	}
 	low := lower(table)
 	// Nothing of the package was ever in the database: nothing to write.
@@ -67,7 +67,7 @@ func Stop(ctx context.Context, db *sql.DB, table string) error {
 			// it holds the write lock. The IDs are AUTOINCREMENT, and no
 			// change of the table comes after the triggers are dropped:
 			// those after it are of a New after this Stop.
-			if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM main.`+queuewatch.Table).Scan(&rec.stopping); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM main.`+queuecdc.Table).Scan(&rec.stopping); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET stopping = ?2 WHERE name = ?1`, low, rec.stopping); err != nil {
@@ -81,7 +81,7 @@ func Stop(ctx context.Context, db *sql.DB, table string) error {
 		err = finishStop(ctx, db, low, last.Int64)
 	}
 	if err != nil {
-		return fmt.Errorf("watcher: Stop(%q): %w", table, err)
+		return fmt.Errorf("cdc: Stop(%q): %w", table, err)
 	}
 	return nil
 }
@@ -90,13 +90,13 @@ func Stop(ctx context.Context, db *sql.DB, table string) error {
 // up to ?2. A change not handled has a delivery: the queue keeps no message
 // after it is handled and has a subscription. Once its last delivery is
 // deleted, the triggers of the queue delete the change. The deliveries are
-// found by the index of their queue: a change of a watcher queue is not in
+// found by the index of their queue: a change of a cdc queue is not in
 // the index of the messages by queue and ID, which has those of queues read
 // by position only, and a read of the changes by ID alone would walk those
 // of every queue of the table. +msg keeps SQLite from reading the
 // deliveries by ID alone, of every queue.
-var stopSQL = `DELETE FROM main.` + queuewatch.Table + `_deliveries WHERE (msg, sub) IN (
-	SELECT msg, sub FROM main.` + queuewatch.Table + `_deliveries WHERE queue = ?1 AND +msg <= ?2 LIMIT ?3)`
+var stopSQL = `DELETE FROM main.` + queuecdc.Table + `_deliveries WHERE (msg, sub) IN (
+	SELECT msg, sub FROM main.` + queuecdc.Table + `_deliveries WHERE queue = ?1 AND +msg <= ?2 LIMIT ?3)`
 
 // finishStop deletes the changes of a table stopping, whose name in lower
 // case is low, up to the ID last, a batch at a time, and then its record,
@@ -171,7 +171,7 @@ func Stats(ctx context.Context, db *sql.DB, table string) (TableStats, error) {
 }
 
 func notWatched(table string) error {
-	return fmt.Errorf("watcher: table %q is not watched", table)
+	return fmt.Errorf("cdc: table %q is not watched", table)
 }
 
 func stats(ctx context.Context, db *sql.DB, low string, rec *record) (TableStats, error) {
@@ -248,7 +248,7 @@ func watched(ctx context.Context, db *sql.DB, table string) (*queue.Queue, error
 	case rec == nil:
 		return nil, notWatched(table)
 	case rec.stopping.Valid:
-		return nil, fmt.Errorf("watcher: table %q is stopping: Stop deletes its changes", table)
+		return nil, fmt.Errorf("cdc: table %q is stopping: Stop deletes its changes", table)
 	}
 	return openQueue(ctx, db, low)
 }

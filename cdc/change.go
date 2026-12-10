@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"bytes"
@@ -86,11 +86,11 @@ type body struct {
 func changeOf(id int64, b []byte, at time.Time, attempt int, why string) (*Change, error) {
 	var d body
 	if err := json.Unmarshal(b, &d); err != nil {
-		return nil, fmt.Errorf("watcher: change %d: %w", id, err)
+		return nil, fmt.Errorf("cdc: change %d: %w", id, err)
 	}
 	op, ok := ops[d.Op]
 	if !ok {
-		return nil, fmt.Errorf("watcher: change %d: no op %q", id, d.Op)
+		return nil, fmt.Errorf("cdc: change %d: no op %q", id, d.Op)
 	}
 	return &Change{ID: id, Op: op, New: d.New, Old: d.Old, At: at, Attempt: attempt, Error: why}, nil
 }
@@ -112,7 +112,7 @@ func Values(row json.RawMessage) (map[string]any, error) {
 	d.UseNumber()
 	var raw map[string]any
 	if err := d.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("watcher: %w", err)
+		return nil, fmt.Errorf("cdc: %w", err)
 	}
 	if raw == nil {
 		return nil, nil
@@ -121,7 +121,7 @@ func Values(row json.RawMessage) (map[string]any, error) {
 	for k, v := range raw {
 		x, err := value(v)
 		if err != nil {
-			return nil, fmt.Errorf("watcher: column %s: %w", k, err)
+			return nil, fmt.Errorf("cdc: column %s: %w", k, err)
 		}
 		out[k] = x
 	}
@@ -178,11 +178,11 @@ func (b *Blob) UnmarshalJSON(data []byte) error {
 		Hex *string `json:"$blob"`
 	}
 	if err := json.Unmarshal(data, &v); err != nil || v.Hex == nil {
-		return fmt.Errorf("watcher: a Blob wants {\"$blob\":\"<hex>\"}, not %s", data)
+		return fmt.Errorf("cdc: a Blob wants {\"$blob\":\"<hex>\"}, not %s", data)
 	}
 	x, err := hex.DecodeString(*v.Hex)
 	if err != nil {
-		return fmt.Errorf("watcher: $blob: %w", err)
+		return fmt.Errorf("cdc: $blob: %w", err)
 	}
 	*b = x
 	return nil
@@ -204,11 +204,11 @@ func (r *Real) UnmarshalJSON(data []byte) error {
 			S *string `json:"$real"`
 		}
 		if err := json.Unmarshal(data, &v); err != nil || v.S == nil {
-			return fmt.Errorf("watcher: a Real wants a number or {\"$real\":\"inf\"}, not %s", data)
+			return fmt.Errorf("cdc: a Real wants a number or {\"$real\":\"inf\"}, not %s", data)
 		}
 		f, err := infinity(*v.S)
 		if err != nil {
-			return fmt.Errorf("watcher: %w", err)
+			return fmt.Errorf("cdc: %w", err)
 		}
 		*r = Real(f)
 		return nil

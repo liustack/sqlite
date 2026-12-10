@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher_test
+package cdc_test
 
 import (
 	"bufio"
@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
-	"github.com/liustack/sqlite/watcher"
+	"github.com/liustack/sqlite/cdc"
 )
 
 // The example of docs/realtime.md: the blocks below are the Go blocks of the
@@ -34,7 +34,7 @@ import (
 // A client is one connected browser.
 type client struct {
 	ch   chan []byte
-	keep func(*watcher.Change) bool
+	keep func(*cdc.Change) bool
 }
 
 // A hub sends each change to the clients that want it.
@@ -45,7 +45,7 @@ type hub struct {
 
 func newHub() *hub { return &hub{clients: map[*client]struct{}{}} }
 
-func (h *hub) register(keep func(*watcher.Change) bool) *client {
+func (h *hub) register(keep func(*cdc.Change) bool) *client {
 	c := &client{ch: make(chan []byte, 16), keep: keep}
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
@@ -61,7 +61,7 @@ func (h *hub) unregister(c *client) {
 
 // broadcast never waits for a client. One whose buffer is full is dropped
 // and its channel closed, and its stream ends: the browser connects again.
-func (h *hub) broadcast(change *watcher.Change, msg []byte) {
+func (h *hub) broadcast(change *cdc.Change, msg []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.clients {
@@ -78,7 +78,7 @@ func (h *hub) broadcast(change *watcher.Change, msg []byte) {
 }
 
 // publish is the handler of Run.
-func (h *hub) publish(ctx context.Context, c *watcher.Change) error {
+func (h *hub) publish(ctx context.Context, c *cdc.Change) error {
 	msg, err := json.Marshal(map[string]any{"op": c.Op.String(), "new": c.New, "old": c.Old})
 	if err != nil {
 		return err
@@ -96,7 +96,7 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 	}
 	// Decide per user here: look at the session, and let a change through
 	// only when the user may see the row.
-	c := h.register(func(*watcher.Change) bool { return true })
+	c := h.register(func(*cdc.Change) bool { return true })
 	defer h.unregister(c)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -118,13 +118,13 @@ func (h *hub) events(w http.ResponseWriter, r *http.Request) {
 
 // serve watches the orders table and gives the handler of the app.
 func serve(ctx context.Context, db *sql.DB) (http.Handler, error) {
-	w, err := watcher.New(ctx, db, "orders", watcher.Columns("status", "total"))
+	w, err := cdc.New(ctx, db, "orders", cdc.Columns("status", "total"))
 	if err != nil {
 		return nil, err
 	}
 	h := newHub()
 	go func() {
-		err := w.Run(ctx, h.publish, watcher.OnError(func(err error) { log.Println("watch orders:", err) }))
+		err := w.Run(ctx, h.publish, cdc.OnError(func(err error) { log.Println("watch orders:", err) }))
 		if ctx.Err() == nil {
 			log.Println("watch orders ended:", err)
 		}
@@ -201,11 +201,11 @@ func TestRealtimeSSE(t *testing.T) {
 
 func TestRealtimeHub(t *testing.T) {
 	h := newHub()
-	all := func(*watcher.Change) bool { return true }
-	none := func(*watcher.Change) bool { return false }
+	all := func(*cdc.Change) bool { return true }
+	none := func(*cdc.Change) bool { return false }
 	slow, skipped := h.register(all), h.register(none)
 	for i := range 17 {
-		h.broadcast(&watcher.Change{}, []byte{byte(i)})
+		h.broadcast(&cdc.Change{}, []byte{byte(i)})
 	}
 	// The slow client got its 16 messages, then was dropped.
 	n := 0

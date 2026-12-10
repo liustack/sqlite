@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"context"
@@ -38,7 +38,7 @@ func TestStopIsFinal(t *testing.T) {
 	if n := pending(t, db, "orders"); n != 0 {
 		t.Fatalf("%d changes after Stop", n)
 	}
-	if n := count(t, db, `SELECT count(*) FROM _liustack_watch`); n != 0 {
+	if n := count(t, db, `SELECT count(*) FROM _liustack_cdc`); n != 0 {
 		t.Fatalf("%d records after Stop", n)
 	}
 	if _, err := Stats(t.Context(), db, "orders"); err == nil {
@@ -381,7 +381,7 @@ func TestGapKept(t *testing.T) {
 }
 
 // Each batch of Stop finds the changes of its table by an index of its
-// queue: the messages of a watcher queue are not logged, so not in the
+// queue: the messages of a cdc queue are not logged, so not in the
 // index of the table of messages by queue and ID, and reading them by ID
 // alone would walk the messages of every queue of the table.
 func TestStopPlan(t *testing.T) {

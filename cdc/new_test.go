@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"context"
@@ -22,7 +22,7 @@ import (
 // name.
 func triggersOf(t *testing.T, db *sql.DB) map[string]string {
 	t.Helper()
-	rows, err := db.Query(`SELECT name, tbl_name || ': ' || sql FROM sqlite_schema WHERE type = 'trigger' AND name LIKE '\_liustack\_watch\_%' ESCAPE '\'`)
+	rows, err := db.Query(`SELECT name, tbl_name || ': ' || sql FROM sqlite_schema WHERE type = 'trigger' AND name LIKE '\_liustack\_cdc\_%' ESCAPE '\'`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestNewRefuses(t *testing.T) {
 		"ft":              "virtual table",
 		"ft_data":         "table of a virtual table",
 		"_liustack_queue": "tables of the driver",
-		"_liustack_watch": "tables of the driver",
+		"_liustack_cdc":   "tables of the driver",
 		"_liustack_mine":  "tables of the driver",
 		"sqlite_schema":   "SQLite's own",
 		"sqlite_sequence": "SQLite's own",
@@ -183,7 +183,7 @@ func TestNewWritesNothing(t *testing.T) {
 		t.Fatalf("triggers after New with other options: %v", after)
 	}
 	var opts string
-	if err := db.QueryRow(`SELECT options FROM _liustack_watch WHERE name = 'orders'`).Scan(&opts); err != nil {
+	if err := db.QueryRow(`SELECT options FROM _liustack_cdc WHERE name = 'orders'`).Scan(&opts); err != nil {
 		t.Fatal(err)
 	}
 	if opts != `{"ops":["DELETE"],"columns":["note"]}` {
@@ -218,7 +218,7 @@ func TestNewBadWhen(t *testing.T) {
 		t.Fatalf("%d triggers", n)
 	}
 	var opts string
-	if err := db.QueryRow(`SELECT options FROM _liustack_watch WHERE name = 'orders'`).Scan(&opts); err != nil {
+	if err := db.QueryRow(`SELECT options FROM _liustack_cdc WHERE name = 'orders'`).Scan(&opts); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(opts, "NEW.total > 0") {

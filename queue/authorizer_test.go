@@ -68,7 +68,7 @@ func depthDB(t *testing.T, path string, depth int) *sql.DB {
 // The triggers of the queue fire one another two deep: a result deletes a
 // delivery, whose trigger deletes the message, whose trigger deletes the
 // rest. A trigger of the program that publishes, as those of package
-// watcher do, fires the trigger that makes the deliveries. A queue works
+// cdc do, fires the trigger that makes the deliveries. A queue works
 // on a connector whose LimitTriggerDepth is 2.
 func TestTriggerDepth2(t *testing.T) {
 	db := depthDB(t, filepath.Join(t.TempDir(), "q.db"), 2)

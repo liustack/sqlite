@@ -52,8 +52,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/liustack/sqlite/internal/queuecdc"
 	"github.com/liustack/sqlite/internal/queuehook"
-	"github.com/liustack/sqlite/internal/queuewatch"
 )
 
 // defaultTable is the table of messages when New is given no Table. Its
@@ -109,8 +109,8 @@ type Queue struct {
 	publish, publishKey string
 
 	lim limits
-	// watch is set for a queue of package watcher (watch.go).
-	watch *queuewatch.Config
+	// watch is set for a queue of package cdc (watch.go).
+	watch *queuecdc.Config
 	cl    *cleaner
 	// def is the default subscription, the one the methods of Queue on
 	// messages handle.
@@ -145,7 +145,7 @@ type limits struct {
 	deadFor time.Duration
 	maxDead int
 	// stale is how long a message that came due waits to be taken before
-	// it is dead. stale and maxDead are 0 for a queue of package watcher,
+	// it is dead. stale and maxDead are 0 for a queue of package cdc,
 	// which has neither limit.
 	stale time.Duration
 	// poll is the longest Follow waits before it reads again, and
@@ -174,8 +174,8 @@ func defaultLimits() limits {
 type config struct {
 	table string
 	lim   limits
-	// watch, given by package watcher, makes the queue one of its own.
-	watch *queuewatch.Config
+	// watch, given by package cdc, makes the queue one of its own.
+	watch *queuecdc.Config
 	// retain, when given, is how long the queue keeps its messages once
 	// handled.
 	retain *time.Duration
@@ -216,7 +216,7 @@ func Table(name string) Option { return func(c *config) { c.table = name } }
 
 // New gives the queue name of the database db, which must be a database
 // file opened with github.com/liustack/sqlite. It makes the tables on first
-// use. Names that start with "watcher:" are kept for package watcher.
+// use. Names that start with "cdc:" are kept for package cdc.
 //
 // A Queue has nothing to close. A round of cleanup that Publish started
 // stops once the program closes the database, and the one a Consume started
@@ -229,8 +229,8 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	switch {
 	case name == "":
 		return nil, errors.New("queue: the queue has no name")
-	case strings.HasPrefix(name, queuewatch.Prefix) && c.watch == nil:
-		return nil, fmt.Errorf("queue: queue %q: names that start with %q are kept for package watcher", name, queuewatch.Prefix)
+	case strings.HasPrefix(name, queuecdc.Prefix) && c.watch == nil:
+		return nil, fmt.Errorf("queue: queue %q: names that start with %q are kept for package cdc", name, queuecdc.Prefix)
 	case !validTable(c.table):
 		return nil, fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)
 	}

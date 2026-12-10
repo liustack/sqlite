@@ -11,21 +11,21 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/liustack/sqlite/internal/queuewatch"
+	"github.com/liustack/sqlite/internal/queuecdc"
 )
 
 func init() {
-	queuewatch.Option = func(w queuewatch.Config) any {
+	queuecdc.Option = func(w queuecdc.Config) any {
 		return Option(func(c *config) { c.watch = &w })
 	}
 }
 
-// watchLimits makes lim those of a queue of package watcher, as w says.
+// watchLimits makes lim those of a queue of package cdc, as w says.
 // Its messages are changes of a table, which a program reads to keep
 // something else in step: a change dropped is lost without a word. So a
 // message that came due waits however long no Consume takes it, and a dead
 // one is kept until it expires, however many there are.
-func watchLimits(lim *limits, w *queuewatch.Config) {
+func watchLimits(lim *limits, w *queuecdc.Config) {
 	lim.stale = 0
 	lim.maxDead = 0
 	if w.DeadFor > 0 {
@@ -34,7 +34,7 @@ func watchLimits(lim *limits, w *queuewatch.Config) {
 }
 
 // expire deletes the dead messages of sub that died by before, up to a
-// batch with each statement. For a queue of package watcher, each runs in
+// batch with each statement. For a queue of package cdc, each runs in
 // a transaction of its own with the count of watch.Expired.
 func (q *Queue) expire(ctx context.Context, query, sub string, before int64) error {
 	if q.watch == nil || q.watch.Expired == nil {

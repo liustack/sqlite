@@ -3,10 +3,10 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-// Package queuewatch gives package watcher what it needs of package queue
+// Package queuecdc gives package cdc what it needs of package queue
 // and queue does not offer its users. Package queue fills it in as it is
 // initialized.
-package queuewatch
+package queuecdc
 
 import (
 	"context"
@@ -14,15 +14,15 @@ import (
 	"time"
 )
 
-// Prefix starts the names of the queues of package watcher. queue.New
+// Prefix starts the names of the queues of package cdc. queue.New
 // refuses such a name, unless given Option.
-const Prefix = "watcher:"
+const Prefix = "cdc:"
 
-// Table is the table of messages of the queues of package watcher: the
+// Table is the table of messages of the queues of package cdc: the
 // default one of queue.New. Its triggers write to it.
 const Table = "_liustack_queue"
 
-// Config is how a queue of package watcher differs from the others. Its
+// Config is how a queue of package cdc differs from the others. Its
 // cleanup keeps a message that waits however long it waits, and keeps
 // every dead message until it expires.
 type Config struct {
@@ -35,6 +35,6 @@ type Config struct {
 	DeadFor time.Duration
 }
 
-// Option gives the queue.Option that makes a queue one of package watcher,
+// Option gives the queue.Option that makes a queue one of package cdc,
 // with c.
 var Option func(c Config) any

@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package watcher
+package cdc
 
 import (
 	"database/sql"
@@ -186,7 +186,7 @@ func plCheck(path string, done map[int64]int) error {
 	}
 	rows.Close()
 	changes := map[int64]int{}
-	rows, err = db.Query(`SELECT CAST(coalesce(CAST(body AS TEXT) ->> '$.new.id', CAST(body AS TEXT) ->> '$.old.id') AS INTEGER) FROM _liustack_queue WHERE queue = 'watcher:orders'`)
+	rows, err = db.Query(`SELECT CAST(coalesce(CAST(body AS TEXT) ->> '$.new.id', CAST(body AS TEXT) ->> '$.old.id') AS INTEGER) FROM _liustack_queue WHERE queue = 'cdc:orders'`)
 	if err != nil {
 		return err
 	}

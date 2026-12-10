@@ -13,31 +13,31 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liustack/sqlite/internal/queuewatch"
+	"github.com/liustack/sqlite/internal/queuecdc"
 )
 
-// watchOpt is the option of package watcher, with c.
-func watchOpt(c queuewatch.Config) Option { return queuewatch.Option(c).(Option) }
+// watchOpt is the option of package cdc, with c.
+func watchOpt(c queuecdc.Config) Option { return queuecdc.Option(c).(Option) }
 
-// The names of the queues of package watcher are its own: New refuses
+// The names of the queues of package cdc are its own: New refuses
 // them, unless given its option.
 func TestWatcherPrefix(t *testing.T) {
 	db := openDB(t)
-	for _, name := range []string{"watcher:orders", "watcher:"} {
+	for _, name := range []string{"cdc:orders", "cdc:"} {
 		_, err := New(t.Context(), db, name)
-		if err == nil || !strings.Contains(err.Error(), "watcher:") {
-			t.Fatalf("New(%q): %v, want an error that says the names are kept for package watcher", name, err)
+		if err == nil || !strings.Contains(err.Error(), "cdc:") {
+			t.Fatalf("New(%q): %v, want an error that says the names are kept for package cdc", name, err)
 		}
 	}
-	if _, err := New(t.Context(), db, "Watcher:orders"); err != nil {
+	if _, err := New(t.Context(), db, "CDC:orders"); err != nil {
 		t.Fatalf("New of another case: %v", err)
 	}
-	if _, err := New(t.Context(), db, "watcher:orders", watchOpt(queuewatch.Config{})); err != nil {
-		t.Fatalf("New with the option of package watcher: %v", err)
+	if _, err := New(t.Context(), db, "cdc:orders", watchOpt(queuecdc.Config{})); err != nil {
+		t.Fatalf("New with the option of package cdc: %v", err)
 	}
 }
 
-// The cleanup of a queue of package watcher keeps a message that waits,
+// The cleanup of a queue of package cdc keeps a message that waits,
 // however long, and every dead message until it expires. It counts the
 // ones that expire in the transaction that drops them, and drops none
 // when the count fails.
@@ -47,7 +47,7 @@ func TestWatcherClean(t *testing.T) {
 		t.Fatal(err)
 	}
 	fail := false
-	q := newQueue(t, db, "watcher:orders", watchOpt(queuewatch.Config{
+	q := newQueue(t, db, "cdc:orders", watchOpt(queuecdc.Config{
 		Expired: func(ctx context.Context, tx *sql.Tx, n int64) error {
 			if fail {
 				return errors.New("no count")
