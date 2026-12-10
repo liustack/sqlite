@@ -379,3 +379,35 @@ func TestGapKept(t *testing.T) {
 		t.Fatalf("the gap was reported again: %v", r.errors())
 	}
 }
+
+// Each batch of Stop finds the changes of its table by an index of its
+// queue: the messages of a watcher queue are not logged, so not in the
+// index of the table of messages by queue and ID, and reading them by ID
+// alone would walk the messages of every queue of the table.
+func TestStopPlan(t *testing.T) {
+	db, _ := openDB(t)
+	newWatcher(t, db, "orders")
+	rs, err := db.Query(`EXPLAIN QUERY PLAN `+stopSQL, queueName("orders"), 5, stopBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	var steps []string
+	for rs.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rs.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		steps = append(steps, detail)
+	}
+	if err := rs.Err(); err != nil {
+		t.Fatal(err)
+	}
+	p := strings.Join(steps, "\n")
+	t.Log(p)
+	if strings.Contains(p, "SCAN main.") || strings.Contains(p, "rowid<") || strings.Contains(p, "(msg<") ||
+		!strings.Contains(p, "(queue=?") {
+		t.Fatalf("Stop does not find the changes by an index of their queue:\n%s", p)
+	}
+}

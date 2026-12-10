@@ -86,6 +86,18 @@ func Stop(ctx context.Context, db *sql.DB, table string) error {
 	return nil
 }
 
+// stopSQL deletes up to ?3 deliveries of the changes of queue ?1 with an ID
+// up to ?2. A change not handled has a delivery: the queue keeps no message
+// after it is handled and has a subscription. Once its last delivery is
+// deleted, the triggers of the queue delete the change. The deliveries are
+// found by the index of their queue: a change of a watcher queue is not in
+// the index of the messages by queue and ID, which has those of queues read
+// by position only, and a read of the changes by ID alone would walk those
+// of every queue of the table. +msg keeps SQLite from reading the
+// deliveries by ID alone, of every queue.
+var stopSQL = `DELETE FROM main.` + queuewatch.Table + `_deliveries WHERE (msg, sub) IN (
+	SELECT msg, sub FROM main.` + queuewatch.Table + `_deliveries WHERE queue = ?1 AND +msg <= ?2 LIMIT ?3)`
+
 // finishStop deletes the changes of a table stopping, whose name in lower
 // case is low, up to the ID last, a batch at a time, and then its record,
 // unless a New watches the table again by then.
@@ -94,8 +106,7 @@ func finishStop(ctx context.Context, db *sql.DB, low string, last int64) error {
 		if stopHook != nil {
 			stopHook()
 		}
-		res, err := db.ExecContext(ctx, `DELETE FROM main.`+queuewatch.Table+` WHERE id IN (
-			SELECT id FROM main.`+queuewatch.Table+` WHERE queue = ?1 AND id <= ?2 LIMIT ?3)`, queueName(low), last, stopBatch)
+		res, err := db.ExecContext(ctx, stopSQL, queueName(low), last, stopBatch)
 		if err != nil {
 			return fmt.Errorf("deleting the changes: %w", err)
 		}

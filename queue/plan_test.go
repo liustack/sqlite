@@ -323,9 +323,14 @@ func TestTriggerScans(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	subscribe(t, q, "a", "b", "c")
 	other := newQueue(t, db, "other")
+	kept := newQueue(t, db, "kept")
+	if _, err := db.Exec(`UPDATE ` + defaultTable + `_queues SET retain = 60000 WHERE queue = 'kept'`); err != nil {
+		t.Fatal(err)
+	}
 	for i := range 200 {
 		publish(t, q, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))
 		publish(t, other, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))
+		publish(t, kept, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))
 	}
 	for _, s := range []string{
 		`CREATE TABLE probe (x)`,
@@ -342,9 +347,16 @@ func TestTriggerScans(t *testing.T) {
 	sqlite.TrackSQL(true)
 	t.Cleanup(func() { sqlite.TrackSQL(false) })
 	ids := column(t, db, `SELECT id FROM main.`+defaultTable+` WHERE queue = 'jobs' ORDER BY id LIMIT 3`)
+	keptIDs := column(t, db, `SELECT id FROM main.`+defaultTable+` WHERE queue = 'kept' ORDER BY id LIMIT 2`)
 	stmts := []string{
 		// _fanout
 		`INSERT INTO ` + defaultTable + ` (queue, run_at, body, published_at, dedup_key) VALUES ('jobs', 0, x'01', 0, 'triggers')`,
+		// _fanout and _logged
+		`INSERT INTO ` + defaultTable + ` (queue, run_at, body, published_at, dedup_key) VALUES ('kept', 0, x'01', 0, 'triggers')`,
+		// _done keeps a logged message of a queue that keeps them
+		`DELETE FROM ` + deliveries + ` WHERE msg = ` + keptIDs[0],
+		// _gone notes the ID of a logged message deleted
+		`DELETE FROM main.` + defaultTable + ` WHERE id = ` + keptIDs[1],
 		// _done, with deliveries left
 		`DELETE FROM ` + deliveries + ` WHERE msg = ` + ids[0] + ` AND sub = 'a'`,
 		// _done for the last delivery, and _gone for its message
