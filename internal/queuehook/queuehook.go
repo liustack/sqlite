@@ -30,9 +30,12 @@ type Wake struct{}
 // the connection that ran the write gives the file's write lock back, after
 // what it committed can be read. It also fires when that write failed or
 // was rolled back, and the queue fires it itself, so it tells more often
-// than there is something new. It tells less in these cases, which whoever
-// waits covers by looking again now and then: a write by another process,
-// and a write that reached the file as a database attached to another.
+// than there is something new.
+//
+// Commits it cannot see as they end, of another process or to the file as a
+// database attached to another, fire it within about 100ms while someone
+// watches (Watch): the driver then looks for them each 100ms. Whoever
+// waits with no one watching still has to look again now and then.
 //
 // A file keeps its Signal, whatever connections to it open and close, while
 // a queue holds the Signal or a connection to the file is open. Once neither
@@ -46,6 +49,10 @@ type Signal struct {
 	// none. A new list replaces the old one under mu.
 	tables atomic.Pointer[[]string]
 	mu     sync.Mutex
+	// watchers counts those that watch (Watch), and look is what the
+	// driver runs as the first of them starts (SetLook).
+	watchers atomic.Int32
+	look     atomic.Pointer[func()]
 }
 
 // Queues holds the queues opened through one connector of the driver, one
@@ -157,6 +164,42 @@ func (s *Signal) Fire() {
 	next := make(chan struct{})
 	if old := s.ch.Swap(&next); old != nil {
 		close(*old)
+	}
+}
+
+// Watch says that the caller sleeps on a channel of Wait, until it calls
+// done, once. While anyone watches, the driver looks each 100ms for commits
+// that do not fire the Signal as they end: of another process, or to the
+// file as a database attached to another. It fires the Signal when it finds
+// one, or cannot tell, and also for a few commits that wrote nothing new: a
+// checkpoint that starts the WAL over, a write of this process (fired
+// already), and the first look after the driver opened the file again.
+// With no one watching it looks at nothing. A commit made while no one
+// watched fires the Signal at the next look.
+func (s *Signal) Watch() (done func()) {
+	if s.watchers.Add(1) == 1 {
+		if f := s.look.Load(); f != nil {
+			(*f)()
+		}
+	}
+	var once sync.Once
+	return func() { once.Do(func() { s.watchers.Add(-1) }) }
+}
+
+// Watched says someone watches (Watch).
+func (s *Signal) Watched() bool { return s.watchers.Load() > 0 }
+
+// SetLook makes the driver's look run as the first watcher starts, and
+// right away when someone watches already. It replaces old, and does
+// nothing when the look is no longer old: nil for none.
+func (s *Signal) SetLook(old, look *func()) {
+	if !s.look.CompareAndSwap(old, look) {
+		return
+	}
+	// The look is put in place before the watchers are read, and Watch
+	// counts before it reads the look: one of the two sees the other.
+	if look != nil && s.Watched() {
+		(*look)()
 	}
 }
 

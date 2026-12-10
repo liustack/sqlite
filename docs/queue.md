@@ -445,7 +445,7 @@ Start it with `go publishEvery(ctx, q, "report", time.Hour)`. Each tick names it
 
 ## Several processes
 
-Any number of processes on the same machine that open the database can publish to and consume from the same queue, such as a web server and a worker, or the old and new versions of a program during a deploy. No message is held by two processes at once. A waiting `Consume` gets a message published by its own process at once, and one published by another process within a second.
+Any number of processes on the same machine that open the database can publish to and consume from the same queue, such as a web server and a worker, or the old and new versions of a program during a deploy. No message is held by two processes at once. A waiting `Consume` gets a message published by its own process at once, and one published by another process within about 0.1 seconds: while it waits, the driver looks for commits of other processes 10 times a second.
 
 ## The tables
 

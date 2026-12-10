@@ -9,7 +9,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: debde7c6d218
+translatedFrom: a451e3a95f13
 ---
 
 # Go 里用 SQLite 做任务队列：不用 Redis 的后台任务
@@ -445,7 +445,7 @@ func publishEvery(ctx context.Context, q *queue.Queue, name string, period time.
 
 ## 多个进程
 
-同一台机器上打开这个数据库的所有进程，都可以往同一个队列发布和处理：一个 web 服务加一个 worker，或者发版时同时在跑的新旧两个版本。一条消息不会同时为其中两个占着。一个在等的 `Consume`，本进程发布的消息马上拿到，别的进程发布的一秒之内拿到。
+同一台机器上打开这个数据库的所有进程，都可以往同一个队列发布和处理：一个 web 服务加一个 worker，或者发版时同时在跑的新旧两个版本。一条消息不会同时为其中两个占着。一个在等的 `Consume`，本进程发布的消息马上拿到，别的进程发布的大约 0.1 秒之内拿到：它等着的时候，驱动每秒查 10 次别的进程有没有提交。
 
 ## 这两张表
 

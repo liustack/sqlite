@@ -93,6 +93,7 @@ func signalOfFile(file os.FileInfo) *queuehook.Signal {
 	addSignal(file, s)
 	if l := findWriteLock(file); l != nil {
 		l.signal.Store(s)
+		l.poll = newPoller(l, s)
 	}
 	return s
 }
