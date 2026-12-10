@@ -19,7 +19,8 @@ import (
 // message after the position it was given: messages after it were deleted
 // (the reader fell behind by more than the Retain of a queue, or a program
 // deleted them), the database went back to an earlier state (a copy or a
-// backup restored, a power loss with synchronous=NORMAL). The messages the position saw are no longer known to
+// backup restored, a power loss with synchronous=NORMAL), or
+// ResetPositions ran. The messages the position saw are no longer known to
 // be those of the database. A reader then reads what it keeps in step
 // again from the start: Last first, then the state, then Follow from the
 // position Last gave.

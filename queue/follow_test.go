@@ -602,6 +602,66 @@ func TestFollowPlan(t *testing.T) {
 	}
 }
 
+// ResetPositions makes every position read before give ErrGap, also one
+// read right before with nothing published since, and wakes a Follow
+// that waits. Last gives good positions after.
+func TestResetPositions(t *testing.T) {
+	db := openDB(t)
+	a := newQueue(t, db, "a", Retain(time.Hour))
+	b := newQueue(t, db, "b", Retain(time.Hour))
+	publish(t, a, "1")
+	old := last(t, a)
+	ab := last(t, a, b)
+	publish(t, b, "2")
+	_, read := followN(t, ab, 1, a, b)
+	publish(t, a, "3")
+	ms, _ := followN(t, old, 1, a)
+	waiting := make(chan error, 1)
+	go func() {
+		waiting <- a.Follow(t.Context(), ms[0].Pos, func([]*Message, Pos) error { return nil })
+	}()
+	now := last(t, a, b)
+	time.Sleep(100 * time.Millisecond)
+	if err := ResetPositions(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if err := recv(t, waiting, "the Follow that waited to return"); !errors.Is(err, ErrGap) {
+		t.Fatalf("the Follow that waited: %v, want ErrGap", err)
+	}
+	for name, c := range map[string]struct {
+		pos Pos
+		qs  []*Queue
+	}{"old": {old, []*Queue{a}}, "read": {read, []*Queue{a, b}}, "now": {now, []*Queue{a, b}}} {
+		if err := followErr(t, c.pos, c.qs...); !errors.Is(err, ErrGap) {
+			t.Errorf("Follow from the position %s: %v, want ErrGap", name, err)
+		}
+	}
+	fresh := last(t, a, b)
+	publish(t, b, "4")
+	if got, _ := followN(t, fresh, 1, a, b); !slices.Equal(followedBodies(got), []string{"4"}) {
+		t.Fatalf("Follow from Last after ResetPositions: %v", followedBodies(got))
+	}
+	// Another table, and one that is not there.
+	other := newQueue(t, db, "a", Table("other"), Retain(time.Hour))
+	publish(t, other, "o")
+	opos := last(t, other)
+	if err := ResetPositions(t.Context(), db, Table("absent")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := followN(t, fresh, 1, a, b); !slices.Equal(followedBodies(got), []string{"4"}) {
+		t.Fatalf("Follow after ResetPositions of another table: %v", followedBodies(got))
+	}
+	if err := ResetPositions(t.Context(), db, Table("other")); err != nil {
+		t.Fatal(err)
+	}
+	if err := followErr(t, opos, other); !errors.Is(err, ErrGap) {
+		t.Fatalf("Follow of the other table: %v, want ErrGap", err)
+	}
+	if err := ResetPositions(t.Context(), db, Retain(time.Hour)); err == nil {
+		t.Fatal("ResetPositions took Retain")
+	}
+}
+
 // A reader that stays at the last message while no other comes keeps its
 // place past the retain: cleanup keeps the newest message it may delete.
 func TestFollowIdlePastRetain(t *testing.T) {

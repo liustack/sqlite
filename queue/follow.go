@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/liustack/sqlite/internal/queuehook"
 )
 
 // A reader is the queues that Last and Follow read together: of one
@@ -389,4 +391,51 @@ func (r *reader) has(name string) bool {
 		}
 	}
 	return false
+}
+
+// ResetPositions makes every position of the queues of a table give
+// ErrGap, and Last then gives good ones: for after the messages changed
+// in a way Follow cannot tell, such as a database mended with the .recover
+// of the sqlite3 shell, or messages imported or copied from another
+// database. Readers then read what they keep in step again from the start.
+// opts may have Table, to name the table: if not given, _liustack_queue.
+// A table that is not there has no position, and nothing to reset.
+//
+// It moves the largest ID the table of messages gave on by one, with no
+// message, and marks the messages of each queue deleted up to it, in one
+// transaction. A Follow that waits in the process is woken, and returns
+// ErrGap.
+func ResetPositions(ctx context.Context, db *sql.DB, opts ...Option) error {
+	c := config{table: defaultTable}
+	for _, o := range opts {
+		o(&c)
+	}
+	switch {
+	case c.retain != nil || c.watch != nil:
+		return errors.New("queue: ResetPositions takes no option but Table")
+	case !validTable(c.table):
+		return fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var there bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE)`,
+		c.table+"_queues").Scan(&there); err != nil || !there {
+		return err
+	}
+	// A table of messages that never had one has no row in
+	// sqlite_sequence: no position was past an ID, and all read from the
+	// start.
+	if _, err := tx.ExecContext(ctx, `UPDATE main.sqlite_sequence SET seq = seq + 1 WHERE name = ?1 COLLATE NOCASE`, c.table); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE main.`+c.table+`_queues
+		SET trimmed_to = max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE), 0))`,
+		c.table, queuehook.Wake{}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
