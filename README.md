@@ -337,7 +337,7 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 | [Statement cache](docs/query-cache.md) | You want to know which statements the driver keeps for you, and why a kept one never reads something stale |
 | [Back up SQLite to S3 or Cloudflare R2 from a Go program, and restore it](docs/replication.md) | You want a copy of the database in S3, R2 or MinIO, or to restore one |
 | [A job queue in SQLite for Go: background jobs without Redis](docs/queue.md) | You want emails and webhooks sent in the background, tried again when they fail, and none lost when the process dies |
-| [The queue beside RabbitMQ, BullMQ and honker](docs/queue-compared.md) | You want to know whether one table in the database is enough, with no RabbitMQ and no Redis |
+| [The queue beside RabbitMQ, BullMQ and honker](docs/queue-compared.md) | You want to know whether a queue in the database is enough, with no RabbitMQ and no Redis |
 | [Realtime updates and change notifications with SQLite](docs/realtime.md) | A page, a dashboard or a cache should change the moment a row is committed, also when another process or the sqlite3 shell wrote it |
 | [Keep a search index or cache in step with a table](docs/cdc.md) | Each committed change reaches your code, also from other processes and the sqlite3 shell, and none is lost while your program is down |
 | [Laravel for Go](docs/laravel-go.md) | You build a Laravel for Go app on SQLite and want this driver and its queue in it |

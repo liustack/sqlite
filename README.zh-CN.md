@@ -1,4 +1,4 @@
-<!-- translatedFrom: 3549dbd8c6e1 -->
+<!-- translatedFrom: 8be8ba19ee0e -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -337,7 +337,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 | [语句缓存](docs/query-cache.zh-CN.md) | 想知道驱动替你留下哪些语句，以及留下的语句为什么不会读到旧东西 |
 | [用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复](docs/replication.zh-CN.md) | 想把数据库复制到 S3、R2 或 MinIO，或者从副本恢复 |
 | [Go 里用 SQLite 做任务队列：不用 Redis 的后台任务](docs/queue.zh-CN.md) | 想在后台发邮件、调 webhook，失败了自动重试，进程死了也一条不丢 |
-| [队列和 RabbitMQ、BullMQ、honker 对比](docs/queue-compared.zh-CN.md) | 想知道不上 RabbitMQ、不上 Redis，只用数据库里一张表够不够 |
+| [队列和 RabbitMQ、BullMQ、honker 对比](docs/queue-compared.zh-CN.md) | 想知道不上 RabbitMQ、不上 Redis，只用数据库里的队列够不够 |
 | [用 SQLite 做实时更新和变化通知](docs/realtime.zh-CN.md) | 一行提交了，页面、看板或缓存马上跟着变，别的进程和 sqlite3 命令行写的也算 |
 | [让搜索索引或缓存跟一张表保持一致](docs/cdc.zh-CN.md) | 每个提交了的改动都会交给你的代码，别的进程和 sqlite3 命令行写的也算，程序停着时也不丢 |
 | [Laravel for Go](docs/laravel-go.zh-CN.md) | 用 SQLite 做 Laravel for Go 应用，想在里面用这个驱动和它的队列 |
