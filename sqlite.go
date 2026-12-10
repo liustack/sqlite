@@ -602,7 +602,8 @@ func pragmaSetsWAL(p string) bool {
 }
 
 // pragmaSetsJournalMode says p, a _pragma value, sets the journal mode of
-// the main database (and with no schema, the attached ones), and to which:
+// the main database (and with no schema, the attached ones) and runs
+// nothing else, and to which mode:
 // "journal_mode(delete)", "main.journal_mode = 'delete'".
 func pragmaSetsJournalMode(p string) (mode string, ok bool) {
 	schema, name, rest := pragmaParts(p)
@@ -619,6 +620,10 @@ func pragmaSetsJournalMode(p string) (mode string, ok bool) {
 		return "", false
 	}
 	rest = strings.TrimSpace(rest)
+	if strings.Contains(rest, ";") {
+		// Another statement follows, which may write.
+		return "", false
+	}
 	if n := len(rest); n >= 2 && (rest[0] == '\'' || rest[0] == '"') && rest[n-1] == rest[0] {
 		rest = rest[1 : n-1]
 	}
