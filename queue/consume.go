@@ -943,7 +943,14 @@ func (c *consumer) run(ctx context.Context) error {
 		}
 		wait = c.cfg.t.retryWait[0]
 		if !until.IsZero() {
+			// While it sleeps on the signal, the driver also fires it for
+			// commits of other processes.
+			done := func() {}
+			if fired != nil {
+				done = c.q.sig.Watch()
+			}
 			c.sleep(until, ctx.Done(), fired, freed)
+			done()
 		}
 	}
 }

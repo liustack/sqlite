@@ -420,3 +420,18 @@ func TestQueueSignalTwoEntries(t *testing.T) {
 	}
 	waitLetGo(t, file)
 }
+
+// Closing the database fires the signal of its file: a queue that waits
+// looks again at once, and finds it closed.
+func TestQueueSignalClose(t *testing.T) {
+	db := mOpen(t, mPath(t))
+	mExec(t, db, `CREATE TABLE t (x)`)
+	s := signalOf(t, db)
+	_, ch := s.Wait()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !fired(ch, 50*time.Millisecond) {
+		t.Fatal("no signal once the database closed")
+	}
+}

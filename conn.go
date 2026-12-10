@@ -284,6 +284,9 @@ func (c *conn) Close() error {
 			held = true
 		}
 	}
+	if c.wl != nil {
+		c.wl.leave()
+	}
 	err := c.c.Close()
 	if held {
 		c.wl.release(nil)
