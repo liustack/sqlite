@@ -466,7 +466,7 @@ func (r *randomRun) ended(rn *runner) {
 		if !rn.closed {
 			r.t.Errorf("op %d: a Consume of %q returned %v, and the database was not closed", r.op, rn.sub, err)
 		}
-	case rn.sub != "" && strings.Contains(err.Error(), "has no subscription") && removed,
+	case rn.sub != "" && strings.Contains(err.Error(), "was removed (Unsubscribe)") && removed,
 		rn.sub == "" && strings.Contains(err.Error(), "has named subscriptions") && removed:
 	default:
 		r.t.Errorf("op %d: a Consume of %q returned %v", r.op, rn.sub, err)
