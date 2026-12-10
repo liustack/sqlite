@@ -90,10 +90,11 @@ type Queue struct {
 	// table is the table of messages, each once, deliveries the table of
 	// the deliveries, a row for each message and subscription that has it
 	// to handle, subs the table of subscriptions, keys the table of the
-	// keys kept after their messages, and queues the table of the queues,
-	// each named with their database: a temporary table of the same name on
-	// a connection would be found first.
-	table, deliveries, subs, keys, queues string
+	// keys kept after their messages, queues the table of the queues, and
+	// marks the table of the marks of cleanup (trimSQL), each named with
+	// their database: a temporary table of the same name on a connection
+	// would be found first.
+	table, deliveries, subs, keys, queues, marks string
 
 	sig *queuehook.Signal
 	// reg is the queue as the driver holds it for sqlite.Stats: each round
@@ -169,15 +170,42 @@ type config struct {
 	lim   limits
 	// watch, given by package watcher, makes the queue one of its own.
 	watch *queuewatch.Config
+	// retain, when given, is how long the queue keeps its messages once
+	// handled.
+	retain *time.Duration
 }
 
 // Option is an option of New.
 type Option func(*config)
 
+// Retain keeps each message of the queue in the database once every
+// subscription of the queue handled it, for at least d from when it was
+// committed: a message a long transaction published is kept from when
+// the transaction committed. The cleanup of the queue then deletes it.
+// Each round notes when it ran and which messages were committed by then,
+// and a round deletes a message once a note that has it is older than d:
+// so a message goes from d to about d plus two rounds of cleanup after
+// its commit. The cleanup keeps the newest of the messages it may delete
+// until a newer one may be deleted too. A message is kept whatever its
+// subscriptions did with it: handled, or deleted while dead. Its key is
+// free once no subscription has it to handle, as in any queue. On a queue
+// with no default subscription (the queues of the change capture of this
+// module, which programs do not publish to), a message published while the
+// queue has no subscription never has one to handle: its key stays taken
+// until the cleanup deletes it.
+//
+// The setting is in the database, for every process: New without Retain
+// leaves it as it is, Retain(0) stops keeping messages, and the cleanup
+// then deletes those kept. When processes give a queue different values,
+// the last New sets it. d is kept to the millisecond, rounded up. A queue
+// keeps no message by default.
+func Retain(d time.Duration) Option { return func(c *config) { c.retain = &d } }
+
 // Table names the table the queue keeps its messages in: letters, digits
 // and underscores. The queue also keeps tables of that name with
-// "_deliveries", "_subs", "_keys" and "_queues" after it. The queues of one
-// table share them. If not given, the table is _liustack_queue.
+// "_deliveries", "_subs", "_keys", "_queues" and "_marks" after it. The
+// queues of one table share them. If not given, the table is
+// _liustack_queue.
 func Table(name string) Option { return func(c *config) { c.table = name } }
 
 // New gives the queue name of the database db, which must be a database
@@ -200,11 +228,14 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	case !validTable(c.table):
 		return nil, fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)
 	}
+	if c.retain != nil && *c.retain < 0 {
+		return nil, fmt.Errorf("queue: Retain(%v): want 0 or more", *c.retain)
+	}
 	if c.watch != nil {
 		watchLimits(&c.lim, c.watch)
 	}
 	m := "main." + c.table
-	q := &Queue{db: db, name: name, table: m, deliveries: m + "_deliveries", subs: m + "_subs", keys: m + "_keys", queues: m + "_queues",
+	q := &Queue{db: db, name: name, table: m, deliveries: m + "_deliveries", subs: m + "_subs", keys: m + "_keys", queues: m + "_queues", marks: m + "_marks",
 		lim: c.lim, watch: c.watch}
 	q.def = &Subscription{q: q}
 	if err := q.signal(ctx); err != nil {
@@ -215,6 +246,11 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	}
 	if err := q.addQueue(ctx, c.table); err != nil {
 		return nil, err
+	}
+	if c.retain != nil {
+		if err := q.setRetain(ctx, c.table, *c.retain); err != nil {
+			return nil, err
+		}
 	}
 	var ms int64
 	if err := db.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&ms); err != nil {
@@ -315,11 +351,12 @@ func (q *Queue) signal(ctx context.Context) error {
 // The columns of the tables, for New to tell the tables of a queue from
 // others of the same names, by the name after that of the table of messages.
 var columnsOf = map[string][]string{
-	"":            {"id", "queue", "dedup_key", "key_freed", "published_at", "run_at", "nonce", "body"},
+	"":            {"id", "queue", "dedup_key", "key_freed", "published_at", "run_at", "nonce", "logged", "body"},
 	"_deliveries": {"msg", "sub", "queue", "state", "run_at", "attempt", "token", "error", "dead_at", "dead_attempt"},
 	"_subs":       {"queue", "sub", "declared_at", "inherits"},
 	"_keys":       {"queue", "dedup_key", "freed_at"},
 	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from"},
+	"_marks":      {"at", "seq"},
 }
 
 // schema gives the statements that make the tables of the queues of table,
@@ -329,21 +366,36 @@ var columnsOf = map[string][]string{
 // A message is in the table of messages once, and has a delivery, a row of
 // table_deliveries, for each subscription that has it to handle: the
 // default one (”), or each named one. Each delivery has the state of the
-// message for its subscription. Four triggers keep the two tables in step,
+// message for its subscription. Five triggers keep the tables in step,
 // whoever writes them:
 //
 //   - _fanout gives a message published a delivery for each named
 //     subscription of its queue, or for the default one when it has none.
-//   - _done deletes a message once its last delivery is deleted, unless its
-//     queue keeps messages (retain, always 0 for now), and then marks the
-//     key of a message it kept freed (key_freed).
+//   - _logged marks a message logged, and gives it its nonce, when its
+//     queue keeps messages (retain) or has no default subscription: a
+//     reader by position reads the index _log, and knows a message again
+//     by its ID and nonce. Only a queue with retain above 0 may be read by
+//     position: a queue with no default subscription and retain 0 has its
+//     messages logged, but deletes them without moving trimmed_to, as
+//     every queue that keeps none. A message of any other queue is not in
+//     _log and has nonce 0, so that it costs nothing for reading by
+//     position. A message published before its queue began to keep
+//     messages stays not logged, and its ID is not above trimmed_to, which
+//     the statement that began to keep them moved to the last ID given: a
+//     reader by position never reads it.
+//   - _done deletes a message once its last delivery is deleted, unless it
+//     is logged and its queue keeps messages and has not passed it in
+//     cleanup (trim_from), and then marks the key of a message it kept
+//     freed (key_freed). A message not logged is never kept: cleanup finds
+//     the messages it keeps in _log only.
 //   - _keyfreed puts a key marked freed in table_keys, where it is kept for
 //     keepKey from then on.
 //   - _gone deletes the deliveries of a message deleted, by whatever
-//     statement, frees its key, and notes the largest ID deleted of a queue
-//     that keeps messages (trimmed_to). Its WHEN skips it when it has none
-//     of these to do, as after the last ack of a message without a key: the
-//     DELETE of the deliveries would build a temporary B-tree for nothing.
+//     statement, frees its key, and notes the largest ID deleted of a
+//     logged message of a queue that keeps messages (trimmed_to). Its WHEN
+//     skips it when it has none of these to do, as after the last ack of a
+//     message without a key: the DELETE of the deliveries would build a
+//     temporary B-tree for nothing.
 //
 // _gone deletes deliveries, which fires _done, whose DELETE of the message
 // then finds it gone: the triggers nest two deep. The writes of the triggers
@@ -352,7 +404,10 @@ var columnsOf = map[string][]string{
 //
 // The indexes:
 //
-//   - _log finds the messages of a queue by ID.
+//   - _log finds the logged messages of a queue by ID. A statement that
+//     walks the messages of a queue by ID reads it, with logged in its
+//     WHERE, only on a queue whose messages are logged: on another, it would
+//     read the whole table.
 //   - _key finds a message with a key that no subscription has handled yet,
 //     for Publish to know whether the key is taken in the queue.
 //   - _due finds the deliveries of a subscription by state and run_at:
@@ -365,11 +420,11 @@ var columnsOf = map[string][]string{
 //   - _freed finds the keys of a queue by when they were freed, for cleanup
 //     to delete those kept long enough.
 func schema(table string) (stmts []string, names map[string][]string) {
-	d, s, k, qs := table+"_deliveries", table+"_subs", table+"_keys", table+"_queues"
+	d, s, k, qs, mk := table+"_deliveries", table+"_subs", table+"_keys", table+"_queues", table+"_marks"
 	names = map[string][]string{
-		"table":   {table, d, s, k, qs},
+		"table":   {table, d, s, k, qs, mk},
 		"index":   {table + "_log", table + "_key", table + "_due", table + "_dead", table + "_freed"},
-		"trigger": {table + "_fanout", table + "_done", table + "_gone", table + "_keyfreed"},
+		"trigger": {table + "_fanout", table + "_logged", table + "_done", table + "_gone", table + "_keyfreed"},
 	}
 	stmts = []string{
 		`CREATE TABLE IF NOT EXISTS main.` + table + ` (
@@ -379,7 +434,8 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			key_freed    INTEGER NOT NULL DEFAULT 0,
 			published_at INTEGER NOT NULL,
 			run_at       INTEGER NOT NULL,
-			nonce        INTEGER NOT NULL DEFAULT (random()),
+			nonce        INTEGER NOT NULL DEFAULT 0,
+			logged       INTEGER NOT NULL DEFAULT 0,
 			body         BLOB    NOT NULL
 		) STRICT`,
 		`CREATE TABLE IF NOT EXISTS main.` + d + ` (
@@ -417,9 +473,13 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			trimmed_to INTEGER NOT NULL DEFAULT 0,
 			trim_from  INTEGER NOT NULL DEFAULT 0
 		) STRICT, WITHOUT ROWID`,
+		`CREATE TABLE IF NOT EXISTS main.` + mk + ` (
+			at  INTEGER NOT NULL PRIMARY KEY,
+			seq INTEGER NOT NULL
+		) STRICT`,
 		// The tables first: setUp checks their columns before it adds the
 		// rest.
-		`CREATE INDEX IF NOT EXISTS main.` + table + `_log ON ` + table + `(queue, id)`,
+		`CREATE INDEX IF NOT EXISTS main.` + table + `_log ON ` + table + `(queue, id) WHERE logged`,
 		`CREATE INDEX IF NOT EXISTS main.` + table + `_key ON ` + table + `(queue, dedup_key) WHERE dedup_key IS NOT NULL AND key_freed = 0`,
 		`CREATE INDEX IF NOT EXISTS main.` + table + `_due ON ` + d + `(queue, sub, state, run_at)`,
 		`CREATE INDEX IF NOT EXISTS main.` + table + `_dead ON ` + d + `(queue, sub, dead_at) WHERE dead_at IS NOT NULL`,
@@ -433,10 +493,14 @@ func schema(table string) (stmts []string, names map[string][]string) {
 				SELECT '' WHERE NOT EXISTS (SELECT 1 FROM ` + s + ` WHERE queue = NEW.queue)
 					AND NOT EXISTS (SELECT 1 FROM ` + qs + ` WHERE queue = NEW.queue AND no_default));
 		END`,
+		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_logged AFTER INSERT ON ` + table + `
+		WHEN EXISTS (SELECT 1 FROM ` + qs + ` WHERE queue = NEW.queue AND (retain > 0 OR no_default)) BEGIN
+			UPDATE ` + table + ` SET logged = 1, nonce = random() WHERE id = NEW.id;
+		END`,
 		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_done AFTER DELETE ON ` + d + `
 		WHEN NOT EXISTS (SELECT 1 FROM ` + d + ` WHERE msg = OLD.msg) BEGIN
-			DELETE FROM ` + table + ` WHERE id = OLD.msg AND NOT EXISTS (
-				SELECT 1 FROM ` + qs + ` WHERE queue = OLD.queue AND retain > 0 AND OLD.msg >= trim_from);
+			DELETE FROM ` + table + ` WHERE id = OLD.msg AND NOT (logged AND EXISTS (
+				SELECT 1 FROM ` + qs + ` WHERE queue = OLD.queue AND retain > 0 AND OLD.msg >= trim_from));
 			UPDATE ` + table + ` SET key_freed = 1 WHERE id = OLD.msg AND dedup_key IS NOT NULL AND key_freed = 0;
 		END`,
 		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_keyfreed AFTER UPDATE OF key_freed ON ` + table + `
@@ -446,12 +510,12 @@ func schema(table string) (stmts []string, names map[string][]string) {
 		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_gone AFTER DELETE ON ` + table + `
 		WHEN EXISTS (SELECT 1 FROM ` + d + ` WHERE msg = OLD.id)
 			OR OLD.dedup_key IS NOT NULL AND OLD.key_freed = 0
-			OR EXISTS (SELECT 1 FROM ` + qs + ` WHERE queue = OLD.queue AND retain > 0 AND trimmed_to < OLD.id) BEGIN
+			OR OLD.logged AND EXISTS (SELECT 1 FROM ` + qs + ` WHERE queue = OLD.queue AND retain > 0 AND trimmed_to < OLD.id) BEGIN
 			DELETE FROM ` + d + ` WHERE msg = OLD.id;
 			INSERT OR REPLACE INTO ` + k + ` (queue, dedup_key, freed_at)
 				SELECT OLD.queue, OLD.dedup_key, ` + nowMS + ` WHERE OLD.dedup_key IS NOT NULL AND OLD.key_freed = 0;
 			UPDATE ` + qs + ` SET trimmed_to = OLD.id
-				WHERE queue = OLD.queue AND retain > 0 AND trimmed_to < OLD.id;
+				WHERE OLD.logged AND queue = OLD.queue AND retain > 0 AND trimmed_to < OLD.id;
 		END`,
 	}
 	return stmts, names
@@ -552,6 +616,37 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to)
 		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0))
 		ON CONFLICT DO NOTHING`, q.name, table)
+	return err
+}
+
+// setRetain sets how long the queue keeps its messages once handled, d,
+// in milliseconds rounded up. Its messages are logged from the next
+// publish on (the trigger _logged). As it begins to keep them, the same
+// statement moves trimmed_to to the largest ID the table of messages ever
+// gave, as if every message up to it were deleted: those are not logged,
+// and a reader by position, which reads from trimmed_to on, must never
+// take one that is missing from _log for a gap. Also when the queue has no
+// default subscription, so that its messages are logged already: while it
+// kept none, it deleted them without moving trimmed_to. trim_from stays:
+// _done keeps no message that is not logged, and cleanup finds the logged
+// ones from trim_from on, as those a queue kept before Retain(0), which a
+// trim_from moved past them would leave for ever.
+// table is the name of the table of messages.
+func (q *Queue) setRetain(ctx context.Context, table string, d time.Duration) error {
+	ms := d.Milliseconds()
+	if time.Duration(ms)*time.Millisecond < d {
+		ms++
+	}
+	// Read first: most New find it set, and need not wait for the write
+	// lock.
+	var have int64
+	if err := q.db.QueryRowContext(ctx, `SELECT retain FROM `+q.queues+` WHERE queue = ?1`, q.name).Scan(&have); err != nil || have == ms {
+		return err
+	}
+	_, err := q.db.ExecContext(ctx, `UPDATE `+q.queues+` SET retain = ?2,
+		trimmed_to = CASE WHEN retain > 0 OR ?2 = 0 THEN trimmed_to
+			ELSE max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?3 COLLATE NOCASE), 0)) END
+		WHERE queue = ?1 AND retain <> ?2`, q.name, ms, table)
 	return err
 }
 

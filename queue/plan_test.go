@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -323,9 +324,14 @@ func TestTriggerScans(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	subscribe(t, q, "a", "b", "c")
 	other := newQueue(t, db, "other")
+	kept := newQueue(t, db, "kept")
+	if _, err := db.Exec(`UPDATE ` + defaultTable + `_queues SET retain = 60000 WHERE queue = 'kept'`); err != nil {
+		t.Fatal(err)
+	}
 	for i := range 200 {
 		publish(t, q, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))
 		publish(t, other, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))
+		publish(t, kept, fmt.Sprint(i), Dedup(fmt.Sprint("k", i)))
 	}
 	for _, s := range []string{
 		`CREATE TABLE probe (x)`,
@@ -342,9 +348,16 @@ func TestTriggerScans(t *testing.T) {
 	sqlite.TrackSQL(true)
 	t.Cleanup(func() { sqlite.TrackSQL(false) })
 	ids := column(t, db, `SELECT id FROM main.`+defaultTable+` WHERE queue = 'jobs' ORDER BY id LIMIT 3`)
+	keptIDs := column(t, db, `SELECT id FROM main.`+defaultTable+` WHERE queue = 'kept' ORDER BY id LIMIT 2`)
 	stmts := []string{
 		// _fanout
 		`INSERT INTO ` + defaultTable + ` (queue, run_at, body, published_at, dedup_key) VALUES ('jobs', 0, x'01', 0, 'triggers')`,
+		// _fanout and _logged
+		`INSERT INTO ` + defaultTable + ` (queue, run_at, body, published_at, dedup_key) VALUES ('kept', 0, x'01', 0, 'triggers')`,
+		// _done keeps a logged message of a queue that keeps them
+		`DELETE FROM ` + deliveries + ` WHERE msg = ` + keptIDs[0],
+		// _gone notes the ID of a logged message deleted
+		`DELETE FROM main.` + defaultTable + ` WHERE id = ` + keptIDs[1],
 		// _done, with deliveries left
 		`DELETE FROM ` + deliveries + ` WHERE msg = ` + ids[0] + ` AND sub = 'a'`,
 		// _done for the last delivery, and _gone for its message
@@ -375,5 +388,50 @@ func TestTriggerScans(t *testing.T) {
 	}
 	if n := count(t, db, `SELECT count(*) FROM `+deliveries+` WHERE msg IN (`+strings.Join(ids, ", ")+`)`); n != 2 {
 		t.Fatalf("%d deliveries of the three messages left, want b's and c's of the first", n)
+	}
+}
+
+// The cleanup of the messages a queue keeps reads the logged messages of
+// the queue by _log, from where the last round ended or around a mark: a
+// message of a queue that keeps messages is logged. The marks are read by
+// time.
+func TestTrimPlans(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs", Retain(time.Minute))
+	s := q.trimSQL()
+	stmts := []stmt{
+		{"logged", s.logged, []any{"jobs", 1}},
+		{"anchor", s.anchor, []any{"jobs", 10}},
+		{"bound", s.bound, []any{"jobs", 1, 10, 5}},
+		{"delete", s.delete, []any{"jobs", 1, 10}},
+	}
+	// sqlite_sequence has a row for each table with AUTOINCREMENT, and no
+	// index: New reads it so too.
+	for _, c := range []stmt{{"state", s.state, []any{"jobs", defaultTable}}, {"mark", s.mark, []any{defaultTable}}} {
+		for _, step := range plan(t, q, c.query, c.args...) {
+			if strings.HasPrefix(step, "SCAN main.") && step != "SCAN main.sqlite_sequence" {
+				t.Errorf("%s: %s", c.name, step)
+			}
+		}
+	}
+	noScans(t, q, append(stmts,
+		stmt{"prune", s.prune, nil},
+		stmt{"horizon", s.horizon, []any{1000}},
+		stmt{"now", s.now, []any{"jobs"}},
+		stmt{"trim", s.trim, []any{"jobs", 5}},
+	))
+	for _, c := range stmts {
+		p := strings.Join(plan(t, q, c.query, c.args...), "\n")
+		if !strings.Contains(p, "INDEX "+defaultTable+"_log (queue=? AND id") {
+			t.Errorf("%s does not read the messages by %s_log:\n%s", c.name, defaultTable, p)
+		}
+		if strings.Contains(p, "TEMP B-TREE") {
+			t.Errorf("%s sorts:\n%s", c.name, p)
+		}
+	}
+	for _, c := range []stmt{{"prune", s.prune, nil}, {"horizon", s.horizon, []any{1000}}} {
+		if p := strings.Join(plan(t, q, c.query, c.args...), "\n"); !strings.Contains(p, "INTEGER PRIMARY KEY (rowid<?)") || strings.Contains(p, "TEMP B-TREE") {
+			t.Errorf("%s does not read the marks by time:\n%s", c.name, p)
+		}
 	}
 }
