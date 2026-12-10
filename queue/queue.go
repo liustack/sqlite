@@ -169,10 +169,29 @@ type config struct {
 	lim   limits
 	// watch, given by package watcher, makes the queue one of its own.
 	watch *queuewatch.Config
+	// retain, when given, is how long the queue keeps its messages once
+	// handled.
+	retain *time.Duration
 }
 
 // Option is an option of New.
 type Option func(*config)
+
+// Retain keeps each message of the queue in the database once every
+// subscription of the queue handled it, until d passed from when it was
+// committed: a message a long transaction published is kept from when
+// the transaction committed. The cleanup of the queue then deletes it, in
+// the first round after d passed, but keeps the newest of the messages it
+// may delete until a newer one may be deleted too. A message is kept
+// whatever its subscriptions did with it: handled, or deleted while dead.
+// Its key is free once no subscription has it to handle, as in any queue.
+//
+// The setting is in the database, for every process: New without Retain
+// leaves it as it is, Retain(0) stops keeping messages, and the cleanup
+// then deletes those kept. When processes give a queue different values,
+// the last New sets it. d is kept to the millisecond, rounded up. A queue
+// keeps no message by default.
+func Retain(d time.Duration) Option { return func(c *config) { c.retain = &d } }
 
 // Table names the table the queue keeps its messages in: letters, digits
 // and underscores. The queue also keeps tables of that name with
@@ -200,6 +219,9 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	case !validTable(c.table):
 		return nil, fmt.Errorf("queue: table %q: want letters, digits and underscores, not starting with a digit or with sqlite_", c.table)
 	}
+	if c.retain != nil && *c.retain < 0 {
+		return nil, fmt.Errorf("queue: Retain(%v): want 0 or more", *c.retain)
+	}
 	if c.watch != nil {
 		watchLimits(&c.lim, c.watch)
 	}
@@ -215,6 +237,11 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	}
 	if err := q.addQueue(ctx, c.table); err != nil {
 		return nil, err
+	}
+	if c.retain != nil {
+		if err := q.setRetain(ctx, c.table, *c.retain); err != nil {
+			return nil, err
+		}
 	}
 	var ms int64
 	if err := db.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&ms); err != nil {
@@ -572,6 +599,37 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to)
 		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0))
 		ON CONFLICT DO NOTHING`, q.name, table)
+	return err
+}
+
+// setRetain sets how long the queue keeps its messages once handled, d,
+// in milliseconds rounded up. Its messages are logged from the next
+// publish on (the trigger _logged). As it begins to keep them, the same
+// statement moves trimmed_to to the largest ID the table of messages ever
+// gave, as if every message up to it were deleted: those are not logged,
+// and a reader by position, which reads from trimmed_to on, must never
+// take one that is missing from _log for a gap. Also when the queue has no
+// default subscription, so that its messages are logged already: while it
+// kept none, it deleted them without moving trimmed_to. trim_from stays:
+// _done keeps no message that is not logged, and cleanup finds the logged
+// ones from trim_from on, as those a queue kept before Retain(0), which a
+// trim_from moved past them would leave for ever.
+// table is the name of the table of messages.
+func (q *Queue) setRetain(ctx context.Context, table string, d time.Duration) error {
+	ms := d.Milliseconds()
+	if time.Duration(ms)*time.Millisecond < d {
+		ms++
+	}
+	// Read first: most New find it set, and need not wait for the write
+	// lock.
+	var have int64
+	if err := q.db.QueryRowContext(ctx, `SELECT retain FROM `+q.queues+` WHERE queue = ?1`, q.name).Scan(&have); err != nil || have == ms {
+		return err
+	}
+	_, err := q.db.ExecContext(ctx, `UPDATE `+q.queues+` SET retain = ?2,
+		trimmed_to = CASE WHEN retain > 0 OR ?2 = 0 THEN trimmed_to
+			ELSE max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?3 COLLATE NOCASE), 0)) END
+		WHERE queue = ?1 AND retain <> ?2`, q.name, ms, table)
 	return err
 }
 

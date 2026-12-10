@@ -6,8 +6,12 @@
 package queue
 
 import (
+	"context"
 	"database/sql"
+	"errors"
+	"slices"
 	"testing"
+	"time"
 )
 
 // loggedOf gives, for each message of queue, by ID, whether it is logged
@@ -78,5 +82,138 @@ func TestLogged(t *testing.T) {
 	}
 	if n := count(t, db, `SELECT count(*) FROM main.`+defaultTable+` INDEXED BY `+defaultTable+`_log WHERE logged AND queue IN ('plain', 'sys', 'kept')`); n != 6 {
 		t.Fatalf("%s_log has %d messages, want the 6 logged", defaultTable, n)
+	}
+}
+
+// queueRow gives retain, trimmed_to and trim_from of queue as the table of
+// queues has them.
+func queueRow(t *testing.T, db *sql.DB, queue string) (retain, trimmedTo, trimFrom int64) {
+	t.Helper()
+	if err := db.QueryRow(`SELECT retain, trimmed_to, trim_from FROM `+defaultTable+`_queues WHERE queue = ?`, queue).
+		Scan(&retain, &trimmedTo, &trimFrom); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+// seqOf gives the largest ID the table of messages ever gave.
+func seqOf(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+	return int64(count(t, db, `SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = ?), 0)`, defaultTable))
+}
+
+// handleAll consumes the messages of q until none is left to take.
+func handleAll(t *testing.T, q *Queue, n int) {
+	t.Helper()
+	got := make(chan struct{}, n)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- q.Consume(ctx, func(context.Context, *Message) error {
+			got <- struct{}{}
+			return nil
+		})
+	}()
+	for range n {
+		recv(t, got, "a message")
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+// Retain keeps a message after every subscription handled it, logged for
+// readers by position. A queue that does not keep messages deletes it as
+// it is handled.
+func TestRetainKeeps(t *testing.T) {
+	db := openDB(t)
+	kept := newQueue(t, db, "kept", Retain(time.Hour))
+	plain := newQueue(t, db, "plain")
+	for _, q := range []*Queue{kept, plain} {
+		publish(t, q, "a")
+		publish(t, q, "b", Dedup("k"))
+		handleAll(t, q, 2)
+		if !empty(t, q) {
+			t.Fatalf("queue %s has messages to handle", q.name)
+		}
+	}
+	if got := loggedOf(t, db, "kept"); len(got) != 2 {
+		t.Fatalf("the queue that keeps messages has %v after they were handled, want both", got)
+	}
+	if got := loggedOf(t, db, "plain"); len(got) != 0 {
+		t.Fatalf("the plain queue has %v after they were handled", got)
+	}
+	// The key of a message kept is free once it is handled, as in any queue.
+	if err := kept.Publish(t.Context(), []byte("again"), Dedup("k")); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, db, `SELECT count(*) FROM `+keysTable+` WHERE queue = 'kept' AND dedup_key = 'k'`); n != 1 {
+		t.Fatalf("the key of the message kept is not kept in %s", keysTable)
+	}
+}
+
+// Retain sets how long the queue keeps messages in the database, for every
+// process: a New without it leaves it as it is, and Retain(0) stops it.
+// Turning it on moves trimmed_to to the last ID given, in the same
+// statement: a message published before is not logged, and a reader by
+// position must never take its absence for a gap. Turning it off keeps
+// trimmed_to, and on again moves it again.
+func TestRetainSetting(t *testing.T) {
+	db := openDB(t)
+	plain := newQueue(t, db, "jobs")
+	other := newQueue(t, db, "other")
+	publish(t, plain, "before")
+	publish(t, other, "other")
+	if r, to, _ := queueRow(t, db, "jobs"); r != 0 || to != 0 {
+		t.Fatalf("a new queue: retain %d, trimmed_to %d", r, to)
+	}
+	seq := seqOf(t, db)
+	newQueue(t, db, "jobs", Retain(time.Minute))
+	if r, to, _ := queueRow(t, db, "jobs"); r != 60000 || to != seq {
+		t.Fatalf("Retain(time.Minute): retain %d, trimmed_to %d, want 60000 and %d", r, to, seq)
+	}
+	publish(t, plain, "after")
+	newQueue(t, db, "jobs")
+	if r, to, _ := queueRow(t, db, "jobs"); r != 60000 || to != seq {
+		t.Fatalf("a New without Retain changed it: retain %d, trimmed_to %d", r, to)
+	}
+	newQueue(t, db, "jobs", Retain(2*time.Minute))
+	if r, to, _ := queueRow(t, db, "jobs"); r != 120000 || to != seq {
+		t.Fatalf("another Retain: retain %d, trimmed_to %d, want 120000 and %d", r, to, seq)
+	}
+	newQueue(t, db, "jobs", Retain(0))
+	if r, to, _ := queueRow(t, db, "jobs"); r != 0 || to != seq {
+		t.Fatalf("Retain(0): retain %d, trimmed_to %d, want 0 and %d", r, to, seq)
+	}
+	publish(t, plain, "off")
+	seq = seqOf(t, db)
+	newQueue(t, db, "jobs", Retain(time.Minute))
+	if r, to, _ := queueRow(t, db, "jobs"); r != 60000 || to != seq {
+		t.Fatalf("Retain again: retain %d, trimmed_to %d, want 60000 and %d", r, to, seq)
+	}
+	// A new queue made with Retain starts at the last ID given.
+	newQueue(t, db, "fresh", Retain(time.Minute))
+	if r, to, _ := queueRow(t, db, "fresh"); r != 60000 || to != seq {
+		t.Fatalf("a new queue with Retain: retain %d, trimmed_to %d, want 60000 and %d", r, to, seq)
+	}
+	for _, d := range []time.Duration{-time.Second} {
+		if _, err := New(t.Context(), db, "jobs", Retain(d)); err == nil {
+			t.Errorf("Retain(%v) is taken", d)
+		}
+	}
+	// Kept to the millisecond, never shorter than asked.
+	newQueue(t, db, "tiny", Retain(time.Microsecond))
+	if r, _, _ := queueRow(t, db, "tiny"); r != 1 {
+		t.Fatalf("Retain(time.Microsecond): retain %d ms, want 1", r)
+	}
+	got := loggedOf(t, db, "jobs")
+	var logged []int64
+	for _, m := range got {
+		logged = append(logged, m[0])
+	}
+	slices.Sort(logged)
+	if !slices.Equal(logged, []int64{0, 0, 1}) {
+		t.Fatalf("the messages of jobs: %v, want the one published while it kept messages logged", got)
 	}
 }
