@@ -11,7 +11,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: 9c1d72ea0bd2
+translatedFrom: ae2b0a875f1e
 ---
 
 # Go 里用 SQLite 做任务队列：不用 Redis 的后台任务
@@ -344,7 +344,7 @@ err = q.Publish(ctx, order)
 ```
 
 - `q.Subscribe(ctx, name)` 在队列还没有这个订阅时建好它，并给出它的 `*queue.Subscription`。订阅存在数据库里，直到 `Unsubscribe` 才删。处理某个订阅的每个进程，都用同一个名字调 `Subscribe`，只发布消息的进程不需要订阅。`q.Subscription(ctx, name)` 给出队列已有的订阅，没有就报错：给只想看看某个订阅的工具用，这样名字写错了也不会凭空多出一个没人处理的订阅。一个队列最多 64 个命名订阅。
-- 一条消息发给它发布时队列已有的订阅。后建的订阅只收到它建好之后发布的消息，加上第一个命名订阅还没接手完的消息（见下文）。队列的订阅要在发布它们该收到的消息之前都建好。
+- 一条消息发给它发布时队列已有的订阅。后建的订阅只收到它建好之后发布的消息。队列的订阅要在发布它们该收到的消息之前都建好。
 - 消息正文只存一份。每个订阅对每条消息有一小行自己的记录，取走次数、重试、死各算各的，而且这条消息在每个订阅里 ID 相同。
 - 队列有了命名订阅以后，`q.Consume`、`q.ConsumeDead`、`q.Dead`、`q.Requeue` 和 `q.Delete` 都会报错并说明原因：要在 `*queue.Subscription` 上调。`q.Stats` 每个订阅都给。
 - `Dedup` 的 key 对整个队列算：一直占着，直到没有任何订阅还要处理这条消息。

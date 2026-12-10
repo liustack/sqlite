@@ -344,7 +344,7 @@ err = q.Publish(ctx, order)
 ```
 
 - `q.Subscribe(ctx, name)` makes the subscription if the queue does not have it, and gives its `*queue.Subscription`. The database keeps subscriptions until `Unsubscribe`. Every process that handles one calls `Subscribe` with the same name, and a process that only publishes needs none. `q.Subscription(ctx, name)` gives one the queue already has and fails when it has none: for a tool that looks at a subscription, so that a mistyped name does not make one nobody handles. A queue has at most 64 named subscriptions.
-- A message goes to the subscriptions that exist when it is published. A subscription made later gets only messages published after it, plus anything the first named subscription has not finished taking over yet (below). Make all subscriptions of a queue before you publish what they must get.
+- A message goes to the subscriptions that exist when it is published. A subscription made later gets only messages published after it. Make all subscriptions of a queue before you publish what they must get.
 - The body is stored once. Each subscription has a small row for each message, with its own takes, retries and death, and the message has the same ID in every subscription.
 - Once a queue has named subscriptions, `q.Consume`, `q.ConsumeDead`, `q.Dead`, `q.Requeue` and `q.Delete` fail and say so: call them on the `*queue.Subscription`. `q.Stats` reports each subscription.
 - A `Dedup` key counts for the whole queue: it is kept until no subscription has the message to handle.
