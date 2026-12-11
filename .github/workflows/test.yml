@@ -130,13 +130,20 @@ jobs:
       # Several packages that run their tests at once have made flushes
       # wait on Windows, also off C:. So there the packages run one at a
       # time.
-      - run: go test -count=1 ${{ runner.os == 'Windows' && '-p 1' || '' }} ./...
+      #
+      # The tests of the root package run one after the other: about 215s
+      # on a quiet linux machine with 4 cores, none over 30s. On the Intel
+      # Mac runner they took 183 to 549s beside the other packages in 49
+      # jobs, and 275 to 393s alone. A runner that is slow from the start
+      # (go vet 52s, where it takes 9 to 37s) makes them twice as long,
+      # past the 10 minutes go test gives a package unless told: 20 here.
+      - run: go test -count=1 -timeout 20m ${{ runner.os == 'Windows' && '-p 1' || '' }} ./...
         env:
           FUZZDATA: ${{ github.workspace }}/.build/fuzzdata
           FUZZDATA_REQUIRED: "1"
       # The tests of the driver again with TrackSQL on for each of them:
       # counting per SQL text changes no result (docs/sql-stats.md).
-      - run: go test -count=1 .
+      - run: go test -count=1 -timeout 20m .
         env:
           SQLITE_TEST_TRACKSQL: "1"
       - name: flush probe results
