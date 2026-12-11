@@ -69,9 +69,9 @@ func openBesideWriters(t *testing.T, params string, spin int) {
 	rec := &record{}
 	if spin == 0 {
 		// The spin goroutines stall it all the time.
-		rec.beat(t)
+		rec.Beat(t)
 	}
-	rec.io(t, filepath.Dir(path))
+	rec.IO(t, filepath.Dir(path))
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -122,12 +122,12 @@ func openBesideWriters(t *testing.T, params string, spin int) {
 		all, stretch := wroteBetween(wrote, start, end)
 		mu.Unlock()
 		if spin > 0 && opened.Sub(start) > 5*time.Second {
-			t.Fatalf("connection %d took %v to open: %d writes of the writers returned meanwhile\n%s", i, opened.Sub(start), n, rec.during(start, opened))
+			t.Fatalf("connection %d took %v to open: %d writes of the writers returned meanwhile\n%s", i, opened.Sub(start), n, rec.During(start, opened))
 		}
 		if spin == 0 && end.Sub(start) > 2*time.Second {
 			// Writers that stopped too were held up by something else:
 			// a stretch with no write as long as the wait.
-			t.Fatalf("connection %d took %v to open and write: %d writes of the writers returned meanwhile, and the longest stretch with none was %v\n%s", i, end.Sub(start), all, stretch, rec.during(start, end))
+			t.Fatalf("connection %d took %v to open and write: %d writes of the writers returned meanwhile, and the longest stretch with none was %v\n%s", i, end.Sub(start), all, stretch, rec.During(start, end))
 		}
 	}
 }

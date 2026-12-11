@@ -13,12 +13,16 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/testrecord"
 	"github.com/liustack/sqlite/queue"
 )
 
@@ -114,19 +118,68 @@ func TestCommitOrNothing(t *testing.T) {
 // and those that fail beside them none: when the driver merges them into
 // one transaction (group commit), a statement that fails is rolled back
 // alone, its change with it.
+//
+// A write may get database is locked only from a disk too slow for the
+// writes, a case the docs give (docs/database-is-locked.md, When it can
+// still come): it waits for the write lock of the process while the writer
+// that holds it commits, and fails once the sync of that commit took the
+// busy timeout. Its row is not written, so it has no change. The test lets
+// such a write pass only when the record shows it: it waited the busy
+// timeout, and the files were in a call that took over 5ms, a sync mostly,
+// for all of that time less 200 ms at most.
 func TestConcurrentWrites(t *testing.T) {
-	db, _ := openDB(t)
+	db, path := openDB(t)
 	q := watch(t, db, "orders")
+	var busyMS int64
+	if err := db.QueryRow(`PRAGMA busy_timeout`).Scan(&busyMS); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.Duration(busyMS) * time.Millisecond
+	if timeout < time.Second {
+		t.Fatalf("busy timeout %v: the rule below for database is locked needs one far longer than 200ms", timeout)
+	}
+	// What happened, for a write that got database is locked: calls on the
+	// files that took over 5ms, the times the process did not run, the
+	// pauses of the collector, and the writes that took over 100ms.
+	var rec testrecord.Record
+	rec.IO(t, filepath.Dir(path))
+	rec.Beat(t)
+	type lockedCall struct{ from, to time.Time }
+	var mu sync.Mutex
+	var locked []lockedCall
+	// exec runs a write, and reports whether it got database is locked.
+	exec := func(query string, args ...any) (bool, error) {
+		from := time.Now()
+		_, err := db.Exec(query, args...)
+		to := time.Now()
+		if to.Sub(from) > 100*time.Millisecond {
+			rec.Add(from, to, "a write took %s: %v", testrecord.MS(to.Sub(from)), err)
+		}
+		if e := (*sqlite.Error)(nil); errors.As(err, &e) && e.Code() == sqlite.BUSY {
+			mu.Lock()
+			locked = append(locked, lockedCall{from, to})
+			mu.Unlock()
+			return true, err
+		}
+		return false, err
+	}
+	begin, before := time.Now(), fileStats(t, path)
+	var wrote atomic.Int64
 	var wg sync.WaitGroup
 	for g := range 16 {
 		wg.Go(func() {
 			for i := range 50 {
-				if _, err := db.Exec(`INSERT INTO orders (id, status) VALUES (?, 'new')`, g*1000+i); err != nil {
+				busy, err := exec(`INSERT INTO orders (id, status) VALUES (?, 'new')`, g*1000+i)
+				if busy {
+					continue // judged below, from the record
+				}
+				if err != nil {
 					t.Error(err)
 					return
 				}
+				wrote.Add(1)
 				// The row is there: this one fails after it wrote the first.
-				if _, err := db.Exec(`INSERT INTO orders (id, status) VALUES (?, 'dup'), (?, 'dup')`, g*1000+i+500, g*1000+i); err == nil {
+				if _, err := exec(`INSERT INTO orders (id, status) VALUES (?, 'dup'), (?, 'dup')`, g*1000+i+500, g*1000+i); err == nil {
 					t.Error("a second row with one id")
 					return
 				}
@@ -134,14 +187,36 @@ func TestConcurrentWrites(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if n := pending(t, db, "orders"); n != 800 {
-		t.Fatalf("%d changes for 800 rows", n)
+	if len(locked) > 0 {
+		rec.Pauses(begin)
+		after := fileStats(t, path)
+		stats := fmt.Sprintf("The writes took %v: %d commits taking %v, %d checkpoints taking %v, %d waits for the write lock taking %v",
+			time.Since(begin), after.Writes.Commits-before.Writes.Commits, after.Writes.CommitTime-before.Writes.CommitTime,
+			after.WAL.Checkpoints-before.WAL.Checkpoints, after.WAL.CheckpointTime-before.WAL.CheckpointTime,
+			after.Writes.LockWaits-before.Writes.LockWaits, after.Writes.LockWaitTime-before.Writes.LockWaitTime)
+		var slowDisk []lockedCall
+		for _, l := range locked {
+			d := l.to.Sub(l.from)
+			if d >= timeout && d-rec.IODuring(l.from, l.to) <= 200*time.Millisecond {
+				slowDisk = append(slowDisk, l)
+				continue
+			}
+			t.Fatalf("a write got database is locked after %v, begun %v after the writes began. Calls on the files over 5ms ran for %v of that time. %s. What happened while it waited, from when it began:\n%s",
+				d, l.from.Sub(begin), rec.IODuring(l.from, l.to), stats, rec.During(l.from, l.to))
+		}
+		l := slowDisk[0]
+		t.Logf("%d writes got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, and calls on the files took all of that time less 200 ms at most. %s. The first began %v after the writes began, and while it waited:\n%s",
+			len(slowDisk), timeout, stats, l.from.Sub(begin), rec.During(l.from, l.to))
+	}
+	want := int(wrote.Load())
+	if n := pending(t, db, "orders"); n != want {
+		t.Fatalf("%d changes for %d rows", n, want)
 	}
 	r := start(t, q, nil, queue.Workers(8))
-	got := ids(t, r.wait(t, 800))
+	got := ids(t, r.wait(t, want))
 	slices.Sort(got)
-	if len(slices.Compact(got)) != 800 {
-		t.Fatalf("%d rows among the changes, want 800", len(slices.Compact(got)))
+	if len(slices.Compact(got)) != want {
+		t.Fatalf("%d rows among the changes, want %d", len(slices.Compact(got)), want)
 	}
 }
 

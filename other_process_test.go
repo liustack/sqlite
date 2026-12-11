@@ -203,8 +203,8 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	defer here.stop()
 	disk := watchDisk(t, filepath.Dir(path))
 	rec := &record{}
-	rec.beat(t)
-	rec.io(t, filepath.Dir(path))
+	rec.Beat(t)
+	rec.IO(t, filepath.Dir(path))
 	here.recordTo(rec)
 	busy := recordBusy(t, db, 64, rec)
 
@@ -223,7 +223,7 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 				failed = append(failed, out)
 			}
 			e := time.Now()
-			rec.addRun(s, e, "transactions of the other process")
+			rec.AddRun(s, e, "transactions of the other process")
 			if e.Sub(s) > slowest {
 				slowest, slowFrom = e.Sub(s), s
 			}
@@ -232,13 +232,13 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 		s := time.Now()
 		time.Sleep(250 * time.Millisecond)
 		e := time.Now()
-		rec.add(s, e, "the test slept 250ms, the other process wrote nothing")
+		rec.Add(s, e, "the test slept 250ms, the other process wrote nothing")
 		slept = max(slept, e.Sub(s))
 	}
 	took := time.Since(start)
 	w.end(t)
 	busy.end()
-	rec.pauses(start)
+	rec.Pauses(start)
 	var theirs checkpointCount
 	if _, err := fmt.Sscanf(p.do(peerCheckpoints), "%d|%d", &theirs.n, &theirs.longest); err != nil {
 		t.Fatalf("the checkpoints of the other process: %v", err)
@@ -266,7 +266,7 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	}
 	if slowest > theirLimit {
 		t.Errorf("a write of the other process took %v, begun %v after its steps began. What happened while it ran, from when it began:\n%s",
-			slowest, slowFrom.Sub(start), rec.during(slowFrom, slowFrom.Add(slowest)))
+			slowest, slowFrom.Sub(start), rec.During(slowFrom, slowFrom.Add(slowest)))
 	}
 	// A write that got database is locked passes when it waited the busy
 	// timeout for the write lock of the process, which the writer that
@@ -275,22 +275,22 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	var slowDisk []lockedCall
 	for _, l := range w.locks {
 		d := l.to.Sub(l.from)
-		if l.queued && d >= timeout && d-rec.ioDuring(l.from, l.to) <= 200*time.Millisecond {
+		if l.queued && d >= timeout && d-rec.IODuring(l.from, l.to) <= 200*time.Millisecond {
 			slowDisk = append(slowDisk, l)
 			continue
 		}
 		t.Errorf("a write of this process got database is locked after %v, begun %v after the steps of the other process began. It waited for the write lock of the process: %v. Calls on the files over 5ms ran for %v of that time. What happened while it waited:\n%s",
-			d, l.from.Sub(start), l.queued, rec.ioDuring(l.from, l.to), rec.during(l.from, l.to))
+			d, l.from.Sub(start), l.queued, rec.IODuring(l.from, l.to), rec.During(l.from, l.to))
 		break
 	}
 	if len(slowDisk) > 0 {
 		l := slowDisk[0]
 		t.Logf("%d writes of this process got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, for the write lock of the process, and calls on the files kept the writer that held it for all of that time less 200 ms at most. The first began %v after the steps of the other process began, and while it waited:\n%s",
-			len(slowDisk), timeout, l.from.Sub(start), rec.during(l.from, l.to))
+			len(slowDisk), timeout, l.from.Sub(start), rec.During(l.from, l.to))
 	}
 	if d := time.Duration(w.slowest.Load()); d > ourLimit {
 		t.Errorf("a write of this process took %v, begun %v after the steps of the other process began. What happened while it ran, from when it began:\n%s",
-			d, w.slowFrom.Sub(start), rec.during(w.slowFrom, w.slowFrom.Add(d)))
+			d, w.slowFrom.Sub(start), rec.During(w.slowFrom, w.slowFrom.Add(d)))
 	}
 }
 
@@ -415,7 +415,7 @@ func (w *checkpointWatch) now() checkpointCount {
 		w.seen.longest = max(w.seen.longest, d-w.d)
 		if w.rec != nil {
 			at := time.Now()
-			w.rec.add(at.Add(-(d - w.d)), at, "%d checkpoint(s) of this process, ended by then", n-w.n)
+			w.rec.Add(at.Add(-(d - w.d)), at, "%d checkpoint(s) of this process, ended by then", n-w.n)
 		}
 	}
 	w.n, w.d = n, d
