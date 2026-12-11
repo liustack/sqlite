@@ -11,7 +11,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: ae2b0a875f1e
+translatedFrom: 8d0c302aac3d
 ---
 
 # Go 里用 SQLite 做任务队列：不用 Redis 的后台任务
@@ -210,9 +210,9 @@ func notify(ctx context.Context, m *queue.Message) error {
 
 | Workers | 不用 `Prefetch` | `Prefetch(10)` | `Prefetch(100)` | `Prefetch(1000)` |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 840 | 4,426 | 22,696 | 33,522 |
-| 16 | 6,099 | 9,344 | 27,488 | 38,616 |
-| 64 | 19,425 | 20,691 | 31,895 | 38,192 |
+| 1 | 822 | 4,090 | 18,928 | 31,055 |
+| 16 | 5,266 | 7,852 | 21,327 | 31,196 |
+| 64 | 15,645 | 16,472 | 26,430 | 30,644 |
 
 代价是：
 
