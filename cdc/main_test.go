@@ -327,3 +327,19 @@ func kept(t *testing.T, db *sql.DB, table string) int {
 func itoa(i int) string { return strconv.Itoa(i) }
 
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
+
+// fileStats is what sqlite.Stats tells of the file at path.
+func fileStats(t *testing.T, path string) sqlite.FileStats {
+	t.Helper()
+	want, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range sqlite.Stats().Files {
+		if got, err := filepath.EvalSymlinks(f.Path); err == nil && got == want {
+			return f
+		}
+	}
+	t.Fatalf("sqlite.Stats has no file %s", path)
+	return sqlite.FileStats{}
+}
