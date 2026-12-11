@@ -10,9 +10,15 @@ package queue
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"runtime/metrics"
+	"runtime/pprof"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,14 +70,41 @@ func TestIdleCPU(t *testing.T) {
 		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
 	waitRounds()
+	// The seconds measured again run under the CPU profiler, which tells
+	// a failure where the process ran.
+	var profiles []string
 	for n := 1; ; n++ {
 		runtime.GC()
+		var prof *os.File
+		if n > 1 {
+			var err error
+			if prof, err = os.Create(filepath.Join(t.TempDir(), "cpu.pprof")); err != nil {
+				t.Fatal(err)
+			}
+			// A sample each millisecond: at the 100 a second of
+			// StartCPUProfile, the few tens of milliseconds to explain
+			// would give a handful. StartCPUProfile warns that it keeps
+			// this rate.
+			runtime.SetCPUProfileRate(1000)
+			if err := pprof.StartCPUProfile(prof); err != nil {
+				t.Fatal(err)
+			}
+		}
 		mu.Lock()
 		counting, steps = true, nil
 		mu.Unlock()
+		rt := readIdle(t)
 		used, start := cpuTime(t), time.Now()
 		time.Sleep(time.Second)
 		used, wall := cpuTime(t)-used, time.Since(start)
+		split := rt.during(readIdle(t))
+		if prof != nil {
+			pprof.StopCPUProfile()
+			if err := prof.Close(); err != nil {
+				t.Fatal(err)
+			}
+			profiles = append(profiles, prof.Name())
+		}
 		mu.Lock()
 		counting = false
 		did := steps
@@ -93,13 +126,13 @@ func TestIdleCPU(t *testing.T) {
 				looks = -1
 			}
 		}
-		t.Logf("%v of CPU in %v. The Consume: %s", used, wall, strings.Join(what, ", "))
+		t.Logf("%v of CPU in %v. The process: %s. The Consume: %s", used, wall, split, strings.Join(what, ", "))
 		if used <= wall/50 {
 			break
 		}
 		msg := fmt.Sprintf("an idle Consume used %v of CPU in %v, want less than 2%%", used, wall)
 		if looks < 0 || looks > 2 || ran > wall/50 || n == 3 {
-			t.Fatal(msg)
+			t.Fatal(msg + profileTop(t, profiles))
 		}
 		t.Logf("%s: the Consume only looked for messages, for %v in all, and the rest is other code of the process: measured again", msg, ran)
 	}
@@ -108,4 +141,69 @@ func TestIdleCPU(t *testing.T) {
 	if b := recv(t, handled, "a message is handled after"); b != "after" {
 		t.Fatalf("handled %q", b)
 	}
+}
+
+// idleRuntime is what the Go runtime and the system tell of the process
+// apart from the Consume: the CPU of the process in user and system mode,
+// how long its threads waited for a CPU, and the free memory of the heap the runtime holds and has not given back
+// to the system. Its background scavenger gives that back, at up to 1% of
+// GOMAXPROCS, with a call to the system for each piece.
+type idleRuntime struct {
+	user, sys time.Duration
+	wait      time.Duration // the threads of the process waited for a CPU, -1 if not known
+	free      int64         // free memory of the heap not given back, bytes
+	released  int64         // memory of the heap given back, bytes
+}
+
+func readIdle(t *testing.T) idleRuntime {
+	t.Helper()
+	s := []metrics.Sample{{Name: "/memory/classes/heap/free:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
+	metrics.Read(s)
+	var u syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
+		t.Fatal(err)
+	}
+	wait, err := procstat.Wait()
+	if err != nil {
+		wait = -1
+	}
+	return idleRuntime{
+		wait:     wait,
+		user:     time.Duration(u.Utime.Nano()),
+		sys:      time.Duration(u.Stime.Nano()),
+		free:     int64(s[0].Value.Uint64()),
+		released: int64(s[1].Value.Uint64()),
+	}
+}
+
+// during says what changed from a to b.
+func (a idleRuntime) during(b idleRuntime) string {
+	wait := "not known"
+	if a.wait >= 0 && b.wait >= 0 {
+		wait = (b.wait - a.wait).String()
+	}
+	return fmt.Sprintf("user %v, system %v, its threads waited for a CPU %s, free heap not given back %d KiB at the start and %d KiB at the end, heap given back %d KiB",
+		b.user-a.user, b.sys-a.sys, wait, a.free>>10, b.free>>10, (b.released-a.released)>>10)
+}
+
+// profileTop gives the functions the CPU profiles at paths found running
+// most, as go tool pprof lists them, for the message of a failure.
+func profileTop(t *testing.T, paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Sprintf(". No CPU profile listed: %v", err)
+	}
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		return fmt.Sprintf(". The CPU profiles of the seconds measured again are %s, and no go command to list them: %v", strings.Join(paths, ", "), err)
+	}
+	cmd := exec.CommandContext(t.Context(), gobin, append([]string{"tool", "pprof", "-top", "-nodecount=30", exe}, paths...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Sprintf(". The CPU profiles of the seconds measured again are %s, go tool pprof failed: %v: %s", strings.Join(paths, ", "), err, out)
+	}
+	return fmt.Sprintf(". Where the process ran in the seconds measured again (go tool pprof -top):\n%s", out)
 }
