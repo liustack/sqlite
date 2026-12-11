@@ -201,3 +201,15 @@ The changes are messages of a queue named `cdc:<table in lower case>` in the que
 Each change is one more message written in the transaction of the write, with one small row for each subscription: a statement that writes many rows of a watched table writes as many messages again. The database holds each change, about the size of the columns it carries, until every subscription has handled it, and for at least 10 minutes. The body is stored once however many subscriptions there are.
 
 Writes to a watched table are merged by [group commit](group-commit.md) as other writes are.
+
+Measured with `BenchmarkWrite` and `BenchmarkDelivery` in `cdc/`, on a Google Cloud VM with 4 AMD EPYC 7B13 cores, where a disk sync takes 0.45 ms. The database had `synchronous=FULL`, the table had five columns, the queue had one subscription, and each call inserted one row. Each number is the middle of 3 runs of 3 seconds ([raw output](../bench/published/cdc/linux-amd64.txt)).
+
+| Rows written a second | No `Watch` | `Watch`, nothing consumes | `Watch`, one `Consume` running |
+| --- | ---: | ---: | ---: |
+| 1 goroutine | 1,650 | 1,694 | 828 |
+| 64 goroutines | 48,154 | 27,031 | 24,551 |
+
+- **One goroutine pays nothing for the change itself.** It is written in the same commit as the row, so a watched table with nobody consuming writes as fast as an unwatched one.
+- **A `Consume` that keeps up halves that.** When writes come one at a time, each row also costs the consumer one more commit to take the change and record the result.
+- **With 64 goroutines, a watched table takes about 44% fewer rows a second.** The rows are still committed together, about 30 to a commit as without `Watch`, but each row now writes its change too. A running `Consume` takes about 9% more off.
+- **A `Follow` in the same process gets a change 0.09 ms after the insert returns,** the middle of more than 4,000 inserts made one at a time, and 99 of 100 within 0.14 ms. Counted from the start of the insert, which includes the disk sync of its commit, it is 0.67 ms and 1.6 ms.
