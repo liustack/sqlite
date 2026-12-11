@@ -91,6 +91,7 @@ func TestIdleCPU(t *testing.T) {
 		// CPU it could use: it waits in sleep, and runs each other step on
 		// one goroutine.
 		var looks int
+		other := false // a step other than looking and sleeping
 		var ran time.Duration
 		var what []string
 		for _, s := range did {
@@ -101,7 +102,7 @@ func TestIdleCPU(t *testing.T) {
 				ran += s.d
 			case "sleep", "deadline":
 			default:
-				looks = -1
+				other = true
 			}
 		}
 		t.Logf("%v of CPU in %v. The process: %s. The Consume: %s", used, wall, rt.during(after), strings.Join(what, ", "))
@@ -109,7 +110,7 @@ func TestIdleCPU(t *testing.T) {
 			break
 		}
 		msg := fmt.Sprintf("an idle Consume used %v of CPU in %v, want less than 2%%", used, wall)
-		if looks < 0 || looks > 2 || ran > wall/50 {
+		if other || looks > 2 || ran > wall/50 {
 			t.Fatal(msg + profileSecond(t))
 		}
 		user, started := after.user-rt.user, after.created-rt.created
