@@ -1,362 +1,362 @@
-start 2026-12-03T09:35:21Z 4 cores, liustack/sqlite 2b60467, 10 rounds
+start 2026-12-11T01:15:38Z 4 cores, liustack/sqlite 36b54bb, 10 rounds
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2649	   1189524 ns/op	       840.7 msg/s
-BenchmarkConsume/workers=16-4        	   19846	    167258 ns/op	      5979 msg/s
-BenchmarkConsume/workers=64-4        	   70249	     50631 ns/op	     19751 msg/s
+BenchmarkConsume/workers=1-4         	    2860	   1215991 ns/op	       822.4 msg/s
+BenchmarkConsume/workers=16-4        	   19879	    182754 ns/op	      5472 msg/s
+BenchmarkConsume/workers=64-4        	   53444	     62064 ns/op	     16113 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   14918	    223655 ns/op	      4471 msg/s
-BenchmarkConsume/workers=16-4        	   30690	    107018 ns/op	      9344 msg/s
-BenchmarkConsume/workers=64-4        	   72417	     48775 ns/op	     20502 msg/s
+BenchmarkConsume/workers=1-4         	   13435	    241558 ns/op	      4140 msg/s
+BenchmarkConsume/workers=16-4        	   27972	    127350 ns/op	      7852 msg/s
+BenchmarkConsume/workers=64-4        	   54795	     58093 ns/op	     17214 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   80869	     42342 ns/op	     23617 msg/s
-BenchmarkConsume/workers=16-4        	   99441	     36380 ns/op	     27488 msg/s
-BenchmarkConsume/workers=64-4        	  119080	     31251 ns/op	     31999 msg/s
+BenchmarkConsume/workers=1-4         	   60856	     52326 ns/op	     19111 msg/s
+BenchmarkConsume/workers=16-4        	   65539	     46889 ns/op	     21327 msg/s
+BenchmarkConsume/workers=64-4        	   93933	     37192 ns/op	     26888 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  124020	     29263 ns/op	     34173 msg/s
-BenchmarkConsume/workers=16-4        	  138196	     25726 ns/op	     38872 msg/s
-BenchmarkConsume/workers=64-4        	  114612	     26287 ns/op	     38041 msg/s
+BenchmarkConsume/workers=1-4         	  112404	     32201 ns/op	     31055 msg/s
+BenchmarkConsume/workers=16-4        	   98877	     32055 ns/op	     31196 msg/s
+BenchmarkConsume/workers=64-4        	   93663	     32060 ns/op	     31191 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2793	   1137789 ns/op	       878.9 msg/s
-BenchmarkConsume/workers=16-4        	   20743	    163339 ns/op	      6122 msg/s
-BenchmarkConsume/workers=64-4        	   69302	     52301 ns/op	     19120 msg/s
+BenchmarkConsume/workers=1-4         	    2721	   1205214 ns/op	       829.7 msg/s
+BenchmarkConsume/workers=16-4        	   17296	    185916 ns/op	      5379 msg/s
+BenchmarkConsume/workers=64-4        	   51876	     62507 ns/op	     15998 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   14040	    229495 ns/op	      4357 msg/s
-BenchmarkConsume/workers=16-4        	   30084	    109718 ns/op	      9114 msg/s
-BenchmarkConsume/workers=64-4        	   75955	     48273 ns/op	     20715 msg/s
+BenchmarkConsume/workers=1-4         	   13812	    248954 ns/op	      4017 msg/s
+BenchmarkConsume/workers=16-4        	   28630	    119637 ns/op	      8359 msg/s
+BenchmarkConsume/workers=64-4        	   53355	     62048 ns/op	     16117 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   82122	     43297 ns/op	     23096 msg/s
-BenchmarkConsume/workers=16-4        	   95930	     35749 ns/op	     27973 msg/s
-BenchmarkConsume/workers=64-4        	  111276	     29837 ns/op	     33516 msg/s
+BenchmarkConsume/workers=1-4         	   61724	     51851 ns/op	     19286 msg/s
+BenchmarkConsume/workers=16-4        	   65326	     46189 ns/op	     21650 msg/s
+BenchmarkConsume/workers=64-4        	   97078	     37290 ns/op	     26817 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  122710	     29430 ns/op	     33979 msg/s
-BenchmarkConsume/workers=16-4        	  141891	     25725 ns/op	     38872 msg/s
-BenchmarkConsume/workers=64-4        	  117536	     25722 ns/op	     38878 msg/s
+BenchmarkConsume/workers=1-4         	  110293	     31896 ns/op	     31352 msg/s
+BenchmarkConsume/workers=16-4        	  112027	     31451 ns/op	     31796 msg/s
+BenchmarkConsume/workers=64-4        	  113122	     32685 ns/op	     30595 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2767	   1182370 ns/op	       845.8 msg/s
-BenchmarkConsume/workers=16-4        	   20611	    157758 ns/op	      6339 msg/s
-BenchmarkConsume/workers=64-4        	   57753	     52848 ns/op	     18922 msg/s
+BenchmarkConsume/workers=1-4         	    2742	   1202312 ns/op	       831.7 msg/s
+BenchmarkConsume/workers=16-4        	   15601	    201838 ns/op	      4954 msg/s
+BenchmarkConsume/workers=64-4        	   49644	     66288 ns/op	     15086 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   14246	    225948 ns/op	      4426 msg/s
-BenchmarkConsume/workers=16-4        	   30422	    109927 ns/op	      9097 msg/s
-BenchmarkConsume/workers=64-4        	   72968	     48329 ns/op	     20691 msg/s
+BenchmarkConsume/workers=1-4         	   13029	    244512 ns/op	      4090 msg/s
+BenchmarkConsume/workers=16-4        	   23958	    131832 ns/op	      7585 msg/s
+BenchmarkConsume/workers=64-4        	   52332	     60983 ns/op	     16398 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   78898	     42604 ns/op	     23472 msg/s
-BenchmarkConsume/workers=16-4        	   94933	     35884 ns/op	     27868 msg/s
-BenchmarkConsume/workers=64-4        	  119073	     29929 ns/op	     33412 msg/s
+BenchmarkConsume/workers=1-4         	   61220	     52831 ns/op	     18928 msg/s
+BenchmarkConsume/workers=16-4        	   80311	     48115 ns/op	     20783 msg/s
+BenchmarkConsume/workers=64-4        	   92780	     38676 ns/op	     25856 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  121744	     28998 ns/op	     34485 msg/s
-BenchmarkConsume/workers=16-4        	  115808	     26548 ns/op	     37667 msg/s
-BenchmarkConsume/workers=64-4        	  138160	     26001 ns/op	     38460 msg/s
+BenchmarkConsume/workers=1-4         	  107421	     33073 ns/op	     30236 msg/s
+BenchmarkConsume/workers=16-4        	   96044	     32798 ns/op	     30490 msg/s
+BenchmarkConsume/workers=64-4        	   91016	     33204 ns/op	     30117 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2767	   1173634 ns/op	       852.1 msg/s
-BenchmarkConsume/workers=16-4        	   20571	    161175 ns/op	      6204 msg/s
-BenchmarkConsume/workers=64-4        	   58911	     51769 ns/op	     19317 msg/s
+BenchmarkConsume/workers=1-4         	    2557	   1256400 ns/op	       795.9 msg/s
+BenchmarkConsume/workers=16-4        	   16251	    198014 ns/op	      5050 msg/s
+BenchmarkConsume/workers=64-4        	   51159	     63770 ns/op	     15681 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   14071	    222284 ns/op	      4499 msg/s
-BenchmarkConsume/workers=16-4        	   30888	    106896 ns/op	      9355 msg/s
-BenchmarkConsume/workers=64-4        	   77464	     47608 ns/op	     21005 msg/s
+BenchmarkConsume/workers=1-4         	   13540	    241934 ns/op	      4133 msg/s
+BenchmarkConsume/workers=16-4        	   26023	    126852 ns/op	      7883 msg/s
+BenchmarkConsume/workers=64-4        	   56551	     60352 ns/op	     16570 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   67880	     46013 ns/op	     21733 msg/s
-BenchmarkConsume/workers=16-4        	  100440	     36095 ns/op	     27705 msg/s
-BenchmarkConsume/workers=64-4        	  112117	     32582 ns/op	     30692 msg/s
+BenchmarkConsume/workers=1-4         	   57418	     52842 ns/op	     18924 msg/s
+BenchmarkConsume/workers=16-4        	   77161	     44884 ns/op	     22280 msg/s
+BenchmarkConsume/workers=64-4        	   90536	     39222 ns/op	     25496 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  120393	     29932 ns/op	     33409 msg/s
-BenchmarkConsume/workers=16-4        	  141080	     26141 ns/op	     38254 msg/s
-BenchmarkConsume/workers=64-4        	  113085	     26609 ns/op	     37582 msg/s
+BenchmarkConsume/workers=1-4         	  108339	     32035 ns/op	     31215 msg/s
+BenchmarkConsume/workers=16-4        	   95133	     32449 ns/op	     30817 msg/s
+BenchmarkConsume/workers=64-4        	   96106	     32633 ns/op	     30644 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2610	   1209339 ns/op	       826.9 msg/s
-BenchmarkConsume/workers=16-4        	   19524	    166039 ns/op	      6023 msg/s
-BenchmarkConsume/workers=64-4        	   68533	     51618 ns/op	     19373 msg/s
+BenchmarkConsume/workers=1-4         	    2755	   1156303 ns/op	       864.8 msg/s
+BenchmarkConsume/workers=16-4        	   17076	    184694 ns/op	      5414 msg/s
+BenchmarkConsume/workers=64-4        	   52690	     67216 ns/op	     14878 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   13828	    223810 ns/op	      4468 msg/s
-BenchmarkConsume/workers=16-4        	   31015	    107987 ns/op	      9260 msg/s
-BenchmarkConsume/workers=64-4        	   72594	     48287 ns/op	     20710 msg/s
+BenchmarkConsume/workers=1-4         	   13518	    265362 ns/op	      3768 msg/s
+BenchmarkConsume/workers=16-4        	   24916	    128415 ns/op	      7787 msg/s
+BenchmarkConsume/workers=64-4        	   52930	     60708 ns/op	     16472 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   84541	     45180 ns/op	     22134 msg/s
-BenchmarkConsume/workers=16-4        	   95604	     36594 ns/op	     27327 msg/s
-BenchmarkConsume/workers=64-4        	  117009	     31613 ns/op	     31632 msg/s
+BenchmarkConsume/workers=1-4         	   68462	     52410 ns/op	     19080 msg/s
+BenchmarkConsume/workers=16-4        	   64029	     48685 ns/op	     20540 msg/s
+BenchmarkConsume/workers=64-4        	   93031	     37065 ns/op	     26979 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  120948	     30006 ns/op	     33327 msg/s
-BenchmarkConsume/workers=16-4        	  135685	     25896 ns/op	     38616 msg/s
-BenchmarkConsume/workers=64-4        	  137691	     25663 ns/op	     38967 msg/s
+BenchmarkConsume/workers=1-4         	  111922	     31808 ns/op	     31438 msg/s
+BenchmarkConsume/workers=16-4        	   97237	     31590 ns/op	     31655 msg/s
+BenchmarkConsume/workers=64-4        	   99469	     32023 ns/op	     31228 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2688	   1174321 ns/op	       851.6 msg/s
-BenchmarkConsume/workers=16-4        	   19200	    160629 ns/op	      6226 msg/s
-BenchmarkConsume/workers=64-4        	   67791	     51214 ns/op	     19526 msg/s
+BenchmarkConsume/workers=1-4         	    2758	   1234611 ns/op	       810.0 msg/s
+BenchmarkConsume/workers=16-4        	   16164	    188315 ns/op	      5310 msg/s
+BenchmarkConsume/workers=64-4        	   51460	     65395 ns/op	     15292 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   14516	    228560 ns/op	      4375 msg/s
-BenchmarkConsume/workers=16-4        	   31112	    105923 ns/op	      9441 msg/s
-BenchmarkConsume/workers=64-4        	   76852	     48081 ns/op	     20798 msg/s
+BenchmarkConsume/workers=1-4         	   13777	    253636 ns/op	      3943 msg/s
+BenchmarkConsume/workers=16-4        	   28166	    133813 ns/op	      7473 msg/s
+BenchmarkConsume/workers=64-4        	   59936	     64694 ns/op	     15457 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   70274	     44062 ns/op	     22696 msg/s
-BenchmarkConsume/workers=16-4        	   94498	     35925 ns/op	     27836 msg/s
-BenchmarkConsume/workers=64-4        	  118342	     31923 ns/op	     31325 msg/s
+BenchmarkConsume/workers=1-4         	   59094	     53524 ns/op	     18683 msg/s
+BenchmarkConsume/workers=16-4        	   66943	     48415 ns/op	     20655 msg/s
+BenchmarkConsume/workers=64-4        	   97040	     37721 ns/op	     26510 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  123759	     29208 ns/op	     34237 msg/s
-BenchmarkConsume/workers=16-4        	  136269	     25788 ns/op	     38778 msg/s
-BenchmarkConsume/workers=64-4        	  135638	     26349 ns/op	     37952 msg/s
+BenchmarkConsume/workers=1-4         	  107644	     32919 ns/op	     30378 msg/s
+BenchmarkConsume/workers=16-4        	   94862	     32291 ns/op	     30968 msg/s
+BenchmarkConsume/workers=64-4        	   92666	     33523 ns/op	     29830 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2364	   1339028 ns/op	       746.8 msg/s
-BenchmarkConsume/workers=16-4        	   18127	    180521 ns/op	      5540 msg/s
-BenchmarkConsume/workers=64-4        	   67684	     51093 ns/op	     19572 msg/s
+BenchmarkConsume/workers=1-4         	    2650	   1222389 ns/op	       818.1 msg/s
+BenchmarkConsume/workers=16-4        	   18585	    189913 ns/op	      5266 msg/s
+BenchmarkConsume/workers=64-4        	   55726	     67620 ns/op	     14789 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   13682	    230111 ns/op	      4346 msg/s
-BenchmarkConsume/workers=16-4        	   31894	    108032 ns/op	      9257 msg/s
-BenchmarkConsume/workers=64-4        	   76273	     45779 ns/op	     21844 msg/s
+BenchmarkConsume/workers=1-4         	   13426	    257069 ns/op	      3890 msg/s
+BenchmarkConsume/workers=16-4        	   29809	    123380 ns/op	      8105 msg/s
+BenchmarkConsume/workers=64-4        	   56782	     61833 ns/op	     16172 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   83311	     44542 ns/op	     22451 msg/s
-BenchmarkConsume/workers=16-4        	   99673	     37923 ns/op	     26369 msg/s
-BenchmarkConsume/workers=64-4        	  117747	     31353 ns/op	     31895 msg/s
+BenchmarkConsume/workers=1-4         	   58269	     54194 ns/op	     18452 msg/s
+BenchmarkConsume/workers=16-4        	   73694	     47544 ns/op	     21033 msg/s
+BenchmarkConsume/workers=64-4        	   91567	     38532 ns/op	     25952 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  122430	     29875 ns/op	     33473 msg/s
-BenchmarkConsume/workers=16-4        	  138840	     25117 ns/op	     39814 msg/s
-BenchmarkConsume/workers=64-4        	  115312	     26183 ns/op	     38192 msg/s
+BenchmarkConsume/workers=1-4         	  108602	     33145 ns/op	     30171 msg/s
+BenchmarkConsume/workers=16-4        	  111531	     31972 ns/op	     31277 msg/s
+BenchmarkConsume/workers=64-4        	  110084	     32450 ns/op	     30817 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2692	   1240033 ns/op	       806.4 msg/s
-BenchmarkConsume/workers=16-4        	   19478	    163969 ns/op	      6099 msg/s
-BenchmarkConsume/workers=64-4        	   58912	     51480 ns/op	     19425 msg/s
+BenchmarkConsume/workers=1-4         	    2660	   1251096 ns/op	       799.3 msg/s
+BenchmarkConsume/workers=16-4        	   16336	    209371 ns/op	      4776 msg/s
+BenchmarkConsume/workers=64-4        	   55983	     63439 ns/op	     15763 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   14005	    224708 ns/op	      4450 msg/s
-BenchmarkConsume/workers=16-4        	   31203	    103301 ns/op	      9680 msg/s
-BenchmarkConsume/workers=64-4        	   76786	     49419 ns/op	     20235 msg/s
+BenchmarkConsume/workers=1-4         	   14055	    231620 ns/op	      4317 msg/s
+BenchmarkConsume/workers=16-4        	   26331	    115511 ns/op	      8657 msg/s
+BenchmarkConsume/workers=64-4        	   53767	     60280 ns/op	     16589 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   82647	     42501 ns/op	     23529 msg/s
-BenchmarkConsume/workers=16-4        	   98214	     36310 ns/op	     27541 msg/s
-BenchmarkConsume/workers=64-4        	  120420	     31690 ns/op	     31556 msg/s
+BenchmarkConsume/workers=1-4         	   58963	     54173 ns/op	     18459 msg/s
+BenchmarkConsume/workers=16-4        	   77821	     45811 ns/op	     21829 msg/s
+BenchmarkConsume/workers=64-4        	   94686	     37755 ns/op	     26486 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  122505	     29831 ns/op	     33522 msg/s
-BenchmarkConsume/workers=16-4        	  133460	     26594 ns/op	     37603 msg/s
-BenchmarkConsume/workers=64-4        	  136956	     26137 ns/op	     38260 msg/s
+BenchmarkConsume/workers=1-4         	  111860	     32162 ns/op	     31093 msg/s
+BenchmarkConsume/workers=16-4        	   97912	     31314 ns/op	     31934 msg/s
+BenchmarkConsume/workers=64-4        	   94322	     32398 ns/op	     30866 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2754	   1206864 ns/op	       828.6 msg/s
-BenchmarkConsume/workers=16-4        	   19411	    167453 ns/op	      5972 msg/s
-BenchmarkConsume/workers=64-4        	   69348	     50291 ns/op	     19884 msg/s
+BenchmarkConsume/workers=1-4         	    2719	   1193416 ns/op	       837.9 msg/s
+BenchmarkConsume/workers=16-4        	   19098	    187768 ns/op	      5326 msg/s
+BenchmarkConsume/workers=64-4        	   51259	     62126 ns/op	     16096 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   14474	    233901 ns/op	      4275 msg/s
-BenchmarkConsume/workers=16-4        	   30662	    105961 ns/op	      9437 msg/s
-BenchmarkConsume/workers=64-4        	   72402	     50183 ns/op	     19927 msg/s
+BenchmarkConsume/workers=1-4         	   13666	    242138 ns/op	      4130 msg/s
+BenchmarkConsume/workers=16-4        	   26246	    130100 ns/op	      7686 msg/s
+BenchmarkConsume/workers=64-4        	   57297	     60299 ns/op	     16584 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   81334	     42986 ns/op	     23264 msg/s
-BenchmarkConsume/workers=16-4        	  100010	     37858 ns/op	     26414 msg/s
-BenchmarkConsume/workers=64-4        	  108513	     30703 ns/op	     32570 msg/s
+BenchmarkConsume/workers=1-4         	   60003	     50776 ns/op	     19694 msg/s
+BenchmarkConsume/workers=16-4        	   82102	     44556 ns/op	     22443 msg/s
+BenchmarkConsume/workers=64-4        	   95383	     37884 ns/op	     26396 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  120600	     29203 ns/op	     34243 msg/s
-BenchmarkConsume/workers=16-4        	  140340	     24911 ns/op	     40142 msg/s
-BenchmarkConsume/workers=64-4        	  140287	     25448 ns/op	     39296 msg/s
+BenchmarkConsume/workers=1-4         	  114862	     31870 ns/op	     31378 msg/s
+BenchmarkConsume/workers=16-4        	   99205	     32104 ns/op	     31149 msg/s
+BenchmarkConsume/workers=64-4        	  110965	     32194 ns/op	     31062 msg/s
 PASS
 == prefetch=0
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	    2893	   1163387 ns/op	       859.6 msg/s
-BenchmarkConsume/workers=16-4        	   20506	    159373 ns/op	      6275 msg/s
-BenchmarkConsume/workers=64-4        	   60674	     51066 ns/op	     19582 msg/s
+BenchmarkConsume/workers=1-4         	    2808	   1194015 ns/op	       837.5 msg/s
+BenchmarkConsume/workers=16-4        	   18474	    196682 ns/op	      5084 msg/s
+BenchmarkConsume/workers=64-4        	   53194	     63919 ns/op	     15645 msg/s
 PASS
 == prefetch=10
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   14480	    224699 ns/op	      4450 msg/s
-BenchmarkConsume/workers=16-4        	   30828	    106969 ns/op	      9348 msg/s
-BenchmarkConsume/workers=64-4        	   59450	     50568 ns/op	     19776 msg/s
+BenchmarkConsume/workers=1-4         	   13190	    238909 ns/op	      4186 msg/s
+BenchmarkConsume/workers=16-4        	   29876	    122314 ns/op	      8176 msg/s
+BenchmarkConsume/workers=64-4        	   54541	     57649 ns/op	     17346 msg/s
 PASS
 == prefetch=100
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	   86090	     44435 ns/op	     22505 msg/s
-BenchmarkConsume/workers=16-4        	   98436	     36467 ns/op	     27422 msg/s
-BenchmarkConsume/workers=64-4        	  117316	     30591 ns/op	     32689 msg/s
+BenchmarkConsume/workers=1-4         	   63691	     50756 ns/op	     19702 msg/s
+BenchmarkConsume/workers=16-4        	   65265	     46798 ns/op	     21369 msg/s
+BenchmarkConsume/workers=64-4        	   90334	     37835 ns/op	     26430 msg/s
 PASS
 == prefetch=1000
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/queue
 cpu: AMD EPYC 7B13
-BenchmarkConsume/workers=1-4         	  101844	     30196 ns/op	     33117 msg/s
-BenchmarkConsume/workers=16-4        	  136521	     26629 ns/op	     37553 msg/s
-BenchmarkConsume/workers=64-4        	  138189	     26628 ns/op	     37555 msg/s
+BenchmarkConsume/workers=1-4         	  108453	     32782 ns/op	     30504 msg/s
+BenchmarkConsume/workers=16-4        	   94717	     31810 ns/op	     31436 msg/s
+BenchmarkConsume/workers=64-4        	  112153	     32895 ns/op	     30399 msg/s
 PASS
-end 2026-12-03T09:49:01Z
+end 2026-12-11T01:27:55Z

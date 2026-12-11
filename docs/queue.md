@@ -209,9 +209,9 @@ Messages a second to drain a backlog whose handler does nothing (`BenchmarkConsu
 
 | Workers | Without `Prefetch` | `Prefetch(10)` | `Prefetch(100)` | `Prefetch(1000)` |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 840 | 4,426 | 22,696 | 33,522 |
-| 16 | 6,099 | 9,344 | 27,488 | 38,616 |
-| 64 | 19,425 | 20,691 | 31,895 | 38,192 |
+| 1 | 822 | 4,090 | 18,928 | 31,055 |
+| 16 | 5,266 | 7,852 | 21,327 | 31,196 |
+| 64 | 15,645 | 16,472 | 26,430 | 30,644 |
 
 What it costs:
 

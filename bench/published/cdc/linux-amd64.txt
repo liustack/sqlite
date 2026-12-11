@@ -1,0 +1,27 @@
+start 2026-12-11 4 cores, AMD EPYC 7B13, liustack/sqlite 36b54bb (go test -bench . -benchtime 3s -count 3 ./cdc), synchronous=FULL
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/cdc
+cpu: AMD EPYC 7B13
+BenchmarkWrite/plain/goroutines=1-4         	    5722	    606075 ns/op	         1.000 commits/write	      1650 writes/s
+BenchmarkWrite/plain/goroutines=1-4         	    5742	    604169 ns/op	         1.000 commits/write	      1655 writes/s
+BenchmarkWrite/plain/goroutines=1-4         	    4740	    653446 ns/op	         1.000 commits/write	      1530 writes/s
+BenchmarkWrite/plain/goroutines=64-4        	  154260	     20997 ns/op	         0.03089 commits/write	     47627 writes/s
+BenchmarkWrite/plain/goroutines=64-4        	  162225	     20335 ns/op	         0.03073 commits/write	     49176 writes/s
+BenchmarkWrite/plain/goroutines=64-4        	  151557	     20767 ns/op	         0.03069 commits/write	     48154 writes/s
+BenchmarkWrite/watch/goroutines=1-4         	    5785	    597355 ns/op	         1.000 commits/write	      1674 writes/s
+BenchmarkWrite/watch/goroutines=1-4         	    5854	    587229 ns/op	         1.000 commits/write	      1703 writes/s
+BenchmarkWrite/watch/goroutines=1-4         	    5889	    590378 ns/op	         1.000 commits/write	      1694 writes/s
+BenchmarkWrite/watch/goroutines=64-4        	   83348	     36261 ns/op	         0.03082 commits/write	     27578 writes/s
+BenchmarkWrite/watch/goroutines=64-4        	   99249	     36994 ns/op	         0.03079 commits/write	     27031 writes/s
+BenchmarkWrite/watch/goroutines=64-4        	   81468	     37112 ns/op	         0.03083 commits/write	     26945 writes/s
+BenchmarkWrite/watch+consume/goroutines=1-4 	    2604	   1277832 ns/op	         1.991 commits/write	       782.7 writes/s
+BenchmarkWrite/watch+consume/goroutines=1-4 	    2547	   1186783 ns/op	         1.990 commits/write	       842.6 writes/s
+BenchmarkWrite/watch+consume/goroutines=1-4 	    2650	   1207446 ns/op	         1.991 commits/write	       828.4 writes/s
+BenchmarkWrite/watch+consume/goroutines=64-4         	   90519	     40001 ns/op	         0.03088 commits/write	     25004 writes/s
+BenchmarkWrite/watch+consume/goroutines=64-4         	   90013	     40836 ns/op	         0.03085 commits/write	     24493 writes/s
+BenchmarkWrite/watch+consume/goroutines=64-4         	   88440	     40740 ns/op	         0.03083 commits/write	     24551 writes/s
+BenchmarkDelivery-4                                  	    4350	    724418 ns/op	        90.00 return-p50-us	       149.0 return-p99-us	       668.0 start-p50-us	      1522 start-p99-us
+BenchmarkDelivery-4                                  	    4738	    730966 ns/op	        91.00 return-p50-us	       141.0 return-p99-us	       671.0 start-p50-us	      1605 start-p99-us
+BenchmarkDelivery-4                                  	    4501	    747350 ns/op	        91.00 return-p50-us	       140.0 return-p99-us	       665.0 start-p50-us	      1630 start-p99-us
+PASS
