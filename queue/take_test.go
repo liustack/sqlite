@@ -248,9 +248,8 @@ func TestSlowOnErrorKeepsHold(t *testing.T) {
 // that took over 5ms ran for all but 100ms of the 250ms before the context ended (the
 // hold less a renewal, that is from the take on). The renewal after the
 // take waits up to 50ms for its turn, and the steps around it run with no
-// call on the files. A handler started by the first take, whose hold
-// ended as it ran with the disk idle, would be cancelled with no such
-// record, and fails the test.
+// call on the files. A handler started by the first take fails the test,
+// whatever the disk did: it starts before any other take ran.
 func TestNoStartOnHoldEnding(t *testing.T) {
 	const lease, renew = 300 * time.Millisecond, 50 * time.Millisecond
 	db, b := blockingDB(t)
@@ -267,28 +266,43 @@ func TestNoStartOnHoldEnding(t *testing.T) {
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "m")
 	takingBlocks(t, db)
+	// The takes that ended since the first could go on, at the start of
+	// each handler: a handler started by that first take sees one.
+	var mu sync.Mutex
+	var released time.Time
+	var takes int
 	type call struct {
-		attempt    int
-		cause      error
-		start, end time.Time
+		attempt, takes int
+		cause          error
+		start, end     time.Time
 	}
 	calls := make(chan call, 4)
 	consume(t, q, func(ctx context.Context, m *Message) error {
 		start := time.Now()
+		mu.Lock()
+		n := takes
+		mu.Unlock()
 		select {
 		case <-ctx.Done():
 			end := time.Now()
 			rec.Add(start, end, "the handler of attempt %d, its context ended", m.Attempt)
-			calls <- call{m.Attempt, context.Cause(ctx), start, end}
+			calls <- call{m.Attempt, n, context.Cause(ctx), start, end}
 			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 			end := time.Now()
 			rec.Add(start, end, "the handler of attempt %d, to its end", m.Attempt)
-			calls <- call{m.Attempt, nil, start, end}
+			calls <- call{m.Attempt, n, nil, start, end}
 			return nil
 		}
 	}, timed(func(t *timing) { t.lease, t.renew = lease, renew }), consumeFunc(func(c *consumeConfig) {
 		c.trace = func(step string, start time.Time, d time.Duration) {
+			if step == "take" {
+				mu.Lock()
+				if !released.IsZero() {
+					takes++
+				}
+				mu.Unlock()
+			}
 			if step != "sleep" && step != "deadline" {
 				rec.Add(start, start.Add(d), "step %s of the Consume", step)
 			}
@@ -296,11 +310,16 @@ func TestNoStartOnHoldEnding(t *testing.T) {
 	}))
 	recv(t, b.in, "the take runs")
 	time.Sleep(300 * time.Millisecond) // the hold ends as the take runs
+	mu.Lock()
+	released = time.Now()
+	mu.Unlock()
 	close(b.release)
-	released := time.Now()
 	var ended []call // the runs whose contexts ended
 	for {
 		c := recv(t, calls, "the message is handled")
+		if c.takes < 2 {
+			t.Fatalf("the handler ran at attempt %d after %d takes, want none started by the take that ran as the hold ended", c.attempt, c.takes)
+		}
 		if c.attempt != len(ended)+1 {
 			t.Fatalf("the handler ran at attempt %d after %d runs, want the first take not counted", c.attempt, len(ended))
 		}
