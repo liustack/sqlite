@@ -40,6 +40,8 @@ type event struct {
 	// time between two of them.
 	n            int
 	longest, gap time.Duration
+	// io says it is a call on a file that took over 5ms (record.io).
+	io bool
 }
 
 func (r *record) add(from, to time.Time, format string, args ...any) {
@@ -99,6 +101,37 @@ func (r *record) during(from, to time.Time) string {
 		fmt.Fprintf(&b, "\t%s to %s (%s): %s", ms(e.from.Sub(from)), ms(e.to.Sub(from)), ms(e.to.Sub(e.from)), what)
 	}
 	return b.String()
+}
+
+// ioDuring is how much of the time from from to to a call on the files that
+// took over 5ms (io), such as a sync, was under way: the time the disk kept
+// the process waiting, each moment counted once however many calls ran then.
+func (r *record) ioDuring(from, to time.Time) time.Duration {
+	r.mu.Lock()
+	var in []event
+	for _, e := range r.events {
+		if e.io && e.to.After(from) && e.from.Before(to) {
+			in = append(in, e)
+		}
+	}
+	r.mu.Unlock()
+	slices.SortFunc(in, func(a, b event) int { return a.from.Compare(b.from) })
+	var d time.Duration
+	at := from // counted up to here
+	for _, e := range in {
+		if e.to.After(at) {
+			end := e.to
+			if end.After(to) {
+				end = to
+			}
+			if e.from.After(at) {
+				at = e.from
+			}
+			d += end.Sub(at)
+			at = end
+		}
+	}
+	return d
 }
 
 func ms(d time.Duration) string {
@@ -196,7 +229,9 @@ func (r *record) io(t *testing.T, dir string) {
 	names := map[vfs.Op]string{vfs.OpRead: "read", vfs.OpWrite: "write", vfs.OpSync: "sync", vfs.OpTruncate: "truncate", vfs.OpClose: "close", vfs.OpDelete: "delete", vfs.OpShmUnmap: "unmap"}
 	vfs.SetIOWatch(func(file string, op vfs.Op, start time.Time, took time.Duration) {
 		if took > 5*time.Millisecond && strings.HasPrefix(file, dir) {
-			r.add(start, start.Add(took), "%s of %s", names[op], filepath.Base(file))
+			r.mu.Lock()
+			r.events = append(r.events, event{from: start, to: start.Add(took), what: fmt.Sprintf("%s of %s", names[op], filepath.Base(file)), io: true})
+			r.mu.Unlock()
 		}
 	})
 	t.Cleanup(func() { vfs.SetIOWatch(nil) })
