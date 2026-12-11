@@ -43,6 +43,17 @@ type writers struct {
 	slowMu   sync.Mutex
 	slowFrom time.Time
 	failed   atomic.Value // the first error that is not "database is locked"
+	// locks holds the calls that got database is locked, set with slowMu
+	// held.
+	locks []lockedCall
+}
+
+// A lockedCall is a call of writers that got database is locked.
+type lockedCall struct {
+	from, to time.Time
+	// queued says it waited for the write lock of the process (errBusy),
+	// not for SQLite's.
+	queued bool
 }
 
 func startWriters(db *sql.DB, n int) *writers {
@@ -74,6 +85,9 @@ func startWriters(db *sql.DB, n int) *writers {
 					w.writes.Add(1)
 				case errors.As(err, &e) && e.Code() == BUSY:
 					w.locked.Add(1)
+					w.slowMu.Lock()
+					w.locks = append(w.locks, lockedCall{start, start.Add(time.Duration(d)), errors.Is(err, errBusy)})
+					w.slowMu.Unlock()
 				default:
 					w.failed.CompareAndSwap(nil, err)
 					return
@@ -143,10 +157,20 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 // writes at full speed, as a migration that fills a column does: steps of
 // short transactions of 2000 rows each, one after the other for 250 ms,
 // then a pause of 250 ms, for 3 s. Neither process gets database is locked,
-// and neither waits long. Before, whichever process got the lock kept it
-// from one commit to the next: a writer of the other slept as SQLite does,
-// up to 100 ms at a time, and mostly woke while the lock was held again, so
-// it waited seconds or its whole busy timeout.
+// but from a disk too slow for the writes, and neither waits long. Before,
+// whichever process got the lock kept it from one commit to the next: a
+// writer of the other slept as SQLite does, up to 100 ms at a time, and
+// mostly woke while the lock was held again, so it waited seconds or its
+// whole busy timeout.
+//
+// A disk too slow for the writes is a case the docs give
+// (docs/database-is-locked.md, When it can still come): a write of this
+// process waits for the write lock of the process while the writer that
+// holds it checkpoints, and gets database is locked once that took its
+// busy timeout. The test lets such a write pass only when the record shows
+// it: it waited its busy timeout for the lock of the process, and the files
+// were in a call that took over 5ms, a sync mostly, for all of that time
+// less 200 ms at most.
 //
 // Two processes that both write with no pause for long are not what the
 // driver is for (docs/database-is-locked.md): the WAL may then not start
@@ -166,6 +190,11 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	}
 	defer db.Close()
 	mExec(t, db, `CREATE TABLE s(x INTEGER)`)
+	var busyMS int64
+	if err := db.QueryRow(`PRAGMA busy_timeout`).Scan(&busyMS); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.Duration(busyMS) * time.Millisecond
 	mExec(t, db, `CREATE TABLE c(x INTEGER)`)
 	p := startPeerDSN(t, "driver", path, "file:"+path+"?"+normalSync)
 	p.want(`SELECT count(*) FROM c`, "0")
@@ -239,8 +268,25 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 		t.Errorf("a write of the other process took %v, begun %v after its steps began. What happened while it ran, from when it began:\n%s",
 			slowest, slowFrom.Sub(start), rec.during(slowFrom, slowFrom.Add(slowest)))
 	}
-	if n := w.locked.Load(); n > 0 {
-		t.Errorf("this process got database is locked %d times", n)
+	// A write that got database is locked passes when it waited the busy
+	// timeout for the write lock of the process, which the writer that
+	// held it spent in calls on the files that took over 5ms, for all of
+	// that time less 200 ms at most: the disk kept it out, not the driver.
+	var slowDisk []lockedCall
+	for _, l := range w.locks {
+		d := l.to.Sub(l.from)
+		if l.queued && d >= timeout && d-rec.ioDuring(l.from, l.to) <= 200*time.Millisecond {
+			slowDisk = append(slowDisk, l)
+			continue
+		}
+		t.Errorf("a write of this process got database is locked after %v, begun %v after the steps of the other process began. It waited for the write lock of the process: %v. Calls on the files over 5ms ran for %v of that time. What happened while it waited:\n%s",
+			d, l.from.Sub(start), l.queued, rec.ioDuring(l.from, l.to), rec.during(l.from, l.to))
+		break
+	}
+	if len(slowDisk) > 0 {
+		l := slowDisk[0]
+		t.Logf("%d writes of this process got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, for the write lock of the process, and calls on the files kept the writer that held it for all of that time less 200 ms at most. The first began %v after the steps of the other process began, and while it waited:\n%s",
+			len(slowDisk), timeout, l.from.Sub(start), rec.during(l.from, l.to))
 	}
 	if d := time.Duration(w.slowest.Load()); d > ourLimit {
 		t.Errorf("a write of this process took %v, begun %v after the steps of the other process began. What happened while it ran, from when it began:\n%s",
