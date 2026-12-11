@@ -244,8 +244,8 @@ func TestSlowOnErrorKeepsHold(t *testing.T) {
 // would end before the next renewal, the handler's context ends
 // (errHoldNotRenewed), as Consume says it does while the database is busy.
 // The message then comes again, the take counted. The test lets such a run
-// pass only when the record shows it: calls on the files that took over
-// 5ms ran for all but 100ms of the 250ms before the context ended (the
+// pass only when the record shows it: reads, writes and syncs of the files
+// that took over 5ms ran for all but 100ms of the 250ms before the context ended (the
 // hold less a renewal, that is from the take on). The renewal after the
 // take waits up to 50ms for its turn, and the steps around it run with no
 // call on the files. A handler started by the first take, whose hold
@@ -321,14 +321,14 @@ func TestNoStartOnHoldEnding(t *testing.T) {
 		from := c.end.Add(-(lease - renew))
 		if io := rec.IODuring(from, c.end); io < lease-renew-100*time.Millisecond {
 			rec.Pauses(released)
-			t.Fatalf("the handler ran at attempt %d, its context ended by %v %v after it started, want attempt %d run to its end. Calls on the files over 5ms ran for %v of the %v before. What happened from when the first take could go on:\n%s",
+			t.Fatalf("the handler ran at attempt %d, its context ended by %v %v after it started, want attempt %d run to its end. Reads, writes and syncs of the files over 5ms ran for %v of the %v before. What happened from when the first take could go on:\n%s",
 				c.attempt, c.cause, c.end.Sub(c.start), c.attempt, io, lease-renew, rec.During(released, time.Now()))
 		}
 	}
 	if len(ended) > 0 {
 		c := ended[0]
 		from := c.end.Add(-(lease - renew))
-		t.Logf("%d runs had their contexts ended as the disk was too slow for the hold: calls on the files over 5ms ran for %v of the %v before the first ended, and from then:\n%s",
+		t.Logf("%d runs had their contexts ended as the disk was too slow for the hold: reads, writes and syncs of the files over 5ms ran for %v of the %v before the first ended, and from then:\n%s",
 			len(ended), rec.IODuring(from, c.end), lease-renew, rec.During(from, time.Now()))
 	}
 }

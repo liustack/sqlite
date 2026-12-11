@@ -125,8 +125,8 @@ func TestCommitOrNothing(t *testing.T) {
 // that holds it commits, and fails once the sync of that commit took the
 // busy timeout. Its row is not written, so it has no change. The test lets
 // such a write pass only when the record shows it: it waited the busy
-// timeout, and the files were in a call that took over 5ms, a sync mostly,
-// for all of that time less 200 ms at most.
+// timeout, and the files were in a read, write or sync that took over 5ms,
+// a sync mostly, for all of that time less 200 ms at most.
 func TestConcurrentWrites(t *testing.T) {
 	db, path := openDB(t)
 	q := watch(t, db, "orders")
@@ -201,11 +201,11 @@ func TestConcurrentWrites(t *testing.T) {
 				slowDisk = append(slowDisk, l)
 				continue
 			}
-			t.Fatalf("a write got database is locked after %v, begun %v after the writes began. Calls on the files over 5ms ran for %v of that time. %s. What happened while it waited, from when it began:\n%s",
+			t.Fatalf("a write got database is locked after %v, begun %v after the writes began. Reads, writes and syncs of the files over 5ms ran for %v of that time. %s. What happened while it waited, from when it began:\n%s",
 				d, l.from.Sub(begin), rec.IODuring(l.from, l.to), stats, rec.During(l.from, l.to))
 		}
 		l := slowDisk[0]
-		t.Logf("%d writes got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, and calls on the files took all of that time less 200 ms at most. %s. The first began %v after the writes began, and while it waited:\n%s",
+		t.Logf("%d writes got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, and reads, writes and syncs of the files took all of that time less 200 ms at most. %s. The first began %v after the writes began, and while it waited:\n%s",
 			len(slowDisk), timeout, stats, l.from.Sub(begin), rec.During(l.from, l.to))
 	}
 	want := int(wrote.Load())
