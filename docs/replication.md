@@ -15,6 +15,12 @@ English · [简体中文](replication.zh-CN.md)
 
 The `replica` package keeps a copy of a database in S3-compatible storage (AWS S3, Cloudflare R2, MinIO and the like), a second or so behind the live file, so that a lost machine costs seconds of writes, not the database. It runs inside your program: there is no other process to deploy.
 
+## What it is for, and what it is not
+
+It is for a backup that never breaks. A restore gives back a state the database really had, from one history, and a `Sync` that returned without an error means the data is in the store. When something goes wrong, the backup must be right in the end, even if a person has to step in: a replicator that should not upload stops and says so, and nothing it wrote mixes into the history.
+
+It is not for failing over by itself or keeping a database up across machines. When a machine is lost, a person starts the program on another one and it restores the backup. The replicator never trades the backup's correctness for running without a pause or without a person. If a program must keep every write through the loss of a machine, with no manual step, it needs a distributed database, not a backup.
+
 ## Start
 
 Open the database as usual, then call `replica.Start` before anything writes to it:
