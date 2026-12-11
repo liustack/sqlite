@@ -78,6 +78,7 @@ func BenchmarkWrite(b *testing.B) {
 				}
 				var next atomic.Int64
 				var wg sync.WaitGroup
+				c0 := commits()
 				b.ResetTimer()
 				for range g {
 					wg.Go(func() {
@@ -91,6 +92,7 @@ func BenchmarkWrite(b *testing.B) {
 				}
 				wg.Wait()
 				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "writes/s")
+				b.ReportMetric(float64(commits()-c0)/float64(b.N), "commits/write")
 			})
 		}
 	}
@@ -159,4 +161,14 @@ func BenchmarkDelivery(b *testing.B) {
 	b.ReportMetric(pct(fromStart, 0.99), "start-p99-us")
 	b.ReportMetric(pct(fromReturn, 0.5), "return-p50-us")
 	b.ReportMetric(pct(fromReturn, 0.99), "return-p99-us")
+}
+
+// commits is the number of transactions the driver committed on all files
+// so far.
+func commits() int64 {
+	var n int64
+	for _, f := range sqlite.Stats().Files {
+		n += f.Writes.Commits
+	}
+	return n
 }
