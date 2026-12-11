@@ -5,7 +5,7 @@ read_when:
   - 被问到这个队列和 RabbitMQ、BullMQ、honker 或别的队列比怎么样
   - 改队列时可能动到这些数字，或者要重新发布它们
 audience: users
-translatedFrom: 63be57ce8a2e
+translatedFrom: 020bfbdd517a
 ---
 
 # 队列和 RabbitMQ、BullMQ、honker 放在一起比
@@ -16,8 +16,8 @@ translatedFrom: 63be57ce8a2e
 
 ## 先说结论
 
-- **同样安全时，这个队列和 RabbitMQ 是一个速度级别，不是处处更快：** 单条推送更多，取走大约持平，比一次拿 100 条的 RabbitMQ 消费者少。
-- **每条消息都落盘再返回时，一条一条推的话，这个队列每秒推进去的消息是 RabbitMQ quorum 队列或 BullMQ 的两到三倍。** 取出来的和 RabbitMQ 差不多，64 个 goroutine 时是 BullMQ 的两倍。
+- **同样安全时，这个队列和 RabbitMQ 是一个速度级别，不是处处更快：** 单条推送更多，取走在 1 个和 16 个 goroutine 时大约持平，64 个时更少，也比一次拿 100 条的 RabbitMQ 消费者少。
+- **每条消息都落盘再返回时，一条一条推的话，这个队列每秒推进去的消息大约是 RabbitMQ quorum 队列或 BullMQ 的两倍**（1.8 到 2.7 倍）。取出来的在 1 个和 16 个 goroutine 时和 RabbitMQ 差不多，64 个时是它的 0.8 倍，64 个 goroutine 时是 BullMQ 的 1.7 倍。
 - **BullMQ 按平常的跑法，是四家里最不安全的。** 用它的指南推荐的 Redis 设置时，Redis 崩溃可能丢掉它已经收下的任务。这个队列和 honker 在任何设置下，程序崩溃都不丢东西，RabbitMQ 的 quorum 队列也一样。见[下一节](#每种设置有多安全)。
 - **RabbitMQ 的消费者一次拿很多条时，清积压更快。** 两边每个消费者都拿着 100 条时，用 1、16、64 个消费者，RabbitMQ 清积压的速度分别是这个队列的 1.4、4.1 和 3.6 倍，而处理持续的流量，这个队列的速度分别是 RabbitMQ 的 2.2、2.0 和 1.4 倍。[`Prefetch`](queue.zh-CN.md#prefetch) 就是 `Consume` 多拿的办法。两边的代价一样：最多那么多条压在一个消费者手里，排在慢的处理函数后面，别的消费者却闲着。见[下文](#rabbitmq-平常的跑法)。
 - **RabbitMQ 和 BullMQ 能服务很多台机器上的程序。** 这个队列是一台机器上一个文件里的一张表。

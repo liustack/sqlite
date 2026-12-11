@@ -30,7 +30,7 @@ It is for Go programs that keep their data in SQLite and want to stay pure Go: o
 | `database is locked` | 256 goroutines writing for 30 s: 0 locked, mattn 269 ([how](docs/database-is-locked.md)) |
 | One writer at a time | 64 goroutines, `synchronous=FULL`: 54,149 writes/s, mattn 804 ([group commit](docs/group-commit.md)) |
 | Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and if a deploy deletes the wrong rows, a copy from just before it is one call away ([replication](docs/replication.md)) |
-| Background jobs need Redis or RabbitMQ | Every message on the disk before the call returns: 64 goroutines publish 31,785 a second, a RabbitMQ quorum queue 17,809, and take about as many as it ([queue](docs/queue-compared.md)) |
+| Background jobs need Redis or RabbitMQ | Every message on the disk before the call returns: 64 goroutines publish 31,785 a second, a RabbitMQ quorum queue 17,809, and take 15,458 against its 18,976 ([queue](docs/queue-compared.md)) |
 | cgo | No cgo, no C compiler, and reading one row by key takes 3.83 µs, mattn (cgo) 7.36 µs ([benchmarks](#benchmarks)) |
 
 Measured on linux/amd64, AMD EPYC 7B13, 4 cores. What is left is your app.
@@ -214,7 +214,7 @@ err = q.Consume(ctx, func(ctx context.Context, m *queue.Message) error {
 
 - **Published with your own write.** `q.PublishTx(ctx, tx, body)` commits the message in your transaction: the order and its email are both there, or neither is. A broker cannot do that.
 - **A crash loses nothing.** A published message is as durable as any commit. A handler that fails or panics runs again later, and after 20 tries the message is kept as dead, for `Dead` to list and `Requeue` to give back. When a process dies, the next one picks up its messages within 30 seconds.
-- **RabbitMQ's speed at the same safety, not faster everywhere.** More single publishes and about as many takes. With 100 messages held per consumer on both sides, RabbitMQ empties a backlog 1.4 to 4 times as fast, and this queue moves a steady flow about twice as fast ([compared](docs/queue-compared.md)).
+- **RabbitMQ's speed at the same safety, not faster everywhere.** More single publishes, and about as many takes with few consumers. With 100 messages held per consumer on both sides, RabbitMQ empties a backlog 1.4 to 4 times as fast, and this queue moves a steady flow 1.4 to 2.2 times as fast ([compared](docs/queue-compared.md)).
 - **One machine.** The queue is a table in one file. Programs on many machines need a broker.
 
 Subscriptions, dead messages, what the queue keeps and its limits: [A queue in the database](docs/queue.md).

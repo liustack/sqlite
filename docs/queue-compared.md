@@ -15,8 +15,8 @@ Background work has to go somewhere: into a broker, into Redis, or into a table 
 
 ## In short
 
-- **At the same safety, this queue moves messages at RabbitMQ's speed, not faster everywhere:** more single pushes, about as many takes, and fewer than a RabbitMQ consumer that holds 100 messages.
-- **With every message on disk before the call returns, this queue pushes two to three times as many messages a second, one at a time, as a RabbitMQ quorum queue or BullMQ.** It takes about as many as RabbitMQ, and with 64 goroutines twice as many as BullMQ.
+- **At the same safety, this queue moves messages at RabbitMQ's speed, not faster everywhere:** more single pushes, about as many takes with 1 and 16 goroutines and fewer with 64, and fewer than a RabbitMQ consumer that holds 100 messages.
+- **With every message on disk before the call returns, this queue pushes about two times as many messages a second, one at a time, as a RabbitMQ quorum queue or BullMQ** (1.8 to 2.7 times). It takes about as many as RabbitMQ with 1 and 16 goroutines and 0.8 times as many with 64, and 1.7 times as many as BullMQ with 64 goroutines.
 - **BullMQ, as usually run, is the least safe of the four.** With the Redis setting its guide recommends, a Redis crash can lose jobs it already accepted. At any setting, this queue and honker lose nothing when a program crashes. Neither does a RabbitMQ quorum queue. See [the next section](#how-safe-each-setting-is).
 - **RabbitMQ empties a backlog faster when its consumers hold many messages at once.** With 100 held on both sides, RabbitMQ empties it 1.4, 4.1 and 3.6 times as fast with 1, 16 and 64 consumers, and this queue moves a steady flow 2.2, 2.0 and 1.4 times as fast. [`Prefetch`](queue.md#prefetch) is how `Consume` holds them. Either way, the price is up to that many messages sitting with one consumer, behind a slow handler, while others are idle. See [below](#rabbitmq-the-way-it-is-usually-run).
 - **RabbitMQ and BullMQ serve programs on many machines.** This queue is a table in one file on one machine.
