@@ -47,16 +47,15 @@ type record struct {
 // with what Watch was last given, the names of the triggers it made, and
 // when the table was first watched. stopping is set once Unwatch dropped
 // the triggers, to the ID of the last change it deletes, and the record
-// goes once they are deleted. renamed is the JSON array of the tables the
-// triggers were found on, NULL when they were not.
+// goes once they are deleted. options also holds, under "renamed", the
+// tables the triggers were found on, when they were (dropMoved).
 const recordSQL = `CREATE TABLE IF NOT EXISTS main.` + recordTable + ` (
 	name       TEXT    NOT NULL PRIMARY KEY,
 	tbl        TEXT    NOT NULL,
 	options    TEXT    NOT NULL,
 	triggers   TEXT    NOT NULL,
 	created_at INTEGER NOT NULL,
-	stopping   INTEGER,
-	renamed    TEXT
+	stopping   INTEGER
 ) STRICT, WITHOUT ROWID`
 
 // queuesTable is the table of the queues of the table of messages, which
@@ -81,10 +80,9 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 	var opts, trigs string
 	var since int64
 	var gen sql.NullInt64
-	var renamed sql.NullString
-	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, stopping, renamed,
+	err := q.QueryRowContext(ctx, `SELECT tbl, options, triggers, created_at, stopping,
 		(SELECT gen FROM main.`+queuesTable+` WHERE queue = ?2) FROM main.`+recordTable+` WHERE name = ?1`, low, queueName(low)).
-		Scan(&r.table, &opts, &trigs, &since, &r.stopping, &renamed, &gen)
+		Scan(&r.table, &opts, &trigs, &since, &r.stopping, &gen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -97,11 +95,13 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 	if err := json.Unmarshal([]byte(trigs), &r.triggers); err != nil {
 		return nil, fmt.Errorf("cdc: the triggers of table %q in %s: %w", r.table, recordTable, err)
 	}
-	if renamed.Valid {
-		if err := json.Unmarshal([]byte(renamed.String), &r.renamed); err != nil {
-			return nil, fmt.Errorf("cdc: the tables renamed from table %q in %s: %w", r.table, recordTable, err)
-		}
+	var mark struct {
+		Renamed []string `json:"renamed"`
 	}
+	if err := json.Unmarshal([]byte(opts), &mark); err != nil {
+		return nil, fmt.Errorf("cdc: the options of table %q in %s: %w", r.table, recordTable, err)
+	}
+	r.renamed = mark.Renamed
 	r.since = time.UnixMilli(since)
 	r.gen = gen.Int64
 	return &r, nil
@@ -224,7 +224,7 @@ func dropMoved(ctx context.Context, tx *sql.Tx, moved []trigger) error {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET renamed = ?2 WHERE name = ?1`, low, string(b)); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET options = json_set(options, '$.renamed', json(?2)) WHERE name = ?1`, low, string(b)); err != nil {
 			return err
 		}
 	}
@@ -375,7 +375,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+recordTable+` (name, tbl, options, triggers, created_at)
 			VALUES (?1, ?2, ?3, ?4, `+nowMS+`)
-			ON CONFLICT (name) DO UPDATE SET tbl = ?2, options = ?3, triggers = ?4, renamed = NULL`, low, s.tbl.name, string(opts), string(names)); err != nil {
+			ON CONFLICT (name) DO UPDATE SET tbl = ?2, options = ?3, triggers = ?4`, low, s.tbl.name, string(opts), string(names)); err != nil {
 			return err
 		}
 		if s.rec == nil {
@@ -383,7 +383,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 				return err
 			}
 		}
-	} else if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET tbl = ?2, renamed = NULL WHERE name = ?1`, low, s.tbl.name); err != nil {
+	} else if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET tbl = ?2, options = json_remove(options, '$.renamed') WHERE name = ?1`, low, s.tbl.name); err != nil {
 		return err
 	}
 	return check(ctx, tx, low, s.tbl, cfg)
