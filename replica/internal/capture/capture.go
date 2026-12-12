@@ -1143,9 +1143,9 @@ func (c *Capturer) past(frames uint32, limit int64) bool {
 // stays in the WAL. Call it holding the driver's write lock of the file: no
 // frame of this process comes meanwhile, so SQLite copies them all, unless a
 // reader still uses some. A WAL found lost is left to the next step, which
-// stages a full copy. Past limit, a RESTART follows (restartWAL), with the
-// read still kept: it ends once the RESTART holds the write lock of the WAL
-// (stageLocked). Last, a new read is kept where the checkpoint left the WAL:
+// stages a full copy. Past limit, a RESTART follows (restartWAL), with a
+// read kept all along: the RESTART moves it (stageLocked, holdAlone). Last,
+// a new read is kept where the checkpoint left the WAL:
 // on a WAL copied whole it takes no reader slot (WAL_READ_LOCK(0)), so the
 // next writer can start the WAL over.
 func (c *Capturer) checkpointHeld(limit int64) error {
@@ -1244,8 +1244,12 @@ func (c *Capturer) checkpointAt(frames uint32, limit int64) error {
 // end (stageLocked), so that the frames it copies are all staged. When
 // another connection keeps the write lock longer than the RESTART waits for
 // it, SQLite checkpoints PASSIVE in its place, and the kept read, still
-// open, keeps that from copying a frame not staged. While staging stopped
-// at the limit, nothing is staged, and a full copy follows all the same.
+// open, keeps that from copying a frame not staged. The read stageLocked
+// keeps, at the end of the WAL, lets the RESTART copy every frame, and is
+// moved to one that reads the database alone before the RESTART asks to
+// start the WAL over (holdAlone): no moment is left without a kept read.
+// While staging stopped at the limit, nothing is staged, and a full copy
+// follows all the same.
 func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 	c.walTries.Add(1)
 	if err := c.ckpt.BusyTimeout(int(replhook.WALWait / time.Millisecond)); err != nil {
@@ -1268,7 +1272,12 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 		return nil
 	}
 	if staging {
-		if err := c.ckpt.OnWALWriteLock(locked); err != nil {
+		err := c.ckpt.OnWALWriteLock(locked)
+		if err == nil {
+			err = c.ckpt.OnWALRestart(c.holdAlone)
+		}
+		if err != nil {
+			c.ckpt.OnWALWriteLock(nil)
 			c.ckpt.BusyTimeout(0)
 			return err
 		}
@@ -1279,6 +1288,9 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 	}
 	if staging {
 		if e := c.ckpt.OnWALWriteLock(nil); e != nil && err == nil {
+			err = e
+		}
+		if e := c.ckpt.OnWALRestart(nil); e != nil && err == nil {
 			err = e
 		}
 	}
@@ -1299,31 +1311,69 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 
 // stageLocked stages the WAL to its end, as c.ckpt takes the write lock
 // of the WAL for a checkpoint of restartWAL: no commit comes until that
-// checkpoint ends, so it copies only frames staged. When staging fails, the
+// checkpoint ends, so it copies only frames staged. The read the WAL is
+// staged in is kept in place of the one kept before: it reads the WAL to its
+// end, so the RESTART copies every frame, and holdAlone moves it before the
+// RESTART starts the WAL over. When staging fails, the kept read goes, the
 // checkpoint goes on and copies frames not staged, and the WAL is lost: the
 // next step stages a full copy, whatever the count of commits says (it may
 // have been set back to 0 meanwhile, see keep). It runs inside the
 // checkpoint, on the goroutine that holds mu.
 func (c *Capturer) stageLocked() {
-	// The kept read kept the RESTART, until it held the write lock, from
-	// copying a commit not staged: as a PASSIVE checkpoint in its place
-	// when another connection kept that lock longer than the RESTART waits
-	// for it. Now no commit comes, nor another checkpoint: the read goes, so
-	// that the RESTART does not wait for it, and the WAL is staged to its
-	// end on a read that goes too. checkpointHeld keeps one again once the
-	// RESTART ended.
-	c.letGo()
 	if stageLockedHook != nil {
 		stageLockedHook()
 	}
 	_, err := c.capture()
-	c.letGo()
 	if err == nil && c.lost == nil {
 		err = c.syncNames()
 	}
 	if err != nil {
 		c.lose(fmt.Errorf("staging the WAL as a RESTART took its write lock failed: %w", err))
 	}
+	if c.lost != nil {
+		c.letGo()
+	}
+}
+
+// holdAlone keeps, in place of the read kept at the end of the WAL, one
+// that reads the database file alone (WAL_READ_LOCK(0)), as the RESTART of
+// restartWAL asks to start the WAL over (csqlite.Conn.OnWALRestart). SQLite
+// asks only once every frame is copied into the database, holding the write
+// lock of the WAL, so a read begun then reads the database alone, and every
+// frame was staged (stageLocked). That read does not keep the WAL from
+// starting over, which takes WAL_READ_LOCK(1) to (4), and it keeps what
+// follows the RESTART safe until the next step keeps a read of its own: no
+// checkpoint copies a frame while it lasts (copying takes WAL_READ_LOCK(0)
+// exclusive), so a commit that comes after stays in the WAL, and the WAL
+// starts over only while every frame in it was copied before, all of them
+// staged. Without it, another process could commit, checkpoint that commit
+// into the database and start the WAL over, after an index rebuilt
+// meanwhile set the count of commits back to 0, and the capturer would miss
+// the commit. When the new read does not read the database alone, it goes,
+// the read kept before stays, and the RESTART fails.
+func (c *Capturer) holdAlone() error {
+	if c.pinned || !c.started || c.full || c.lost != nil {
+		return nil
+	}
+	if c.holding {
+		// SQLite asks again after each wait for the readers.
+		if alone, err := c.hold.ReadsDatabaseAlone(); err != nil || alone {
+			return err
+		}
+	}
+	if err := beginRead(c.conn); err != nil {
+		return err
+	}
+	alone, err := c.conn.ReadsDatabaseAlone()
+	if err == nil && (!alone || !c.reached()) {
+		err = errors.New("capture: a read begun as the WAL starts over reads frames of it")
+	}
+	if err != nil {
+		c.conn.Exec("ROLLBACK")
+		return err
+	}
+	c.keep()
+	return nil
 }
 
 // syncNames makes the names of the staged files durable, which comes before
@@ -1491,7 +1541,7 @@ func (c *Capturer) reached() bool {
 // next read begins while this one is open, and ends it only once it staged
 // its WAL to its end. Each step keeps a read: one reader of the WAL more,
 // as long as the capturer runs, which a checkpoint that waits for the
-// readers (restartWAL) lets go.
+// readers (restartWAL) moves to WAL_READ_LOCK(0) (holdAlone).
 func (c *Capturer) keep() {
 	c.letGo()
 	c.conn, c.hold = c.hold, c.conn
