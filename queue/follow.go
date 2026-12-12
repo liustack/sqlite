@@ -464,9 +464,9 @@ func (r *reader) has(name string) bool {
 // A table that is not there has no position, and nothing to reset.
 //
 // It moves the largest ID the table of messages gave on by one, with no
-// message, and marks the messages of each queue deleted up to it, in one
-// transaction. A Follow that waits in the process is woken, and returns
-// ErrGap.
+// message, and marks the messages of each queue deleted up to it, with a
+// new trim_nonce, in one transaction. A Follow that waits in the process
+// is woken, and returns ErrGap.
 func ResetPositions(ctx context.Context, db *sql.DB, opts ...Option) error {
 	c := config{table: defaultTable}
 	for _, o := range opts {
@@ -499,7 +499,7 @@ func ResetPositions(ctx context.Context, db *sql.DB, opts ...Option) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE main.`+c.table+`_queues
-		SET trimmed_to = max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE), 0))`,
+		SET trimmed_to = max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE), 0)), trim_nonce = random()`,
 		c.table, queuehook.Wake{}); err != nil {
 		return err
 	}

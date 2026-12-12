@@ -525,6 +525,35 @@ func TestFollowFromDrop(t *testing.T) {
 	}
 }
 
+// A position read right after ResetPositions knows that drop: in a copy
+// restored from before, where ResetPositions ran too and moved the IDs to
+// the same place, Follow from it gives ErrGap.
+func TestFollowFromReset(t *testing.T) {
+	dir := t.TempDir()
+	db := openPath(t, filepath.Join(dir, "q.db"))
+	q := newQueue(t, db, "kept", Retain(time.Hour))
+	publish(t, newQueue(t, db, "other"), "o")
+	if _, err := db.Exec(`VACUUM INTO ?`, filepath.Join(dir, "copy.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResetPositions(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	pos := last(t, q)
+	db = openPath(t, filepath.Join(dir, "copy.db"))
+	q = newQueue(t, db, "kept")
+	if err := ResetPositions(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if now := last(t, q); now.w != pos.w || now.id != pos.id {
+		t.Fatalf("Last in the copy: %v, want the watermark and the drop of %v", now, pos)
+	}
+	publish(t, q, "b")
+	if err := followErr(t, pos, q); !errors.Is(err, ErrGap) {
+		t.Fatalf("Follow in the copy: %v, want ErrGap", err)
+	}
+}
+
 // A queue that stops keeping messages (Retain(0)) and keeps them again
 // gives ErrGap from a position read before: what was published and
 // handled meanwhile is gone, and moved no trimmed_to. While it keeps none,
