@@ -501,3 +501,26 @@ func TestRenameColumn(t *testing.T) {
 		t.Fatalf("changes of rows %v", got)
 	}
 }
+
+// The record keeps the options as Watch was given them, and the check
+// makes the triggers of a table made again from them: a column of Columns
+// that was in the primary key is carried once it is no longer.
+func TestOptionsAsGiven(t *testing.T) {
+	db, _ := openDB(t)
+	q := watch(t, db, "orders", Columns("ID"))
+	r := start(t, q, nil)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, tx, `DROP TABLE orders`)
+	mustExec(t, tx, `CREATE TABLE orders (id INTEGER, status TEXT PRIMARY KEY)`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r.waitLost(t, 1)
+	mustExec(t, db, `INSERT INTO orders VALUES (1, 'v')`)
+	if got := r.wait(t, 1); string(got[0].New) != `{"status":"v","id":1}` {
+		t.Fatalf("change after the migration: %s", got[0].New)
+	}
+}

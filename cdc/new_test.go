@@ -161,7 +161,7 @@ func TestNewWritesNothing(t *testing.T) {
 	mustExec(t, tx, `INSERT INTO orders (id) VALUES (1)`)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if _, err := Watch(ctx, db, "ORDERS", Columns("status", "id")); err != nil {
+	if _, err := Watch(ctx, db, "ORDERS", Columns("STATUS", "status")); err != nil {
 		t.Fatalf("Watch with the same options, while another holds the write lock: %v", err)
 	}
 	if _, err := Watch(ctx, db, "orders", Columns("note")); err == nil {

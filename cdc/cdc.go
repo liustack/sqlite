@@ -143,9 +143,6 @@ func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error)
 	if s.tbl == nil {
 		return nil, w.gone(s)
 	}
-	if err := cfg.resolve(s.tbl); err != nil {
-		return nil, err
-	}
 	want, err := wanted(w.low, s.tbl, &cfg)
 	if err != nil {
 		return nil, err
@@ -169,9 +166,6 @@ func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error)
 			return s.bad
 		case s.tbl == nil:
 			return errNoTable
-		}
-		if err := cfg.resolve(s.tbl); err != nil {
-			return err
 		}
 		if err := install(ctx, tx, w.low, s, &cfg, false); err != nil {
 			return err
