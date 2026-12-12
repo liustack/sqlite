@@ -363,7 +363,7 @@ var columnsOf = map[string][]string{
 	"_deliveries": {"msg", "sub", "queue", "state", "run_at", "attempt", "token", "error", "dead_at", "dead_attempt"},
 	"_subs":       {"queue", "sub", "declared_at", "inherits", "expired", "telling_until", "telling"},
 	"_keys":       {"queue", "dedup_key", "freed_at"},
-	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_from", "gen", "declared"},
+	"_queues":     {"queue", "retain", "no_default", "trimmed_to", "trim_nonce", "trim_from", "gen", "declared"},
 	"_marks":      {"at", "seq"},
 }
 
@@ -400,7 +400,8 @@ var columnsOf = map[string][]string{
 //     keepKey from then on.
 //   - _gone deletes the deliveries of a message deleted, by whatever
 //     statement, frees its key, and notes the largest ID deleted of a
-//     logged message of a queue that keeps messages (trimmed_to). Its WHEN
+//     logged message of a queue that keeps messages (trimmed_to). It gives
+//     trim_nonce a new value as it moves trimmed_to. Its WHEN
 //     skips it when it has none of these to do, as after the last ack of a
 //     message without a key: the DELETE of the deliveries would build a
 //     temporary B-tree for nothing.
@@ -487,6 +488,10 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			retain     INTEGER NOT NULL DEFAULT 0,
 			no_default INTEGER NOT NULL DEFAULT 0,
 			trimmed_to INTEGER NOT NULL DEFAULT 0,
+			-- Chosen at random each time trimmed_to moves, so that a reader
+			-- by position knows the move again, as it knows a message by
+			-- its nonce.
+			trim_nonce INTEGER NOT NULL DEFAULT 0,
 			trim_from  INTEGER NOT NULL DEFAULT 0,
 			-- For a queue of package cdc, the generation of the watch of its
 			-- table, 0 while the table is not watched.
@@ -537,7 +542,7 @@ func schema(table string) (stmts []string, names map[string][]string) {
 			DELETE FROM ` + d + ` WHERE msg = OLD.id;
 			INSERT OR REPLACE INTO ` + k + ` (queue, dedup_key, freed_at)
 				SELECT OLD.queue, OLD.dedup_key, ` + nowMS + ` WHERE OLD.dedup_key IS NOT NULL AND OLD.key_freed = 0;
-			UPDATE ` + qs + ` SET trimmed_to = OLD.id
+			UPDATE ` + qs + ` SET trimmed_to = OLD.id, trim_nonce = random()
 				WHERE OLD.logged AND queue = OLD.queue AND retain > 0 AND trimmed_to < OLD.id;
 		END`,
 	}
@@ -630,6 +635,7 @@ func checkColumns(ctx context.Context, db querier, table string, want []string) 
 // addQueue adds the row of the queue to the table of queues, unless it is
 // there. Its trimmed_to is the largest ID the table of messages ever gave
 // then: a reader by position never reads a message from before the row.
+// Its trim_nonce is chosen at random, as each time trimmed_to moves (Pos).
 // table is the name of the table of messages.
 func (q *Queue) addQueue(ctx context.Context, table string) error {
 	var there bool
@@ -637,8 +643,8 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 		return err
 	}
 	// A queue of package cdc has no default subscription.
-	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to, no_default)
-		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0), ?3)
+	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to, trim_nonce, no_default)
+		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0), random(), ?3)
 		ON CONFLICT DO NOTHING`, q.name, table, q.cdc != nil)
 	return err
 }
@@ -655,6 +661,7 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 // _done keeps no message that is not logged, and cleanup finds the logged
 // ones from trim_from on, as those a queue kept before Retain(0), which a
 // trim_from moved past them would leave for ever.
+// It gives trim_nonce a new value as it moves trimmed_to (Pos).
 // table is the name of the table of messages.
 func (q *Queue) setRetain(ctx context.Context, table string, d time.Duration) error {
 	ms := d.Milliseconds()
@@ -669,7 +676,8 @@ func (q *Queue) setRetain(ctx context.Context, table string, d time.Duration) er
 	}
 	_, err := q.db.ExecContext(ctx, `UPDATE `+q.queues+` SET retain = ?2,
 		trimmed_to = CASE WHEN retain > 0 OR ?2 = 0 THEN trimmed_to
-			ELSE max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?3 COLLATE NOCASE), 0)) END
+			ELSE max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?3 COLLATE NOCASE), 0)) END,
+		trim_nonce = CASE WHEN retain > 0 OR ?2 = 0 THEN trim_nonce ELSE random() END
 		WHERE queue = ?1 AND retain <> ?2`, q.name, ms, table)
 	return err
 }
