@@ -214,8 +214,9 @@ func updateOf(t *table, cfg *config) ([]string, error) {
 }
 
 // trigger is a trigger of the package: its name, its table and its SQL as
-// sqlite_schema has them.
-type trigger struct{ name, table, sql string }
+// sqlite_schema has them, and the name in lower case of the table it is
+// named for (tableOf).
+type trigger struct{ name, table, sql, of string }
 
 // nowMS is the time in milliseconds since 1970, in SQL that SQLite 3.38
 // runs, as the other programs that write the table may be that old.
@@ -303,7 +304,7 @@ func wanted(low string, t *table, cfg *config) (map[string]trigger, error) {
 			return nil, err
 		}
 		name := triggerName(low, op)
-		out[name] = trigger{name: name, table: t.name, sql: s}
+		out[name] = trigger{name: name, table: t.name, sql: s, of: low}
 	}
 	return out, nil
 }

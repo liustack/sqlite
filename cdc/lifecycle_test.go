@@ -217,10 +217,10 @@ func TestMigrationInSteps(t *testing.T) {
 
 // A table renamed takes its triggers with it, which would write changes of
 // it under the old name. The package drops them: Consume ends with an
-// error, and Watch of the old name says the table may have been renamed.
-// Unwatch of the old name removes what is left of it, and the table
-// watched under its new name, or a new table of the old name, are watched
-// afresh.
+// error, and Watch of the old name says the table may have been renamed,
+// until Unwatch of the old name removes what is left of it. A new table of
+// the old name made before the triggers were found, as by a migration, is
+// watched with a Missed message, and the table under its new name afresh.
 func TestRename(t *testing.T) {
 	db, _ := openDB(t)
 	q := watch(t, db, "orders")
@@ -237,8 +237,11 @@ func TestRename(t *testing.T) {
 	if n := kept(t, db, "orders"); n != 0 {
 		t.Fatalf("%d changes of archive as orders", n)
 	}
-	if _, err := Watch(t.Context(), db, "orders"); err == nil || !strings.Contains(err.Error(), "no such table") {
+	if _, err := Watch(t.Context(), db, "orders"); err == nil || !strings.Contains(err.Error(), "renamed") {
 		t.Fatalf("Watch of the old name: %v", err)
+	}
+	if err := Unwatch(t.Context(), db, "orders"); err != nil {
+		t.Fatal(err)
 	}
 
 	// Watch of the old name finds the triggers first.
@@ -263,7 +266,9 @@ func TestRename(t *testing.T) {
 	}
 	mustExec(t, db, `INSERT INTO archive (id) VALUES (2)`)
 	mustExec(t, db, `INSERT INTO orders (id) VALUES (7)`)
-	if got := ids(t, start(t, q, nil).wait(t, 1)); !slices.Equal(got, []int64{7}) {
+	r = start(t, q, nil)
+	r.waitLost(t, 1)
+	if got := ids(t, r.wait(t, 1)); !slices.Equal(got, []int64{7}) {
 		t.Fatalf("changes of rows %v", got)
 	}
 
@@ -381,5 +386,63 @@ func TestUnwatchPlan(t *testing.T) {
 	t.Log(p)
 	if strings.Contains(p, "SCAN main.") || !strings.Contains(p, "_liustack_queue_log (queue=? AND id<?)") {
 		t.Fatalf("Unwatch does not find the changes by the index of their queue:\n%s", p)
+	}
+}
+
+// A Watch of the table under its new name, or of any table, drops the
+// triggers the table took with it, which write the queue of the old name.
+// The queue of the old name still ends with the error that says the table
+// may have been renamed, and Watch of the old name says so too, until
+// Unwatch of the old name.
+func TestRenameThenWatch(t *testing.T) {
+	db, _ := openDB(t)
+	q, err := Watch(t.Context(), db, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := q.Last(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, `ALTER TABLE orders RENAME TO archive`)
+	watch(t, db, "archive")
+	if tr := triggersOf(t, db); len(tr) != 3 || tr[triggerName("orders", Insert)] != "" {
+		t.Fatalf("triggers %v", tr)
+	}
+	mustExec(t, db, `INSERT INTO archive (id) VALUES (1)`)
+	if n := kept(t, db, "orders"); n != 0 {
+		t.Fatalf("%d changes of archive as orders", n)
+	}
+	nop := func([]*queue.Message, queue.Pos) error { return nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := q.Follow(ctx, pos, nop); err == nil || !strings.Contains(err.Error(), "renamed") || !strings.Contains(err.Error(), `"archive"`) {
+		t.Fatalf("Follow of the old name: %v", err)
+	}
+	for range 2 {
+		if _, err := Watch(t.Context(), db, "orders"); err == nil || !strings.Contains(err.Error(), "renamed") {
+			t.Fatalf("Watch of the old name: %v", err)
+		}
+	}
+	if err := Unwatch(t.Context(), db, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Watch(t.Context(), db, "orders"); err == nil || !strings.Contains(err.Error(), "no such table") {
+		t.Fatalf("Watch of the old name after its Unwatch: %v", err)
+	}
+
+	// The old name is a table without a primary key now: the triggers on
+	// the table renamed go all the same, with Watch of another table.
+	mustExec(t, db, `CREATE TABLE stock (id INTEGER PRIMARY KEY)`)
+	watch(t, db, "stock")
+	mustExec(t, db, `ALTER TABLE stock RENAME TO stock_old`)
+	mustExec(t, db, `CREATE TABLE stock (name TEXT)`)
+	watch(t, db, "archive")
+	if tr := triggersOf(t, db); tr[triggerName("stock", Insert)] != "" {
+		t.Fatalf("triggers %v", tr)
+	}
+	mustExec(t, db, `INSERT INTO stock_old (id) VALUES (1)`)
+	if n := kept(t, db, "stock"); n != 0 {
+		t.Fatalf("%d changes of stock_old as stock", n)
 	}
 }
