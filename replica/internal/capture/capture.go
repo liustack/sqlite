@@ -1299,10 +1299,11 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 
 // stageLocked stages the WAL to its end, as c.ckpt takes the write lock
 // of the WAL for a checkpoint of restartWAL: no commit comes until that
-// checkpoint ends, so it copies only frames staged. A failure is noted: the
-// checkpoint goes on, and the next step finds the commits it missed (a
-// full copy follows, as before). It runs inside the checkpoint, on the
-// goroutine that holds mu.
+// checkpoint ends, so it copies only frames staged. When staging fails, the
+// checkpoint goes on and copies frames not staged, and the WAL is lost: the
+// next step stages a full copy, whatever the count of commits says (it may
+// have been set back to 0 meanwhile, see keep). It runs inside the
+// checkpoint, on the goroutine that holds mu.
 func (c *Capturer) stageLocked() {
 	// The kept read kept the RESTART, until it held the write lock, from
 	// copying a commit not staged: as a PASSIVE checkpoint in its place
@@ -1321,7 +1322,7 @@ func (c *Capturer) stageLocked() {
 		err = c.syncNames()
 	}
 	if err != nil {
-		c.note(err)
+		c.lose(fmt.Errorf("staging the WAL as a RESTART took its write lock failed: %w", err))
 	}
 }
 
