@@ -8,7 +8,7 @@ read_when:
   - 想让程序的每个进程都拿到一张表的每个改动（Follow）
   - 改 cdc/ 或 internal/queuecdc
 audience: users
-translatedFrom: 4cd9b04efe11
+translatedFrom: e9015e93edb1
 ---
 
 # 监视一张表的改动
@@ -190,7 +190,7 @@ n, err = sub.Delete(ctx, []int64{dead[1].ID})   // 不要了：删的是改动�
 - **超过 2^53 的整数**解到 `float64` 或 `any` 里会丢掉位数。解到 `int64` 里，或者用 `cdc.Values`，或者用 `json.Decoder.UseNumber`。
 - **不是合法 UTF-8 的 TEXT**，坏掉的字节会变成 U+FFFD，Go 的 JSON 就是这么解的。
 - **BLOB 写成 hex 长度翻倍。** 用 `sqlite.WithLimit` 限制了 `LENGTH` 时，一个大 BLOB 可能让改动太长，这次写入也就失败了。
-- **写这张表的别的程序需要 SQLite 3.54.0 或更新的版本。** 3.38 到 3.53 的 `json_object` 写 REAL 只保留 15 位有效数字，所以这种程序写入的改动里，REAL 可能和行里的不一样。3.38 之前没有 `json_object`，写这张表会失败。
+- **写这张表的别的程序需要 SQLite 3.38 或更新的版本，** 因为要用 `json_object`。更老的版本写这张表会失败。**写入方是 SQLite 3.54.0 或更新的版本时，改动里的 REAL 才保留全部位数。** 3.38 到 3.53 的 `json_object` 写 REAL 只保留 15 位有效数字，所以这种程序（包括 macOS 自带的 `sqlite3` 命令行）写入的改动里，REAL 可能和行里的略有不同。要精确的值就按主键读这一行。
 - **整库替换**，比如从副本恢复或者用备份 API，不为替换进来的行产生改动。
 - **和复制一起用时**，在 `replica.Start` 之后再调 `Watch`，因为 `replica.Start` 要求在它之前数据库没被写过。
 - **`Follow` 需要能写的数据库。** 它要跑清理和检查触发器，这些都要写：用 `mode=ro` 打开的数据库不能 `Follow`。

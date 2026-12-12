@@ -189,7 +189,7 @@ A table renamed with `ALTER TABLE ... RENAME TO` takes its triggers with it, whi
 - **Integers past 2^53** decoded into a `float64`, or an `any`, lose digits. Decode into an `int64`, or with `cdc.Values`, or with `json.Decoder.UseNumber`.
 - **A TEXT that is not valid UTF-8** comes with U+FFFD in place of the bad bytes, as Go's JSON decodes it.
 - **A BLOB is twice as long in hex.** With `sqlite.WithLimit` on `LENGTH`, a large BLOB can make the change, and so the write, too long.
-- **Other programs that write the table need SQLite 3.54.0 or later.** From 3.38 to 3.53, `json_object` writes a REAL with 15 significant digits, so the change of a write from such a program may hold a REAL other than the one in the row. Before 3.38 there is no `json_object`, and writes to the table fail.
+- **Other programs that write the table need SQLite 3.38 or later,** for `json_object`. Older ones fail their writes to it. **A REAL keeps every digit in a change only when the writer has SQLite 3.54.0 or later.** From 3.38 to 3.53, `json_object` writes a REAL with 15 significant digits, so the change of a write from such a program, the `sqlite3` shell of macOS among them, may hold a REAL a little other than the one in the row. Read the row by its key when the exact value matters.
 - **Replacing the whole database,** as a restore of the replica or the backup API does, gives no changes for the rows it brings.
 - **With replication,** call `Watch` after `replica.Start`, which needs the database untouched before it.
 - **`Follow` needs a writable database.** It runs cleanup and checks the triggers, which write: a database opened with `mode=ro` cannot be followed.
