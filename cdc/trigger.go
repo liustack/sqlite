@@ -204,11 +204,15 @@ const nowMS = `CAST(round((julianday('now') - 2440587.5) * 86400000.0) AS INTEGE
 
 // encode gives SQL for the value of a column of a row (ref, such as
 // NEW."id") that json_object writes as JSON: as it is, but a BLOB, which
-// json_object refuses or takes for JSON, and an infinite REAL, which it
-// writes as 9.0e+999, which is not JSON.
+// json_object refuses or takes for JSON, an infinite REAL, which it
+// writes as 9.0e+999, which is not JSON, and a TEXT, which it takes for
+// JSON when a JSON function of SQLite made it (the subtype of the value,
+// which NEW keeps): || makes a value of its own, with no subtype, in
+// every SQLite.
 func encode(ref string) string {
 	return `CASE typeof(` + ref + `) WHEN 'blob' THEN json_object('$blob', hex(` + ref + `)) ` +
 		`WHEN 'real' THEN CASE ` + ref + ` WHEN 9e999 THEN json_object('$real', 'inf') WHEN -9e999 THEN json_object('$real', '-inf') ELSE ` + ref + ` END ` +
+		`WHEN 'text' THEN ` + ref + ` || '' ` +
 		`ELSE ` + ref + ` END`
 }
 
