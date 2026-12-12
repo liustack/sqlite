@@ -811,6 +811,24 @@ func TestIOWatch(t *testing.T) {
 // close of a File and of the delete of a file, with the name of the file
 // each was done to.
 func TestIOWatchClose(t *testing.T) {
+	watchClose(t)
+}
+
+// The same with a TMPDIR spelled with a double slash and a "..", as a
+// script that builds it from a working directory may.
+func TestIOWatchCloseUncleanTmp(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A test has its folder made once, so a subtest reads TMPDIR anew.
+	t.Run("unclean", func(t *testing.T) {
+		t.Setenv("TMPDIR", base+"//x/../")
+		watchClose(t)
+	})
+}
+
+func watchClose(t *testing.T) {
 	dir := t.TempDir()
 	name := filepath.Join(dir, "watch.db")
 	f, _, rc := Open(name, mainDB)
