@@ -415,7 +415,7 @@ q, err := queue.New(ctx, db, "orders", queue.Retain(24*time.Hour))
 
 - The setting is in the database and holds for every process. `New` without `Retain` leaves it as it is, `Retain(0)` stops keeping messages (cleanup then deletes those kept), and when processes give different values, the last `New` sets it.
 - Only messages published after `Retain` was set are kept. A queue that kept nothing before has nothing to read from before that.
-- `d` counts from the commit, so a message a long transaction published is kept from when the transaction committed. Cleanup deletes it a little after `d`, at its next round ([What the queue keeps](#what-the-queue-keeps-and-for-how-long)).
+- `d` counts from the commit, so a message a long transaction published is kept from when the transaction committed. Cleanup deletes it after `d`, within about two minutes past `d` while a `Consume` runs. But it keeps the newest message past `d` until a newer one is past `d` too ([What the queue keeps](#what-the-queue-keeps-and-for-how-long)).
 - A message that some subscription still has to handle is never deleted, however old. Its key is free as for any message.
 - It costs space: about the bytes of the messages published in `d`. Choose `d` as the longest a reader may be behind.
 
@@ -478,7 +478,7 @@ A restored or older file is told by the messages a position saw: if one of them 
 | What | How long it is kept |
 | --- | --- |
 | A handled message without a key | Deleted at once, unless the queue has `Retain`. |
-| A message of a queue with `Retain(d)` | At least `d` from its commit, and until every subscription has handled it. Cleanup then deletes it in the order of the commits, a little after `d`. |
+| A message of a queue with `Retain(d)` | At least `d` from its commit, and until every subscription has handled it. Cleanup deletes it after that, within about two minutes past `d` while a `Consume` runs. It keeps the newest message past `d` until a newer one is past `d` too, so the last message of a queue that gets no more stays. |
 | A handled message with a key | Its key (without the body) for 24 hours. The message itself goes as above. |
 | A due message that no `Consume` takes | 7 days. Then it is dead, with the error `queue: due for 7 days and not taken: ...`. |
 | A dead message | 30 days from when it died, capped at the newest 10,000 per subscription (past that, the oldest are deleted first). One with a key keeps its key for 24 hours more. |
