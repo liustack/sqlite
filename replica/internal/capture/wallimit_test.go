@@ -396,7 +396,7 @@ func TestWALLimitStagingStoppedTempWriter(t *testing.T) {
 	}
 }
 
-// A commit of another process between the pinned checkpoint and the
+// A commit of another process between the checkpoint and the
 // RESTART past the WAL limit, which the RESTART copies, is staged before it
 // does: a writer that then starts the WAL over leaves no commit the
 // capturer missed, and no full copy follows.

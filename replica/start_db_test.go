@@ -378,22 +378,33 @@ func TestStartAttachedConn(t *testing.T) {
 	}
 }
 
-// A connection outside the driver that checkpoints after Start, as a
-// statement that started before Start could once, cuts frames that were
-// not staged: a full copy follows, and the replica is whole.
-func TestStartLateCheckpointFullCopy(t *testing.T) {
+// A connection outside the driver that checkpoints after Start, as another
+// program would, cannot take frames that were not staged out of the WAL:
+// the read the replicator keeps refuses its TRUNCATE, and its commit and the
+// ones around it are replicated with no full copy.
+func TestStartLateCheckpointRefused(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
 	setUp(t, name)
 	db := openApp(t, name)
 	r := startOn(t, db, cfg)
 	run(t, db, "INSERT INTO t VALUES (1)")
-	writeOutside(t, r.name)
+	raw, err := csqlite.Open(r.name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := raw.Exec("INSERT INTO t VALUES (3)"); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := raw.Checkpoint(csqlite.CheckpointTruncate); err == nil && n == 0 {
+		t.Fatal("the checkpoint of another program started the WAL over")
+	}
 	run(t, db, "INSERT INTO t VALUES (2)")
 	syncNow(t, &testReplica{r, db})
 	sameAs(t, cfg, name)
-	if n := r.c.FullCopies(); n != 1 {
-		t.Fatalf("%d full copies, want 1", n)
+	if n := r.c.FullCopies(); n != 0 {
+		t.Fatalf("%d full copies, want none", n)
 	}
 }
 
