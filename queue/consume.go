@@ -1611,15 +1611,21 @@ func (c *consumer) wake() {
 	}
 }
 
-// call runs the handler, and gives a panic as an error.
+// call runs the handler, and gives a panic as an error. The handler
+// returned only once returned is set: a panic(nil) that recover gives as
+// nil, as with GODEBUG=panicnil=1, is a panic too. After runtime.Goexit,
+// which recover does not stop, handle gives the error.
 func (c *consumer) call(ctx context.Context, j *job) (err error) {
+	returned := false
 	defer func() {
-		if v := recover(); v != nil {
-			err = &PanicError{Value: v, Stack: debug.Stack()}
+		if !returned {
+			err = &PanicError{Value: recover(), Stack: debug.Stack()}
 		}
 	}()
 	m := j.m // the handler may change its copy
-	return c.h(ctx, &m)
+	err = c.h(ctx, &m)
+	returned = true
+	return err
 }
 
 // The results of a message.
