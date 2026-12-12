@@ -16,6 +16,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 - **A dead message that `ConsumeDead` holds stays held when the queue gets its first named subscription.** The subscription got it as a plain dead message, and `Requeue` on it made it due at once, so a `Consume` of the subscription ran it while the handler of the default subscription still did.
 - **A handler that panics with nil fails, also with `GODEBUG=panicnil=1`.** There `recover` gives nil, and the message was taken as handled.
 - **A handler that ends the ctx of `Consume` no longer lets a message taken ahead start.** With `Prefetch`, its worker started the next message before `Consume` saw that ctx ended. Now that message goes back, the take not counted.
+- **Code of the program that panics with nil fails, also with `GODEBUG=panicnil=1`.** There `recover` gives nil for `panic(nil)`, and the driver took that for a return: a Go function gave NULL, a collation said equal, a virtual table gave NULL, an init let the connection open, and an authorizer let the action through. Each now fails as for any other panic, and an authorizer that panics denies the action.
 
 ## v0.8.0 (2026-12-11)
 
