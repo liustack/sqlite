@@ -249,20 +249,31 @@ func (s *state) matches(want map[string]trigger, cfg *config) bool {
 	return true
 }
 
-// missing gives the triggers that the record says the table has, and that
-// it does not have: the table was dropped and made again, as by a
-// migration, and the writes to it since were not seen.
-func (s *state) missing(low string) []string {
+// lost says whether writes to the table, whose name in lower case is low,
+// may have changes that are missing or wrong: a trigger the record says
+// the table has is not there, as when a migration dropped the table and
+// made it again, or is not what the options of the record make on the
+// table now. SQLite changed it then, as RENAME COLUMN does: the trigger
+// reads the column under its new name while the change names it as
+// before, and so does a When. Watch with other options finds the
+// triggers of the options before, and loses nothing.
+func (s *state) lost(low string) bool {
 	if s.rec == nil {
-		return nil
+		return false
 	}
-	var out []string
+	want, err := wanted(low, s.tbl, &s.rec.cfg)
+	if err != nil {
+		// The options of the record make no trigger on the table now, as
+		// when a column they name was renamed: those there are not theirs.
+		return len(s.rec.triggers) > 0
+	}
 	for _, name := range s.rec.triggers {
-		if !slices.ContainsFunc(s.trigs, func(t trigger) bool { return t.name == name }) {
-			out = append(out, name)
+		i := slices.IndexFunc(s.trigs, func(t trigger) bool { return t.name == name })
+		if i < 0 || want[name].sql != s.trigs[i].sql {
+			return true
 		}
 	}
-	return out
+	return false
 }
 
 // renamedError is the error of a table that is not there, whose triggers
@@ -309,9 +320,9 @@ func begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 // the triggers of the record again, but for the tables it was renamed to,
 // which it forgets. It drops the triggers of the package that are on the
 // table and not wanted, and those on a table they are not named for
-// (dropMoved). When the record names triggers that the table does not
-// have, the writes made without them have no change: it writes a Missed
-// message to the queue first, which goes where the changes go.
+// (dropMoved). When writes made since the record was written may have
+// changes missing or wrong (lost), it writes a Missed message to the
+// queue first, which goes where the changes go.
 func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config, keep bool) error {
 	want, err := wanted(low, s.tbl, cfg)
 	if err != nil {
@@ -321,7 +332,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 		return err
 	}
 	names := slices.Sorted(maps.Keys(want))
-	if len(s.missing(low)) > 0 {
+	if s.lost(low) {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+queuecdc.Table+` (queue, body, published_at, run_at)
 			VALUES (?1, CAST(?2 AS BLOB), `+nowMS+`, `+nowMS+`)`, queueName(low), missedBody); err != nil {
 			return err

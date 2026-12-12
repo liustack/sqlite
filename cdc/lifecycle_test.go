@@ -446,3 +446,58 @@ func TestRenameThenWatch(t *testing.T) {
 		t.Fatalf("%d changes of stock_old as stock", n)
 	}
 }
+
+// missed is how many Missed messages the queue of table has.
+func missed(t *testing.T, db *sql.DB, table string) int {
+	t.Helper()
+	return count(t, db, `SELECT count(*) FROM _liustack_queue WHERE queue = ? AND CAST(body AS TEXT) = ?`, queueName(lower(table)), missedBody)
+}
+
+// RENAME COLUMN rewrites the triggers to read the column under its new
+// name, while the change still names it as before: a column of the same
+// name added then is not what the change says, and a When reads the other
+// column. The triggers are not what the options of the record make: Watch
+// and the check of Consume make them again, with a Missed message before
+// them, as the changes since may be wrong or missing.
+func TestRenameColumn(t *testing.T) {
+	db, _ := openDB(t)
+	renameStatus := func() {
+		mustExec(t, db, `ALTER TABLE orders RENAME COLUMN status TO old_status`)
+		mustExec(t, db, `ALTER TABLE orders ADD COLUMN status TEXT`)
+	}
+	opts := []Option{Columns("status")}
+	q := watch(t, db, "orders", opts...)
+	renameStatus()
+	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (1, 'old', 'new')`)
+	q = watch(t, db, "orders", opts...)
+	if n := missed(t, db, "orders"); n != 1 {
+		t.Fatalf("%d Missed messages after Watch made the triggers again", n)
+	}
+	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (2, 'old', 'new')`)
+	r := start(t, q, nil)
+	// The change of row 1 has the column renamed, which the Missed message
+	// after it says.
+	r.waitLost(t, 1)
+	if got := r.wait(t, 2); string(got[0].New) != `{"id":1,"status":"old"}` || string(got[1].New) != `{"id":2,"status":"new"}` {
+		t.Fatalf("changes %s and %s", got[0].New, got[1].New)
+	}
+
+	// A When, and the check of a Consume that runs.
+	mustExec(t, db, `DROP TABLE orders`)
+	mustExec(t, db, `CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)`)
+	opts = []Option{On(Insert), When("NEW.status IS NOT NULL")}
+	q = watch(t, db, "orders", opts...)
+	r.stop(t)
+	r = start(t, q, nil)
+	before := missed(t, db, "orders")
+	renameStatus()
+	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (3, NULL, 'new')`)
+	r.waitLost(t, 2)
+	if n := missed(t, db, "orders"); n != before+1 {
+		t.Fatalf("%d Missed messages after the check made the triggers again, want %d", n, before+1)
+	}
+	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (4, NULL, 'new')`)
+	if got := ids(t, r.wait(t, 1)); !slices.Equal(got, []int64{4}) {
+		t.Fatalf("changes of rows %v", got)
+	}
+}
