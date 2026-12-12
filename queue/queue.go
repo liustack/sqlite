@@ -695,7 +695,10 @@ func (q *Queue) setRetain(ctx context.Context, table string, d time.Duration) er
 // of that handler's Consume, before the hold ends, finds the delivery gone
 // and cancels its context, what it then writes finds no row, and the
 // subscription runs the message again. One dead stays dead as it is: when it
-// died, how many times it was taken, its error. A subscription that has a
+// died, how many times it was taken, its error. One dead and held stays
+// held, by no take (token 0), until its hold ends: Requeue skips it until
+// then, as a ConsumeDead does, so that no handler runs it while one of the
+// default subscription may. A subscription that has a
 // delivery of the message already, as one a write from outside the queue
 // made, keeps it. drop deletes the deliveries of the default subscription,
 // unless the queue has no subscription that inherits them, which copy then
@@ -715,7 +718,7 @@ func (q *Queue) handOverSQL() handOverSQL {
 		// clause of the INSERT, not of the join.
 		copy: `INSERT INTO ` + d + ` (msg, sub, queue, state, run_at, attempt, error, dead_at, dead_attempt)
 			SELECT m.msg, s.sub, m.queue,
-				CASE WHEN m.state IN (0, 1) THEN 0 ELSE 3 END,
+				CASE WHEN m.state IN (0, 1) THEN 0 ELSE m.state END,
 				m.run_at,
 				CASE WHEN m.state IN (0, 1) THEN 0 ELSE m.attempt END,
 				CASE WHEN m.state IN (0, 1) THEN NULL ELSE m.error END,
