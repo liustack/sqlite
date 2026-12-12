@@ -361,7 +361,7 @@ func (s *Subscription) consume(ctx context.Context, h func(context.Context, *Mes
 		return fmt.Errorf("queue: MaxRun(%v): want more than 0", cfg.maxRun)
 	}
 	c := &consumer{
-		q: q, s: s, h: h, cfg: cfg, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
+		q: q, s: s, h: h, cfg: cfg, ctx: ctx, bg: context.WithoutCancel(ctx), sql: q.consumeSQL(cfg.dead),
 		held: map[holdKey]*job{}, freed: make(chan struct{}, 1), quit: make(chan struct{}), cleaned: make(chan struct{}, 1),
 		notes: newNotifier(cfg.onError, cfg.t.errorEvery),
 	}
@@ -666,6 +666,9 @@ type consumer struct {
 	// s is the subscription the Consume handles: one removed and made
 	// again is another.
 	s *Subscription
+	// ctx is the caller's context: once it ends, no handler starts, also
+	// before run sees it and stops (fill).
+	ctx context.Context
 	// bg is the caller's context without its end: the parent of the
 	// contexts of the handlers, and of the writes, which must land after
 	// ctx ended.
@@ -1212,10 +1215,12 @@ func (c *consumer) hold(j *job) {
 }
 
 // fill gives the workers that are free the messages taken ahead, oldest
-// first, unless Consume stops, and gives those it started, for spawn once
-// c.mu is no longer held. c.mu is held.
+// first, unless Consume stops or its ctx ended, and gives those it
+// started, for spawn once c.mu is no longer held. A handler may end ctx
+// and return before run sees it: the messages taken ahead then wait, and
+// go back as Consume stops. c.mu is held.
 func (c *consumer) fill() (run []*job) {
-	for len(c.ahead) > 0 && c.busy < c.cfg.workers && !c.stopping {
+	for len(c.ahead) > 0 && c.busy < c.cfg.workers && !c.stopping && c.ctx.Err() == nil {
 		j := c.ahead[0]
 		c.ahead[0] = nil
 		c.ahead = c.ahead[1:]
