@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **A write in a read-only transaction that turned `PRAGMA query_only` off waits its turn behind the other writers of the process.** SQLite lets a transaction opened with `ReadOnly: true` turn query_only off and then write. That write went past the write lock of the driver and met the writer that held it inside SQLite, where it waited in SQLite's busy handler, beside the queue, or failed with `database is locked`. It now waits for the write lock as any other write does.
+
 ## v0.8.0 (2026-12-11)
 
 - **A queue can keep its messages, and any process can read them in order from a position.** `queue.New(ctx, db, "orders", queue.Retain(24*time.Hour))` keeps each message for at least that long, also after every subscription handled it. `q.Last` gives the end of the queue, and `q.Follow` hands each message after a position to your function in the order of the commits, in every process that calls it, not one of them: a cache or an index can follow it, or a page that shows changes live. `pos.String()` and `queue.ParsePos` keep a position in a file or hand it to another process. When `Follow` cannot give every message (it fell behind by more than `Retain`, or the database went back to an earlier state, as after a restore of an older file), it returns `queue.ErrGap` and the reader starts again from `Last`. `queue.ResetPositions` makes every position say so, for after a repair with `.recover` or an import. See [docs/queue.md](docs/queue.md).
