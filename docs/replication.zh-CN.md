@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 85baa1294ae8
+translatedFrom: b19a194290bc
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -85,7 +85,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 
 迁移在每台机器上都放在 `Start` 返回之后跑：先跑的迁移会在新库里建表，`Start` 就没法再把副本恢复进来，只能报 `replica.ErrDiverged`。另一个进程跑的迁移也一样，比如服务启动前先跑的一条命令：它也要同样打开数据库并先调用 `replica.Start`，再迁移、再关掉，或者等服务的 `Start` 返回之后再跑。
 
-如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），恢复出的库用新库自己的页大小，并作为副本的下一个状态整库上传，`OnEvent` 会收到一个写明原因的 `EventFullCopy`。想保留 8192，打开数据库时加 `_pragma=page_size(8192)`。
+如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），`Start` 报错，什么也不拷。WAL 模式的库改不了页大小，而用另一种页大小重建副本（`VACUUM`）可能给没有 `INTEGER PRIMARY KEY` 的表重新编行号，那就不是副本里的状态了。错误里写明怎么办：删掉新库和它的 `-wal`、`-shm`（里面还什么都没有），再用副本的页大小打开，即 `_pragma=page_size(8192)`。每台机器都用同样方式打开数据库的程序不会碰到这种情况。
 
 ## 对你的程序有什么变化
 
@@ -207,6 +207,12 @@ p, err := replica.Verify(ctx, store)
 ## 恢复成文件
 
 `replica.RestoreFile(ctx, "copy.db", store)` 从副本重建出一个新文件：最新的状态，或者 `replica.At`、`replica.AtTXID` 选的状态。它下载最新的合适快照以及它之后的每个文件，核对每个文件自身的校验和、应用后数据库的校验和，以及当前文件正好接在上一个文件结尾时应用前数据库的校验和。接着它对结果跑 `PRAGMA integrity_check`，全部通过后才把文件放到位。它从不覆盖文件，在已有的 WAL 或日志旁边也不写，文件旁边也不留任何东西。程序用不到它：`Start` 自己会把最新状态恢复进新库。
+
+如果有索引用到你程序里的排序规则或函数（`x COLLATE fold`，或者建在调用这种函数的表达式上的索引），`PRAGMA integrity_check` 就需要它们，就像 SQLite 读这个索引时也需要一样。`Start` 从交给它的数据库那里拿。`RestoreFile`、`Verify` 和 `RemoveLocal` 要用 `replica.DriverOptions` 把它们交过去，也就是你传给 `sqlite.Open` 的那些选项（`sqlite.Register` 注册的不用传也算）。不给的话，核对会失败，错误里会提到 `DriverOptions`：
+
+```go
+p, err := replica.RestoreFile(ctx, "copy.db", store, replica.DriverOptions(sqlite.WithCollation("fold", fold)))
+```
 
 ## 换掉本地的库
 

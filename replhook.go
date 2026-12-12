@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/internal/vfs"
 )
@@ -32,6 +33,8 @@ func init() {
 	replhook.TryLock = tryLockFile
 	replhook.SetStats = setReplicaStats
 	replhook.Follow = follow
+	replhook.SchemaOf = schemaOf
+	replhook.SchemaFrom = schemaFrom
 }
 
 // attachOpen is replhook.AttachOpen.
@@ -348,6 +351,32 @@ func bind(driverConn any) (path string, onClose func(f func() error) (remove fun
 		return "", nil, fmt.Errorf("sqlite: %s is in journal mode %s: replication needs WAL mode, which sqlite.Open and sql.Open choose unless the DSN names a journal mode", c.c.Filename("main"), mode)
 	}
 	return c.c.Filename("main"), c.connector.onClose, nil
+}
+
+// schemaOf is replhook.SchemaOf.
+func schemaOf(driverConn any) (func(*csqlite.Conn) error, error) {
+	c, ok := driverConn.(*conn)
+	if !ok {
+		return nil, errors.New("sqlite: not a connection of this driver")
+	}
+	return c.connector.opts.setUpSchema, nil
+}
+
+// schemaFrom is replhook.SchemaFrom.
+func schemaFrom(opts []any) (func(*csqlite.Conn) error, error) {
+	own := make([]Option, len(opts))
+	for i, opt := range opts {
+		o, ok := opt.(Option)
+		if !ok {
+			return nil, fmt.Errorf("sqlite: %T is not an Option", opt)
+		}
+		own[i] = o
+	}
+	o, _, err := applyOptions(own)
+	if err != nil {
+		return nil, err
+	}
+	return o.setUpSchema, nil
 }
 
 // attachment is a file attached to a connection (ATTACH), and the reference

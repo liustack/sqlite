@@ -663,31 +663,72 @@ func TestStartRestoreCookie(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
-// A replica of pages of 8192 bytes restores into a new database of 4096:
-// with the page size of the database, uploaded whole, and a warning.
+// A replica of pages of 8192 bytes does not go into a new database of
+// 4096, whose page size WAL mode fixed: Start fails and leaves it empty, as
+// rebuilding the replica with other pages (VACUUM) would number the rows of
+// a table with no INTEGER PRIMARY KEY and no index anew. Opened anew with the
+// replica's page size, the database takes the replica as it is.
 func TestStartRestorePageSize(t *testing.T) {
+	ctx := context.Background()
 	cfg := testConfig(t)
 	big := cfg
 	big.DSN = "_pragma=page_size(8192)"
-	want, end := history0(t, big)
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	r0 := newReplica(t, name0, big)
+	run(t, openDB(t, name0), "CREATE TABLE t(x)", "INSERT INTO t(rowid, x) VALUES (100, 'a'), (200, 'b')")
+	syncNow(t, r0)
+	end := r0.uploaded()
+	if err := r0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rowids := func(db *sql.DB) string {
+		t.Helper()
+		var s string
+		if err := db.QueryRow("SELECT group_concat(rowid || x, ',') FROM (SELECT rowid, x FROM t ORDER BY rowid)").Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
 	name := filepath.Join(t.TempDir(), "app.db")
-	db := openApp(t, name)
-	var got events
-	r := startOn(t, db, cfg, OnEvent(got.add))
-	var size int
-	if err := db.QueryRow("PRAGMA page_size").Scan(&size); err != nil || size != 4096 {
-		t.Fatalf("page_size %d %v", size, err)
+	db, err := sqlite.Open(name)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := dump(t, name); got != want {
-		t.Fatalf("restored\n%s\nwant\n%s", got, want)
+	if _, err := start(ctx, db, cfg.store(), cfg.options()); err == nil {
+		t.Fatalf("Start restored pages of 8192 into pages of 4096, as rows %s", rowids(db))
+	} else if !strings.Contains(err.Error(), "_pragma=page_size(8192)") {
+		t.Fatalf("Start: %v, want the way to keep 8192", err)
 	}
-	if ev := got.wait(t, EventFullCopy); ev.Err == nil || !strings.Contains(ev.Err.Error(), "8192") || !strings.Contains(ev.Err.Error(), "4096") {
-		t.Fatalf("FullCopy %+v", ev)
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the new database after Start failed: %d objects %v", n, err)
 	}
+	db.Close()
+	c, path := client(t, cfg)
+	if files, err := listRemote(ctx, c, path); err != nil || len(files) == 0 || files[len(files)-1].max != end {
+		t.Fatalf("the replica after Start failed: %v %v, want its end at %s", files, err, end)
+	}
+	for _, f := range []string{name, name + "-wal", name + "-shm"} {
+		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	db, err = sqlite.Open(name + "?_pragma=page_size(8192)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := startOn(t, db, cfg)
+	if got := rowids(db); got != "100a,200b" {
+		t.Fatalf("restored rows %s, want 100a,200b", got)
+	}
+	if n := r.c.FullCopies(); n != 0 {
+		t.Fatalf("%d full copies", n)
+	}
+	run(t, db, "INSERT INTO t VALUES ('c')")
 	syncNow(t, &testReplica{r, db})
-	if s := r.Status(); s.Latest.TXID != uint64(end)+1 {
-		t.Fatalf("the replica ends at %d, want the full copy at %d", s.Latest.TXID, end+1)
-	}
 	sameAs(t, cfg, name)
 }
 
@@ -1366,4 +1407,132 @@ func TestNewDatabaseCookie(t *testing.T) {
 		}
 		db.Close()
 	}
+}
+
+// schemaOptions are a collation and a function that the indexes of
+// schemaQueries need.
+var schemaOptions = []sqlite.Option{
+	sqlite.WithCollation("rev", func(a, b string) int { return strings.Compare(b, a) }),
+	sqlite.WithFunction("up", 1, func(args []driver.Value) (driver.Value, error) {
+		return strings.ToUpper(fmt.Sprint(args[0])), nil
+	}, sqlite.Deterministic),
+}
+
+var schemaQueries = []string{
+	"CREATE TABLE t(x)",
+	"CREATE INDEX t_rev ON t(x COLLATE rev)",
+	"CREATE INDEX t_up ON t(up(x))",
+	"INSERT INTO t VALUES ('a'), ('b'), ('c')",
+}
+
+// checkSchema checks that the database name, opened with schemaOptions,
+// passes integrity_check and holds what schemaQueries wrote.
+func checkSchema(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var ok, xs string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&ok); err != nil || ok != "ok" {
+		t.Fatalf("integrity_check %q %v", ok, err)
+	}
+	if err := db.QueryRow("SELECT group_concat(x, '') FROM (SELECT x FROM t ORDER BY x COLLATE rev)").Scan(&xs); err != nil || xs != "cba" {
+		t.Fatalf("rows %q %v", xs, err)
+	}
+}
+
+// A schema whose indexes need a collation and a function of the program
+// restores: Start checks it with those of the database it was given,
+// RestoreFile and Verify with those of DriverOptions.
+func TestRestoreSchemaOfProgram(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	db0, err := sqlite.Open(name0, schemaOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r0 := startOn(t, db0, cfg)
+	run(t, db0, schemaQueries...)
+	syncNow(t, &testReplica{r0, db0})
+	end := r0.uploaded()
+	db0.Close()
+
+	t.Setenv("TMPDIR", t.TempDir())
+	if p, err := Verify(ctx, cfg.store(), DriverOptions(schemaOptions...)); err != nil || p.TXID != uint64(end) {
+		t.Fatalf("Verify: %+v %v", p, err)
+	}
+	out := filepath.Join(t.TempDir(), "copy.db")
+	if p, err := RestoreFile(ctx, out, cfg.store(), DriverOptions(schemaOptions...)); err != nil || p.TXID != uint64(end) {
+		t.Fatalf("RestoreFile: %+v %v", p, err)
+	}
+	copied, err := sqlite.Open(out, schemaOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSchema(t, copied)
+	copied.Close()
+
+	// Without them, the check cannot run, and the error says what to give.
+	none := filepath.Join(t.TempDir(), "none.db")
+	if _, err := RestoreFile(ctx, none, cfg.store()); err == nil || !strings.Contains(err.Error(), "DriverOptions") {
+		t.Fatalf("RestoreFile without the collation: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(none)); len(entries) != 0 {
+		t.Fatalf("left beside the database: %v", entries)
+	}
+	if moved, err := RemoveLocal(ctx, name0, cfg.store(), DriverOptions(schemaOptions...)); err != nil || moved != "" {
+		t.Fatalf("RemoveLocal: moved to %q, %v", moved, err)
+	}
+
+	name := filepath.Join(t.TempDir(), "app.db")
+	db, err := sqlite.Open(name, schemaOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := startOn(t, db, cfg)
+	checkSchema(t, db)
+	run(t, db, "INSERT INTO t VALUES ('d')")
+	syncNow(t, &testReplica{r, db})
+	if _, err := Verify(ctx, cfg.store(), DriverOptions(schemaOptions...)); err != nil {
+		t.Fatalf("Verify after the restore: %v", err)
+	}
+}
+
+// The replica of a database never written to restores: RestoreFile, Verify
+// and Start on a new machine. It holds page 1, which WAL mode wrote: a
+// restore never makes a file of no page.
+func TestRestoreNeverWritten(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	db0 := openApp(t, name0)
+	startOn(t, db0, cfg)
+	p0, err := Sync(ctx, db0)
+	if err != nil || p0.TXID != 1 {
+		t.Fatalf("Sync: %+v %v", p0, err)
+	}
+	if n := onePage(t, cfg, 1); n != 1 {
+		t.Fatalf("the replica of a database never written to holds %d pages, want 1", n)
+	}
+	db0.Close()
+
+	t.Setenv("TMPDIR", t.TempDir())
+	if p, err := Verify(ctx, cfg.store()); err != nil || p.TXID != 1 {
+		t.Fatalf("Verify: %+v %v", p, err)
+	}
+	out := filepath.Join(t.TempDir(), "copy.db")
+	if p, err := RestoreFile(ctx, out, cfg.store()); err != nil || p.TXID != 1 {
+		t.Fatalf("RestoreFile: %+v %v", p, err)
+	}
+	copied := openApp(t, out)
+	var n int
+	if err := copied.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the copy: %d objects %v", n, err)
+	}
+
+	name := filepath.Join(t.TempDir(), "app.db")
+	db := openApp(t, name)
+	r := startOn(t, db, cfg)
+	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, &testReplica{r, db})
+	sameAs(t, cfg, name)
 }

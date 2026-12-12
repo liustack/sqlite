@@ -85,7 +85,7 @@ On a new machine, run the same lines. `sqlite.Open` makes an empty database, and
 
 Run migrations after `Start` returned, on every machine: a migration that runs first makes tables in the new database, `Start` can no longer restore into it and fails with `replica.ErrDiverged`. The same goes for a migration that another process runs, such as a command that runs before the server starts: open the database the same way and call `replica.Start` first, then migrate and close it, or run it only once the server's `Start` returned.
 
-If the replica's pages are of another size than the new database's (8192 bytes against the default 4096, say), the database is restored with its own page size and uploaded whole as the replica's next state, and `OnEvent` gets an `EventFullCopy` that says why. To keep 8192, open the database with `_pragma=page_size(8192)`.
+If the replica's pages are of another size than the new database's (8192 bytes against the default 4096, say), `Start` fails and copies nothing. A database in WAL mode cannot change its page size, and rebuilding the replica with other pages (`VACUUM`) can renumber the rows of a table with no `INTEGER PRIMARY KEY`, which would not be the state the replica holds. The error says what to do: delete the new database with its `-wal` and `-shm`, which hold nothing yet, and open it with the replica's page size, `_pragma=page_size(8192)`. A program that opens its database the same way on every machine never meets this.
 
 ## What changes for your program
 
@@ -207,6 +207,12 @@ It only reads the replica, so it can run anywhere, at any time, beside the progr
 ## Restoring to a file
 
 `replica.RestoreFile(ctx, "copy.db", store)` rebuilds a database from the replica as a new file: the latest state, or the one `replica.At` or `replica.AtTXID` picks. It downloads the newest snapshot that fits and every file after it. It checks each file's own checksum, the database's checksum after applying it, and the database's checksum before applying it when it starts where the previous file ended. It then runs `PRAGMA integrity_check` on the result, and puts the file in place only after every check passes. It never writes over a file, nor beside a WAL or journal that is there, and leaves nothing beside the file. The program does not need it: `Start` restores the latest state into a new database itself.
+
+If an index uses a collation or a function of your program (`x COLLATE fold`, or an index on an expression that calls one), `PRAGMA integrity_check` needs them, as SQLite does to read that index. `Start` takes them from the database it is given. Give them to `RestoreFile`, `Verify` and `RemoveLocal` with `replica.DriverOptions`, the options you give `sqlite.Open` (those of `sqlite.Register` count without it). Without them, the check fails and the error names `DriverOptions`:
+
+```go
+p, err := replica.RestoreFile(ctx, "copy.db", store, replica.DriverOptions(sqlite.WithCollation("fold", fold)))
+```
 
 ## Replacing the local database
 

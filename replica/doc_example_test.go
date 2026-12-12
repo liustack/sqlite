@@ -223,6 +223,44 @@ func TestDocBefore(t *testing.T) {
 	}
 }
 
+// fold is the collation of the docs: case-blind.
+func fold(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) }
+
+// copyFolded is the copy of the docs of a database whose index uses fold.
+func copyFolded(ctx context.Context, store replica.Store) (replica.Point, error) {
+	p, err := replica.RestoreFile(ctx, "copy.db", store, replica.DriverOptions(sqlite.WithCollation("fold", fold)))
+	return p, err
+}
+
+// An index on a collation of the program restores with DriverOptions.
+func TestDocDriverOptions(t *testing.T) {
+	ctx := t.Context()
+	url, store := docStore(t)
+	db, err := sqlite.Open("app.db", sqlite.WithCollation("fold", fold))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.Start(ctx, db, store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "CREATE TABLE t(x); CREATE INDEX t_x ON t(x COLLATE fold); INSERT INTO t VALUES ('B'), ('a')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replica.Sync(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if _, err := replica.RestoreFile(ctx, "plain.db", replica.Store{URL: url}); err == nil {
+		t.Fatal("RestoreFile without the collation")
+	}
+	if _, err := copyFolded(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	if got := rowsOf(t, "copy.db"); got != "B,a" {
+		t.Fatalf("the copy holds %q", got)
+	}
+}
+
 // verify is the check of the docs.
 func verify(ctx context.Context, store replica.Store) (replica.Point, error) {
 	p, err := replica.Verify(ctx, store)

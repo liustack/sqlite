@@ -66,6 +66,7 @@ import (
 
 	"github.com/superfly/ltx"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/s3"
@@ -206,6 +207,9 @@ type replicator struct {
 	name   string // the database, as SQLite names it
 	file   os.FileInfo
 	c      *capture.Capturer
+	// schema gives a connection the functions and collations of db, for
+	// the check of a restore.
+	schema func(*csqlite.Conn) error
 
 	// What start found and did.
 	end remoteEnd // where the replica ended, or ends once the staged files it uploads are in
@@ -215,8 +219,7 @@ type replicator struct {
 	// from it.
 	at        *capture.Restart
 	restored  *restored
-	resized   error // why the restored database is staged whole: its page size changed
-	dropFill  bool  // the mark of a copy into the database is done with once start succeeds
+	dropFill  bool // the mark of a copy into the database is done with once start succeeds
 	db        *sql.DB
 	closeOnce sync.Once
 	closeErr  error
@@ -285,6 +288,7 @@ var running struct {
 type node struct {
 	db     *sql.DB
 	name   string
+	schema func(*csqlite.Conn) error // of db, replhook.SchemaOf
 	file   os.FileInfo
 	store  Store
 	opt    options
@@ -375,7 +379,7 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if twice {
 		return nil, errors.New("replica: the database is replicated already: call replica.Start once")
 	}
-	name, onClose, err := bind(ctx, db)
+	name, onClose, schema, err := bind(ctx, db)
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +408,7 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if twice {
 		return nil, fmt.Errorf("replica: %s is replicated already, through another sql.DB: call replica.Start once for each database file", name)
 	}
-	n := &node{db: db, name: name, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{}),
+	n := &node{db: db, name: name, schema: schema, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{}),
 		events: newNotifier(o.onEvent, name)}
 	n.stop, n.cancel = context.WithCancel(context.Background())
 	// From here on db.Close ends Start, and what Start began: n.close waits
@@ -491,7 +495,7 @@ func errWrittenBefore(name string) error {
 
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
-	r := &replicator{opt: n.opt, store: n.store, name: n.name, file: n.file, db: n.db, id: newID(), events: n.events,
+	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
 		sched: defaultSchedule(n.opt.retention), done: make(chan struct{}), busy: make(chan struct{}, 1)}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
@@ -578,9 +582,6 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 			s.LastRestore = p.Time
 		})
 		r.emit(Event{Kind: EventRestored, Point: p})
-		if r.resized != nil {
-			r.fullCopy(Point{TXID: uint64(r.restored.txid) + 1, Time: p.Time}, r.resized)
-		}
 	}
 	if err := r.writeState(phaseReady); err != nil {
 		return fail(err)
@@ -858,18 +859,22 @@ func (n *node) close() error {
 	return n.closeErr
 }
 
-// bind is the database file of db, and onClose of replhook.Bind.
-func bind(ctx context.Context, db *sql.DB) (name string, onClose func(func() error) (func(), bool), err error) {
+// bind is the database file of db and onClose, of replhook.Bind, and what
+// a check of a restore needs of the program, of replhook.SchemaOf.
+func bind(ctx context.Context, db *sql.DB) (name string, onClose func(func() error) (func(), bool), schema func(*csqlite.Conn) error, err error) {
 	c, err := db.Conn(ctx)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	defer c.Close()
 	err = c.Raw(func(dc any) error {
-		name, onClose, err = replhook.Bind(dc)
+		if name, onClose, err = replhook.Bind(dc); err != nil {
+			return err
+		}
+		schema, err = replhook.SchemaOf(dc)
 		return err
 	})
-	return name, onClose, err
+	return name, onClose, schema, err
 }
 
 // find is the node of the database of db.
@@ -881,7 +886,7 @@ func find(ctx context.Context, db *sql.DB) (*node, error) {
 		return n, nil
 	}
 	// Another sql.DB of the file.
-	name, _, err := bind(ctx, db)
+	name, _, _, err := bind(ctx, db)
 	if err != nil {
 		return nil, err
 	}
@@ -1336,7 +1341,7 @@ func (r *replicator) fill(ctx context.Context, st capture.State) (capture.Plan, 
 	if r.end.txid == 0 {
 		return plan, nil
 	}
-	p, err := restoreBeside(ctx, r.client, r.path, r.name, restoreOptions{})
+	p, err := restoreBeside(ctx, r.client, r.path, r.name, restoreOptions{schema: r.schema})
 	if err != nil {
 		return capture.Plan{}, err
 	}
@@ -1354,19 +1359,20 @@ func (r *replicator) fill(ctx context.Context, st capture.State) (capture.Plan, 
 		// to it.
 		return capture.Plan{}, fmt.Errorf("%w: %s ended at TXID %s as Start began, and at TXID %s as it restored", ErrConflict, r.store.URL, r.end.txid, p.txid)
 	}
+	if p.pageSize != st.PageSize {
+		// SQLite's backup cannot change the page size of a database in WAL
+		// mode, nor can anything else. A rebuild of the replica with the
+		// database's page size (VACUUM) would number anew the rows of a
+		// table with no INTEGER PRIMARY KEY and no index: not the state the
+		// replica holds.
+		return capture.Plan{}, fmt.Errorf("replica: the replica has pages of %d bytes and the new database %s pages of %d, which a database in WAL mode cannot change: delete %s, %s-wal and %s-shm, which hold nothing, and open the database with _pragma=page_size(%d)",
+			p.pageSize, r.name, st.PageSize, r.name, r.name, r.name, p.pageSize)
+	}
 	if err := rollbackMode(p.tmp); err != nil {
 		return capture.Plan{}, err
 	}
 	end := capture.Restart{TXID: r.end.txid, Post: r.end.post}
 	plan.Fill = p.tmp
-	if p.pageSize != st.PageSize {
-		if err := setPageSize(p.tmp, st.PageSize); err != nil {
-			return capture.Plan{}, err
-		}
-		r.resized = fmt.Errorf("the replica has pages of %d bytes and the new database of %d: it was restored with the page size of the database, and is uploaded whole (open the database with _pragma=page_size(%d) to keep %d)", p.pageSize, st.PageSize, p.pageSize, p.pageSize)
-		plan.Restart = &end
-		return plan, nil
-	}
 	plan.At, plan.AtCopy, plan.Page1 = &end, true, page1
 	return plan, nil
 }
