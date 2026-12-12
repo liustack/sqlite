@@ -829,7 +829,8 @@ func TestIOWatchCloseUncleanTmp(t *testing.T) {
 }
 
 func watchClose(t *testing.T) {
-	dir := t.TempDir()
+	// filepath.Dir below is always clean, so dir must be.
+	dir := filepath.Clean(t.TempDir())
 	name := filepath.Join(dir, "watch.db")
 	f, _, rc := Open(name, mainDB)
 	if rc != OK {
