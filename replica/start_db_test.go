@@ -663,31 +663,72 @@ func TestStartRestoreCookie(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
-// A replica of pages of 8192 bytes restores into a new database of 4096:
-// with the page size of the database, uploaded whole, and a warning.
+// A replica of pages of 8192 bytes does not go into a new database of
+// 4096, whose page size WAL mode fixed: Start fails and leaves it empty, as
+// rebuilding the replica with other pages (VACUUM) would number the rows of
+// a table with no INTEGER PRIMARY KEY and no index anew. Opened anew with the
+// replica's page size, the database takes the replica as it is.
 func TestStartRestorePageSize(t *testing.T) {
+	ctx := context.Background()
 	cfg := testConfig(t)
 	big := cfg
 	big.DSN = "_pragma=page_size(8192)"
-	want, end := history0(t, big)
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	r0 := newReplica(t, name0, big)
+	run(t, openDB(t, name0), "CREATE TABLE t(x)", "INSERT INTO t(rowid, x) VALUES (100, 'a'), (200, 'b')")
+	syncNow(t, r0)
+	end := r0.uploaded()
+	if err := r0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rowids := func(db *sql.DB) string {
+		t.Helper()
+		var s string
+		if err := db.QueryRow("SELECT group_concat(rowid || x, ',') FROM (SELECT rowid, x FROM t ORDER BY rowid)").Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
 	name := filepath.Join(t.TempDir(), "app.db")
-	db := openApp(t, name)
-	var got events
-	r := startOn(t, db, cfg, OnEvent(got.add))
-	var size int
-	if err := db.QueryRow("PRAGMA page_size").Scan(&size); err != nil || size != 4096 {
-		t.Fatalf("page_size %d %v", size, err)
+	db, err := sqlite.Open(name)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := dump(t, name); got != want {
-		t.Fatalf("restored\n%s\nwant\n%s", got, want)
+	if _, err := start(ctx, db, cfg.store(), cfg.options()); err == nil {
+		t.Fatalf("Start restored pages of 8192 into pages of 4096, as rows %s", rowids(db))
+	} else if !strings.Contains(err.Error(), "_pragma=page_size(8192)") {
+		t.Fatalf("Start: %v, want the way to keep 8192", err)
 	}
-	if ev := got.wait(t, EventFullCopy); ev.Err == nil || !strings.Contains(ev.Err.Error(), "8192") || !strings.Contains(ev.Err.Error(), "4096") {
-		t.Fatalf("FullCopy %+v", ev)
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the new database after Start failed: %d objects %v", n, err)
 	}
+	db.Close()
+	c, path := client(t, cfg)
+	if files, err := listRemote(ctx, c, path); err != nil || len(files) == 0 || files[len(files)-1].max != end {
+		t.Fatalf("the replica after Start failed: %v %v, want its end at %s", files, err, end)
+	}
+	for _, f := range []string{name, name + "-wal", name + "-shm"} {
+		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	db, err = sqlite.Open(name + "?_pragma=page_size(8192)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := startOn(t, db, cfg)
+	if got := rowids(db); got != "100a,200b" {
+		t.Fatalf("restored rows %s, want 100a,200b", got)
+	}
+	if n := r.c.FullCopies(); n != 0 {
+		t.Fatalf("%d full copies", n)
+	}
+	run(t, db, "INSERT INTO t VALUES ('c')")
 	syncNow(t, &testReplica{r, db})
-	if s := r.Status(); s.Latest.TXID != uint64(end)+1 {
-		t.Fatalf("the replica ends at %d, want the full copy at %d", s.Latest.TXID, end+1)
-	}
 	sameAs(t, cfg, name)
 }
 

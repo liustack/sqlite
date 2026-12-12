@@ -215,8 +215,7 @@ type replicator struct {
 	// from it.
 	at        *capture.Restart
 	restored  *restored
-	resized   error // why the restored database is staged whole: its page size changed
-	dropFill  bool  // the mark of a copy into the database is done with once start succeeds
+	dropFill  bool // the mark of a copy into the database is done with once start succeeds
 	db        *sql.DB
 	closeOnce sync.Once
 	closeErr  error
@@ -578,9 +577,6 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 			s.LastRestore = p.Time
 		})
 		r.emit(Event{Kind: EventRestored, Point: p})
-		if r.resized != nil {
-			r.fullCopy(Point{TXID: uint64(r.restored.txid) + 1, Time: p.Time}, r.resized)
-		}
 	}
 	if err := r.writeState(phaseReady); err != nil {
 		return fail(err)
@@ -1354,19 +1350,20 @@ func (r *replicator) fill(ctx context.Context, st capture.State) (capture.Plan, 
 		// to it.
 		return capture.Plan{}, fmt.Errorf("%w: %s ended at TXID %s as Start began, and at TXID %s as it restored", ErrConflict, r.store.URL, r.end.txid, p.txid)
 	}
+	if p.pageSize != st.PageSize {
+		// SQLite's backup cannot change the page size of a database in WAL
+		// mode, nor can anything else. A rebuild of the replica with the
+		// database's page size (VACUUM) would number anew the rows of a
+		// table with no INTEGER PRIMARY KEY and no index: not the state the
+		// replica holds.
+		return capture.Plan{}, fmt.Errorf("replica: the replica has pages of %d bytes and the new database %s pages of %d, which a database in WAL mode cannot change: delete %s, %s-wal and %s-shm, which hold nothing, and open the database with _pragma=page_size(%d)",
+			p.pageSize, r.name, st.PageSize, r.name, r.name, r.name, p.pageSize)
+	}
 	if err := rollbackMode(p.tmp); err != nil {
 		return capture.Plan{}, err
 	}
 	end := capture.Restart{TXID: r.end.txid, Post: r.end.post}
 	plan.Fill = p.tmp
-	if p.pageSize != st.PageSize {
-		if err := setPageSize(p.tmp, st.PageSize); err != nil {
-			return capture.Plan{}, err
-		}
-		r.resized = fmt.Errorf("the replica has pages of %d bytes and the new database of %d: it was restored with the page size of the database, and is uploaded whole (open the database with _pragma=page_size(%d) to keep %d)", p.pageSize, st.PageSize, p.pageSize, p.pageSize)
-		plan.Restart = &end
-		return plan, nil
-	}
 	plan.At, plan.AtCopy, plan.Page1 = &end, true, page1
 	return plan, nil
 }

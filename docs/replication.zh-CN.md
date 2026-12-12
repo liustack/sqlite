@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 85baa1294ae8
+translatedFrom: 22d194b36822
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -85,7 +85,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 
 迁移在每台机器上都放在 `Start` 返回之后跑：先跑的迁移会在新库里建表，`Start` 就没法再把副本恢复进来，只能报 `replica.ErrDiverged`。另一个进程跑的迁移也一样，比如服务启动前先跑的一条命令：它也要同样打开数据库并先调用 `replica.Start`，再迁移、再关掉，或者等服务的 `Start` 返回之后再跑。
 
-如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），恢复出的库用新库自己的页大小，并作为副本的下一个状态整库上传，`OnEvent` 会收到一个写明原因的 `EventFullCopy`。想保留 8192，打开数据库时加 `_pragma=page_size(8192)`。
+如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），`Start` 报错，什么也不拷。WAL 模式的库改不了页大小，而用另一种页大小重建副本（`VACUUM`）可能给没有 `INTEGER PRIMARY KEY` 的表重新编行号，那就不是副本里的状态了。错误里写明怎么办：删掉新库和它的 `-wal`、`-shm`（里面还什么都没有），再用副本的页大小打开，即 `_pragma=page_size(8192)`。每台机器都用同样方式打开数据库的程序不会碰到这种情况。
 
 ## 对你的程序有什么变化
 

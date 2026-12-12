@@ -637,17 +637,3 @@ func rollbackMode(name string) error {
 	}
 	return f.Sync()
 }
-
-// setPageSize rebuilds the database in the file name, in rollback journal
-// mode, with pages of size bytes (VACUUM).
-func setPageSize(name string, size int) error {
-	conn, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := conn.Exec(fmt.Sprintf("PRAGMA page_size=%d; VACUUM", size)); err != nil {
-		return fmt.Errorf("replica: giving the restored database pages of %d bytes: %w", size, err)
-	}
-	return nil
-}
