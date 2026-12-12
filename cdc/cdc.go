@@ -138,6 +138,9 @@ func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error)
 	if s.rec != nil && s.rec.stopping.Valid {
 		return nil, &stoppingError{s.rec.stopping.Int64}
 	}
+	if s.bad != nil {
+		return nil, s.bad
+	}
 	if s.tbl == nil {
 		return nil, w.gone(ctx, s)
 	}
@@ -163,6 +166,8 @@ func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error)
 		switch {
 		case s.rec != nil && s.rec.stopping.Valid:
 			return &stoppingError{s.rec.stopping.Int64}
+		case s.bad != nil:
+			return s.bad
 		case s.tbl == nil:
 			return errNoTable
 		}
@@ -271,6 +276,8 @@ func (w *watcher) repair(ctx context.Context) error {
 	switch {
 	case !w.mine(s.rec):
 		return w.stopped()
+	case s.bad != nil:
+		return s.bad
 	case s.tbl == nil:
 		return w.gone(ctx, s)
 	}
@@ -285,6 +292,8 @@ func (w *watcher) repair(ctx context.Context) error {
 		switch {
 		case !w.mine(s.rec):
 			return w.stopped()
+		case s.bad != nil:
+			return s.bad
 		case s.tbl == nil:
 			return errNoTable
 		}

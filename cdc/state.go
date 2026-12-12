@@ -122,8 +122,10 @@ func readTriggers(ctx context.Context, q querier, low, name string) ([]trigger, 
 
 // state is how a table and its watch stand in the database.
 type state struct {
-	rec   *record
-	tbl   *table // nil when the table is not there
+	rec *record
+	tbl *table // nil when the table is not there, or cannot be watched
+	// bad is the error of a table that is there and cannot be watched.
+	bad   error
 	trigs []trigger
 }
 
@@ -141,15 +143,21 @@ func loadState(ctx context.Context, db *sql.DB, low, name string) (*state, error
 }
 
 // readState reads how the table name, whose name in lower case is low,
-// stands. A table that is there and cannot be watched is an error.
+// stands.
 func readState(ctx context.Context, q querier, low, name string) (*state, error) {
 	var s state
 	var err error
 	if s.rec, err = readRecord(ctx, q, low); err != nil {
 		return nil, err
 	}
-	if s.tbl, err = readTable(ctx, q, name); err != nil && !errors.Is(err, errNoTable) {
-		return nil, err
+	if s.tbl, err = readTable(ctx, q, name); err != nil {
+		var te *tableError
+		switch {
+		case errors.As(err, &te):
+			s.bad = err
+		case !errors.Is(err, errNoTable):
+			return nil, err
+		}
 	}
 	if s.trigs, err = readTriggers(ctx, q, low, name); err != nil {
 		return nil, err
