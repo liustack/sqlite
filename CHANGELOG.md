@@ -2,6 +2,11 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **A replica restores with the row numbers it holds.** When the new database had another page size than the replica, `replica.Start` converted it with `VACUUM`, which numbers again the rows of a table with no `INTEGER PRIMARY KEY` and no index: rows 100 and 200 came back as 1 and 2, and that state was then uploaded as the latest. `Start` now refuses a replica of another page size and copies nothing. The error says how to open the new database with the page size of the replica.
+- **A database whose schema uses the collations or functions of the program restores.** An index on `COLLATE` of a collation from `sqlite.WithCollation`, or on an expression with a function from `sqlite.WithFunction`, failed the check after a restore with `no such collation sequence` or `unknown function`. `Start` takes them from the database it is given. `RestoreFile`, `Verify` and `RemoveLocal` take them with the new `replica.DriverOptions`. See [docs/replication.md](docs/replication.md).
+
 ## v0.8.0 (2026-12-11)
 
 - **A queue can keep its messages, and any process can read them in order from a position.** `queue.New(ctx, db, "orders", queue.Retain(24*time.Hour))` keeps each message for at least that long, also after every subscription handled it. `q.Last` gives the end of the queue, and `q.Follow` hands each message after a position to your function in the order of the commits, in every process that calls it, not one of them: a cache or an index can follow it, or a page that shows changes live. `pos.String()` and `queue.ParsePos` keep a position in a file or hand it to another process. When `Follow` cannot give every message (it fell behind by more than `Retain`, or the database went back to an earlier state, as after a restore of an older file), it returns `queue.ErrGap` and the reader starts again from `Last`. `queue.ResetPositions` makes every position say so, for after a repair with `.recover` or an import. See [docs/queue.md](docs/queue.md).
