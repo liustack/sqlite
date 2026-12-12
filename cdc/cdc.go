@@ -147,18 +147,42 @@ func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error)
 	if err != nil {
 		return nil, err
 	}
-	// Before the triggers: they write to the table of the queues.
 	qc := &queuecdc.Config{Check: w.check, Retain: retain, DeadFor: deadFor, Every: checkEvery}
+	if s.matches(want, &cfg) {
+		w.gen = s.rec.gen
+	} else if err := w.make(ctx, cfg, qc); err != nil {
+		return nil, err
+	}
+	qc.Gen = w.gen
+	// The tables and the row of the queue are there: New writes nothing.
 	q, err := queue.New(ctx, db, queueName(w.low), queuecdc.Option(qc).(queue.Option))
 	if err != nil {
 		return nil, fmt.Errorf("cdc: %w", err)
 	}
-	if s.matches(want, &cfg) {
-		w.gen = s.rec.gen
-		qc.Gen = w.gen
-		return q, nil
+	return q, nil
+}
+
+// make makes the triggers of cfg and writes the record, in one
+// transaction with the tables and the row of the queue, which the triggers
+// write: a Watch that fails changes nothing. It sets the gen of w.
+func (w *watcher) make(ctx context.Context, cfg config, qc *queuecdc.Config) error {
+	if err := queuecdc.Ready(ctx, w.db); err != nil {
+		return fmt.Errorf("cdc: %w", err)
 	}
-	err = w.write(ctx, func(tx *sql.Tx, s *state) error {
+	err := func() error {
+		tx, err := begin(ctx, w.db)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		// Before the record is read: it is read with the row of the queue.
+		if err := queuecdc.SetUp(ctx, tx, queueName(w.low), qc); err != nil {
+			return fmt.Errorf("cdc: %w", err)
+		}
+		s, err := readState(ctx, tx, w.low, w.table)
+		if err != nil {
+			return err
+		}
 		switch {
 		case s.rec != nil && s.rec.stopping.Valid:
 			return &stoppingError{s.rec.stopping.Int64}
@@ -175,18 +199,15 @@ func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error)
 			return err
 		}
 		w.gen = rec.gen
-		return nil
-	})
+		return tx.Commit()
+	}()
 	if errors.Is(err, errNoTable) {
+		var s *state
 		if s, err = w.load(ctx); err == nil {
 			err = w.gone(s)
 		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	qc.Gen = w.gen
-	return q, nil
+	return err
 }
 
 // load gives how the table stands, once the triggers of the package that

@@ -252,11 +252,11 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	if err := q.setUp(ctx, c.table); err != nil {
 		return nil, err
 	}
-	if err := q.addQueue(ctx, c.table); err != nil {
+	if err := q.addQueue(ctx, db, c.table); err != nil {
 		return nil, err
 	}
 	if c.retain != nil {
-		if err := q.setRetain(ctx, c.table, *c.retain); err != nil {
+		if err := q.setRetain(ctx, db, c.table, *c.retain); err != nil {
 			return nil, err
 		}
 	}
@@ -548,7 +548,25 @@ func schema(table string) (stmts []string, names map[string][]string) {
 // are not there, and checks that tables of those names are the queue's.
 // table is the name of the table of messages.
 func (q *Queue) setUp(ctx context.Context, table string) error {
-	stmts, names := schema(table)
+	if there, err := tablesThere(ctx, q.db, table); err != nil || there {
+		return err
+	}
+	tx, err := q.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := makeTables(ctx, tx, table); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// tablesThere says whether the tables of the queues of table, their
+// indexes and triggers are all there, and then checks that the tables are
+// the queue's.
+func tablesThere(ctx context.Context, db schemaDB, table string) (bool, error) {
+	_, names := schema(table)
 	var pairs []string
 	var args []any
 	for typ, ns := range names {
@@ -558,18 +576,20 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 		}
 	}
 	var have int
-	if err := q.db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
 		WHERE (type, name) IN (VALUES `+strings.Join(pairs, ", ")+`)`, args...).Scan(&have); err != nil {
-		return err
+		return false, err
 	}
-	if have == len(pairs) {
-		return checkTables(ctx, q.db, table)
+	if have < len(pairs) {
+		return false, nil
 	}
-	tx, err := q.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	return true, checkTables(ctx, db, table)
+}
+
+// makeTables makes, with tx, the tables of the queues of table, their
+// indexes and triggers that are not there.
+func makeTables(ctx context.Context, tx schemaDB, table string) error {
+	stmts, names := schema(table)
 	for i, s := range stmts {
 		if i == len(names["table"]) {
 			// A table of a name the queue uses that is not the queue's
@@ -582,12 +602,20 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 			return fmt.Errorf("queue: table %s: %w", table, err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // A querier runs queries: the database, or a transaction of it.
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// A schemaDB runs statements and queries: the database, or a transaction of
+// it.
+type schemaDB interface {
+	querier
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
 // checkTables checks that the tables of the queues of table have the
@@ -631,13 +659,13 @@ func checkColumns(ctx context.Context, db querier, table string, want []string) 
 // there. Its trimmed_to is the largest ID the table of messages ever gave
 // then: a reader by position never reads a message from before the row.
 // table is the name of the table of messages.
-func (q *Queue) addQueue(ctx context.Context, table string) error {
+func (q *Queue) addQueue(ctx context.Context, db schemaDB, table string) error {
 	var there bool
-	if err := q.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+q.queues+` WHERE queue = ?1)`, q.name).Scan(&there); err != nil || there {
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+q.queues+` WHERE queue = ?1)`, q.name).Scan(&there); err != nil || there {
 		return err
 	}
 	// A queue of package cdc has no default subscription.
-	_, err := q.db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to, no_default)
+	_, err := db.ExecContext(ctx, `INSERT INTO `+q.queues+` (queue, trimmed_to, no_default)
 		VALUES (?1, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?2 COLLATE NOCASE), 0), ?3)
 		ON CONFLICT DO NOTHING`, q.name, table, q.cdc != nil)
 	return err
@@ -656,7 +684,7 @@ func (q *Queue) addQueue(ctx context.Context, table string) error {
 // ones from trim_from on, as those a queue kept before Retain(0), which a
 // trim_from moved past them would leave for ever.
 // table is the name of the table of messages.
-func (q *Queue) setRetain(ctx context.Context, table string, d time.Duration) error {
+func (q *Queue) setRetain(ctx context.Context, db schemaDB, table string, d time.Duration) error {
 	ms := d.Milliseconds()
 	if time.Duration(ms)*time.Millisecond < d {
 		ms++
@@ -664,10 +692,10 @@ func (q *Queue) setRetain(ctx context.Context, table string, d time.Duration) er
 	// Read first: most New find it set, and need not wait for the write
 	// lock.
 	var have int64
-	if err := q.db.QueryRowContext(ctx, `SELECT retain FROM `+q.queues+` WHERE queue = ?1`, q.name).Scan(&have); err != nil || have == ms {
+	if err := db.QueryRowContext(ctx, `SELECT retain FROM `+q.queues+` WHERE queue = ?1`, q.name).Scan(&have); err != nil || have == ms {
 		return err
 	}
-	_, err := q.db.ExecContext(ctx, `UPDATE `+q.queues+` SET retain = ?2,
+	_, err := db.ExecContext(ctx, `UPDATE `+q.queues+` SET retain = ?2,
 		trimmed_to = CASE WHEN retain > 0 OR ?2 = 0 THEN trimmed_to
 			ELSE max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?3 COLLATE NOCASE), 0)) END
 		WHERE queue = ?1 AND retain <> ?2`, q.name, ms, table)

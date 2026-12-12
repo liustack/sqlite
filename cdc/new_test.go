@@ -322,3 +322,31 @@ func TestOtherTriggers(t *testing.T) {
 		t.Fatalf("%d triggers left on orders after Unwatch, want the %d of the program", n, len(names))
 	}
 }
+
+// A first Watch that fails changes nothing in the database: no table of the
+// queues, and no row of the queue of the table once they are there.
+func TestFailedWatchChangesNothing(t *testing.T) {
+	db, _ := openDB(t)
+	schema := func() string {
+		var s string
+		if err := db.QueryRow(`SELECT group_concat(type || ' ' || name || ' ' || coalesce(sql, ''), char(10)) FROM sqlite_schema`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := schema()
+	if _, err := Watch(t.Context(), db, "orders", When("no_such_function()")); err == nil {
+		t.Fatal("Watch with a When that does not compile: no error")
+	}
+	if after := schema(); after != before {
+		t.Fatalf("a Watch that failed changed the schema to\n%s", after)
+	}
+	mustExec(t, db, `CREATE TABLE stock (id INTEGER PRIMARY KEY)`)
+	watch(t, db, "stock")
+	if _, err := Watch(t.Context(), db, "orders", When("no_such_function()")); err == nil {
+		t.Fatal("Watch with a When that does not compile: no error")
+	}
+	if n := count(t, db, `SELECT count(*) FROM _liustack_queue_queues WHERE queue = ?`, queueName("orders")); n != 0 {
+		t.Fatalf("a Watch that failed left %d rows of its queue", n)
+	}
+}
