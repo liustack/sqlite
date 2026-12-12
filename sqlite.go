@@ -331,17 +331,13 @@ func (c *Connector) setUp(conn *conn) (alone bool, err error) {
 		if c.setsWAL[i] {
 			err = conn.setWAL(p)
 		} else {
-			err = conn.execPragma(p)
+			err = conn.execPragmas(p)
 		}
 		if err != nil {
 			return false, fmt.Errorf("sqlite: %s: %w", p, err)
 		}
 		// PRAGMA busy_timeout puts SQLite's own busy handler back.
 		cc.InstallBusy()
-	}
-	// A PRAGMA of the DSN may be followed by other statements, ATTACH too.
-	if err := conn.syncAttached(); err != nil {
-		return false, err
 	}
 	conn.changed()
 	if err := c.choose(conn); err != nil {
@@ -488,6 +484,43 @@ func (c *conn) journalMode() (mode string, err error) {
 	}
 	s.Finalize()
 	return mode, err
+}
+
+// execPragmas runs p, a _pragma value of the DSN, one statement at a time,
+// as execAll runs the statements of an Exec. A PRAGMA may be followed by
+// other statements, ATTACH too: the attached files are brought in line
+// after each (syncAttached), so that an ATTACH of a replicated file fails
+// before a statement after it writes to the file. Each statement is
+// prepared only to find where it ends, once the ones before it ran: one may
+// name a schema an ATTACH before it makes. A value that sets a rollback
+// journal mode is one statement, and is not prepared here: the first read
+// of the file waits in turn with the writers (execPragma).
+func (c *conn) execPragmas(p string) error {
+	if _, ok := pragmaSetsJournalMode(strings.TrimPrefix(p, "PRAGMA ")); ok {
+		return c.execPragma(p)
+	}
+	was := c.c.ChangedItself()
+	for rest := p; ; {
+		s, tail, err := c.c.Prepare(rest)
+		c.c.SetChangedItself(was)
+		if err != nil {
+			return err
+		}
+		if s == nil {
+			return nil
+		}
+		s.Finalize()
+		if err := c.execPragma(rest[:len(rest)-len(tail)]); err != nil {
+			return err
+		}
+		if err := c.syncAttached(); err != nil {
+			return err
+		}
+		if csqlite.NoStatement(tail) {
+			return nil
+		}
+		rest = tail
+	}
 }
 
 // execPragma runs stmt, a PRAGMA of the DSN that does not put the main
