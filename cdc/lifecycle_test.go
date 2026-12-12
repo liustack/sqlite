@@ -524,3 +524,25 @@ func TestOptionsAsGiven(t *testing.T) {
 		t.Fatalf("change after the migration: %s", got[0].New)
 	}
 }
+
+// List gives the name of the table as the schema has it, also when the
+// check made its triggers again on a table made again in another case.
+func TestListAfterRepair(t *testing.T) {
+	db, _ := openDB(t)
+	q := watch(t, db, "orders")
+	r := start(t, q, nil)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, tx, `DROP TABLE orders`)
+	mustExec(t, tx, `CREATE TABLE "Orders" (id INTEGER PRIMARY KEY)`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r.waitLost(t, 1)
+	watch(t, db, "orders")
+	if l, err := List(t.Context(), db); err != nil || len(l) != 1 || l[0].Table != "Orders" {
+		t.Fatalf("List: %+v, %v", l, err)
+	}
+}

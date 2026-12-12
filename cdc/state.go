@@ -21,7 +21,7 @@ import (
 
 // record is the row of a table watched in the table of records.
 type record struct {
-	table    string // as Watch was last given it
+	table    string // as the schema had it when its triggers were last made
 	cfg      config
 	triggers []string
 	since    time.Time
@@ -234,7 +234,7 @@ func dropMoved(ctx context.Context, tx *sql.Tx, moved []trigger) error {
 // matches says whether the triggers of the table are want and no other,
 // and the record says so.
 func (s *state) matches(want map[string]trigger, cfg *config) bool {
-	if s.rec == nil || s.rec.stopping.Valid || s.rec.renamed != nil || len(s.moved) > 0 ||
+	if s.rec == nil || s.rec.stopping.Valid || s.rec.renamed != nil || len(s.moved) > 0 || s.rec.table != s.tbl.name ||
 		!s.rec.cfg.equal(cfg) || !slices.Equal(s.rec.triggers, slices.Sorted(maps.Keys(want))) {
 		return false
 	}
@@ -317,8 +317,9 @@ func begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 // own functions. Unless keep is set, it writes the record with them, and
 // when the table has none, makes it with a new generation (newGen). With
 // keep it leaves the record as it is, as when the check of the queue makes
-// the triggers of the record again, but for the tables it was renamed to,
-// which it forgets. It drops the triggers of the package that are on the
+// the triggers of the record again, but for the name of the table as the
+// schema has it now, and the tables it was renamed to, which it forgets.
+// It drops the triggers of the package that are on the
 // table and not wanted, and those on a table they are not named for
 // (dropMoved). When writes made since the record was written may have
 // changes missing or wrong (lost), it writes a Missed message to the
@@ -382,7 +383,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 				return err
 			}
 		}
-	} else if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET renamed = NULL WHERE name = ?1 AND renamed IS NOT NULL`, low); err != nil {
+	} else if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET tbl = ?2, renamed = NULL WHERE name = ?1`, low, s.tbl.name); err != nil {
 		return err
 	}
 	return check(ctx, tx, low, s.tbl, cfg)
