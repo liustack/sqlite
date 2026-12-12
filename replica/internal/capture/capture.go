@@ -276,6 +276,9 @@ type Capturer struct {
 	// lost, when not nil, says why the WAL can no longer be followed: the
 	// next step stages a full copy.
 	lost error
+	// fullMarked says the mark that the next stage is a full copy is
+	// written (writeFullMark): the next full copy drops it.
+	fullMarked bool
 
 	pageSize   int
 	txid       ltx.TXID       // of the last staged file
@@ -686,6 +689,14 @@ func (c *Capturer) release(hold bool) {
 
 // start goes on as p says: from the staged files, or with a full copy.
 func (c *Capturer) start(p Plan) error {
+	// The WAL was lost before the last process ended, after a checkpoint
+	// that copied frames not staged (stageLocked): the staged files and the
+	// WAL no longer tell where the database is.
+	why, marked, err := readFullMark(c.path)
+	if err != nil {
+		return err
+	}
+	c.fullMarked = marked
 	switch {
 	case p.At != nil:
 		ok, err := c.at(*p.At, p.Page1)
@@ -693,6 +704,10 @@ func (c *Capturer) start(p Plan) error {
 		case err != nil:
 			return err
 		case ok:
+			// The whole database is the state At.
+			if err := c.dropFullMark(); err != nil {
+				return err
+			}
 			return dropStaged(c.dir, func(t ltx.TXID) bool { return t <= p.At.TXID })
 		case !p.AtCopy:
 			return fmt.Errorf("%w: TXID %s", ErrNotAt, p.At.TXID)
@@ -718,6 +733,10 @@ func (c *Capturer) start(p Plan) error {
 		c.txid, c.post = last.MaxTXID, post
 		c.note(c.stop())
 		return nil
+	}
+	if marked {
+		c.txid, c.post = last.MaxTXID, post
+		return c.fullCopy(fmt.Errorf("the WAL was lost before the process ended: %s", why))
 	}
 	if resumed, err := c.resume(last, post); err != nil || resumed {
 		return err
@@ -1240,8 +1259,8 @@ func (c *Capturer) checkpointAt(frames uint32, limit int64) error {
 // and lost to the capturer once the next writer starts the WAL over (a full
 // copy follows then). SQLite's RESTART takes the write lock of the WAL
 // first, before it reads how long the WAL is, and holds it to its end: once
-// it holds it, the capturer lets the kept read go and stages the WAL to its
-// end (stageLocked), so that the frames it copies are all staged. When
+// it holds it, the capturer stages the WAL to its end (stageLocked), so
+// that the frames it copies are all staged. When
 // another connection keeps the write lock longer than the RESTART waits for
 // it, SQLite checkpoints PASSIVE in its place, and the kept read, still
 // open, keeps that from copying a frame not staged. The read stageLocked
@@ -1258,18 +1277,19 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 	staging := !c.full && c.lost == nil
 	// A panic as it stages fails the RESTART, which the VFS then lets have
 	// no write lock: the capturer no longer knows what it staged, and stages
-	// a full copy next.
-	var panicked error
+	// a full copy next. So does a lost WAL whose mark could not be written
+	// (stageLocked).
+	var refused error
 	locked := func() (err error) {
 		defer func() {
 			if p := recover(); p != nil {
-				panicked = fmt.Errorf("capture: staging the WAL for a RESTART panicked: %v", p)
-				c.lose(panicked)
-				err = panicked
+				refused = fmt.Errorf("capture: staging the WAL for a RESTART panicked: %v", p)
+				c.lose(refused)
+				err = refused
 			}
 		}()
-		c.stageLocked()
-		return nil
+		refused = c.stageLocked()
+		return refused
 	}
 	if staging {
 		err := c.ckpt.OnWALWriteLock(locked)
@@ -1283,8 +1303,8 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 		}
 	}
 	_, _, err := c.checkpointMode(csqlite.CheckpointRestart)
-	if panicked != nil {
-		err = panicked
+	if refused != nil {
+		err = refused
 	}
 	if staging {
 		if e := c.ckpt.OnWALWriteLock(nil); e != nil && err == nil {
@@ -1314,12 +1334,16 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 // checkpoint ends, so it copies only frames staged. The read the WAL is
 // staged in is kept in place of the one kept before: it reads the WAL to its
 // end, so the RESTART copies every frame, and holdAlone moves it before the
-// RESTART starts the WAL over. When staging fails, the kept read goes, the
-// checkpoint goes on and copies frames not staged, and the WAL is lost: the
-// next step stages a full copy, whatever the count of commits says (it may
-// have been set back to 0 meanwhile, see keep). It runs inside the
-// checkpoint, on the goroutine that holds mu.
-func (c *Capturer) stageLocked() {
+// RESTART starts the WAL over. When staging fails, or finds the WAL lost,
+// the WAL is lost: the next step stages a full copy, whatever the count of
+// commits says (it may have been set back to 0 meanwhile, see keep), and so
+// does the next start should the process end before that step, for the mark
+// written first (writeFullMark). Then the kept read goes, and the checkpoint
+// goes on and copies frames not staged. When the mark cannot be written, it
+// returns the error, which fails the RESTART before it copies a frame, and
+// the kept read stays. It runs inside the checkpoint, on the goroutine that
+// holds mu.
+func (c *Capturer) stageLocked() error {
 	if stageLockedHook != nil {
 		stageLockedHook()
 	}
@@ -1330,9 +1354,27 @@ func (c *Capturer) stageLocked() {
 	if err != nil {
 		c.lose(fmt.Errorf("staging the WAL as a RESTART took its write lock failed: %w", err))
 	}
-	if c.lost != nil {
-		c.letGo()
+	if c.lost == nil {
+		return nil
 	}
+	if err := c.markFull(); err != nil {
+		return fmt.Errorf("capture: the WAL is lost, and the mark of the full copy that follows could not be written: %w", err)
+	}
+	c.letGo()
+	return nil
+}
+
+// markFull writes the mark that the next stage is a full copy, for c.lost,
+// unless written already.
+func (c *Capturer) markFull() error {
+	if c.fullMarked {
+		return nil
+	}
+	if err := writeFullMark(c.path, c.lost); err != nil {
+		return err
+	}
+	c.fullMarked = true
+	return nil
 }
 
 // holdAlone keeps, in place of the read kept at the end of the WAL, one
@@ -1825,7 +1867,25 @@ func (c *Capturer) fullCopy(why error) error {
 		c.fullCopies++
 		c.note(&FullCopyError{TXID: hdr.MaxTXID, Time: time.UnixMilli(hdr.Timestamp), Why: why})
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// The copy is durable: a start after it goes on from it.
+	return c.dropFullMark()
+}
+
+// dropFullMark drops the mark that the next stage is a full copy, if
+// written (writeFullMark). When it fails, the mark stays, and the next start
+// stages a full copy again.
+func (c *Capturer) dropFullMark() error {
+	if !c.fullMarked {
+		return nil
+	}
+	if err := dropFullMark(c.path); err != nil {
+		return err
+	}
+	c.fullMarked = false
+	return nil
 }
 
 // resume goes on from the last staged file, last, which leaves the database
