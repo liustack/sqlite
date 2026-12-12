@@ -6,7 +6,7 @@ read_when:
   - 被问到机器没了数据会怎样，或者复制在 R2 上花多少钱
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 22d194b36822
+translatedFrom: b19a194290bc
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -207,6 +207,12 @@ p, err := replica.Verify(ctx, store)
 ## 恢复成文件
 
 `replica.RestoreFile(ctx, "copy.db", store)` 从副本重建出一个新文件：最新的状态，或者 `replica.At`、`replica.AtTXID` 选的状态。它下载最新的合适快照以及它之后的每个文件，核对每个文件自身的校验和、应用后数据库的校验和，以及当前文件正好接在上一个文件结尾时应用前数据库的校验和。接着它对结果跑 `PRAGMA integrity_check`，全部通过后才把文件放到位。它从不覆盖文件，在已有的 WAL 或日志旁边也不写，文件旁边也不留任何东西。程序用不到它：`Start` 自己会把最新状态恢复进新库。
+
+如果有索引用到你程序里的排序规则或函数（`x COLLATE fold`，或者建在调用这种函数的表达式上的索引），`PRAGMA integrity_check` 就需要它们，就像 SQLite 读这个索引时也需要一样。`Start` 从交给它的数据库那里拿。`RestoreFile`、`Verify` 和 `RemoveLocal` 要用 `replica.DriverOptions` 把它们交过去，也就是你传给 `sqlite.Open` 的那些选项（`sqlite.Register` 注册的不用传也算）。不给的话，核对会失败，错误里会提到 `DriverOptions`：
+
+```go
+p, err := replica.RestoreFile(ctx, "copy.db", store, replica.DriverOptions(sqlite.WithCollation("fold", fold)))
+```
 
 ## 换掉本地的库
 

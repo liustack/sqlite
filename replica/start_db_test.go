@@ -1408,3 +1408,91 @@ func TestNewDatabaseCookie(t *testing.T) {
 		db.Close()
 	}
 }
+
+// schemaOptions are a collation and a function that the indexes of
+// schemaQueries need.
+var schemaOptions = []sqlite.Option{
+	sqlite.WithCollation("rev", func(a, b string) int { return strings.Compare(b, a) }),
+	sqlite.WithFunction("up", 1, func(args []driver.Value) (driver.Value, error) {
+		return strings.ToUpper(fmt.Sprint(args[0])), nil
+	}, sqlite.Deterministic),
+}
+
+var schemaQueries = []string{
+	"CREATE TABLE t(x)",
+	"CREATE INDEX t_rev ON t(x COLLATE rev)",
+	"CREATE INDEX t_up ON t(up(x))",
+	"INSERT INTO t VALUES ('a'), ('b'), ('c')",
+}
+
+// checkSchema checks that the database name, opened with schemaOptions,
+// passes integrity_check and holds what schemaQueries wrote.
+func checkSchema(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var ok, xs string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&ok); err != nil || ok != "ok" {
+		t.Fatalf("integrity_check %q %v", ok, err)
+	}
+	if err := db.QueryRow("SELECT group_concat(x, '') FROM (SELECT x FROM t ORDER BY x COLLATE rev)").Scan(&xs); err != nil || xs != "cba" {
+		t.Fatalf("rows %q %v", xs, err)
+	}
+}
+
+// A schema whose indexes need a collation and a function of the program
+// restores: Start checks it with those of the database it was given,
+// RestoreFile and Verify with those of DriverOptions.
+func TestRestoreSchemaOfProgram(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	db0, err := sqlite.Open(name0, schemaOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r0 := startOn(t, db0, cfg)
+	run(t, db0, schemaQueries...)
+	syncNow(t, &testReplica{r0, db0})
+	end := r0.uploaded()
+	db0.Close()
+
+	t.Setenv("TMPDIR", t.TempDir())
+	if p, err := Verify(ctx, cfg.store(), DriverOptions(schemaOptions...)); err != nil || p.TXID != uint64(end) {
+		t.Fatalf("Verify: %+v %v", p, err)
+	}
+	out := filepath.Join(t.TempDir(), "copy.db")
+	if p, err := RestoreFile(ctx, out, cfg.store(), DriverOptions(schemaOptions...)); err != nil || p.TXID != uint64(end) {
+		t.Fatalf("RestoreFile: %+v %v", p, err)
+	}
+	copied, err := sqlite.Open(out, schemaOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSchema(t, copied)
+	copied.Close()
+
+	// Without them, the check cannot run, and the error says what to give.
+	none := filepath.Join(t.TempDir(), "none.db")
+	if _, err := RestoreFile(ctx, none, cfg.store()); err == nil || !strings.Contains(err.Error(), "DriverOptions") {
+		t.Fatalf("RestoreFile without the collation: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(none)); len(entries) != 0 {
+		t.Fatalf("left beside the database: %v", entries)
+	}
+	if moved, err := RemoveLocal(ctx, name0, cfg.store(), DriverOptions(schemaOptions...)); err != nil || moved != "" {
+		t.Fatalf("RemoveLocal: moved to %q, %v", moved, err)
+	}
+
+	name := filepath.Join(t.TempDir(), "app.db")
+	db, err := sqlite.Open(name, schemaOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r := startOn(t, db, cfg)
+	checkSchema(t, db)
+	run(t, db, "INSERT INTO t VALUES ('d')")
+	syncNow(t, &testReplica{r, db})
+	if _, err := Verify(ctx, cfg.store(), DriverOptions(schemaOptions...)); err != nil {
+		t.Fatalf("Verify after the restore: %v", err)
+	}
+}

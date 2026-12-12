@@ -46,9 +46,19 @@ import (
 // it tries fails: nothing it writes commits. A removal or a move that stopped
 // half way, such as when the process was killed, goes on into the same
 // folder the next time RemoveLocal runs.
-func RemoveLocal(ctx context.Context, name string, store Store) (movedTo string, err error) {
+//
+// opts may hold DriverOptions, for the check of the restore. At and AtTXID
+// are refused: the latest state is the one compared.
+func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreOption) (movedTo string, err error) {
 	if err := store.check(); err != nil {
 		return "", err
+	}
+	o, err := restoreOpts(opts)
+	if err != nil {
+		return "", err
+	}
+	if o.n > 0 {
+		return "", errors.New("replica: RemoveLocal compares the latest state: At and AtTXID are refused")
 	}
 	if name, err = resolvedName(name); err != nil {
 		return "", err
@@ -87,7 +97,7 @@ func RemoveLocal(ctx context.Context, name string, store Store) (movedTo string,
 	same := false
 	if db != nil {
 		// When the replica cannot tell, the files are kept.
-		same, _ = heldByReplica(ctx, name, store, db)
+		same, _ = heldByReplica(ctx, name, store, db, o)
 	}
 	// From the note on, no connection of the driver opens the database, in
 	// any process (replhook.OpenGuard): nothing writes to it between the
@@ -157,7 +167,7 @@ func lockDB(name string) (*csqlite.Conn, error) {
 // heldByReplica uploads the staged files of the database name that go on
 // from the end of the replica, restores the replica, and reports whether it
 // is the database db has open, page for page.
-func heldByReplica(ctx context.Context, name string, store Store, db *csqlite.Conn) (bool, error) {
+func heldByReplica(ctx context.Context, name string, store Store, db *csqlite.Conn, opt restoreOptions) (bool, error) {
 	client, path, err := store.client()
 	if err != nil {
 		return false, err
@@ -194,7 +204,7 @@ func heldByReplica(ctx context.Context, name string, store Store, db *csqlite.Co
 	if end.txid == 0 {
 		return false, nil
 	}
-	b, err := restoreBeside(ctx, client, path, name, restoreOptions{})
+	b, err := restoreBeside(ctx, client, path, name, opt)
 	if err != nil {
 		return false, err
 	}

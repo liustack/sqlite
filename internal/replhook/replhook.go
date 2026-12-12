@@ -19,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/liustack/sqlite/internal/csqlite"
 )
 
 // WALWait is how long a checkpoint that starts the WAL over, once it is
@@ -70,6 +72,18 @@ var ErrWritten = errors.New("sqlite: written before replication started")
 // the pool closed. It fails for a connection of another driver, and for a
 // database in memory, temporary, open read-only or not in WAL mode.
 var Bind func(driverConn any) (path string, onClose func(f func() error) (remove func(), ok bool), err error)
+
+// SchemaOf is what a check of a database of the program needs beyond
+// SQLite: the functions and collations of the connector of driverConn (a
+// connection of a database/sql pool, sql.Conn.Raw), which its indexes may
+// use, as a function that gives them to a connection. The modules of
+// virtual tables are left out: PRAGMA integrity_check skips a table whose
+// module is missing, and a module written in Go has nothing to check.
+var SchemaOf func(driverConn any) (func(*csqlite.Conn) error, error)
+
+// SchemaFrom is SchemaOf for opts, sqlite.Option values, after the options
+// sqlite.Register gave.
+var SchemaFrom func(opts []any) (func(*csqlite.Conn) error, error)
 
 // Lock takes the driver's write lock of an attached file, as a writer does,
 // waiting until ctx is done: until unlock, no connection of this process
