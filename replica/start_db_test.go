@@ -1496,3 +1496,43 @@ func TestRestoreSchemaOfProgram(t *testing.T) {
 		t.Fatalf("Verify after the restore: %v", err)
 	}
 }
+
+// The replica of a database never written to restores: RestoreFile, Verify
+// and Start on a new machine. It holds page 1, which WAL mode wrote: a
+// restore never makes a file of no page.
+func TestRestoreNeverWritten(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	db0 := openApp(t, name0)
+	startOn(t, db0, cfg)
+	p0, err := Sync(ctx, db0)
+	if err != nil || p0.TXID != 1 {
+		t.Fatalf("Sync: %+v %v", p0, err)
+	}
+	if n := onePage(t, cfg, 1); n != 1 {
+		t.Fatalf("the replica of a database never written to holds %d pages, want 1", n)
+	}
+	db0.Close()
+
+	t.Setenv("TMPDIR", t.TempDir())
+	if p, err := Verify(ctx, cfg.store()); err != nil || p.TXID != 1 {
+		t.Fatalf("Verify: %+v %v", p, err)
+	}
+	out := filepath.Join(t.TempDir(), "copy.db")
+	if p, err := RestoreFile(ctx, out, cfg.store()); err != nil || p.TXID != 1 {
+		t.Fatalf("RestoreFile: %+v %v", p, err)
+	}
+	copied := openApp(t, out)
+	var n int
+	if err := copied.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the copy: %d objects %v", n, err)
+	}
+
+	name := filepath.Join(t.TempDir(), "app.db")
+	db := openApp(t, name)
+	r := startOn(t, db, cfg)
+	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, &testReplica{r, db})
+	sameAs(t, cfg, name)
+}
