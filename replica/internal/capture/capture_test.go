@@ -508,9 +508,9 @@ func TestResumeElsewhere(t *testing.T) {
 	sameAs(t, c, name)
 }
 
-// Another process writes: frames it appends are staged as any others. When
-// it checkpoints and the WAL starts over, the commits counted are not all in
-// the WAL, and a full copy is staged.
+// Another process writes: frames it appends are staged as any others. Its
+// checkpoints cannot start the WAL over while the capturer keeps its read,
+// so no full copy follows them.
 func TestOtherProcess(t *testing.T) {
 	shell := os.Getenv("SQLITE3")
 	if shell == "" {
@@ -536,16 +536,13 @@ func TestOtherProcess(t *testing.T) {
 	if c.FullCopies() != 0 {
 		t.Fatalf("%d full copies for frames another process appended", c.FullCopies())
 	}
-	// A read slot this process locked a moment ago may still be locked: the
-	// checkpoint waits for it, as a checkpoint waits for a reader, and
-	// returns busy only if it never goes.
-	out := cli("PRAGMA busy_timeout=5000; INSERT INTO t VALUES (randomblob(3000)); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (3);")
-	if !slices.Contains(strings.Fields(out), "0|0|0") {
-		t.Fatalf("the checkpoint of the other process did not start the WAL over: %q", out)
+	out := cli("INSERT INTO t VALUES (randomblob(3000)); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (3);")
+	if f := strings.Fields(out); len(f) == 0 || !strings.HasPrefix(f[0], "1|") {
+		t.Fatalf("the checkpoint of the other process was not refused: %q", out)
 	}
 	run(t, db, "INSERT INTO t VALUES (4)")
 	step(t, c)
-	if c.FullCopies() != 1 {
+	if c.FullCopies() != 0 {
 		t.Fatalf("%d full copies after another process checkpointed", c.FullCopies())
 	}
 	sameAs(t, c, name)
@@ -604,7 +601,8 @@ func TestSyncDirFails(t *testing.T) {
 
 // A checkpoint that finds the WAL lost stages a full copy, and the next
 // one checkpoints. The connection that writes and checkpoints behind the
-// capturer's back is not the driver's, so nothing guards it.
+// capturer's back is not the driver's, so nothing guards it but the read
+// the capturer keeps, which it lets go here.
 func TestCheckpointLost(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
@@ -616,6 +614,7 @@ func TestCheckpointLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
+	letGo(c)
 	if err := raw.Exec("INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (2)"); err != nil {
 		t.Fatal(err)
 	}
@@ -1063,7 +1062,8 @@ func TestStagingLimitLarge(t *testing.T) {
 // it: SQLite reads it from the database (WAL_READ_LOCK(0)), so the read
 // keeps no frame of the WAL. The other process truncates the WAL as the
 // step stages its frames: the WAL is lost, and the step stages a full copy
-// with no error.
+// with no error. The capturer lets go of the read it keeps first, which
+// would keep the WAL from starting over, as it never does while it stages.
 func TestOtherProcessTruncatesAsStaged(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	runOutside(t, name, "CREATE TABLE t(x)")
@@ -1079,6 +1079,7 @@ func TestOtherProcessTruncatesAsStaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
+	letGo(c)
 	if err := raw.Exec("INSERT INTO t VALUES (randomblob(3000)); INSERT INTO t VALUES (randomblob(3000))"); err != nil {
 		t.Fatal(err)
 	}
@@ -1108,8 +1109,9 @@ func TestOtherProcessTruncatesAsStaged(t *testing.T) {
 	}
 }
 
-// Another process checkpoints after each change, so that each step stages a
-// full copy: past the limit staging stops all the same, the copies count.
+// Another process checkpoints after each change, with the read the capturer
+// keeps let go, so that each step stages a full copy: past the limit staging
+// stops all the same, the copies count.
 func TestStagingLimitLost(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	runOutside(t, name, "CREATE TABLE t(x)", "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) INSERT INTO t SELECT randomblob(3000) FROM s")
@@ -1126,6 +1128,7 @@ func TestStagingLimitLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 10 {
+		letGo(c)
 		if err := raw.Exec("INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 			t.Fatal(err)
 		}
@@ -1711,8 +1714,10 @@ func TestReportUnlocked(t *testing.T) {
 	}
 	defer raw.Close()
 	// No step in between, which would stage the first insert before the
-	// WAL starts over and need no full copy.
+	// WAL starts over and need no full copy, nor the read the capturer
+	// keeps, which would keep the WAL from starting over.
 	c.mu.Lock()
+	c.letGo()
 	err = raw.Exec("INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (2)")
 	c.mu.Unlock()
 	if err != nil {

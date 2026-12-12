@@ -23,7 +23,9 @@ import (
 
 	"github.com/superfly/ltx"
 
+	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
@@ -33,9 +35,13 @@ import (
 type RestoreOption func(*restoreOptions)
 
 type restoreOptions struct {
-	txid ltx.TXID
-	at   time.Time
-	n    int // options given
+	txid   ltx.TXID
+	at     time.Time
+	n      int // At and AtTXID given
+	driver []any
+	// schema gives the connection of integrity_check the functions and
+	// collations of the program.
+	schema func(*csqlite.Conn) error
 }
 
 // At picks the state of the database just before t: the files staged
@@ -53,6 +59,20 @@ func AtTXID(txid uint64) RestoreOption {
 	return func(o *restoreOptions) { o.txid, o.n = ltx.TXID(txid), o.n+1 }
 }
 
+// DriverOptions gives the check of the restored database the functions and
+// collations among opts, the options the program opens the database with
+// (sqlite.Open), which its indexes may need: an index on x COLLATE name, or
+// on an expression that calls a function of the program. Without them,
+// PRAGMA integrity_check fails on such an index. Those sqlite.Register
+// gave are taken without it. The other options are not used.
+func DriverOptions(opts ...sqlite.Option) RestoreOption {
+	return func(o *restoreOptions) {
+		for _, opt := range opts {
+			o.driver = append(o.driver, opt)
+		}
+	}
+}
+
 func restoreOpts(opts []RestoreOption) (restoreOptions, error) {
 	var o restoreOptions
 	for _, opt := range opts {
@@ -64,6 +84,11 @@ func restoreOpts(opts []RestoreOption) (restoreOptions, error) {
 	case o.n == 1 && o.at.IsZero() && o.txid == 0:
 		return o, errors.New("replica: At takes a time, and AtTXID a TXID above 0")
 	}
+	schema, err := replhook.SchemaFrom(o.driver)
+	if err != nil {
+		return o, fmt.Errorf("replica: DriverOptions: %w", err)
+	}
+	o.schema = schema
 	return o, nil
 }
 
@@ -186,7 +211,7 @@ func restoreBeside(ctx context.Context, client *s3.Client, path, name string, op
 	if err := db.Sync(); err != nil {
 		return nil, err
 	}
-	if err := integrityCheck(db); err != nil {
+	if err := integrityCheck(db, opt.schema); err != nil {
 		return nil, err
 	}
 	if err := db.Close(); err != nil {
@@ -579,10 +604,11 @@ func (a *applier) resize(n, lock uint32) {
 // checksum is the checksum of the database.
 func (a *applier) checksum() ltx.Checksum { return ltx.ChecksumFlag | a.sum }
 
-// integrityCheck runs PRAGMA integrity_check on the database in f. It is
-// opened in rollback journal mode, so that SQLite makes no WAL or
+// integrityCheck runs PRAGMA integrity_check on the database in f, on a
+// connection that schema gives the functions and collations of the program.
+// It is opened in rollback journal mode, so that SQLite makes no WAL or
 // shared memory file beside it, and given its journal mode back after.
-func integrityCheck(f *os.File) error {
+func integrityCheck(f *os.File, schema func(*csqlite.Conn) error) error {
 	var mode [2]byte
 	if _, err := f.ReadAt(mode[:], 18); err != nil {
 		return err
@@ -596,9 +622,12 @@ func integrityCheck(f *os.File) error {
 			return err
 		}
 		defer conn.Close()
+		if err := schema(conn); err != nil {
+			return err
+		}
 		s, _, err := conn.Prepare("PRAGMA integrity_check")
 		if err != nil {
-			return err
+			return fmt.Errorf("replica: PRAGMA integrity_check of the restored database: %w (a collation or a function of the program that its indexes use is given to RestoreFile, Verify and RemoveLocal with replica.DriverOptions)", err)
 		}
 		defer s.Finalize()
 		row, err := s.Step()
@@ -636,18 +665,4 @@ func rollbackMode(name string) error {
 		return err
 	}
 	return f.Sync()
-}
-
-// setPageSize rebuilds the database in the file name, in rollback journal
-// mode, with pages of size bytes (VACUUM).
-func setPageSize(name string, size int) error {
-	conn, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := conn.Exec(fmt.Sprintf("PRAGMA page_size=%d; VACUUM", size)); err != nil {
-		return fmt.Errorf("replica: giving the restored database pages of %d bytes: %w", size, err)
-	}
-	return nil
 }

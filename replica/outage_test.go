@@ -135,6 +135,16 @@ func TestOutage(t *testing.T) {
 		check("down", 0)
 	}
 	requests := cnt.n.Load() - before
+	// The store stays down until staging stopped: a machine that commits
+	// slowly, as under -race beside other tests, stages less than
+	// StagingLimit in 3s. The commits of that time, phase 3, are not
+	// timed against those of the store up: the load of such a machine
+	// changes over a time that long.
+	setPhase(3)
+	for end := time.Now().Add(time.Minute); stops.Load() == 0 && time.Now().Before(end); {
+		time.Sleep(100 * time.Millisecond)
+		check("down", 0)
+	}
 	cnt.down.Store(0)
 	setPhase(2)
 	time.Sleep(time.Second)
@@ -147,15 +157,16 @@ func TestOutage(t *testing.T) {
 		t.Fatalf("%d requests in 3s of a store that is down", requests)
 	}
 	if stops.Load() == 0 {
-		t.Fatal("staging never stopped at the limit")
+		s := r.Status()
+		t.Fatalf("staging never stopped at the limit: %d commits in the first 3s of the outage and %d after, %d before it, %d bytes pending, %d bytes in the staging folder", len(took[1]), len(took[3]), len(took[0]), s.Pending, dirSize(t, capture.StageDir(name)))
 	}
 	p99 := func(p int) time.Duration {
 		d := slices.Clone(took[p])
 		slices.Sort(d)
 		return d[len(d)*99/100]
 	}
-	t.Logf("p99 of a commit: %v up (%d), %v down (%d), %v back (%d); %d requests while down",
-		p99(0), len(took[0]), p99(1), len(took[1]), p99(2), len(took[2]), requests)
+	t.Logf("p99 of a commit: %v up (%d), %v in the first 3s down (%d), %v back (%d); %d requests in those 3s, %d commits down after them until staging stopped",
+		p99(0), len(took[0]), p99(1), len(took[1]), p99(2), len(took[2]), requests, len(took[3]))
 	if p99(1) > 3*p99(0)+5*time.Millisecond {
 		t.Fatalf("p99 of a commit: %v with the store down, %v up", p99(1), p99(0))
 	}

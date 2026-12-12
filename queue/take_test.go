@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/testrecord"
 )
 
 // The messages a take made dead go to OnError once the connection that read
@@ -236,35 +237,119 @@ func TestSlowOnErrorKeepsHold(t *testing.T) {
 // A handler does not start when the hold of its message would end before a
 // renewal could extend it, as when the take took most of the hold: its
 // message goes back, the take not counted, and is taken again.
+//
+// Taken again, its handler runs to its end, unless the disk is too slow
+// for the hold of the test (300ms): a take whose commit takes most of the
+// hold leaves the handler less than a renewal needs, and once the hold
+// would end before the next renewal, the handler's context ends
+// (errHoldNotRenewed), as Consume says it does while the database is busy.
+// The message then comes again, the take counted. The test lets such a run
+// pass only when the record shows it: reads, writes and syncs of the files
+// that took over 5ms ran for all but 100ms of the 250ms before the context ended (the
+// hold less a renewal, that is from the take on). The renewal after the
+// take waits up to 50ms for its turn, and the steps around it run with no
+// call on the files. A handler started by the first take fails the test,
+// whatever the disk did: it starts before any other take ran.
 func TestNoStartOnHoldEnding(t *testing.T) {
+	const lease, renew = 300 * time.Millisecond, 50 * time.Millisecond
 	db, b := blockingDB(t)
+	// What the Consume did and what kept it waiting, for a failure: its
+	// steps, the runs of the handler, calls on the files that took over
+	// 5ms, and the times the process did not run.
+	var rec testrecord.Record
+	var file string
+	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
+		t.Fatal(err)
+	}
+	rec.IO(t, filepath.Dir(file))
+	rec.Beat(t)
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "m")
 	takingBlocks(t, db)
+	// The takes that ended since the first could go on, at the start of
+	// each handler: a handler started by that first take sees one.
+	var mu sync.Mutex
+	var released time.Time
+	var takes int
 	type call struct {
-		attempt int
-		cause   error
+		attempt, takes int
+		cause          error
+		start, end     time.Time
 	}
 	calls := make(chan call, 4)
 	consume(t, q, func(ctx context.Context, m *Message) error {
+		start := time.Now()
+		mu.Lock()
+		n := takes
+		mu.Unlock()
 		select {
 		case <-ctx.Done():
-			calls <- call{m.Attempt, context.Cause(ctx)}
+			end := time.Now()
+			rec.Add(start, end, "the handler of attempt %d, its context ended", m.Attempt)
+			calls <- call{m.Attempt, n, context.Cause(ctx), start, end}
 			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
-			calls <- call{m.Attempt, nil}
+			end := time.Now()
+			rec.Add(start, end, "the handler of attempt %d, to its end", m.Attempt)
+			calls <- call{m.Attempt, n, nil, start, end}
 			return nil
 		}
-	}, timed(func(t *timing) { t.lease, t.renew = 300*time.Millisecond, 50*time.Millisecond }))
+	}, timed(func(t *timing) { t.lease, t.renew = lease, renew }), consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, start time.Time, d time.Duration) {
+			if step == "take" {
+				mu.Lock()
+				if !released.IsZero() {
+					takes++
+				}
+				mu.Unlock()
+			}
+			if step != "sleep" && step != "deadline" {
+				rec.Add(start, start.Add(d), "step %s of the Consume", step)
+			}
+		}
+	}))
 	recv(t, b.in, "the take runs")
 	time.Sleep(300 * time.Millisecond) // the hold ends as the take runs
+	mu.Lock()
+	released = time.Now()
+	mu.Unlock()
 	close(b.release)
-	if c := recv(t, calls, "the message is handled"); c.attempt != 1 || c.cause != nil {
-		t.Fatalf("the handler ran at attempt %d, its context ended by %v, want attempt 1 run to its end", c.attempt, c.cause)
+	var ended []call // the runs whose contexts ended
+	for {
+		c := recv(t, calls, "the message is handled")
+		if c.takes < 2 {
+			t.Fatalf("the handler ran at attempt %d after %d takes, want none started by the take that ran as the hold ended", c.attempt, c.takes)
+		}
+		if c.attempt != len(ended)+1 {
+			t.Fatalf("the handler ran at attempt %d after %d runs, want the first take not counted", c.attempt, len(ended))
+		}
+		if c.cause == nil {
+			break
+		}
+		if c.cause != errHoldNotRenewed {
+			t.Fatalf("the handler ran at attempt %d, its context ended by %v, want attempt %d run to its end", c.attempt, c.cause, c.attempt)
+		}
+		ended = append(ended, c)
 	}
 	eventually(t, 5*time.Second, "the message is done", func() bool {
 		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0
 	})
+	// Judged once the message is done: the sync of a renewal that ran as a
+	// context ended has ended by then, and is in the record.
+	for _, c := range ended {
+		from := c.end.Add(-(lease - renew))
+		if io := rec.IODuring(from, c.end); io < lease-renew-100*time.Millisecond {
+			rec.Pauses(released)
+			t.Fatalf("the handler ran at attempt %d, its context ended by %v %v after it started, want attempt %d run to its end. Reads, writes and syncs of the files over 5ms ran for %v of the %v before. What happened from when the first take could go on:\n%s",
+				c.attempt, c.cause, c.end.Sub(c.start), c.attempt, io, lease-renew, rec.During(released, time.Now()))
+		}
+	}
+	if len(ended) > 0 {
+		c := ended[0]
+		from := c.end.Add(-(lease - renew))
+		t.Logf("%d runs had their contexts ended as the disk was too slow for the hold: reads, writes and syncs of the files over 5ms ran for %v of the %v before the first ended, and from then:\n%s",
+			len(ended), rec.IODuring(from, c.end), lease-renew, rec.During(from, time.Now()))
+	}
 }
 
 // OnError may cancel the context of Consume, which then stops as when its

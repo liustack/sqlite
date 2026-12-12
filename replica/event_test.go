@@ -145,21 +145,19 @@ func TestNoOutput(t *testing.T) {
 	if full.Err == nil || full.Path != rep.name || full.Point.TXID == 0 {
 		t.Fatalf("the event of the full copy: %+v", full)
 	}
-	// Another program writes and checkpoints: a full copy. A step that
-	// staged its write before the checkpoint makes none: it writes again.
+	// Another program writes and checkpoints: its checkpoint cannot start
+	// the WAL over, and its write is staged as any other, with no full copy.
 	before := len(got.kinds())
-	for i := 0; !slices.Contains(got.kinds()[before:], EventFullCopy); i++ {
-		if i == 20 {
-			t.Fatalf("no full copy after another program checkpointed: %v", got.kinds())
-		}
-		checkpointOutside(t, rep.name, "INSERT INTO t VALUES (99)")
-		run(t, db, "INSERT INTO t VALUES (4)")
-		if _, err := Sync(context.Background(), db); err != nil {
-			t.Fatal(err)
-		}
+	checkpointOutside(t, rep.name, "INSERT INTO t VALUES (99)")
+	run(t, db, "INSERT INTO t VALUES (4)")
+	if _, err := Sync(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(got.kinds()[before:], EventFullCopy) {
+		t.Fatalf("a full copy after another program checkpointed: %v", got.kinds())
 	}
 	s, err := Status(db)
-	if err != nil || s.FullCopies < 2 || s.LastFullCopy.IsZero() || s.Phase != PhaseReplicating {
+	if err != nil || s.FullCopies < 1 || s.LastFullCopy.IsZero() || s.Phase != PhaseReplicating {
 		t.Fatalf("Status: %+v %v", s, err)
 	}
 	// One UploadFailed: the first failure while the store was down, the
@@ -225,7 +223,8 @@ func TestEventRestored(t *testing.T) {
 
 // checkpointOutside writes q to the database name and checkpoints it with
 // TRUNCATE, through a connection outside the driver, as another program
-// would: it tries again while the replicator reads the WAL.
+// would. The read the replicator keeps refuses it: it fails when the WAL
+// starts over.
 func checkpointOutside(t *testing.T, name, q string) {
 	t.Helper()
 	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
@@ -239,14 +238,12 @@ func checkpointOutside(t *testing.T, name, q string) {
 	if err := raw.Exec(q); err != nil {
 		t.Fatal(err)
 	}
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		n, _, err := raw.Checkpoint(csqlite.CheckpointTruncate)
-		if err == nil && n == 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("checkpoint: %d frames left, %v", n, err)
-		}
+	// The write waits for the driver, the checkpoint for no reader.
+	if err := raw.BusyTimeout(0); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := raw.Checkpoint(csqlite.CheckpointTruncate); err == nil && n == 0 {
+		t.Fatal("the checkpoint of another program started the WAL over")
 	}
 }
 

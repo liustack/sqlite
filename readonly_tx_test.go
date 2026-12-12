@@ -82,3 +82,41 @@ func TestReadOnlyTxPreparedPragma(t *testing.T) {
 		t.Errorf("PRAGMA query_only in a read-only transaction: %d, want 1", on)
 	}
 }
+
+// SQLite lets a transaction turn PRAGMA query_only off. A read-only
+// transaction that does, and then writes, waits for the write lock first as
+// any write does, and does not write beside the writer that holds it.
+func TestReadOnlyTxQueryOnlyOffWaitsForWriteLock(t *testing.T) {
+	for _, mode := range []string{"wal", "delete"} {
+		t.Run(mode, func(t *testing.T) {
+			db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode("+mode+")")
+			mExec(t, db, schemaH)
+			mExec(t, db, `CREATE TABLE t(x)`)
+			ctx := context.Background()
+			holder, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Close()
+			if err := behind(t, holder, func() error {
+				tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+				if err != nil {
+					return err
+				}
+				defer tx.Rollback()
+				if _, err := tx.Exec(`PRAGMA query_only=OFF`); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if n := mCount(t, db, `SELECT count(*) FROM t`); n != 1 {
+				t.Fatalf("t has %d rows, want 1", n)
+			}
+		})
+	}
+}

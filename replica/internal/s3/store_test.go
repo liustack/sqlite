@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/replica/internal/minioleft"
 )
 
 // The tests in this file run against a real store:
@@ -96,7 +98,7 @@ func startStore() {
 	if bin == "" {
 		return
 	}
-	dir, err := os.MkdirTemp("", "minio")
+	dir, err := minioleft.MkdirTemp()
 	if err != nil {
 		store.err = err
 		return
@@ -111,6 +113,10 @@ func startStore() {
 		return
 	}
 	store.cmd = cmd
+	if err := minioleft.Started(dir, cmd.Process.Pid); err != nil {
+		store.err = err
+		return
+	}
 	ep := "http://" + addr
 	for start := time.Now(); ; time.Sleep(100 * time.Millisecond) {
 		resp, err := http.Get(ep + "/minio/health/ready")

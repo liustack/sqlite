@@ -582,10 +582,11 @@ static int goClassify(void *p, int op, const char *a, const char *b, const char 
        makes one when a statement names it, so the name is what tells. A
        table of the program with such a name only costs a merge.
        pragma_optimize runs ANALYZE, as PRAGMA optimize does, in whatever
-       schema it is named. Two reads are not seen: a table named only in
-       JOIN ... USING or NATURAL JOIN (SQLite asks about no column compared
-       there), and one an FTS5 table with external content reads, which
-       FTS5 prepares only as the statement steps. */
+       schema it is named. A table named only in JOIN ... USING or NATURAL
+       JOIN is not seen here, as SQLite asks about no column compared there:
+       go_pragma_tables finds a pragma table there in the program of the
+       statement. One an FTS5 table with external content reads is not seen
+       at all: FTS5 prepares it only as the statement steps. */
     if (a && sqlite3_strnicmp(a, "pragma_", 7) == 0) {
       *flags |= GO_PRIVATE;
       if (sqlite3_stricmp(a, "pragma_optimize") == 0) *flags |= GO_WRITES;
@@ -686,6 +687,34 @@ static int goVtabRead(Parse *p, const char *table, const char *schema) {
 int go_classify(sqlite3 *db, struct goClassifyWord *w) {
   w->db = db;
   return sqlite3_set_authorizer(db, goClassify, w);
+}
+
+/* goPragmaTables sorts the n ops of a program by the tables of SQLite's
+   pragma module they open, as goClassify sorts a read of one by its name:
+   GO_PRIVATE for any, and GO_WRITES for pragma_optimize. */
+static int goPragmaTables(const VdbeOp *op, int n) {
+  int f = 0;
+  for (int i = 0; i < n; i++) {
+    if (op[i].opcode != OP_VOpen || op[i].p4type != P4_VTAB) continue;
+    const Module *m = op[i].p4.pVtab->pMod;
+    if (m->pModule != &pragmaVtabModule) continue;
+    f |= GO_PRIVATE;
+    if (((const PragmaName *)m->pAux)->ePragTyp == PragTyp_OPTIMIZE) f |= GO_WRITES;
+  }
+  return f;
+}
+
+/* go_pragma_tables gives what goPragmaTables finds in the program of the
+   statement p and of the bodies of the triggers it fires, which the top
+   program lists (pProgram). goClassify sees a table by the columns SQLite
+   asks it about, and SQLite asks about none compared only in JOIN ...
+   USING or NATURAL JOIN: a pragma table named only there still has its
+   OP_VOpen. Vdbe and SubProgram are internal to SQLite, as Parse is. */
+int go_pragma_tables(sqlite3_stmt *p) {
+  const Vdbe *v = (const Vdbe *)p;
+  int f = goPragmaTables(v->aOp, v->nOp);
+  for (const SubProgram *s = v->pProgram; s; s = s->pNext) f |= goPragmaTables(s->aOp, s->nOp);
+  return f;
 }
 
 /* go_page_size is the page size of the main database of db, as PRAGMA

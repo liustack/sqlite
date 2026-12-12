@@ -12,6 +12,8 @@
 //     exist).
 //
 // Without either the tests are skipped, or fail when S3_TEST_REQUIRED is set.
+// A store whose test process was killed is stopped and removed by the next
+// start (pid file in its directory, see package minioleft).
 // Each test gets a prefix of its own, emptied when it ends.
 package s3test
 
@@ -29,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/replica/internal/minioleft"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -95,7 +98,7 @@ func start() {
 	if bin == "" {
 		return
 	}
-	dir, err := os.MkdirTemp("", "minio")
+	dir, err := minioleft.MkdirTemp()
 	if err != nil {
 		store.err = err
 		return
@@ -110,6 +113,10 @@ func start() {
 		return
 	}
 	store.cmd = cmd
+	if err := minioleft.Started(dir, cmd.Process.Pid); err != nil {
+		store.err = err
+		return
+	}
 	ep := "http://" + addr
 	for start := time.Now(); ; time.Sleep(100 * time.Millisecond) {
 		resp, err := http.Get(ep + "/minio/health/ready")

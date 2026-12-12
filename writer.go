@@ -793,9 +793,24 @@ func (c *conn) canMerge() bool {
 // commits, so both would wait until the timeout. In WAL mode the writer's
 // commit leaves this connection's snapshot old, so the write would fail
 // once the wait ended.
+//
+// A read-only transaction set query_only, and SQLite then refuses a write
+// before it starts, so it does not wait for the lock. SQLite lets the
+// transaction turn query_only off again, also with a PRAGMA prepared
+// before it: the flag is read from SQLite here, as the statement is about
+// to run, and a write with it off waits for the lock as any other.
 func (c *conn) beginWrite(ctx context.Context, readOnly bool) error {
-	if c.wl == nil || c.writing || readOnly || c.readOnlyTx {
+	if c.wl == nil || c.writing || readOnly {
 		return nil
+	}
+	if c.readOnlyTx {
+		on, err := c.c.QueryOnly()
+		if err != nil {
+			return err
+		}
+		if on {
+			return nil
+		}
 	}
 	timeout := c.busyTimeout
 	if c.c.InTx() {
