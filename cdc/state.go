@@ -319,7 +319,12 @@ func newGen(ctx context.Context, tx *sql.Tx, low string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE main.sqlite_sequence SET seq = seq + 1 WHERE name = ?1 COLLATE NOCASE`, queuecdc.Table); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE main.`+queuesTable+` SET gen = (SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE) WHERE queue = ?2`,
+	// The messages up to gen are of the generations before: the queue
+	// drops them (trimmed_to), with a new trim_nonce, so that a position
+	// read before a change gives ErrGap in a copy of the database that
+	// reached the same gen in another history.
+	_, err := tx.ExecContext(ctx, `UPDATE main.`+queuesTable+` SET gen = (SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE),
+		trimmed_to = max(trimmed_to, (SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE)), trim_nonce = random() WHERE queue = ?2`,
 		queuecdc.Table, queueName(low))
 	return err
 }
