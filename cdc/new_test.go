@@ -293,3 +293,32 @@ func TestTableCase(t *testing.T) {
 		t.Fatalf("%d triggers after Stop, want the 3 of Ünits", n)
 	}
 }
+
+// Watch leaves alone the triggers of the program on the table, also those
+// whose names start as the names of the triggers of the package do.
+func TestOtherTriggers(t *testing.T) {
+	db, _ := openDB(t)
+	mustExec(t, db, `CREATE TABLE audit (x)`)
+	names := []string{
+		"_liustack_cdc_audit",
+		triggerName("orders", Insert) + "_x",
+		triggerPrefix + "6f7264657_ins",
+		triggerPrefix + "zz_ins",
+		triggerPrefix + "_ins",
+	}
+	for _, n := range names {
+		mustExec(t, db, `CREATE TRIGGER `+ident(n)+` AFTER INSERT ON orders BEGIN INSERT INTO audit VALUES (`+literal(n)+`); END`)
+	}
+	q := watch(t, db, "orders")
+	mustExec(t, db, `INSERT INTO orders (id) VALUES (1)`)
+	if n := count(t, db, `SELECT count(*) FROM audit`); n != len(names) {
+		t.Fatalf("%d of the %d triggers of the program ran", n, len(names))
+	}
+	start(t, q, nil).wait(t, 1)
+	if err := Unwatch(t.Context(), db, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, db, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'orders'`); n != len(names) {
+		t.Fatalf("%d triggers left on orders after Unwatch, want the %d of the program", n, len(names))
+	}
+}

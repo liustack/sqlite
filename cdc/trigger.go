@@ -55,6 +55,25 @@ func triggerName(low string, op Op) string {
 	return triggerPrefix + hex.EncodeToString([]byte(low)) + suffixes[op]
 }
 
+// tableOf gives the name in lower case of the table that the trigger of the
+// package named name is for, and false for a name triggerName gives for no
+// table, which is a trigger of the program.
+func tableOf(name string) (string, bool) {
+	rest, ok := strings.CutPrefix(name, triggerPrefix)
+	if !ok || len(rest) <= len("_ins") {
+		return "", false
+	}
+	b, err := hex.DecodeString(rest[:len(rest)-len("_ins")])
+	if err != nil || len(b) == 0 {
+		return "", false
+	}
+	low := string(b)
+	if slices.Contains(triggerNames(low), name) {
+		return low, true
+	}
+	return "", false
+}
+
 // triggerNames are the names of the triggers the table whose name in lower
 // case is low may have, one for each Op.
 func triggerNames(low string) []string {

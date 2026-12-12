@@ -95,7 +95,9 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 
 // readTriggers gives the triggers named for the table whose name in lower
 // case is low, wherever they are, and the triggers of the package on the
-// table name, those made for another name too.
+// table name, those made for another name too. A trigger of the package
+// has a name of the form triggerName gives (tableOf): the others are of
+// the program.
 func readTriggers(ctx context.Context, q querier, low, name string) ([]trigger, error) {
 	names := triggerNames(low)
 	rows, err := q.QueryContext(ctx, `SELECT name, tbl_name, sql FROM main.sqlite_schema WHERE type = 'trigger'
@@ -111,7 +113,9 @@ func readTriggers(ctx context.Context, q querier, low, name string) ([]trigger, 
 		if err := rows.Scan(&t.name, &t.table, &t.sql); err != nil {
 			return nil, err
 		}
-		out = append(out, t)
+		if _, ok := tableOf(t.name); ok {
+			out = append(out, t)
+		}
 	}
 	return out, rows.Err()
 }
