@@ -74,6 +74,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -193,6 +194,18 @@ type Plan struct {
 // ErrNotEmpty is the error of Open when the database is no longer empty
 // as it copies Plan.Fill into it.
 var ErrNotEmpty = errors.New("capture: the database is not empty")
+
+// PageSizeError is the error of Open when Plan.Fill has pages of another
+// size than the database, which is empty: a database in WAL mode cannot
+// change its page size. It is only returned once the database was found
+// empty under the write lock, so it holds nothing.
+type PageSizeError struct {
+	Fill, Database int
+}
+
+func (e *PageSizeError) Error() string {
+	return fmt.Sprintf("capture: the database to copy in has pages of %d bytes and the database %d", e.Fill, e.Database)
+}
 
 // ErrNotAt is the error of Open when the database is not at Plan.At.
 var ErrNotAt = errors.New("capture: the database is not at the state given")
@@ -603,6 +616,17 @@ func (c *Capturer) fill(p Plan) error {
 		return err
 	}
 	defer src.Close()
+	// After the empty check above: only a database that holds nothing may
+	// be called one that can be deleted.
+	ps, err := pragma(src, "page_size")
+	if err != nil {
+		return err
+	}
+	if n, err := strconv.Atoi(ps); err != nil {
+		return err
+	} else if n != c.pageSize {
+		return &PageSizeError{Fill: n, Database: c.pageSize}
+	}
 	if err := WriteFill(c.path, FillMark{TXID: state.TXID, Post: state.Post, Page1: p.Page1}); err != nil {
 		return err
 	}
