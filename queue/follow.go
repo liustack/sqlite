@@ -471,8 +471,12 @@ func ResetPositions(ctx context.Context, db *sql.DB, opts ...Option) error {
 		return err
 	}
 	// A table of messages that never had one has no row in
-	// sqlite_sequence: no position was past an ID, and all read from the
-	// start.
+	// sqlite_sequence yet, and its positions are at 0: the row is made at
+	// 0, so that they too are below the ID it moves to.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.sqlite_sequence (name, seq) SELECT ?1, 0
+		WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE)`, c.table); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE main.sqlite_sequence SET seq = seq + 1 WHERE name = ?1 COLLATE NOCASE`, c.table); err != nil {
 		return err
 	}

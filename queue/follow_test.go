@@ -662,6 +662,24 @@ func TestResetPositions(t *testing.T) {
 	}
 }
 
+// ResetPositions on a table of messages that never had one, with no row
+// in sqlite_sequence, still makes the positions read before give ErrGap.
+func TestResetPositionsNoMessage(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "kept", Retain(time.Hour))
+	old := last(t, q)
+	if err := ResetPositions(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if now := last(t, q); now == old {
+		t.Fatalf("Last gives %v before and after ResetPositions", now)
+	}
+	publish(t, q, "a")
+	if err := followErr(t, old, q); !errors.Is(err, ErrGap) {
+		t.Fatalf("Follow from the position read before ResetPositions: %v, want ErrGap", err)
+	}
+}
+
 // A reader that stays at the last message while no other comes keeps its
 // place past the retain: cleanup keeps the newest message it may delete.
 func TestFollowIdlePastRetain(t *testing.T) {
