@@ -81,7 +81,8 @@ func threeConns(t *testing.T, db *sql.DB) (a, b, c *sql.Conn) {
 // A read of a table of SQLite's pragma module runs a PRAGMA on the
 // connection that steps the statement, and data_version is of that
 // connection. A write that reads such a table never merges, in every form
-// the authorizer sees, and stores the value of its caller's connection.
+// the authorizer sees and in JOIN ... USING or NATURAL JOIN, which it does
+// not (go_pragma_tables), and stores the value of its caller's connection.
 func TestPragmaTableNotMerged(t *testing.T) {
 	db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode(WAL)")
 	mExec(t, db, schemaH)
@@ -90,6 +91,8 @@ func TestPragmaTableNotMerged(t *testing.T) {
 	mExec(t, db, `CREATE VIEW v AS SELECT data_version FROM pragma_data_version`)
 	mExec(t, db, `CREATE TABLE g(x)`)
 	mExec(t, db, `CREATE TRIGGER gt BEFORE INSERT ON g WHEN (SELECT data_version FROM pragma_data_version) < 0 BEGIN SELECT RAISE(ABORT, 'no'); END`)
+	mExec(t, db, `CREATE TABLE g2(x)`)
+	mExec(t, db, `CREATE TRIGGER g2t AFTER INSERT ON g2 BEGIN INSERT INTO t SELECT 1 FROM d JOIN pragma_data_version USING (data_version); END`)
 	// A table of the program whose name starts as the pragma module's
 	// does not merge either: the name is what goClassify looks at.
 	mExec(t, db, `CREATE TABLE pragma_mine(v)`)
@@ -105,6 +108,9 @@ func TestPragmaTableNotMerged(t *testing.T) {
 		`INSERT INTO t SELECT * FROM v`,
 		`INSERT INTO g VALUES (1)`,
 		`INSERT INTO t SELECT v FROM pragma_mine`,
+		`INSERT INTO t SELECT 1 FROM d NATURAL JOIN pragma_data_version`,
+		`INSERT INTO t SELECT 1 FROM d JOIN pragma_data_version USING (data_version)`,
+		`INSERT INTO g2 VALUES (1)`,
 	} {
 		if m, p, _ := sorted(t, caller, s); m || !p {
 			t.Errorf("%s: mergeable %v, private %v", s, m, p)
@@ -178,46 +184,64 @@ func TestPragmaTableAfterSchemaChange(t *testing.T) {
 
 // PRAGMA optimize as a table, pragma_optimize, runs ANALYZE inside a
 // statement SQLite counts as a read. It must wait for the write lock as
-// PRAGMA optimize does (TestOptimizeWaitsForWriteLock), and never merge.
+// PRAGMA optimize does (TestOptimizeWaitsForWriteLock), and never merge. That
+// holds also for one named only in JOIN ... USING or NATURAL JOIN, of whose
+// columns SQLite tells the authorizer nothing.
 func TestOptimizeTableWaitsForWriteLock(t *testing.T) {
+	// open gives a database whose table t has no statistics, so that
+	// PRAGMA optimize writes them, and a connection of it.
+	open := func(t *testing.T, mode string) (*sql.DB, *sql.Conn) {
+		db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode("+mode+")")
+		mExec(t, db, schemaH)
+		mExec(t, db, `CREATE TABLE t(x)`)
+		mExec(t, db, `CREATE INDEX tx ON t(x)`)
+		mExec(t, db, `CREATE TABLE u(optimize)`)
+		mExec(t, db, `INSERT INTO u VALUES (NULL)`)
+		mExec(t, db, `INSERT INTO t VALUES (1), (2), (3)`)
+		holder, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { holder.Close() })
+		return db, holder
+	}
 	for _, mode := range []string{"wal", "delete"} {
 		t.Run(mode, func(t *testing.T) {
-			db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode("+mode+")")
-			mExec(t, db, schemaH)
-			mExec(t, db, `CREATE TABLE t(x)`)
-			mExec(t, db, `CREATE INDEX tx ON t(x)`)
-			mExec(t, db, `INSERT INTO t VALUES (1), (2), (3)`)
-			ctx := context.Background()
-			holder, err := db.Conn(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer holder.Close()
+			_, holder := open(t, mode)
 			for _, q := range []string{
 				`SELECT * FROM pragma_optimize`,
 				`SELECT * FROM pragma_optimize(0x10002)`,
 				`SELECT * FROM temp.pragma_optimize`,
 				`SELECT * FROM main.pragma_optimize(0x10002)`,
 				`INSERT INTO h SELECT 1 FROM pragma_optimize(0x10002)`,
+				`SELECT 1 FROM u JOIN pragma_optimize(0x10002) USING (optimize)`,
+				`SELECT * FROM u NATURAL JOIN pragma_optimize(0x10002)`,
+				`INSERT INTO h SELECT 1 FROM u NATURAL JOIN pragma_optimize(0x10002)`,
 			} {
 				if m, p, w := sorted(t, holder, q); m || !p || !w {
 					t.Errorf("%s: mergeable %v, private %v, writes %v", q, m, p, w)
 				}
 			}
-			if err := behind(t, holder, func() error {
-				rows, err := db.Query(`SELECT * FROM pragma_optimize(0x10002)`)
-				if err != nil {
-					return err
+			for _, q := range []string{
+				`SELECT * FROM pragma_optimize(0x10002)`,
+				`SELECT * FROM u NATURAL JOIN pragma_optimize(0x10002)`,
+			} {
+				db, holder := open(t, mode)
+				if err := behind(t, holder, func() error {
+					rows, err := db.Query(q)
+					if err != nil {
+						return err
+					}
+					for rows.Next() {
+					}
+					rows.Close()
+					return rows.Err()
+				}); err != nil {
+					t.Fatalf("%s: %v", q, err)
 				}
-				for rows.Next() {
+				if n := mCount(t, db, `SELECT count(*) FROM sqlite_stat1 WHERE tbl = 't'`); n != 1 {
+					t.Fatalf("%s: sqlite_stat1 has %d rows for t, want 1", q, n)
 				}
-				rows.Close()
-				return rows.Err()
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if n := mCount(t, db, `SELECT count(*) FROM sqlite_stat1 WHERE tbl = 't'`); n != 1 {
-				t.Fatalf("sqlite_stat1 has %d rows for t, want 1", n)
 			}
 		})
 	}

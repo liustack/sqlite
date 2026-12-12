@@ -475,6 +475,9 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 		return nil, tail, nil
 	}
 	c.stmts++
+	// A pragma table named only in JOIN ... USING or NATURAL JOIN is one
+	// goClassify does not see: the program of the statement opens it.
+	kind |= int32(go_pragma_tables(a.top, p))
 	writes := int32(sqlite3_stmt_readonly(a.top, p)) == 0 || kind&mayWrite != 0
 	if int32(sqlite3_stmt_isexplain(a.top, p)) != 0 {
 		// EXPLAIN lists the program of the statement and runs none of it.

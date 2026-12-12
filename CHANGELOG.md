@@ -5,6 +5,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 ## Unreleased
 
 - **A write in a read-only transaction that turned `PRAGMA query_only` off waits its turn behind the other writers of the process.** SQLite lets a transaction opened with `ReadOnly: true` turn query_only off and then write. That write went past the write lock of the driver and met the writer that held it inside SQLite, where it waited in SQLite's busy handler, beside the queue, or failed with `database is locked`. It now waits for the write lock as any other write does.
+- **A query that names `pragma_optimize` only in `JOIN ... USING` or `NATURAL JOIN` no longer fails with `database is locked` while another goroutine writes.** It runs ANALYZE, and SQLite does not tell the driver about a table named only there, so it ran without waiting for the write lock. The driver now finds the table in the program SQLite compiled for the statement, and the query waits for the write lock as `SELECT * FROM pragma_optimize` does. The same goes for the other pragma tables, such as `pragma_data_version`: a write that names one only there no longer merges with the writes of other connections.
 
 ## v0.8.0 (2026-12-11)
 
