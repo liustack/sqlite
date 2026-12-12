@@ -298,6 +298,12 @@ func TestSQLAttachReplicated(t *testing.T) {
 	if err := openDB(t, dsn).Ping(); err == nil {
 		t.Fatal("a DSN attached the replicated file")
 	}
+	// Also when the PRAGMA writes to it and detaches it again: the ATTACH
+	// fails before the INSERT runs.
+	dsn = a + "?_pragma=" + url.QueryEscape("foreign_keys(1); ATTACH '"+b+"' AS other; INSERT INTO other.t VALUES (1); DETACH other")
+	if err := openDB(t, dsn).Ping(); err == nil {
+		t.Fatal("a DSN attached the replicated file, wrote to it and detached it")
+	}
 	var n int
 	if err := openDB(t, b).QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 0 {
 		t.Fatalf("rows %d %v", n, err)
