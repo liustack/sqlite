@@ -8,9 +8,11 @@ package capture
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -396,7 +398,7 @@ func TestWALLimitStagingStoppedTempWriter(t *testing.T) {
 	}
 }
 
-// A commit of another process between the pinned checkpoint and the
+// A commit of another process between the checkpoint and the
 // RESTART past the WAL limit, which the RESTART copies, is staged before it
 // does: a writer that then starts the WAL over leaves no commit the
 // capturer missed, and no full copy follows.
@@ -535,4 +537,67 @@ func TestWALLimitRestartPanics(t *testing.T) {
 		t.Fatalf("%d full copies after the panic, want 1", n)
 	}
 	sameAs(t, c, name)
+}
+
+// Staging fails under the write lock the RESTART took, past a commit of
+// another process the RESTART then copies: the WAL is lost, and the next
+// step stages a full copy for that reason, not for a count of commits that
+// may have been set back to 0 (TestHoldAgainstRecoveredIndex).
+func TestWALLimitRestartStageFails(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.CheckpointFrames = 1 << 20 // the limit alone
+	var reported []error
+	opt.OnError = func(err error) { reported = append(reported, err) }
+	c := open(t, name, opt)
+	db, err := sql.Open("sqlite", "file:"+name+"?_wal_limit=262144")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	run(t, db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB)")
+	step(t, c)
+	dir := c.dir
+	failed := false
+	beforeRestart = func() {
+		if !failed {
+			runOutside(t, name, "INSERT INTO t VALUES (1000, 'other')")
+		}
+	}
+	stageLockedHook = func() {
+		if !failed {
+			failed = true
+			c.dir = filepath.Join(dir, "gone") // the staged file cannot be written
+		}
+	}
+	defer func() { beforeRestart, stageLockedHook = nil, nil }()
+	for k := 0; !failed && k < 100; k++ {
+		run(t, db, fmt.Sprintf("INSERT OR REPLACE INTO t VALUES (%d, randomblob(50000))", k%8))
+	}
+	beforeRestart, stageLockedHook = nil, nil
+	if !failed {
+		t.Fatal("no RESTART past the limit")
+	}
+	c.mu.Lock()
+	c.dir = dir
+	c.mu.Unlock()
+	run(t, db, "INSERT INTO t VALUES (1001, 'this')")
+	step(t, c)
+	if n := c.FullCopies(); n != 1 {
+		t.Fatalf("%d full copies after staging failed, want 1", n)
+	}
+	sameAs(t, c, name)
+	// Close gives OnError what the step noted.
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var full *FullCopyError
+	for _, err := range reported {
+		if errors.As(err, &full) {
+			break
+		}
+	}
+	if full == nil || !strings.Contains(full.Why.Error(), "RESTART") {
+		t.Fatalf("the full copy was not for the failed staging: %v", reported)
+	}
 }
