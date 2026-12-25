@@ -13,7 +13,7 @@ read_when:
   - 搜代码，想让 detector 找到 NewDetectorConfig（驼峰命名）
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: 11b7480c5f28
+translatedFrom: adc01833f13c
 
 ---
 
@@ -155,7 +155,7 @@ CREATE VIRTUAL TABLE posts_fts USING fts5(title, body,
 
 - **只管英文：** 由 a 到 z 的字母和数字组成、3 到 64 个字符的词，大小写和音标先折叠。别的语言的词照旧找。
 - **照原样打的词还算数。** `tokenize='porter multilingual1'` 只存词干，对它来说 `iOS` 和 `io` 是一个词，`settings` 和 `setting` 也是，没法把打的那个排在前面。`stem` 两样都存，所以索引更大：拿这个驱动的英文文档（640 KB）来建，带 `stem` 是 376 KB，不带是 289 KB，用 `porter` 是 271 KB。
-- **`Hit.Stem` 标出只靠词干找到的行**，在 `Phrase` 和 `All` 里：搜 `iOS` 时的 `io.Reader`。要在一种 `Match` 里重排，就按它分开排，不然词干找到的会排到照原样的前面。`Some` 只按词干找，里面的行按分数排，不会把照原样的排在前面。
+- **`Hit.Stem` 标出靠词干才够上它那种 `Match` 的行**，在 `Phrase` 和 `All` 里：搜 `iOS` 时的 `io.Reader`。它不管每个词：搜 `book flight` 时，`book flights now, the flight is cheap` 是靠词干的 `Phrase`，因为里面没有挨着的 `book flight`，虽然两个词都照原样出现了。要在一种 `Match` 里重排，就按它分开排，不然词干找到的会排到照原样的前面。`Some` 只按词干找，里面的行按分数排，不会把照原样的排在前面。
 - **自己写 SQL 时按原样找。** `MATCH 'books'` 只找到 `two books`。`search.Expr("multilingual1 stem", "books")` 给出的 MATCH 表达式会连词干一起找。
 - **不能和 `porter` 一起用**，那样会给词干再做一次词干还原。两个都有的表，`search` 和 `chinese.Rebuild` 都会报错。
 - **已有的表要重建才能加上它**，和 `camelcase` 一样：`chinese1` 用 `chinese.Rebuild(ctx, db, "posts_fts", set+" stem")`，`multilingual1` 在一个事务里删掉表，带上参数重新建，再跑一次 `rebuild`。
