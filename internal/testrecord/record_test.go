@@ -41,6 +41,28 @@ func TestIODuring(t *testing.T) {
 	}
 }
 
+// NotRunDuring counts the stalls in which the system did not run the
+// process, and SlowDuring those and the slow calls on the files, each
+// moment once.
+func TestSlowDuring(t *testing.T) {
+	var r Record
+	at := time.Now()
+	ms := func(n int) time.Time { return at.Add(time.Duration(n) * time.Millisecond) }
+	r.addIO("/d", "/d/a.db-wal", vfs.OpSync, ms(0), 100*time.Millisecond)
+	r.mu.Lock()
+	r.events = append(r.events,
+		event{from: ms(50), to: ms(150), what: "not run", notRun: true}, // overlaps the sync
+		event{from: ms(300), to: ms(340), what: "ran"},
+		event{from: ms(400), to: ms(420), what: "not run", notRun: true})
+	r.mu.Unlock()
+	if got, want := r.NotRunDuring(ms(0), ms(1000)), 120*time.Millisecond; got != want {
+		t.Errorf("NotRunDuring %v, want %v", got, want)
+	}
+	if got, want := r.SlowDuring(ms(0), ms(1000)), 170*time.Millisecond; got != want {
+		t.Errorf("SlowDuring %v, want %v", got, want)
+	}
+}
+
 // ResetDuring counts the stalls in which the race detector reset its
 // memory, each moment once, and no other stall or call.
 func TestResetDuring(t *testing.T) {

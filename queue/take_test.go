@@ -198,21 +198,39 @@ func TestCloseAsTakeRuns(t *testing.T) {
 // it holds started: an OnError slower than the hold does not let the hold of the others
 // end, and another Consume does not take them while they are handled.
 func TestSlowOnErrorKeepsHold(t *testing.T) {
+	const lease, renew = 300 * time.Millisecond, 50 * time.Millisecond
 	db := openDB(t)
+	// What the first Consume did and what kept it waiting, for a failure:
+	// its renewals, calls on the files that took over 5ms, and the times
+	// the process did not run.
+	var rec testrecord.Record
+	var file string
+	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
+		t.Fatal(err)
+	}
+	rec.IO(t, filepath.Dir(file))
+	rec.Beat(t)
+	began := time.Now()
 	q := newQueue(t, db, "jobs")
 	short := timed(func(t *timing) {
-		t.lease, t.renew, t.poll = 300*time.Millisecond, 50*time.Millisecond, 20*time.Millisecond
+		t.lease, t.renew, t.poll = lease, renew, 20*time.Millisecond
 	})
 	insert(t, db, "jobs", stateTaken, 3, time.Now().Add(-time.Millisecond), "last")
 	publish(t, q, "m")
 	release := make(chan struct{})
 	defer close(release)
 	var calls atomic.Int32
+	ended := make(chan error, 2) // why the context of the first handler ended
+	var endedAt time.Time
 	h := func(ctx context.Context, m *Message) error {
-		calls.Add(1)
+		n := calls.Add(1)
 		select {
 		case <-release:
 		case <-ctx.Done():
+			if n == 1 {
+				endedAt = time.Now()
+				ended <- context.Cause(ctx)
+			}
 		}
 		return nil
 	}
@@ -221,17 +239,42 @@ func TestSlowOnErrorKeepsHold(t *testing.T) {
 	consume(t, q, h, MaxAttempts(3), Workers(2), short, OnError(func(error) {
 		first.Do(func() {
 			close(logging)
-			time.Sleep(600 * time.Millisecond) // twice the hold
+			time.Sleep(2 * lease)
 			close(logged)
 		})
+	}), consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, start time.Time, d time.Duration) {
+			if strings.HasPrefix(step, "renew") {
+				rec.Add(start, start.Add(d), "step %s of the first Consume", step)
+			}
+		}
 	}))
 	recv(t, logging, "OnError gets the message taken for the last time")
 	consume(t, q, h, short)
 	recv(t, logged, "OnError returns")
-	time.Sleep(300 * time.Millisecond)
-	if n := calls.Load(); n != 1 {
-		t.Fatalf("the message went to %d handlers, want 1", n)
+	time.Sleep(lease)
+	n := calls.Load()
+	if n == 1 {
+		return
 	}
+	// The hold may end only as it does for any handler: its renewals
+	// could not run for the hold less a renewal, as the disk was slow or
+	// the system did not run the process. The context of the handler then
+	// ends first (errHoldNotRenewed).
+	var cause error
+	select {
+	case cause = <-ended:
+	default:
+	}
+	if cause == errHoldNotRenewed {
+		from := endedAt.Add(-(lease - renew))
+		if slow := rec.SlowDuring(from, endedAt); slow >= lease-renew-100*time.Millisecond {
+			t.Logf("the hold ended as the disk was slow or the process was not run for %v of the %v before, and the message went to %d handlers:\n%s", slow, lease-renew, n, rec.During(from, endedAt))
+			return
+		}
+	}
+	rec.Pauses(began)
+	t.Fatalf("the message went to %d handlers, want 1. The context of the first ended by %v. What happened:\n%s", n, cause, rec.During(began, time.Now()))
 }
 
 // A handler does not start when the hold of its message would end before a

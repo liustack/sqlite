@@ -191,6 +191,13 @@ func (r *Record) NotRunDuring(from, to time.Time) time.Duration {
 	return r.during(from, to, func(e event) bool { return e.notRun })
 }
 
+// SlowDuring is how much of the time from from to to a call on a file was
+// under way as IODuring counts it, or the system did not run the process
+// as NotRunDuring counts it, each moment counted once.
+func (r *Record) SlowDuring(from, to time.Time) time.Duration {
+	return r.during(from, to, func(e event) bool { return e.io || e.notRun })
+}
+
 // during is how much of the time from from to to the events that keep
 // were under way, each moment counted once however many were.
 func (r *Record) during(from, to time.Time, keep func(event) bool) time.Duration {
