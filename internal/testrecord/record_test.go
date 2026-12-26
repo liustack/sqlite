@@ -211,6 +211,31 @@ func TestStallWhat(t *testing.T) {
 	}
 }
 
+// A stall is one in which the system did not run the process only when both
+// counts say so: its threads waited for a CPU as long as the stall, and it
+// used under a tenth of the CPU it could.
+func TestStallNotRun(t *testing.T) {
+	ms := func(f float64) time.Duration { return time.Duration(f * float64(time.Millisecond)) }
+	for _, c := range []struct {
+		s    stall
+		want bool
+	}{
+		// Seen on a Mac: 64ms with no CPU while its threads waited for one.
+		{stall{span: ms(64.1), procs: 10, cpu: ms(0.1), wait: ms(66.9), waitSpan: ms(69.7)}, true},
+		{stall{span: ms(53.8), procs: 4, cpu: ms(21.1), wait: ms(64.2), waitSpan: ms(60.7)}, true},
+		// Little CPU, but no wait for one: the process only waited.
+		{stall{span: ms(860), procs: 4, cpu: ms(1.3), wait: ms(12.2), waitSpan: ms(859.6)}, false},
+		// A wait for a CPU, but the process ran: it was busy.
+		{stall{span: ms(50), procs: 4, cpu: ms(150), wait: ms(60), waitSpan: ms(50)}, false},
+		{stall{span: ms(20), procs: 2, cpu: -1, wait: -1, waitSpan: ms(20)}, false},
+		{stall{span: ms(20), procs: 2, cpu: ms(0.1), wait: -1, waitSpan: ms(20)}, false},
+	} {
+		if got := c.s.notRun(); got != c.want {
+			t.Errorf("%+v: %v, want %v", c.s, got, c.want)
+		}
+	}
+}
+
 // A record read as soon as what it explains ends holds a stall of the
 // heartbeat that has not ended yet (caughtUp).
 func TestStallUnderWay(t *testing.T) {

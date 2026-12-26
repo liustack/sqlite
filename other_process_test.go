@@ -541,14 +541,21 @@ func TestOtherProcessPollsWithNoReserve(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var waits []time.Duration // written by the goroutine of the write only
+			rec := &record{}
+			rec.Beat(t)
+			began := time.Now()
+			type wait struct {
+				from time.Time
+				took time.Duration
+			}
+			var waits []wait // written by the goroutine of the write only
 			w.Raw(func(dc any) error {
 				c := dc.(*conn)
 				c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, reserve func() bool) (bool, bool) {
 					start := time.Now()
 					again, polled := c.busyWait(sleep, late, interrupted, reserve)
 					if polled {
-						waits = append(waits, time.Since(start))
+						waits = append(waits, wait{start, time.Since(start)})
 					}
 					return again, polled
 				}, c.noteLock)
@@ -574,15 +581,20 @@ func TestOtherProcessPollsWithNoReserve(t *testing.T) {
 			case err := <-failed:
 				t.Fatal(err)
 			}
-			longest := time.Duration(0)
-			for _, d := range waits {
-				longest = max(longest, d)
+			// A wait of SQLite's sleep takes 100 ms from the tenth on. A
+			// timer of 1 ms takes longer only while the system does not
+			// run the process, and that time is left out.
+			var longest wait
+			ran := time.Duration(0) // of the longest, without that time
+			for _, x := range waits {
+				if d := x.took - rec.NotRunDuring(x.from, x.from.Add(x.took)); d > ran {
+					longest, ran = x, d
+				}
 			}
-			t.Logf("%d waits, the longest %v, and the write ended %v after the other process let go", len(waits), longest, at.Sub(free))
-			// A timer of 1 ms on a busy machine can take tens of ms: a
-			// wait of SQLite's sleep takes 100 ms from the tenth on.
-			if len(waits) < 10 || longest >= 50*time.Millisecond {
-				t.Errorf("the writer waited %d times, the longest %v: want each wait about %v", len(waits), longest, pollOther)
+			t.Logf("%d waits, the longest %v (%v of it with the process run), and the write ended %v after the other process let go", len(waits), longest.took, ran, at.Sub(free))
+			if len(waits) < 10 || ran >= 50*time.Millisecond {
+				rec.Pauses(began)
+				t.Errorf("the writer waited %d times, the longest %v with the process run: want each wait about %v. What happened from 20ms before it:\n%s", len(waits), ran, pollOther, rec.During(longest.from.Add(-20*time.Millisecond), longest.from.Add(longest.took)))
 			}
 		})
 	}
