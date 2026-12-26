@@ -77,8 +77,10 @@ type event struct {
 	// io says it is a read, write, sync or truncate of a file that took
 	// over 5ms (IO): IODuring counts it. under says it had not returned
 	// when last heard of (Receive). reset says it is a stall in which the
-	// race detector reset its memory (Beat): ResetDuring counts it.
-	io, under, reset bool
+	// race detector reset its memory (Beat): ResetDuring counts it. notRun
+	// says it is a stall in which the system did not run the process
+	// (stall.notRun): NotRunDuring counts it.
+	io, under, reset, notRun bool
 }
 
 // Add adds an event from from to to.
@@ -181,6 +183,14 @@ func (r *Record) ResetDuring(from, to time.Time) time.Duration {
 	return r.during(from, to, func(e event) bool { return e.reset })
 }
 
+// NotRunDuring is how much of the time from from to to the heartbeat was
+// stalled while the system did not run the process (Beat), each moment
+// counted once: a bound on the time of a call that waits on a timer may
+// leave it out.
+func (r *Record) NotRunDuring(from, to time.Time) time.Duration {
+	return r.during(from, to, func(e event) bool { return e.notRun })
+}
+
 // during is how much of the time from from to to the events that keep
 // were under way, each moment counted once however many were.
 func (r *Record) during(from, to time.Time, keep func(event) bool) time.Duration {
@@ -245,6 +255,14 @@ type stall struct {
 	wait     time.Duration
 	waitSpan time.Duration
 	pages    int64
+}
+
+// notRun says the system did not run the process in s: its threads waited
+// for a CPU at least as long as the stall, and it used under a tenth of the
+// CPU it could. Either alone may be a busy process, or one that only
+// waits.
+func (s stall) notRun() bool {
+	return s.wait >= s.span && s.cpu >= 0 && 10*s.cpu < s.span*time.Duration(s.procs)
 }
 
 // what is what the record says of s.
@@ -318,7 +336,7 @@ func (r *Record) StartBeat() (stop func()) {
 					s.pages = paged - pages
 				}
 				waitAt, wait, pages = now, waited, paged
-				e := event{from: last.Add(step), to: now, what: s.what()}
+				e := event{from: last.Add(step), to: now, what: s.what(), notRun: s.notRun()}
 				was := res
 				if res = resident(); was >= 0 && res >= 0 && was-res >= resetFall {
 					e.what += fmt.Sprintf(", and its memory in RAM fell by %dMB: the race detector reset its shadow memory", (was-res)>>20)
